@@ -367,7 +367,12 @@ __global__ void flash_attn_gqa_decode_kernel(const float* __restrict__ Q,
                                              const float* __restrict__ K,
                                              const float* __restrict__ V, float* __restrict__ O,
                                              int kv_len, int num_heads, int num_kv_heads,
-                                             const float* __restrict__ mask_row) {
+                                             const float* __restrict__ mask_row,
+                                             const int64_t* __restrict__ dev_kvlen = nullptr) {
+    // CUDA Graph capture: when dev_kvlen is set the true length is loaded from
+    // the device-side dynamic param buffer so replay tracks KV growth without
+    // re-issuing kernel params (the baked kv_len would be stale).
+    if (dev_kvlen) kv_len = static_cast<int>(*dev_kvlen);
     int h = blockIdx.x;
     if (h >= num_heads) return;
 
@@ -457,8 +462,9 @@ __global__ void flash_attn_gqa_decode_large_online_kernel(
     const float* __restrict__ V,
     float* __restrict__ O,
     int kv_len, int num_heads, int num_kv_heads,
-    const float* __restrict__ mask_row) {
-
+    const float* __restrict__ mask_row,
+    const int64_t* __restrict__ dev_kvlen = nullptr) {
+    if (dev_kvlen) kv_len = static_cast<int>(*dev_kvlen);
     int h = blockIdx.x;
     if (h >= num_heads) return;
 
@@ -553,6 +559,37 @@ void launch_flash_attention_gqa_decode(const float* Q, const float* K, const flo
     }
 #undef LAUNCH_SMALL
 #undef LAUNCH_LARGE
+}
+
+// Graph-capture variant: kv_len is read from the device-side dynamic param
+// buffer (dev_kvlen, [1] = kv_len) instead of the baked kernel param, so a
+// replaying CUDA Graph tracks KV growth per step. Same dispatch as above.
+void launch_flash_attention_gqa_decode(const float* Q, const float* K, const float* V, float* O,
+                                       int kv_len, int num_heads, int num_kv_heads, int head_dim,
+                                       const float* mask_row, cudaStream_t stream,
+                                       const int64_t* dev_kvlen) {
+    int blocks = num_heads;
+
+#define LAUNCH_SMALL_DYN(HD, NW)          \
+    flash_attn_gqa_decode_kernel<HD, NW>  \
+        <<<blocks, 128, 0, stream>>>(Q, K, V, O, kv_len, num_heads, num_kv_heads, mask_row, dev_kvlen)
+
+#define LAUNCH_LARGE_DYN(HD, NW)                       \
+    flash_attn_gqa_decode_large_online_kernel<HD, NW>  \
+        <<<blocks, (NW)*32, 0, stream>>>(Q, K, V, O, kv_len, num_heads, num_kv_heads, mask_row, dev_kvlen)
+
+    switch (head_dim) {
+    case 16:  LAUNCH_SMALL_DYN(16, 4);   break;
+    case 32:  LAUNCH_SMALL_DYN(32, 4);   break;
+    case 64:  LAUNCH_SMALL_DYN(64, 4);   break;
+    case 96:  LAUNCH_SMALL_DYN(96, 4);   break;
+    case 128: LAUNCH_SMALL_DYN(128, 4);  break;
+    case 256: LAUNCH_LARGE_DYN(256, 4);  break;
+    case 512: LAUNCH_LARGE_DYN(512, 4);  break;
+    default:  fprintf(stderr, "[ERROR] flash_attn_gqa_decode(dyn): unsupported head_dim=%d\n", head_dim); break;
+    }
+#undef LAUNCH_SMALL_DYN
+#undef LAUNCH_LARGE_DYN
 }
 
 // =========================================================================

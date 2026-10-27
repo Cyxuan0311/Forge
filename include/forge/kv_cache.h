@@ -258,6 +258,12 @@ public:
     int update(int layer, int seq_id, int64_t pos, const TensorPtr& new_key,
                const TensorPtr& new_value, int seq_len);
 
+    // --- Graph-captured KV write (typed CPY_K / CUDA Graph path) ---
+    // 数据已由内核直接写进 store，这里只补 update() 的元数据记账:
+    // cell pos/seq 所有权、logical_filled、dequantized_filled 失效、
+    // 物理 filled 高水位与 ring_cursor 推进。不做任何数据拷贝。
+    void note_graph_write(int layer, int seq_id, int64_t pos, int seq_len);
+
     // --- Sequence operations ---
 
     // Free positions [p0, p1) from seq_id. If a cell loses all owners, it becomes free.

@@ -231,8 +231,20 @@ __global__ void quantize_q8_1_kernel(
 
     int gbase = bi * 8;  // global sub-block id: row-major [M][groups_per_row*8] layout
     if (amax == 0.0f) {
-        // CPU semantics: d = 0, qs = 0 (buffer pre-zeroed; write d only).
-        q8[gbase].ds = make_float2(0.0f, 0.0f);
+        // CPU semantics: d = 0, qs = 0. Phase 11-B3: write the zeros here
+        // instead of relying on the caller cudaMemsetAsync-ing the whole
+        // scratch buffer before every GEMV (112 extra launches per decode
+        // token). Only taken for an all-zero 256-element group, so the hot
+        // path is untouched; the dot product is 0 either way (d == 0), so the
+        // numerics are unchanged.
+        const float2 zero_ds = make_float2(0.0f, 0.0f);
+        const int nsub = (n_el + 31) / 32;
+        for (int s = 0; s < nsub; ++s) {
+            block_q8_1_gemv& blk = q8[gbase + s];
+            blk.ds = zero_ds;
+#pragma unroll
+            for (int j = 0; j < 32; ++j) blk.qs[j] = 0;
+        }
         return;
     }
 
@@ -251,6 +263,72 @@ __global__ void quantize_q8_1_kernel(
             qs[j] = static_cast<int8_t>(__float2int_rn(v));
         }
     }
+}
+
+// ============================================================================
+// Phase 11-B4: shared-x quantization slot
+// ============================================================================
+// q/k/v projections all read the SAME normalized hidden state, but each GEMV
+// launcher quantizes it into its own scratch buffer, so one decode step runs
+// 3 quantize launches per layer (84 per token on a 28-layer model) for
+// identical input. The slot lets a caller quantize once and let the next N
+// gemv calls reuse it.
+//
+// Safety: the slot is consumed by a use counter and invalidated by ANY
+// mismatched gemv (different source pointer / K / M) or once the count runs
+// out, so a later unrelated matmul can never pick up a stale buffer even when
+// the memory planner hands two different tensors the same address.
+namespace {
+
+struct SharedXSlot {
+    const float* src = nullptr;
+    int K = 0;
+    int M = 0;
+    int uses_left = 0;
+    block_q8_1_gemv* q8 = nullptr;
+};
+
+SharedXSlot g_shared_x;
+
+}  // namespace
+
+void gemv_prepare_shared_x(const float* x, int K, int M, int uses, cudaStream_t stream) {
+    const int groups_per_row = (K + 255) / 256;
+    const size_t q8_bytes = static_cast<size_t>(M) * groups_per_row * 8 * sizeof(block_q8_1_gemv);
+    auto* buf = static_cast<block_q8_1_gemv*>(scratch_pool().ensure(q8_bytes));
+    const int q8_threads = 256;
+    const int total_groups = M * groups_per_row;
+    const int q8_blocks = (total_groups + q8_threads - 1) / q8_threads;
+    quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, buf, K, M);
+    g_shared_x.src = x;
+    g_shared_x.K = K;
+    g_shared_x.M = M;
+    g_shared_x.uses_left = uses;
+    g_shared_x.q8 = buf;
+}
+
+// Returns the quantized x for this launcher: either the shared slot (consuming
+// one use) or a freshly quantized scratch buffer. Any mismatch invalidates the
+// slot, which is what keeps an unrelated matmul from reusing a stale buffer.
+block_q8_1_gemv* gemv_take_x_q8(const float* x, int K, int M, cudaStream_t stream) {
+    if (g_shared_x.uses_left > 0 && g_shared_x.src == x && g_shared_x.K == K &&
+        g_shared_x.M == M) {
+        --g_shared_x.uses_left;
+        if (g_shared_x.uses_left == 0) g_shared_x.src = nullptr;
+        return g_shared_x.q8;
+    }
+    g_shared_x.uses_left = 0;
+    g_shared_x.src = nullptr;
+
+    const int num_q8_blocks = (K + 31) / 32;
+    const int nb = (K + 255) / 256;
+    const size_t q8_bytes = static_cast<size_t>(M) * nb * 8 * sizeof(block_q8_1_gemv);
+    void* q8_buf = scratch_pool().ensure(q8_bytes);
+    auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
+    const int q8_threads = 256;
+    const int q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
+    quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, M);
+    return x_q8;
 }
 
 // Q3_K × Q8_1 GEMV kernel: one warp per output row
@@ -311,7 +389,6 @@ void launch_gemv_q3_k_smem(const float* x, const void* q_weight, float* out,
     size_t q8_bytes = (size_t)nb * 8 * sizeof(block_q8_1_gemv);
     void* q8_buf = scratch_pool().ensure(q8_bytes);
     auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    cudaMemsetAsync(q8_buf, 0, q8_bytes, stream);
 
     int q8_threads = 256;
     int q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
@@ -453,7 +530,6 @@ void launch_gemv_q2_k_q8_1(const float* x, const void* q_weight, float* out,
     size_t q8_bytes = (size_t)nb * 8 * sizeof(block_q8_1_gemv);
     void* q8_buf = scratch_pool().ensure(q8_bytes);
     auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    cudaMemsetAsync(q8_buf, 0, q8_bytes, stream);
 
     int q8_threads = 256;
     int q8_blocks_grid = (num_q8_blocks + q8_threads - 1) / q8_threads;
@@ -534,17 +610,8 @@ __global__ void gemv_q4_k_q8_1_kernel(
 
 void launch_gemv_q4_k_q8_1(const float* x, const void* q_weight, float* out,
                              int K, int N, cudaStream_t stream) {
-    // Step 1: Quantize x to Q8_1 format
-    int num_q8_blocks = (K + 31) / 32;
-    int nb = (K + 255) / 256;
-    size_t q8_bytes = (size_t)nb * 8 * sizeof(block_q8_1_gemv);
-    void* q8_buf = scratch_pool().ensure(q8_bytes);
-    auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    cudaMemsetAsync(q8_buf, 0, q8_bytes, stream);
-
-    int q8_threads = 256;
-    int q8_blocks_grid = (num_q8_blocks + q8_threads - 1) / q8_threads;
-    quantize_q8_1_kernel<<<q8_blocks_grid, q8_threads, 0, stream>>>(x, x_q8, K, 1);
+    // Step 1: Quantize x to Q8_1 format (or reuse the shared-x slot, B4)
+    auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
 
     // Step 2: Launch Q4_K × Q8_1 GEMV kernel
     int warps_per_block = 8;
@@ -610,26 +677,126 @@ __global__ void gemv_q4_0_q8_1_kernel(
     if (lane == 0) out[warp_id] = sum;
 }
 
+// ============================================================================
+// Phase 11-B2: split-K variant for small N (FORGE_GEMV_SPLITK override)
+// ============================================================================
+// The baseline above launches EXACTLY N warps (one per output row), which
+// starves the GPU when N is small: N=512 (k/v projections) is 64 blocks on
+// ~20 SMs = ~3 blocks/SM, measured 21-23 GB/s, while the same arithmetic at
+// N=18944 (FFN, 2368 blocks) reaches 135-149 GB/s. llama.cpp fixes this in
+// mmvq.cu with calc_nwarps()/rows_per_cuda_block: several warps cooperate on
+// ONE row and split K. Same idea here (and the same trick
+// launch_output_proj_q4_0_q8_1 already uses for the lm_head).
+//
+// Numerics: each lane still accumulates its blocks in ascending order and the
+// butterfly warp reduction is unchanged; only the K range assigned to a warp
+// changes, so results may shift by ~1 ulp vs the old binary. Both the
+// imperative and the graph path go through launch_gemv_q4_0_q8_1, so they stay
+// consistent with each other.
+template <int WARPS_PER_BLOCK, int SPLIT_K>
+__global__ void gemv_q4_0_q8_1_splitk_kernel(
+    const block_q8_1_gemv* __restrict__ x_q8,
+    const uint8_t* __restrict__ q_weight,
+    float* __restrict__ out, int K, int N)
+{
+    constexpr int Q4_0_BLOCK_SIZE = 18;
+    constexpr int ROWS_PER_BLOCK = WARPS_PER_BLOCK / SPLIT_K;
+    static_assert(ROWS_PER_BLOCK >= 1, "SPLIT_K must not exceed warps per block");
+
+    const int num_blocks_row = (K + 31) / 32;
+    const int warp_in_block = threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    const int row = blockIdx.x * ROWS_PER_BLOCK + warp_in_block / SPLIT_K;
+    const int slice = warp_in_block % SPLIT_K;
+
+    __shared__ float partial[WARPS_PER_BLOCK];
+
+    float sum = 0.0f;
+    if (row < N) {
+        const uint8_t* row_ptr =
+            q_weight + (size_t)row * num_blocks_row * Q4_0_BLOCK_SIZE;
+        const int bps = (num_blocks_row + SPLIT_K - 1) / SPLIT_K;
+        const int s0 = slice * bps;
+        const int s1 = (s0 + bps < num_blocks_row) ? (s0 + bps) : num_blocks_row;
+        if (s0 < s1) {
+            const int len = s1 - s0;
+            const int blocks_per_thread = (len + 31) / 32;
+            for (int b = 0; b < blocks_per_thread; ++b) {
+                const int bi = s0 + b * 32 + lane;
+                if (bi >= s1) break;
+                sum += vec_dot_q4_0_q8_1(row_ptr + (size_t)bi * Q4_0_BLOCK_SIZE, x_q8 + bi);
+            }
+        }
+        // Warp reduce (identical order to the baseline kernel)
+        sum += __shfl_down_sync(0xFFFFFFFF, sum, 16);
+        sum += __shfl_down_sync(0xFFFFFFFF, sum, 8);
+        sum += __shfl_down_sync(0xFFFFFFFF, sum, 4);
+        sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
+        sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
+        if (lane == 0) partial[warp_in_block] = sum;
+    } else {
+        partial[warp_in_block] = 0.0f;
+    }
+
+    __syncthreads();
+
+    // First warp of each row-group combines the SPLIT_K slice partials.
+    if (warp_in_block % SPLIT_K == 0) {
+        float total = 0.0f;
+#pragma unroll
+        for (int s = 0; s < SPLIT_K; ++s) total += partial[warp_in_block + s];
+        if (lane == 0 && row < N) out[row] = total;
+    }
+}
+
+// 0 = auto (by N), otherwise force 1/2/4/8 for A/B.
+static int gemv_splitk_mode() {
+    static const int mode = [] {
+        const char* e = std::getenv("FORGE_GEMV_SPLITK");
+        return e ? std::atoi(e) : 0;
+    }();
+    return mode;
+}
+
 void launch_gemv_q4_0_q8_1(const float* x, const void* q_weight, float* out,
                              int K, int N, cudaStream_t stream) {
-    // Step 1: Quantize x to Q8_1 format
-    int num_q8_blocks = (K + 31) / 32;
-    int nb = (K + 255) / 256;
-    size_t q8_bytes = (size_t)nb * 8 * sizeof(block_q8_1_gemv);
-    void* q8_buf = scratch_pool().ensure(q8_bytes);
-    auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    cudaMemsetAsync(q8_buf, 0, q8_bytes, stream);
+    // Step 1: Quantize x to Q8_1 format (or reuse the shared-x slot, B4)
+    auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
 
-    int q8_threads = 256;
-    int q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
-    quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, 1);
+    // Step 2: Launch Q4_0 x Q8_1 GEMV kernel
+    constexpr int warps_per_block = 8;
+    constexpr int threads = warps_per_block * 32;
 
-    // Step 2: Launch Q4_0 × Q8_1 GEMV kernel
-    int warps_per_block = 8;
-    int threads = warps_per_block * 32;
-    int grid_blocks = (N + warps_per_block - 1) / warps_per_block;
-    gemv_q4_0_q8_1_kernel<<<grid_blocks, threads, 0, stream>>>(
-        x_q8, static_cast<const uint8_t*>(q_weight), out, K, N);
+    // Phase 11-B2 (measured on RTX 4050 Laptop, Qwen2.5-7B-Q4_0 decode):
+    // split-K is NEUTRAL at best -- k/v_proj -2..6%, out_proj +6%, wall clock
+    // unchanged. The small GEMVs are dominated by the 3-launch pattern
+    // (memset + quantize + gemv), not by occupancy, so extra warps per row do
+    // not pay for the extra __syncthreads + reduce. Default stays 1 (the
+    // original single-warp-per-row path); set FORGE_GEMV_SPLITK=2|4|8 to A/B.
+    int split_k = 1;
+    if (gemv_splitk_mode() >= 1 && gemv_splitk_mode() <= 8)
+        split_k = gemv_splitk_mode();
+
+    const uint8_t* qw = static_cast<const uint8_t*>(q_weight);
+#define FORGE_GEMV_SPLITK_CASE(SK)                                                     \
+    case SK: {                                                                         \
+        constexpr int rpb = warps_per_block / SK;                                      \
+        const int grid = (N + rpb - 1) / rpb;                                          \
+        gemv_q4_0_q8_1_splitk_kernel<warps_per_block, SK>                              \
+            <<<grid, threads, 0, stream>>>(x_q8, qw, out, K, N);                       \
+        break;                                                                         \
+    }
+    switch (split_k) {
+        FORGE_GEMV_SPLITK_CASE(1)
+        FORGE_GEMV_SPLITK_CASE(2)
+        FORGE_GEMV_SPLITK_CASE(4)
+        FORGE_GEMV_SPLITK_CASE(8)
+    default:
+        gemv_q4_0_q8_1_kernel<<<(N + warps_per_block - 1) / warps_per_block, threads, 0,
+                                stream>>>(x_q8, qw, out, K, N);
+        break;
+    }
+#undef FORGE_GEMV_SPLITK_CASE
 }
 
 // ---- Q4_0 × Q8_1 batched GEMV (M>1, e.g. prefill / small batch) ----
@@ -685,7 +852,6 @@ void launch_gemv_q4_0_q8_1_batch(const float* x, const void* q_weight, float* ou
     size_t q8_bytes = (size_t)M * nb * 8 * sizeof(block_q8_1_gemv);
     void* q8_buf = scratch_pool().ensure(q8_bytes);
     auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    cudaMemsetAsync(q8_buf, 0, q8_bytes, stream);
 
     int q8_threads = 256;
     int q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
@@ -757,7 +923,6 @@ void launch_gemv_q2_k_q8_1_batch(const float* x, const void* q_weight, float* ou
     size_t q8_bytes = (size_t)M * nb * 8 * sizeof(block_q8_1_gemv);
     void* q8_buf = scratch_pool().ensure(q8_bytes);
     auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    cudaMemsetAsync(q8_buf, 0, q8_bytes, stream);
 
     int q8_threads = 256;
     int q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
@@ -828,7 +993,6 @@ void launch_gemv_q3_k_q8_1_batch(const float* x, const void* q_weight, float* ou
     size_t q8_bytes = (size_t)M * nb * 8 * sizeof(block_q8_1_gemv);
     void* q8_buf = scratch_pool().ensure(q8_bytes);
     auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    cudaMemsetAsync(q8_buf, 0, q8_bytes, stream);
 
     int q8_threads = 256;
     int q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
@@ -899,7 +1063,6 @@ void launch_gemv_q4_k_q8_1_batch(const float* x, const void* q_weight, float* ou
     size_t q8_bytes = (size_t)M * nb * 8 * sizeof(block_q8_1_gemv);
     void* q8_buf = scratch_pool().ensure(q8_bytes);
     auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    cudaMemsetAsync(q8_buf, 0, q8_bytes, stream);
 
     int q8_threads = 256;
     int q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
@@ -983,7 +1146,6 @@ void launch_gemv_q4_1_q8_1(const float* x, const void* q_weight, float* out,
     size_t q8_bytes = (size_t)nb * 8 * sizeof(block_q8_1_gemv);
     void* q8_buf = scratch_pool().ensure(q8_bytes);
     auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    cudaMemsetAsync(q8_buf, 0, q8_bytes, stream);
     int q8_threads = 256, q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
     quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, 1);
     int warps_per_block = 8, threads = warps_per_block * 32;
@@ -1028,7 +1190,6 @@ void launch_gemv_q4_1_q8_1_batch(const float* x, const void* q_weight, float* ou
     size_t q8_bytes = (size_t)M * nb * 8 * sizeof(block_q8_1_gemv);
     void* q8_buf = scratch_pool().ensure(q8_bytes);
     auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    cudaMemsetAsync(q8_buf, 0, q8_bytes, stream);
     int q8_threads = 256, q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
     quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, M);
     int warps_per_block = 8, threads = warps_per_block * 32;
@@ -1077,7 +1238,6 @@ void launch_gemv_q8_0_q8_1(const float* x, const void* q_weight, float* out,
     size_t q8_bytes = (size_t)nb * 8 * sizeof(block_q8_1_gemv);
     void* q8_buf = scratch_pool().ensure(q8_bytes);
     auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    cudaMemsetAsync(q8_buf, 0, q8_bytes, stream);
     int q8_threads = 256, q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
     quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, 1);
     int warps_per_block = 8, threads = warps_per_block * 32;
@@ -1122,7 +1282,6 @@ void launch_gemv_q8_0_q8_1_batch(const float* x, const void* q_weight, float* ou
     size_t q8_bytes = (size_t)M * nb * 8 * sizeof(block_q8_1_gemv);
     void* q8_buf = scratch_pool().ensure(q8_bytes);
     auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    cudaMemsetAsync(q8_buf, 0, q8_bytes, stream);
     int q8_threads = 256, q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
     quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, M);
     int warps_per_block = 8, threads = warps_per_block * 32;
@@ -1242,7 +1401,6 @@ void launch_gemv_q5_k_q8_1(const float* x, const void* q_weight, float* out,
     size_t q8_bytes = (size_t)nb * 8 * sizeof(block_q8_1_gemv);
     void* q8_buf = scratch_pool().ensure(q8_bytes);
     auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    cudaMemsetAsync(q8_buf, 0, q8_bytes, stream);
     int q8_threads = 256, q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
     quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, 1);
     int warps_per_block = 8, threads = warps_per_block * 32;
@@ -1292,7 +1450,6 @@ void launch_gemv_q5_k_q8_1_batch(const float* x, const void* q_weight, float* ou
     size_t q8_bytes = (size_t)M * nb * 8 * sizeof(block_q8_1_gemv);
     void* q8_buf = scratch_pool().ensure(q8_bytes);
     auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    cudaMemsetAsync(q8_buf, 0, q8_bytes, stream);
     int q8_threads = 256, q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
     quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, M);
     int warps_per_block = 8, threads = warps_per_block * 32;
@@ -1346,7 +1503,6 @@ void launch_gemv_q6_k_q8_1(const float* x, const void* q_weight, float* out,
     size_t q8_bytes = (size_t)nb * 8 * sizeof(block_q8_1_gemv);
     void* q8_buf = scratch_pool().ensure(q8_bytes);
     auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    cudaMemsetAsync(q8_buf, 0, q8_bytes, stream);
     int q8_threads = 256, q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
     quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, 1);
     int warps_per_block = 8, threads = warps_per_block * 32;
@@ -1396,7 +1552,6 @@ void launch_gemv_q6_k_q8_1_batch(const float* x, const void* q_weight, float* ou
     size_t q8_bytes = (size_t)M * nb * 8 * sizeof(block_q8_1_gemv);
     void* q8_buf = scratch_pool().ensure(q8_bytes);
     auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    cudaMemsetAsync(q8_buf, 0, q8_bytes, stream);
     int q8_threads = 256, q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
     quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, M);
     int warps_per_block = 8, threads = warps_per_block * 32;
@@ -1443,7 +1598,6 @@ void launch_gemv_q5_0_q8_1(const float* x, const void* q_weight, float* out,
     size_t q8_bytes = (size_t)nb * 8 * sizeof(block_q8_1_gemv);
     void* q8_buf = scratch_pool().ensure(q8_bytes);
     auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    cudaMemsetAsync(q8_buf, 0, q8_bytes, stream);
     int q8_threads = 256, q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
     quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, 1);
     int warps_per_block = 8, threads = warps_per_block * 32;
@@ -1488,7 +1642,6 @@ void launch_gemv_q5_0_q8_1_batch(const float* x, const void* q_weight, float* ou
     size_t q8_bytes = (size_t)M * nb * 8 * sizeof(block_q8_1_gemv);
     void* q8_buf = scratch_pool().ensure(q8_bytes);
     auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    cudaMemsetAsync(q8_buf, 0, q8_bytes, stream);
     int q8_threads = 256, q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
     quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, M);
     int warps_per_block = 8, threads = warps_per_block * 32;
@@ -1557,7 +1710,6 @@ void launch_gemv_q5_1_q8_1(const float* x, const void* q_weight, float* out,
     size_t q8_bytes = (size_t)nb * 8 * sizeof(block_q8_1_gemv);
     void* q8_buf = scratch_pool().ensure(q8_bytes);
     auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    cudaMemsetAsync(q8_buf, 0, q8_bytes, stream);
     int q8_threads = 256, q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
     quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, 1);
     int warps_per_block = 8, threads = warps_per_block * 32;
@@ -1602,7 +1754,6 @@ void launch_gemv_q5_1_q8_1_batch(const float* x, const void* q_weight, float* ou
     size_t q8_bytes = (size_t)M * nb * 8 * sizeof(block_q8_1_gemv);
     void* q8_buf = scratch_pool().ensure(q8_bytes);
     auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    cudaMemsetAsync(q8_buf, 0, q8_bytes, stream);
     int q8_threads = 256, q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
     quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, M);
     int warps_per_block = 8, threads = warps_per_block * 32;
@@ -1678,7 +1829,6 @@ void launch_gemv_iq4_nl_q8_1(const float* x, const void* q_weight, float* out,
     size_t q8_bytes = (size_t)nb * 8 * sizeof(block_q8_1_gemv);
     void* q8_buf = scratch_pool().ensure(q8_bytes);
     auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    cudaMemsetAsync(q8_buf, 0, q8_bytes, stream);
     int q8_threads = 256, q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
     quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, 1);
     int warps_per_block = 8, threads = warps_per_block * 32;
@@ -1724,7 +1874,6 @@ void launch_gemv_iq4_nl_q8_1_batch(const float* x, const void* q_weight, float* 
     size_t q8_bytes = (size_t)M * nb * 8 * sizeof(block_q8_1_gemv);
     void* q8_buf = scratch_pool().ensure(q8_bytes);
     auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    cudaMemsetAsync(q8_buf, 0, q8_bytes, stream);
     int q8_threads = 256, q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
     quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, M);
     int warps_per_block = 8, threads = warps_per_block * 32;
@@ -1813,7 +1962,6 @@ void launch_gemv_iq4_xs_q8_1(const float* x, const void* q_weight, float* out,
     size_t q8_bytes = (size_t)nb * 8 * sizeof(block_q8_1_gemv);
     void* q8_buf = scratch_pool().ensure(q8_bytes);
     auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    cudaMemsetAsync(q8_buf, 0, q8_bytes, stream);
     int q8_threads = 256, q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
     quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, 1);
     int warps_per_block = 8, threads = warps_per_block * 32;
@@ -1859,7 +2007,6 @@ void launch_gemv_iq4_xs_q8_1_batch(const float* x, const void* q_weight, float* 
     size_t q8_bytes = (size_t)M * nb * 8 * sizeof(block_q8_1_gemv);
     void* q8_buf = scratch_pool().ensure(q8_bytes);
     auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    cudaMemsetAsync(q8_buf, 0, q8_bytes, stream);
     int q8_threads = 256, q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
     quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, M);
     int warps_per_block = 8, threads = warps_per_block * 32;
@@ -1945,7 +2092,6 @@ void launch_gemv_iq2_xxs_q8_1(const float* x, const void* q_weight, float* out,
     size_t q8_bytes = (size_t)nb * 8 * sizeof(block_q8_1_gemv);
     void* q8_buf = scratch_pool().ensure(q8_bytes);
     auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    cudaMemsetAsync(q8_buf, 0, q8_bytes, stream);
     int q8_threads = 256, q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
     quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, 1);
     int warps_per_block = 8, threads = warps_per_block * 32;
@@ -1996,7 +2142,6 @@ void launch_gemv_iq2_xxs_q8_1_batch(const float* x, const void* q_weight, float*
     size_t q8_bytes = (size_t)M * nb * 8 * sizeof(block_q8_1_gemv);
     void* q8_buf = scratch_pool().ensure(q8_bytes);
     auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    cudaMemsetAsync(q8_buf, 0, q8_bytes, stream);
     int q8_threads = 256, q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
     quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, M);
     int warps_per_block = 8, threads = warps_per_block * 32;
@@ -2095,7 +2240,6 @@ void launch_gemv_iq2_s_q8_1(const float* x, const void* q_weight, float* out,
     size_t q8_bytes = (size_t)nb * 8 * sizeof(block_q8_1_gemv);
     void* q8_buf = scratch_pool().ensure(q8_bytes);
     auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    cudaMemsetAsync(q8_buf, 0, q8_bytes, stream);
     int q8_threads = 256, q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
     quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, 1);
     int warps_per_block = 8, threads = warps_per_block * 32;
@@ -2146,7 +2290,6 @@ void launch_gemv_iq2_s_q8_1_batch(const float* x, const void* q_weight, float* o
     size_t q8_bytes = (size_t)M * nb * 8 * sizeof(block_q8_1_gemv);
     void* q8_buf = scratch_pool().ensure(q8_bytes);
     auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    cudaMemsetAsync(q8_buf, 0, q8_bytes, stream);
     int q8_threads = 256, q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
     quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, M);
     int warps_per_block = 8, threads = warps_per_block * 32;
@@ -2740,7 +2883,6 @@ void launch_gemv_iq2_xs_q8_1(const float* x, const void* q_weight, float* out,
     size_t q8_bytes = (size_t)nb * 8 * sizeof(block_q8_1_gemv);
     void* q8_buf = scratch_pool().ensure(q8_bytes);
     auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    cudaMemsetAsync(q8_buf, 0, q8_bytes, stream);
     int q8_threads = 256, q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
     quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, 1);
     int warps_per_block = 8, threads = warps_per_block * 32;
@@ -2791,7 +2933,6 @@ void launch_gemv_iq2_xs_q8_1_batch(const float* x, const void* q_weight, float* 
     size_t q8_bytes = (size_t)M * nb * 8 * sizeof(block_q8_1_gemv);
     void* q8_buf = scratch_pool().ensure(q8_bytes);
     auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    cudaMemsetAsync(q8_buf, 0, q8_bytes, stream);
     int q8_threads = 256, q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
     quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, M);
     int warps_per_block = 8, threads = warps_per_block * 32;
@@ -2884,7 +3025,6 @@ void launch_gemv_iq3_s_q8_1(const float* x, const void* q_weight, float* out,
     size_t q8_bytes = (size_t)nb * 8 * sizeof(block_q8_1_gemv);
     void* q8_buf = scratch_pool().ensure(q8_bytes);
     auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    cudaMemsetAsync(q8_buf, 0, q8_bytes, stream);
     int q8_threads = 256, q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
     quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, 1);
     int warps_per_block = 8, threads = warps_per_block * 32;
@@ -2935,7 +3075,6 @@ void launch_gemv_iq3_s_q8_1_batch(const float* x, const void* q_weight, float* o
     size_t q8_bytes = (size_t)M * nb * 8 * sizeof(block_q8_1_gemv);
     void* q8_buf = scratch_pool().ensure(q8_bytes);
     auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    cudaMemsetAsync(q8_buf, 0, q8_bytes, stream);
     int q8_threads = 256, q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
     quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, M);
     int warps_per_block = 8, threads = warps_per_block * 32;
@@ -3023,7 +3162,6 @@ void launch_gemv_iq3_xxs_q8_1(const float* x, const void* q_weight, float* out,
     size_t q8_bytes = (size_t)nb * 8 * sizeof(block_q8_1_gemv);
     void* q8_buf = scratch_pool().ensure(q8_bytes);
     auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    cudaMemsetAsync(q8_buf, 0, q8_bytes, stream);
     int q8_threads = 256, q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
     quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, 1);
     int warps_per_block = 8, threads = warps_per_block * 32;
@@ -3074,7 +3212,6 @@ void launch_gemv_iq3_xxs_q8_1_batch(const float* x, const void* q_weight, float*
     size_t q8_bytes = (size_t)M * nb * 8 * sizeof(block_q8_1_gemv);
     void* q8_buf = scratch_pool().ensure(q8_bytes);
     auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    cudaMemsetAsync(q8_buf, 0, q8_bytes, stream);
     int q8_threads = 256, q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
     quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, M);
     int warps_per_block = 8, threads = warps_per_block * 32;
@@ -3166,7 +3303,6 @@ void launch_gemv_iq1_m_q8_1(const float* x, const void* q_weight, float* out,
     size_t q8_bytes = (size_t)nb * 8 * sizeof(block_q8_1_gemv);
     void* q8_buf = scratch_pool().ensure(q8_bytes);
     auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    cudaMemsetAsync(q8_buf, 0, q8_bytes, stream);
     int q8_threads = 256, q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
     quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, 1);
     int warps_per_block = 8, threads = warps_per_block * 32;
@@ -3217,7 +3353,6 @@ void launch_gemv_iq1_m_q8_1_batch(const float* x, const void* q_weight, float* o
     size_t q8_bytes = (size_t)M * nb * 8 * sizeof(block_q8_1_gemv);
     void* q8_buf = scratch_pool().ensure(q8_bytes);
     auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    cudaMemsetAsync(q8_buf, 0, q8_bytes, stream);
     int q8_threads = 256, q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
     quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, M);
     int warps_per_block = 8, threads = warps_per_block * 32;
@@ -3309,7 +3444,6 @@ void launch_ffn_up_fused_q3k_q4k(const float* x, const void* q_gate, const void*
     size_t q8_bytes = (size_t)nb * 8 * sizeof(block_q8_1_gemv);
     void* q8_buf = scratch_pool().ensure(q8_bytes);
     auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    cudaMemsetAsync(q8_buf, 0, q8_bytes, stream);
 
     int q8_threads = 256;
     int q8_blocks_grid = (num_q8_blocks + q8_threads - 1) / q8_threads;
@@ -3402,7 +3536,6 @@ void launch_ffn_up_fused_q3k_q3k(const float* x, const void* q_gate, const void*
     size_t q8_bytes = (size_t)nb * 8 * sizeof(block_q8_1_gemv);
     void* q8_buf = scratch_pool().ensure(q8_bytes);
     auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    cudaMemsetAsync(q8_buf, 0, q8_bytes, stream);
 
     int q8_threads = 256;
     int q8_blocks_grid = (num_q8_blocks + q8_threads - 1) / q8_threads;
@@ -3493,7 +3626,6 @@ void launch_ffn_up_fused_q2k_q2k(const float* x, const void* q_gate, const void*
     size_t q8_bytes = (size_t)nb * 8 * sizeof(block_q8_1_gemv);
     void* q8_buf = scratch_pool().ensure(q8_bytes);
     auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    cudaMemsetAsync(q8_buf, 0, q8_bytes, stream);
 
     int q8_threads = 256;
     int q8_blocks_grid = (num_q8_blocks + q8_threads - 1) / q8_threads;
@@ -3631,16 +3763,16 @@ void launch_ffn_up_fused_q4_0_q8_1(const float* x, const void* q_w1, const void*
     size_t q8_bytes = (size_t)nb * 8 * sizeof(block_q8_1_gemv);
     void* q8_buf = scratch_pool().ensure(q8_bytes);
     auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    cudaMemsetAsync(q8_buf, 0, q8_bytes, stream);
 
     int q8_threads = 256;
     int q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
     quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, 1);
 
     // Step 2: Launch fused gate+up+SiLU kernel
-    int warps_per_block = 8;
+    constexpr int warps_per_block = 8;
     int threads = warps_per_block * 32;
     int grid_blocks = (intermediate_dim + warps_per_block - 1) / warps_per_block;
+
     ffn_up_fused_q4_0_q8_1_kernel<<<grid_blocks, threads, 0, stream>>>(
         x_q8, static_cast<const uint8_t*>(q_w1), static_cast<const uint8_t*>(q_w3),
         out, K, intermediate_dim);
@@ -3755,7 +3887,6 @@ void launch_ffn_down_fused_q4_0_q8_1(const float* ffn_mid, const void* q_w2,
     size_t q8_bytes = (size_t)nb * 8 * sizeof(block_q8_1_gemv);
     void* q8_buf = scratch_pool().ensure(q8_bytes);
     auto* ffn_mid_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    cudaMemsetAsync(q8_buf, 0, q8_bytes, stream);
 
     int q8_threads = 256;
     int q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
@@ -3879,7 +4010,6 @@ void launch_output_proj_q4_0_q8_1(const float* x, const void* q_weight, float* o
     size_t q8_bytes = (size_t)nb * 8 * sizeof(block_q8_1_gemv);
     void* q8_buf = scratch_pool().ensure(q8_bytes);
     auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    cudaMemsetAsync(q8_buf, 0, q8_bytes, stream);
 
     int q8_threads = 256;
     int q8_blocks_grid = (num_q8_blocks + q8_threads - 1) / q8_threads;
@@ -3970,7 +4100,6 @@ void launch_gdn_proj_fused_impl(const float* x, const void* const* w,
     size_t q8_bytes = (size_t)nb * 8 * sizeof(block_q8_1_gemv);
     void* q8_buf = scratch_pool().ensure(q8_bytes);
     auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    cudaMemsetAsync(q8_buf, 0, q8_bytes, stream);
     int q8_threads = 256, q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
     quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, 1);
 

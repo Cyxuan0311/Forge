@@ -21,9 +21,20 @@ using GraphRuntimeStatePtr = std::shared_ptr<GraphRuntimeState>;
 
 // 走 OpDispatch 的节点(如 ROPE)从固定大小的 op_params 读取 start_pos, 无法通过
 // 闭包访问 GraphRuntimeState。构建时记录参数槽位置, 执行前由 GraphRuntime 回填。
+// Phase 11: 参数槽回填的值来源。
+//   StartPos: req.start_pos（RoPE 等“位置”语义）。
+//   KvLen   : req.end_pos()（= start_pos + n_tokens，注意力可见的 KV 行数）。
+//             让注意力可以直接读整块 KV store（指针恒定、无需每步 slice 分配），
+//             长度由参数给出而不是由输入张量形状推导。
+enum class GraphParamSlotKind : int {
+    StartPos = 0,
+    KvLen = 1,
+};
+
 struct StartPosSlot {
     int node_idx = -1;
-    int int32_offset = 0;  // op_params 中 int64_t start_pos 的起始下标
+    int int32_offset = 0;  // op_params 中 int64_t 的起始下标
+    GraphParamSlotKind kind = GraphParamSlotKind::StartPos;
 };
 
 }  // namespace forge

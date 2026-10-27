@@ -6,7 +6,12 @@ namespace forge {
 namespace cuda {
 
 __global__ void rope_q_kernel(const float* x, float* x_out, int seq_len, int num_heads,
-                              int head_dim, int64_t pos, float theta) {
+                              int head_dim, int64_t pos, float theta,
+                              const int64_t* dev_pos = nullptr) {
+    // CUDA Graph capture: when dev_pos is set the true position is loaded from
+    // the device-side dynamic param buffer (dev_dyn[0]) so replay tracks the
+    // per-step position without re-issuing kernel params.
+    if (dev_pos) pos = *dev_pos;
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     int total = seq_len * num_heads * head_dim;
     if (idx >= total)
@@ -54,13 +59,103 @@ void launch_rope_gqa(const float* q, const float* k, float* q_out, float* k_out,
 
     int q_total = seq_len * num_q_heads * head_dim;
     int q_blocks = (q_total + threads - 1) / threads;
-    rope_q_kernel<<<q_blocks, threads, 0, stream>>>(q, q_out, seq_len, num_q_heads, head_dim, pos,
-                                                    theta);
+    if (q_total > 0)
+        rope_q_kernel<<<q_blocks, threads, 0, stream>>>(q, q_out, seq_len, num_q_heads, head_dim, pos,
+                                                        theta);
 
     int k_total = seq_len * num_kv_heads * head_dim;
     int k_blocks = (k_total + threads - 1) / threads;
-    rope_q_kernel<<<k_blocks, threads, 0, stream>>>(k, k_out, seq_len, num_kv_heads, head_dim, pos,
-                                                    theta);
+    if (k_total > 0)
+        rope_q_kernel<<<k_blocks, threads, 0, stream>>>(k, k_out, seq_len, num_kv_heads, head_dim, pos,
+                                                        theta);
+}
+
+// Graph-capture variant (dev_pos non-null): the position comes from the
+// device-side dynamic param buffer so a replaying CUDA Graph tracks per-step
+// positions. Guards skip the zero-length side instead of launching a
+// 0-block grid (cudaErrorInvalidConfiguration would poison the capture).
+void launch_rope_gqa(const float* q, const float* k, float* q_out, float* k_out, int num_q_heads,
+                     int num_kv_heads, int head_dim, int seq_len, int64_t pos, float theta,
+                     cudaStream_t stream, const int64_t* dev_pos) {
+    int threads = 256;
+
+    int q_total = seq_len * num_q_heads * head_dim;
+    if (q_total > 0) {
+        int q_blocks = (q_total + threads - 1) / threads;
+        rope_q_kernel<<<q_blocks, threads, 0, stream>>>(q, q_out, seq_len, num_q_heads, head_dim,
+                                                        pos, theta, dev_pos);
+    }
+
+    int k_total = seq_len * num_kv_heads * head_dim;
+    if (k_total > 0) {
+        int k_blocks = (k_total + threads - 1) / threads;
+        rope_q_kernel<<<k_blocks, threads, 0, stream>>>(k, k_out, seq_len, num_kv_heads, head_dim,
+                                                        pos, theta, dev_pos);
+    }
+}
+
+// Partial-rotary variant (Qwen3.5 / partial-rot MRoPE): only the first n_rot
+// dims rotate (rotate-half pairs within n_rot), dims [n_rot, head_dim) pass
+// through. n_rot == head_dim degenerates to the full kernel above. The thread
+// layout enumerates work items per head (n_half rotate pairs + passthrough
+// copies) instead of head_dim slots, so nothing is left unwritten.
+__global__ void rope_q_partial_kernel(const float* x, float* x_out, int seq_len, int num_heads,
+                                      int head_dim, int n_rot, int64_t pos, float theta,
+                                      const int64_t* dev_pos = nullptr) {
+    if (dev_pos) pos = *dev_pos;
+    const int n_half = n_rot / 2;
+    const int per_head_work = n_half + (head_dim - n_rot);
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = seq_len * num_heads * per_head_work;
+    if (idx >= total)
+        return;
+
+    int d = idx % per_head_work;
+    int h = (idx / per_head_work) % num_heads;
+    int s = idx / (per_head_work * num_heads);
+
+    int base = s * num_heads * head_dim + h * head_dim;
+    int64_t p = pos + s;
+
+    if (d < n_half) {
+        float freq = 1.0f / powf(theta, (2.0f * d) / n_rot);
+        float angle = p * freq;
+        float cos_a = cosf(angle);
+        float sin_a = sinf(angle);
+        int i0 = base + d;
+        int i1 = base + d + n_half;
+        float x0 = x[i0], x1 = x[i1];
+        x_out[i0] = x0 * cos_a - x1 * sin_a;
+        x_out[i1] = x0 * sin_a + x1 * cos_a;
+    } else {
+        int pass_idx = base + n_rot + (d - n_half);
+        x_out[pass_idx] = x[pass_idx];
+    }
+}
+
+void launch_rope_gqa_partial(const float* q, const float* k, float* q_out, float* k_out,
+                             int num_q_heads, int num_kv_heads, int head_dim, int n_rot,
+                             int seq_len, int64_t pos, float theta, cudaStream_t stream,
+                             const int64_t* dev_pos) {
+    int threads = 256;
+    const int n_half = n_rot / 2;
+    const int per_head_work = n_half + (head_dim - n_rot);
+
+    int q_work = seq_len * num_q_heads * per_head_work;
+    if (q_work > 0) {
+        int q_blocks = (q_work + threads - 1) / threads;
+        rope_q_partial_kernel<<<q_blocks, threads, 0, stream>>>(q, q_out, seq_len, num_q_heads,
+                                                                head_dim, n_rot, pos, theta,
+                                                                dev_pos);
+    }
+
+    int k_work = seq_len * num_kv_heads * per_head_work;
+    if (k_work > 0) {
+        int k_blocks = (k_work + threads - 1) / threads;
+        rope_q_partial_kernel<<<k_blocks, threads, 0, stream>>>(k, k_out, seq_len, num_kv_heads,
+                                                                head_dim, n_rot, pos, theta,
+                                                                dev_pos);
+    }
 }
 
 // YaRN: theta = pos * inv_freq * pair_scale[d], cos/sin 乘 mscale。

@@ -21,6 +21,7 @@
 namespace forge {
 
 class Qwen35RecurrentMemory;
+class KVMemory;
 
 struct GraphBuildContext {
     ComputeGraph& graph;
@@ -35,6 +36,15 @@ struct GraphBuildContext {
     // builder 登记需要执行前回填 start_pos 的 op_params 槽。
     std::vector<StartPosSlot>* start_pos_slots = nullptr;
 
+    // CUDA Graph 设备侧动态参数缓冲（dev_dyn_）。非空时 bake 进 ROPE/CPY_K/ATTN
+    // 的 op_params，使捕获图每步经前导 memcpy 节点刷新位置/kv_len；null 时回退
+    // host 参数路径（record_*_slot 每步打补丁），不捕获。
+    const int64_t* dev_dyn_params = nullptr;
+
+    // 使用 typed CPY_K 写入 KV 的层（非闭包）。GraphRuntime 在每步后对这些层
+    // 调 note_graph_write() 补元数据记账，因为 typed 内核不经过 kv_cache.update()。
+    std::vector<int>* kv_write_layers = nullptr;
+
     int hidden_idx = 0;
     int layer_idx = 0;
     int seq_len = 0;
@@ -44,9 +54,23 @@ struct GraphBuildContext {
     // 非 Qwen3.5 架构时为 nullptr, builder 无需关心。
     Qwen35RecurrentMemory* recurrent_memory = nullptr;
 
+    // Paged KV 存储（KVMemory）。非 null 且 is_paged() 时 KV 写/读必须走
+    // paged 路径 —— builder 不得发射针对连续 KVCache 的 typed KV 节点, 应退回
+    // 闭包（闭包内经 kv_memory_->write_kv 分派）。null = 纯连续 KVCache。
+    KVMemory* kv_memory = nullptr;
+
     void record_start_pos_slot(int node_idx, int int32_offset) const {
         if (start_pos_slots) {
-            start_pos_slots->push_back(StartPosSlot{node_idx, int32_offset});
+            start_pos_slots->push_back(StartPosSlot{node_idx, int32_offset,
+                                                    GraphParamSlotKind::StartPos});
+        }
+    }
+
+    // Phase 11: 登记一个“注意力可见 KV 行数”参数槽，执行前回填 req.end_pos()。
+    void record_kv_len_slot(int node_idx, int int32_offset) const {
+        if (start_pos_slots) {
+            start_pos_slots->push_back(StartPosSlot{node_idx, int32_offset,
+                                                    GraphParamSlotKind::KvLen});
         }
     }
 };

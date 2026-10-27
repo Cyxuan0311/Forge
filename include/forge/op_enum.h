@@ -75,6 +75,22 @@ enum class OpType : uint32_t {
     GET_K,
     GET_V,
 
+    // Shared-x GEMV quantization (effect-only node: fills the SharedXSlot the
+    // following q/k/v GEMVs consume via gemv_take_x_q8; dst is unused)
+    SHARED_X_QUANT,
+
+    // Fused FFN primitives (graph-typed alternatives to closure nodes)
+    FFN_UP_FUSED,    // inputs{norm, w1, w3} -> silu(x@w1) * (x@w3), shape [M, inter]
+    FFN_DOWN_FUSED,  // inputs{mid, residual} -> residual + mid@w2 (dequantizing w2)
+    OUTPUT_PROJ,     // inputs{norm, out_w} -> final lm_head projection
+
+    // Qwen3.5 full-attention primitives (typed alternatives to the monolithic
+    // full_attn closure so decode graphs stay capture-eligible)
+    SPLIT_Q,       // inputs{q_full [M, 2*q_dim]} -> q [M, q_dim] (per-head first half)
+    SPLIT_Q_GATE,  // inputs{q_full [M, 2*q_dim]} -> gate [M, q_dim] (per-head second half)
+    QK_NORM,       // inputs{x [M*heads, head_dim], w} -> per-head RMS norm, shape preserved
+    SIGMOID_MUL,   // inputs{gate, x} -> x * sigmoid(gate), shape of x
+
     // Custom / user-defined
     CUSTOM,
 
@@ -175,6 +191,22 @@ inline std::string op_type_name(OpType op) {
         return "get_k";
     case OpType::GET_V:
         return "get_v";
+    case OpType::SHARED_X_QUANT:
+        return "shared_x_quant";
+    case OpType::FFN_UP_FUSED:
+        return "ffn_up_fused";
+    case OpType::FFN_DOWN_FUSED:
+        return "ffn_down_fused";
+    case OpType::OUTPUT_PROJ:
+        return "output_proj";
+    case OpType::SPLIT_Q:
+        return "split_q";
+    case OpType::SPLIT_Q_GATE:
+        return "split_q_gate";
+    case OpType::QK_NORM:
+        return "qk_norm";
+    case OpType::SIGMOID_MUL:
+        return "sigmoid_mul";
     case OpType::CUSTOM:
         return "custom";
     case OpType::COUNT:

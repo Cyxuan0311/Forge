@@ -2717,5 +2717,76 @@ void launch_repeat_penalty(float* logits, const int32_t* token_history, int n_hi
                                                           vocab_size);
 }
 
+// ---- Graph-capture KV row write (decode, seq_len == 1) ----
+//
+// Typed CPY_K (cpy_k_kernel_dst) backing: writes one K row and one V row into
+// their stores. The write row comes from *dev_row when non-null (CUDA Graph
+// replay reads the refreshed device scalar) else from host_row (plain execute
+// path). dtype_code = static_cast<int>(KVCacheDType); FP32 stores copy
+// straight through, F16 stores take the single-kernel round trip: quantize to
+// __half in the store AND dequantize back to the FP32 mirror, so both the
+// native-F16 and the FP32 readers stay coherent after the write.
+
+__global__ void kv_rows_write_f32_kernel(const float* __restrict__ k_row,
+                                         const float* __restrict__ v_row,
+                                         float* __restrict__ k_store, float* __restrict__ v_store,
+                                         int kv_dim, const int64_t* __restrict__ dev_row,
+                                         int64_t host_row) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= kv_dim)
+        return;
+    const int64_t row = dev_row ? *dev_row : host_row;
+    k_store[row * kv_dim + i] = k_row[i];
+    v_store[row * kv_dim + i] = v_row[i];
+}
+
+__global__ void kv_rows_write_f16_kernel(const float* __restrict__ k_row,
+                                         const float* __restrict__ v_row,
+                                         __half* __restrict__ k_store, __half* __restrict__ v_store,
+                                         float* __restrict__ k_mirror, float* __restrict__ v_mirror,
+                                         int kv_dim, const int64_t* __restrict__ dev_row,
+                                         int64_t host_row) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= kv_dim)
+        return;
+    const int64_t row = dev_row ? *dev_row : host_row;
+    const __half kh = __float2half(k_row[i]);
+    const __half vh = __float2half(v_row[i]);
+    k_store[row * kv_dim + i] = kh;
+    v_store[row * kv_dim + i] = vh;
+    if (k_mirror)
+        k_mirror[row * kv_dim + i] = __half2float(kh);
+    if (v_mirror)
+        v_mirror[row * kv_dim + i] = __half2float(vh);
+}
+
+void launch_kv_rows_write(const float* k_row, const float* v_row, void* k_store, void* v_store,
+                          void* k_mirror, void* v_mirror, const int64_t* dev_pos, int64_t host_row,
+                          int kv_dim, int max_rows, int dtype_code, cudaStream_t stream) {
+    (void)max_rows;  // bounds validated host-side by cpy_k_kernel_dst (store sizing)
+    if (!k_row || !v_row || !k_store || !v_store || kv_dim <= 0)
+        return;
+    int threads = 256;
+    int blocks = (kv_dim + threads - 1) / threads;
+    switch (dtype_code) {
+    case 0:  // KVCacheDType::FP32 (cuda_kernels.h only forward-declares the enum)
+        kv_rows_write_f32_kernel<<<blocks, threads, 0, stream>>>(
+            k_row, v_row, static_cast<float*>(k_store), static_cast<float*>(v_store), kv_dim,
+            dev_pos, host_row);
+        break;
+    case 1:  // KVCacheDType::F16
+        kv_rows_write_f16_kernel<<<blocks, threads, 0, stream>>>(
+            k_row, v_row, static_cast<__half*>(k_store), static_cast<__half*>(v_store),
+            static_cast<float*>(k_mirror), static_cast<float*>(v_mirror), kv_dim, dev_pos,
+            host_row);
+        break;
+    default:
+        fprintf(stderr, "[ERROR] launch_kv_rows_write: unsupported KV dtype_code=%d "
+                        "(dst KV write supports FP32/F16 stores only)\n",
+                dtype_code);
+        break;
+    }
+}
+
 }  // namespace cuda
 }  // namespace forge

@@ -1,8 +1,12 @@
 #include "forge/compute_graph.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include "forge/backend.h"
 #include "forge/cuda_mem_pool.h"
@@ -35,6 +39,127 @@ bool dtype_trace_env_enabled() {
         cached = (e && std::atoi(e) != 0) ? 1 : 0;
     }
     return cached == 1;
+}
+
+// Phase 11: hot-path env probe. `execute()` runs NODES x 3 of these per token
+// (632 nodes on a 42-layer model = ~1900 getenv calls), and getenv is an
+// uncached linear scan of the environment block -- measured at ~25us of host
+// time PER NODE, which is enough to make small models host-bound (host issue
+// time 10-26ms/token vs 28ms of GPU work). Cache it like the other probes.
+bool node_trace_env_enabled() {
+    static const bool cached = (std::getenv("FORGE_NODE_TRACE") != nullptr);
+    return cached;
+}
+
+// Phase 11-A: per-node HOST cost profiler (FORGE_NODE_HOST_TIME=1).
+// A decode step is 425..632 nodes; measured host issue time is 6..21 ms per
+// token, i.e. 14..21 us per node -- far above a plain kernel launch (~3 us).
+// Kernel launches are async, so wall-clock around each node IS the CPU cost we
+// want to attribute. Aggregated by (node name, execution path) so the hot
+// nodes show up without dumping thousands of lines.
+bool node_host_time_enabled() {
+    static const bool cached = (std::getenv("FORGE_NODE_HOST_TIME") != nullptr);
+    return cached;
+}
+
+struct NodeHostStats {
+    double ms = 0.0;
+    int count = 0;
+};
+
+std::unordered_map<std::string, NodeHostStats>& node_host_stats() {
+    static std::unordered_map<std::string, NodeHostStats> m;
+    return m;
+}
+
+int& node_host_exec_count() {
+    static int n = 0;
+    return n;
+}
+
+// Phase 11-B0: per-node GPU time (FORGE_NODE_GPU_TIME=1). Host timing around a
+// node is meaningless here: kernel launches are async and cudaLaunchKernel
+// blocks once the GPU queue fills, so the same op measures anywhere from 20us
+// to 1.1ms depending on backlog. CUDA event pairs give the real GPU cost.
+// Only stream 0 (eager) is instrumented: recording/syncing inside a capture
+// stream would corrupt the capture.
+bool node_gpu_time_enabled() {
+    static const bool cached = (std::getenv("FORGE_NODE_GPU_TIME") != nullptr);
+    return cached;
+}
+
+std::unordered_map<std::string, NodeHostStats>& node_gpu_stats() {
+    static std::unordered_map<std::string, NodeHostStats> m;
+    return m;
+}
+
+int& node_gpu_exec_count() {
+    static int n = 0;
+    return n;
+}
+
+void node_gpu_report(int num_nodes, const std::string& tag) {
+    auto& m = node_gpu_stats();
+    std::vector<std::pair<std::string, NodeHostStats>> rows(m.begin(), m.end());
+    std::sort(rows.begin(), rows.end(),
+              [](const auto& a, const auto& b) { return a.second.ms > b.second.ms; });
+    double total = 0.0;
+    for (const auto& r : rows) total += r.second.ms;
+    fprintf(stderr, "[node gpu] %s exec#%d nodes=%d total_gpu=%.3fms\n", tag.c_str(),
+            node_gpu_exec_count(), num_nodes, total);
+    for (size_t k = 0; k < rows.size() && k < 18; ++k) {
+        const auto& r = rows[k];
+        fprintf(stderr, "[node gpu]   %-28s n=%4d  %.3fms  %.1fus/ea  %4.1f%%\n",
+                r.first.c_str(), r.second.count, r.second.ms,
+                r.second.ms * 1000.0 / std::max(1, r.second.count),
+                total > 0 ? 100.0 * r.second.ms / total : 0.0);
+    }
+    m.clear();
+}
+
+#ifdef USE_CUDA
+// Lazily-created, reused event pool (creating 2 events per node per execute
+// would dominate the measurement).
+std::vector<cudaEvent_t>& node_gpu_ev_a() {
+    static std::vector<cudaEvent_t> v;
+    return v;
+}
+std::vector<cudaEvent_t>& node_gpu_ev_b() {
+    static std::vector<cudaEvent_t> v;
+    return v;
+}
+void node_gpu_events_ensure(int n) {
+    auto& a = node_gpu_ev_a();
+    auto& b = node_gpu_ev_b();
+    if (static_cast<int>(a.size()) >= n) return;
+    for (auto e : a) cudaEventDestroy(e);
+    for (auto e : b) cudaEventDestroy(e);
+    a.assign(n, nullptr);
+    b.assign(n, nullptr);
+    for (int i = 0; i < n; ++i) {
+        cudaEventCreateWithFlags(&a[i], cudaEventDefault);
+        cudaEventCreateWithFlags(&b[i], cudaEventDefault);
+    }
+}
+#endif
+
+void node_host_report(int num_nodes) {
+    auto& m = node_host_stats();
+    std::vector<std::pair<std::string, NodeHostStats>> rows(m.begin(), m.end());
+    std::sort(rows.begin(), rows.end(),
+              [](const auto& a, const auto& b) { return a.second.ms > b.second.ms; });
+    double total = 0.0;
+    for (const auto& r : rows) total += r.second.ms;
+    fprintf(stderr, "[node host] exec#%d nodes=%d total_host=%.3fms\n", node_host_exec_count(),
+            num_nodes, total);
+    for (size_t k = 0; k < rows.size() && k < 18; ++k) {
+        const auto& r = rows[k];
+        fprintf(stderr, "[node host]   %-28s n=%4d  %.3fms  %.2fus/ea  %4.1f%%\n",
+                r.first.c_str(), r.second.count, r.second.ms,
+                r.second.ms * 1000.0 / std::max(1, r.second.count),
+                total > 0 ? 100.0 * r.second.ms / total : 0.0);
+    }
+    m.clear();
 }
 
 // Storage-preserving ops: output dtype follows the (first) input dtype.
@@ -215,6 +340,12 @@ TensorPtr ComputeGraph::execute(cudaStream_t stream) {
         allocate_graph();
     }
 
+#ifdef USE_CUDA
+    // Phase 11-B0: size the event pool once (lazily) before the node loop.
+    if (node_gpu_time_enabled() && stream == 0)
+        node_gpu_events_ensure(static_cast<int>(nodes_.size()));
+#endif
+
     if (trace_dtype_enabled())
         dtype_trace_.clear();
 
@@ -300,6 +431,14 @@ TensorPtr ComputeGraph::execute(cudaStream_t stream) {
         if (node.op_type == OpType::CUSTOM && !node.compute_fn)
             continue;
 
+        const bool nht = node_host_time_enabled();
+        const bool ngt = node_gpu_time_enabled() && stream == 0;
+        std::chrono::steady_clock::time_point t_n0;
+        if (nht) t_n0 = std::chrono::steady_clock::now();
+#ifdef USE_CUDA
+        if (ngt) cudaEventRecord(node_gpu_ev_a()[i], stream);
+#endif
+
         node.resolved_inputs.clear();
 
         for (int idx : node.input_indices) {
@@ -338,7 +477,7 @@ TensorPtr ComputeGraph::execute(cudaStream_t stream) {
         // Execute
         if (node.compute_fn) {
             node.output = node.compute_fn(node.resolved_inputs);
-            if (getenv("FORGE_NODE_TRACE"))
+            if (node_trace_env_enabled())
                 fprintf(stderr, "[node %d done] fn\n", i);
         } else if (node.op_type != OpType::NONE) {
             // Phase 3: prefer dst injection when a dst kernel is registered
@@ -392,9 +531,18 @@ TensorPtr ComputeGraph::execute(cudaStream_t stream) {
 
             // DEBUG (set FORGE_NO_DST=1): disable dst injection to test whether the
             // illegal-access crash is caused by under-sized pre-allocated dst buffers.
+            // FORGE_NO_MATMUL_DST / FORGE_NO_ATTN_DST: disable just the Phase 11
+            // kernels, for A/B against the legacy allocate + copy path.
             {
                 static const bool no_dst = (std::getenv("FORGE_NO_DST") != nullptr);
+                static const bool no_matmul_dst =
+                    (std::getenv("FORGE_NO_MATMUL_DST") != nullptr);
+                static const bool no_attn_dst = (std::getenv("FORGE_NO_ATTN_DST") != nullptr);
                 if (no_dst)
+                    use_dst = false;
+                if (no_matmul_dst && node.op_type == OpType::MUL_MAT_TRANSB)
+                    use_dst = false;
+                if (no_attn_dst && node.op_type == OpType::FLASH_ATTN_GQA)
                     use_dst = false;
             }
 
@@ -406,8 +554,15 @@ TensorPtr ComputeGraph::execute(cudaStream_t stream) {
                     static_cast<char*>(buf_map->buffer->data()) + buf_map->offset;
                 DeviceType buf_dev = buf_map->buffer->device();
                 DataType out_dtype = infer_output_dtype(node.op_type, node.resolved_inputs);
-                auto dst = std::make_shared<Tensor>(Tensor::from_buffer(
-                    planned_ptr, out_dtype, node.resolved_inputs[0]->shape(), buf_dev, false));
+                // Phase 11: prefer the planner's propagated OUTPUT shape.
+                // The old "output shape == first input shape" rule is wrong for
+                // MUL_MAT_TRANSB ([M,K] -> [M,N]) and would hand every consumer
+                // a mis-shaped view of the dst buffer.
+                const std::vector<int64_t>* out_shape = planner_->node_output_shape(i);
+                if (!out_shape)
+                    out_shape = &node.resolved_inputs[0]->shape();
+                auto dst = std::make_shared<Tensor>(
+                    Tensor::from_buffer(planned_ptr, out_dtype, *out_shape, buf_dev, false));
                 OpDispatch::instance().execute_dst(node.op_type, node.device, node.resolved_inputs,
                                                    dst, node.op_params, stream);
                 node.output = dst;
@@ -452,8 +607,22 @@ TensorPtr ComputeGraph::execute(cudaStream_t stream) {
                     }
                 }
             }
-            if (getenv("FORGE_NODE_TRACE"))
+            if (node_trace_env_enabled())
                 fprintf(stderr, "[node %d done] dispatch\n", i);
+        }
+
+#ifdef USE_CUDA
+        if (ngt) cudaEventRecord(node_gpu_ev_b()[i], stream);
+#endif
+        if (nht) {
+            auto t_n1 = std::chrono::steady_clock::now();
+            double ms = std::chrono::duration<double, std::milli>(t_n1 - t_n0).count();
+            std::string key = node.name;
+            key += node.compute_fn ? " [closure]"
+                                   : (use_dst ? " [dst]" : " [legacy]");
+            auto& st = node_host_stats()[key];
+            st.ms += ms;
+            st.count += 1;
         }
 
         // Track peak memory
@@ -509,11 +678,48 @@ TensorPtr ComputeGraph::execute(cudaStream_t stream) {
                 }
             }
         }
-        if (getenv("FORGE_NODE_TRACE"))
+        if (node_trace_env_enabled())
             fprintf(stderr, "[node %d done] release\n", i);
     }
-    if (getenv("FORGE_NODE_TRACE"))
+    if (node_trace_env_enabled())
         fprintf(stderr, "[execute] loop finished, returning last_output\n");
+
+    // Phase 11-A: dump the per-node host-cost profile for the first few
+    // executions only (one decode step == one execution; printing every token
+    // would flood stderr and perturb the measurement).
+    if (node_host_time_enabled()) {
+        int& n = node_host_exec_count();
+        ++n;
+        if (n <= 4)
+            node_host_report(static_cast<int>(nodes_.size()));
+        else
+            node_host_stats().clear();
+    }
+
+    // Phase 11-B0: per-node GPU time. One sync at the very end, then all
+    // elapsed times are read at once (never sync per node).
+    if (node_gpu_time_enabled() && stream == 0) {
+#ifdef USE_CUDA
+        int& n = node_gpu_exec_count();
+        ++n;
+        cudaStreamSynchronize(stream);
+        auto& a = node_gpu_ev_a();
+        auto& b = node_gpu_ev_b();
+        for (int i = 0; i < static_cast<int>(nodes_.size()); ++i) {
+            const auto& node = nodes_[i];
+            if (!node.compute_fn && node.op_type == OpType::NONE) continue;
+            float ms = 0.f;
+            if (cudaEventElapsedTime(&ms, a[i], b[i]) != cudaSuccess) continue;
+            std::string key = node.name;
+            key += node.compute_fn ? " [closure]" : (node.output ? " [op]" : " [op]");
+            auto& st = node_gpu_stats()[key];
+            st.ms += ms;
+            st.count += 1;
+        }
+        if (n <= 4) node_gpu_report(static_cast<int>(nodes_.size()), "graph");
+        else node_gpu_stats().clear();
+#endif
+    }
 
     return last_output();
 }

@@ -121,23 +121,31 @@ TensorPtr OpDispatch::execute(OpType op, DeviceType dev, const std::vector<Tenso
                               const int32_t* params, cudaStream_t stream) const {
     Key key(op, dev);
 
-    // Prefer dst kernel: allocate output internally, then call dst kernel
+    // Phase 11: a registered legacy kernel MUST win over the dst kernel here.
+    // The dst branch below can only guess the output as "inputs[0]'s shape with
+    // a storage-preserving dtype", which is wrong for every op whose output
+    // shape differs from its first input:
+    //   MUL_MAT_TRANSB  [M,K] x [N,K] -> [M,N]   (N != K)
+    //   FLASH_ATTN_GQA  [S, H*D]                 (driven by op_params)
+    // Preferring the dst kernel for those ops silently handed every
+    // OpDispatch::execute() caller a wrongly-shaped output, and because the
+    // guessed dtype was hardcoded FP32 it also broke the native FP16/BF16
+    // matmul (FP16 A/B require an FP16 out) — 5 ctest cases aborted.
+    // The graph's dst-injection path calls execute_dst() directly with a
+    // correctly shaped/typed dst, so it keeps the zero-copy fast path.
+    auto legacy_first = kernels_.find(key);
+    if (legacy_first != kernels_.end())
+        return legacy_first->second(inputs, params, stream);
+
+    // No legacy kernel: fall back to the dst kernel and allocate the output
+    // ourselves. Valid for elementwise / unary ops; an op with a different
+    // output shape MUST keep a legacy kernel registered.
     auto dst_it = dst_kernels_.find(key);
     if (dst_it != dst_kernels_.end()) {
-        // Infer output shape from first input (works for elementwise/unary ops)
-        // For ops with different output shapes, the dst kernel must handle shape inference
-        // via params or input inspection.
-        TensorPtr dst;
-        if (!inputs.empty() && inputs[0]) {
-            dst = std::make_shared<Tensor>(DataType::FP32, inputs[0]->shape(), dev);
-        } else {
-            // Cannot infer shape without inputs — fall through to legacy
-            auto legacy_it = kernels_.find(key);
-            if (legacy_it != kernels_.end()) {
-                return legacy_it->second(inputs, params, stream);
-            }
+        if (inputs.empty() || !inputs[0])
             return nullptr;
-        }
+        // Storage-preserving: follow the input dtype instead of forcing FP32.
+        TensorPtr dst = std::make_shared<Tensor>(inputs[0]->dtype(), inputs[0]->shape(), dev);
         dst_it->second(inputs, dst, params, stream);
         return dst;
     }

@@ -30,12 +30,14 @@ void cuda_matmul_transB(const TensorPtr& a, const TensorPtr& b, const TensorPtr&
                         int N, cudaStream_t stream = 0);
 
 void cuda_matmul_transB_dual(const TensorPtr& a, const TensorPtr& b1, const TensorPtr& b2,
-                             const TensorPtr& out, int M, int K, int N1, int N2);
+                             const TensorPtr& out, int M, int K, int N1, int N2,
+                             cudaStream_t stream = 0);
 
 // Returns the tensor holding the result: either `out` (written in place) or a new tensor
 // produced by the separate matmul + silu_multiply path.
 TensorPtr cuda_ffn_up_fused(const TensorPtr& input, const TensorPtr& w1, const TensorPtr& w3,
-                            const TensorPtr& out, int M, int K, int intermediate_dim);
+                            const TensorPtr& out, int M, int K, int intermediate_dim,
+                            cudaStream_t stream = 0);
 
 }  // namespace ops
 }  // namespace forge

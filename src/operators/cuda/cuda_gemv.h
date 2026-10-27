@@ -21,6 +21,14 @@ void launch_gemv(const float* x, const float* W, float* out, int K, int N, cudaS
 void launch_gemv_q4_0_q8_1(const float* x, const void* q_weight, float* out, int K, int N,
                              cudaStream_t stream = 0);
 
+// ---- Phase 11-B4: shared-x quantization slot ----
+// Quantizes x once so the next `uses` GEMV launches (q/k/v projections share
+// the same normalized hidden state) skip their own quantize. The slot is
+// consumed by a use counter and invalidated by any mismatched GEMV, so an
+// unrelated matmul can never pick up a stale buffer. Only launchers that call
+// gemv_take_x_q8() participate (currently Q4_0 and Q4_K).
+void gemv_prepare_shared_x(const float* x, int K, int M, int uses, cudaStream_t stream = 0);
+
 // ---- Q4_0 batched GEMV (Q8_1 + dp4a, for M>1 prefill/small batch) ----
 void launch_gemv_q4_0_q8_1_batch(const float* x, const void* q_weight, float* out,
                                    int M, int K, int N, cudaStream_t stream = 0);

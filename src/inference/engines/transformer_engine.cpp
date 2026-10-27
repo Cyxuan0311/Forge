@@ -91,6 +91,7 @@ TransformerEngine::TransformerEngine(Model& model, InferenceContext& ctx)
                                             ctx.params().kv_storage_mode)) {
     LOG_INFO("Execution plan: " + plan_.plan_id());
     graph_runtime_.set_builder(plan_.graph_builder);
+    graph_runtime_.set_kv_memory(kv_memory_.get());
 }
 
 void TransformerEngine::reset() {

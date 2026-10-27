@@ -1489,6 +1489,85 @@ int KVCache::update(int layer, int seq_id, int64_t pos, const TensorPtr& new_key
 }
 
 // =========================================================================
+// Graph-captured KV write accounting (typed CPY_K bypassed update())
+// =========================================================================
+
+void KVCache::note_graph_write(int layer, int seq_id, int64_t pos, int seq_len) {
+    if (layer < 0 || layer >= static_cast<int>(layers_.size())) {
+        LOG_ERROR("KVCache::note_graph_write: invalid layer " + std::to_string(layer));
+        return;
+    }
+    if (seq_id < 0 || seq_id >= max_seqs_) {
+        LOG_ERROR("KVCache::note_graph_write: invalid seq_id " + std::to_string(seq_id) +
+                  ", max=" + std::to_string(max_seqs_));
+        return;
+    }
+
+    auto& kv = layers_[layer];
+    if (kv.recurrent)
+        return;
+
+    bool layer_uses_ring = use_ring_buffer(layer);
+    int64_t write_pos = pos;
+    if (layer_uses_ring)
+        write_pos = static_cast<int64_t>(ring_cursor_[layer]);
+
+    const int layer_rows_cap = layer_rows(layer);
+    if (layer_uses_ring) {
+        if (window_size_ > layer_rows_cap) {
+            LOG_ERROR("KVCache::note_graph_write: ring window " + std::to_string(window_size_) +
+                      " exceeds layer " + std::to_string(layer) + " allocation of " +
+                      std::to_string(layer_rows_cap) + " rows");
+            return;
+        }
+    } else if (write_pos + seq_len > layer_rows_cap) {
+        LOG_ERROR("KVCache::note_graph_write: cache overflow, write_pos=" +
+                  std::to_string(write_pos) + " seq_len=" + std::to_string(seq_len) +
+                  " max=" + std::to_string(layer_rows_cap));
+        return;
+    }
+
+    // Clear old owners before overwriting ring cells (same as update()).
+    if (layer_uses_ring) {
+        for (int s = 0; s < seq_len; ++s) {
+            int slot = static_cast<int>((write_pos + s) % window_size_);
+            kv.cells[slot].pos = -1;
+            kv.cells[slot].seq_id_mask = 0;
+        }
+    }
+
+    // Cell metadata (ring slots wrap at the window boundary).
+    for (int s = 0; s < seq_len; ++s) {
+        int slot = layer_uses_ring ? static_cast<int>((write_pos + s) % window_size_)
+                                   : static_cast<int>(write_pos + s);
+        kv.cells[slot].pos = pos + s;
+        kv.cells[slot].add_seq(seq_id);
+    }
+
+    // Logical position (monotonic; rollback / seq management).
+    int new_logical_end = static_cast<int>(pos + seq_len);
+    if (new_logical_end > kv.logical_filled) {
+        kv.logical_filled = new_logical_end;
+    }
+
+    // New KV data invalidates the dequantized FP32 cache from `pos` onward.
+    if (pos < kv.dequantized_filled) {
+        kv.dequantized_filled = static_cast<int>(pos);
+    }
+
+    // Physical high-water mark; ring caps at the window.
+    int new_end = static_cast<int>(write_pos + seq_len);
+    if (layer_uses_ring) {
+        if (new_end > window_size_)
+            new_end = window_size_;
+        ring_cursor_[layer] = (ring_cursor_[layer] + seq_len) % window_size_;
+    }
+    if (new_end > kv.filled) {
+        kv.filled = new_end;
+    }
+}
+
+// =========================================================================
 // FP32 update
 // =========================================================================
 

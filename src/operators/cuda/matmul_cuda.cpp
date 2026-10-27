@@ -162,7 +162,7 @@ static void fp8_w8a8_gemv(const TensorPtr& a, const TensorPtr& b, float* o_row, 
 // normally happen (the selector checks the same tables) and is treated as a
 // capability failure for defence in depth.
 void gemv_dispatch_row(const TensorPtr& a, const TensorPtr& b, float* o_row, int K, int N_cols,
-                       const char* op_name) {
+                       const char* op_name, cudaStream_t stream) {
     const float* a_data = static_cast<const float*>(a->data());
     const DataType dt = b->dtype();
 
@@ -181,7 +181,7 @@ void gemv_dispatch_row(const TensorPtr& a, const TensorPtr& b, float* o_row, int
         auto gemv = lookup_gemv(dt);
         if (!gemv)
             capability_failure(op_name, dt, 1, K, N_cols);
-        gemv(a_data, b->data(), o_row, K, N_cols, 0);
+        gemv(a_data, b->data(), o_row, K, N_cols, stream);
         return;
     }
     case KernelVariant::GEMV_BATCH: {
@@ -190,7 +190,7 @@ void gemv_dispatch_row(const TensorPtr& a, const TensorPtr& b, float* o_row, int
         auto gemv_batch = lookup_gemv_batch(dt);
         if (!gemv_batch)
             capability_failure(op_name, dt, 1, K, N_cols);
-        gemv_batch(a_data, b->data(), o_row, 1, K, N_cols, 0);
+        gemv_batch(a_data, b->data(), o_row, 1, K, N_cols, stream);
         return;
     }
     case KernelVariant::GEMV_DEQUANT_TRANSB: {
@@ -198,16 +198,17 @@ void gemv_dispatch_row(const TensorPtr& a, const TensorPtr& b, float* o_row, int
         if (!dequant_matrix)
             capability_failure(op_name, dt, 1, K, N_cols);
         auto b_scratch = dequant_b_on_device(dequant_matrix, b, N_cols, K);
-        cuda::launch_gemv_transB(a_data, b_scratch.as_float(), o_row, K, N_cols);
+        cuda::launch_gemv_transB(a_data, b_scratch.as_float(), o_row, K, N_cols, stream);
         return;
     }
     case KernelVariant::GEMV_FP32_TRANSB:
-        cuda::launch_gemv_transB(a_data, static_cast<const float*>(b->data()), o_row, K, N_cols);
+        cuda::launch_gemv_transB(a_data, static_cast<const float*>(b->data()), o_row, K, N_cols,
+                                 stream);
         return;
     case KernelVariant::GEMV_FP32_CUBLAS:
         // FP32: use cuBLAS for large N (output_proj), custom GEMV for small N.
         cuda::launch_cublas_sgemm(a_data, static_cast<const float*>(b->data()), o_row, 1, K,
-                                  N_cols, true);
+                                  N_cols, true, stream);
         return;
     case KernelVariant::MATMUL_FP8_E4M3_GEMV:
         // 6-C-4.2/4.3: W8A8 FP8 E4M3 decode GEMV (M == 1). Hand-written, no CUTLASS.
@@ -335,7 +336,8 @@ static void tc_numeric_selfcheck(DataType dt, const float* a_data, const void* b
 }
 
 // M > 1 (prefill / speculative verification) dispatch.
-void matmul_multi_row(const TensorPtr& a, const TensorPtr& b, float* o_data, int M, int K, int N) {
+void matmul_multi_row(const TensorPtr& a, const TensorPtr& b, float* o_data, int M, int K, int N,
+                      cudaStream_t stream) {
     const float* a_data = static_cast<const float*>(a->data());
     const DataType dt = b->dtype();
 
@@ -367,7 +369,7 @@ void matmul_multi_row(const TensorPtr& a, const TensorPtr& b, float* o_data, int
         // available, in which case we fall through to the verified SIMT kernels
         // below (identical to the pre-Phase-4 TC probe + DP4A fall-through).
         if (cuda::launch_cublas_gemm_quant_fp16(dt, a_data, b->data(), o_data, M, K, N,
-                                                /*transB=*/true, 0)) {
+                                                /*transB=*/true, stream)) {
             // FORGE_TC_CHECK=1: verify the TC result against the dp4a MMQ
             // reference for this dtype (numeric self-check, no perf impact when
             // unset). Primarily to validate the Q3_K prefill TC path.
@@ -385,14 +387,14 @@ void matmul_multi_row(const TensorPtr& a, const TensorPtr& b, float* o_data, int
         auto mmq = lookup_mmq(dt);
         if (!mmq)
             capability_failure("matmul_transB", dt, M, K, N);
-        mmq(a_data, b->data(), o_data, M, K, N, 0);
+        mmq(a_data, b->data(), o_data, M, K, N, stream);
         return;
     }
     case KernelVariant::MATMUL_BATCH_GEMV: {
         auto gemv_batch = lookup_gemv_batch(dt);
         if (!gemv_batch)
             capability_failure("matmul_transB", dt, M, K, N);
-        gemv_batch(a_data, b->data(), o_data, M, K, N, 0);
+        gemv_batch(a_data, b->data(), o_data, M, K, N, stream);
         return;
     }
     case KernelVariant::MATMUL_DEQUANT_CUBLAS: {
@@ -401,7 +403,7 @@ void matmul_multi_row(const TensorPtr& a, const TensorPtr& b, float* o_data, int
         if (!dequant_matrix)
             capability_failure("matmul_transB", dt, M, K, N);
         auto b_scratch = dequant_b_on_device(dequant_matrix, b, N, K);
-        cuda::launch_cublas_sgemm(a_data, b_scratch.as_float(), o_data, M, K, N, true);
+        cuda::launch_cublas_sgemm(a_data, b_scratch.as_float(), o_data, M, K, N, true, stream);
         return;
     }
     case KernelVariant::MATMUL_FP8_E4M3:
@@ -411,7 +413,7 @@ void matmul_multi_row(const TensorPtr& a, const TensorPtr& b, float* o_data, int
         return;
     case KernelVariant::MATMUL_CUBLAS:
         cuda::launch_cublas_sgemm(a_data, static_cast<const float*>(b->data()), o_data, M, K, N,
-                                  true);
+                                  true, stream);
         return;
     case KernelVariant::UNSUPPORTED:
     default:
@@ -547,13 +549,14 @@ void cuda_matmul_transB(const TensorPtr& a, const TensorPtr& b, const TensorPtr&
     float* o_data = static_cast<float*>(out->data());
 
     if (M > 1)
-        matmul_multi_row(a, b, o_data, M, K, N);
+        matmul_multi_row(a, b, o_data, M, K, N, stream);
     else
-        gemv_dispatch_row(a, b, o_data, K, N, "matmul_transB");
+        gemv_dispatch_row(a, b, o_data, K, N, "matmul_transB", stream);
 }
 
 void cuda_matmul_transB_dual(const TensorPtr& a, const TensorPtr& b1, const TensorPtr& b2,
-                             const TensorPtr& out, int M, int K, int N1, int N2) {
+                             const TensorPtr& out, int M, int K, int N1, int N2,
+                             cudaStream_t stream) {
     // Phase 6-A-1: same contract as cuda_matmul_transB.
     require_dtype_supported("cuda_matmul_transB_dual/a", OpType::MUL_MAT_TRANSB, a->dtype());
     require_dtype_supported("cuda_matmul_transB_dual/b1", OpType::MUL_MAT_TRANSB, b1->dtype());
@@ -574,8 +577,8 @@ void cuda_matmul_transB_dual(const TensorPtr& a, const TensorPtr& b1, const Tens
         // Decode: write b1 into the first N1 columns and b2 into the last N2
         // columns of `out` directly. No intermediate tensor allocation and no
         // device-to-device interleave copies.
-        gemv_dispatch_row(a, b1, o_data, K, N1, "matmul_transB_dual");
-        gemv_dispatch_row(a, b2, o_data + N1, K, N2, "matmul_transB_dual");
+        gemv_dispatch_row(a, b1, o_data, K, N1, "matmul_transB_dual", stream);
+        gemv_dispatch_row(a, b2, o_data + N1, K, N2, "matmul_transB_dual", stream);
         return;
     }
 
@@ -596,7 +599,8 @@ void cuda_matmul_transB_dual(const TensorPtr& a, const TensorPtr& b1, const Tens
 }
 
 TensorPtr cuda_ffn_up_fused(const TensorPtr& input, const TensorPtr& w1, const TensorPtr& w3,
-                            const TensorPtr& out, int M, int K, int intermediate_dim) {
+                            const TensorPtr& out, int M, int K, int intermediate_dim,
+                            cudaStream_t stream) {
 
     auto separate_path = [&]() {
         auto gate = ops::matmul_transB(input, w1);
@@ -610,7 +614,7 @@ TensorPtr cuda_ffn_up_fused(const TensorPtr& input, const TensorPtr& w1, const T
             cuda::launch_ffn_up_fused_q4_0_q8_1(static_cast<const float*>(input->data()),
                                                 w1->data(), w3->data(),
                                                 static_cast<float*>(out->data()), K,
-                                                intermediate_dim);
+                                                intermediate_dim, stream);
         } else {
             // M > 1: MMQ-backed matmuls (sub-linear in M) + silu_multiply.
             // The old fused batched-GEMV re-read every weight row per
@@ -623,7 +627,7 @@ TensorPtr cuda_ffn_up_fused(const TensorPtr& input, const TensorPtr& w1, const T
             cuda::launch_ffn_up_fused_q4_k_q8_1(static_cast<const float*>(input->data()),
                                                  w1->data(), w3->data(),
                                                  static_cast<float*>(out->data()), K,
-                                                 intermediate_dim);
+                                                 intermediate_dim, stream);
         } else {
             // M > 1: MMQ-backed matmuls (sub-linear in M) + silu_multiply
             return separate_path();
@@ -632,7 +636,7 @@ TensorPtr cuda_ffn_up_fused(const TensorPtr& input, const TensorPtr& w1, const T
         if (M == 1) {
             cuda::launch_ffn_up_fused_q5_k(static_cast<const float*>(input->data()), w1->data(),
                                            w3->data(), static_cast<float*>(out->data()), K,
-                                           intermediate_dim);
+                                           intermediate_dim, stream);
         } else {
             return separate_path();
         }
@@ -642,7 +646,7 @@ TensorPtr cuda_ffn_up_fused(const TensorPtr& input, const TensorPtr& w1, const T
             cuda::launch_ffn_up_fused_iq4_xs_q8_1(static_cast<const float*>(input->data()),
                                                  w1->data(), w3->data(),
                                                  static_cast<float*>(out->data()), K,
-                                                 intermediate_dim);
+                                                 intermediate_dim, stream);
         } else {
             return separate_path();
         }
@@ -651,7 +655,7 @@ TensorPtr cuda_ffn_up_fused(const TensorPtr& input, const TensorPtr& w1, const T
             // Decode: Q3_K gate + Q3_K up fused with shared Q8_1 quantization
             cuda::launch_ffn_up_fused_q3k_q3k(static_cast<const float*>(input->data()), w1->data(),
                                                w3->data(), static_cast<float*>(out->data()), K,
-                                               intermediate_dim);
+                                               intermediate_dim, stream);
         } else {
             return separate_path();
         }
@@ -660,7 +664,7 @@ TensorPtr cuda_ffn_up_fused(const TensorPtr& input, const TensorPtr& w1, const T
             // Decode: Q3_K gate + Q4_K up fused with shared Q8_1 quantization
             cuda::launch_ffn_up_fused_q3k_q4k(static_cast<const float*>(input->data()), w1->data(),
                                                w3->data(), static_cast<float*>(out->data()), K,
-                                               intermediate_dim);
+                                               intermediate_dim, stream);
         } else {
             return separate_path();
         }
@@ -669,7 +673,7 @@ TensorPtr cuda_ffn_up_fused(const TensorPtr& input, const TensorPtr& w1, const T
             // Decode: Q2_K gate + Q2_K up fused with shared Q8_1 quantization
             cuda::launch_ffn_up_fused_q2k_q2k(static_cast<const float*>(input->data()), w1->data(),
                                                w3->data(), static_cast<float*>(out->data()), K,
-                                               intermediate_dim);
+                                               intermediate_dim, stream);
         } else {
             return separate_path();
         }

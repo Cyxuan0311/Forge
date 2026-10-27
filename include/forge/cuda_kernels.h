@@ -186,9 +186,21 @@ void launch_rope_fp32(const float* q, const float* k, float* q_out, float* k_out
 bool launch_hadamard_rotate(const float* in, float* out, int rows, int order,
                             cudaStream_t stream = 0);
 
+// dev_pos (optional): when non-null the kernel loads the true position from
+// this device buffer — used by CUDA Graph capture so replay picks up the new
+// position without re-issuing kernel params.
 void launch_rope_gqa(const float* q, const float* k, float* q_out, float* k_out, int num_q_heads,
                      int num_kv_heads, int head_dim, int seq_len, int64_t pos, float theta,
-                     cudaStream_t stream = 0);
+                     cudaStream_t stream = 0, const int64_t* dev_pos = nullptr);
+
+// Partial-rotary GQA rope (Qwen3.5 partial-rot / text MRoPE): only the first
+// n_rot dims rotate (rotate-half pairs within n_rot, freq theta^(-2d/n_rot));
+// dims [n_rot, head_dim) pass through unchanged. n_rot == head_dim is
+// equivalent to launch_rope_gqa.
+void launch_rope_gqa_partial(const float* q, const float* k, float* q_out, float* k_out,
+                             int num_q_heads, int num_kv_heads, int head_dim, int n_rot,
+                             int seq_len, int64_t pos, float theta, cudaStream_t stream = 0,
+                             const int64_t* dev_pos = nullptr);
 
 // YaRN GQA rope (mellum full-attention layers): theta_i = pos * inv_freq_i *
 // pair_scale[i], cos/sin scaled by mscale. pair_scale is a [head_dim/2] per-pair
@@ -358,7 +370,8 @@ void launch_flash_attention_gqa_vectorized(const float* Q, const float* K, const
 
 void launch_flash_attention_gqa_decode(const float* Q, const float* K, const float* V, float* O,
                                        int kv_len, int num_heads, int num_kv_heads, int head_dim,
-                                       const float* mask_row = nullptr, cudaStream_t stream = 0);
+                                       const float* mask_row = nullptr, cudaStream_t stream = 0,
+                                       const int64_t* dev_kvlen = nullptr);
 
 // 6-A-7: native FP16 GQA decode (__half storage, FP32 QK^T/softmax/PV, __half
 // output). HD 16/32/64/96/128; larger dims rejected host-side, never fallback.
@@ -474,7 +487,15 @@ void launch_silu_multiply(const float* gate, const float* up, float* out, int n,
 void launch_split_q_gate(const float* q_full, float* q, float* gate, int seq_len, int num_heads,
                          int head_dim, cudaStream_t stream = 0);
 
+// One half per launch: part 0 = q, 1 = gate (dst kernels have single outputs).
+void launch_split_q_half(const float* q_full, float* out, int seq_len, int num_heads, int head_dim,
+                         int part, cudaStream_t stream = 0);
+
 void launch_sigmoid_multiply(const float* gate, float* data, int n, cudaStream_t stream = 0);
+
+// Out-of-place: out = x * sigmoid(gate).
+void launch_sigmoid_mul(const float* gate, const float* x, float* out, int n,
+                        cudaStream_t stream = 0);
 
 void launch_argmax(const float* data, int32_t* out_idx, int n, cudaStream_t stream = 0);
 
@@ -678,6 +699,16 @@ void launch_quantize_f16_matrix(const float* data, void* q_data, int num_rows, i
                                 cudaStream_t stream = 0);
 void launch_dequant_f16_matrix(const void* q_data, float* out, int num_rows, int row_len,
                                cudaStream_t stream = 0);
+
+// Graph-capture KV row write (decode, seq_len == 1): writes the K/V rows into
+// their stores. dtype_code = static_cast<int>(KVCacheDType): 0 = FP32 store,
+// 1 = F16 store (+ FP32 mirror, single-kernel round-trip). The write row is
+// taken from *dev_pos when non-null (graph replay), else from host_row (plain
+// execute path). k_mirror/v_mirror may be null (FP32 stores have no separate
+// mirror; attention reads the store tensor directly).
+void launch_kv_rows_write(const float* k_row, const float* v_row, void* k_store, void* v_store,
+                          void* k_mirror, void* v_mirror, const int64_t* dev_pos, int64_t host_row,
+                          int kv_dim, int max_rows, int dtype_code, cudaStream_t stream = 0);
 
 void launch_quantize_q8_0_matrix(const float* data, void* q_data, int num_rows, int row_len,
                                  cudaStream_t stream = 0);

@@ -308,16 +308,44 @@ void MemoryPlanner::plan(const ComputeGraph& graph, bool release_intermediates) 
         if (!s0)
             continue;
         std::vector<int64_t> out_shape = *s0;
-        if (node.op_type == OpType::MUL_MAT_TRANSB && node.input_indices.size() >= 2) {
+        // MUL_MAT_TRANSB-shaped primitives: output = {first_input[0], weight[0]}.
+        // FFN_UP_FUSED {x,w1,w3} -> [M, inter]; FFN_DOWN_FUSED {mid,w2,residual}
+        // -> [M, hidden]; OUTPUT_PROJ {x,w} -> [M, vocab]. All read the weight
+        // as input #1, exactly like MUL_MAT_TRANSB.
+        const bool matmul_like =
+            node.op_type == OpType::MUL_MAT_TRANSB || node.op_type == OpType::FFN_UP_FUSED ||
+            node.op_type == OpType::FFN_DOWN_FUSED || node.op_type == OpType::OUTPUT_PROJ;
+        if (matmul_like && node.input_indices.size() >= 2) {
             const std::vector<int64_t>* ws = nullptr;
             DataType wdt = DataType::FP32;
             resolve(node.input_indices[1], ws, wdt);
             if (ws && ws->size() >= 1)
                 out_shape = {(*s0)[0], (*ws)[0]};
         }
+        // SPLIT_Q / SPLIT_Q_GATE: q_full [M, 2*q_dim] -> one half [M, q_dim].
+        if (node.op_type == OpType::SPLIT_Q || node.op_type == OpType::SPLIT_Q_GATE) {
+            if (out_shape.size() == 2 && out_shape[1] % 2 == 0)
+                out_shape = {out_shape[0], out_shape[1] / 2};
+        }
+        // SIGMOID_MUL {gate, x}: output follows x (input #1), not the gate.
+        if (node.op_type == OpType::SIGMOID_MUL && node.input_indices.size() >= 2) {
+            const std::vector<int64_t>* xs = nullptr;
+            DataType xdt = DataType::FP32;
+            resolve(node.input_indices[1], xs, xdt);
+            if (xs)
+                out_shape = *xs;
+        }
+        // QK_NORM: shape preserved (per-head norm, width = head_dim from params).
+        // Closure (CUSTOM) nodes self-allocate their output; the planner gives
+        // them no dst buffer, so the "first input" fallback is intentionally used.
         node_shapes[i] = std::move(out_shape);
         node_dtypes[i] = dt0;
     }
+    // Phase 11: publish the propagated shapes so execute() can build a dst view
+    // with the operator's real output shape. COPY (not move): the loops below
+    // still read `node_shapes`, and a moved-from vector would make every
+    // `node_shapes[i]` an out-of-bounds access.
+    node_shapes_ = node_shapes;
 
     // Set lifetime_begin, estimate size, mark graph outputs
     for (int i = 0; i < n_nodes; ++i) {
@@ -410,6 +438,14 @@ const PlannedAllocation* MemoryPlanner::get_allocation(int node_idx) const {
     if (it == node_to_alloc_.end())
         return nullptr;
     return &allocations_[it->second];
+}
+
+const std::vector<int64_t>* MemoryPlanner::node_output_shape(int node_idx) const {
+    if (node_idx < 0 || node_idx >= static_cast<int>(node_shapes_.size()))
+        return nullptr;
+    if (node_shapes_[node_idx].empty())
+        return nullptr;
+    return &node_shapes_[node_idx];
 }
 
 // ---- Legacy interval allocation (used by allocate_with_lifetime internally) ----

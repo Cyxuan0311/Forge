@@ -37,6 +37,14 @@ public:
     // Get planned allocation for a given node (O(1) via hash map cache)
     const PlannedAllocation* get_allocation(int node_idx) const;
 
+    // Phase 11: shape of the node's OUTPUT as computed by plan()'s shape
+    // propagation (empty when the node has no resolvable input shape).
+    // Required by dst injection: an op whose output shape differs from its
+    // first input's (MUL_MAT_TRANSB: [M,K] x [N,K] -> [M,N]) must not have its
+    // dst buffer described with the input shape, or every downstream node
+    // reads a wrongly-shaped view.
+    const std::vector<int64_t>* node_output_shape(int node_idx) const;
+
     // Estimated size for a node's output (before execution)
     static size_t estimate_output_size(const class GraphNode& node,
                                        const std::vector<TensorPtr>& graph_inputs);
@@ -71,6 +79,9 @@ private:
 
     // O(1) lookup cache: node_idx -> index in allocations_
     std::unordered_map<int, size_t> node_to_alloc_;
+
+    // Phase 11: per-node propagated output shapes (index-parallel to nodes_).
+    std::vector<std::vector<int64_t>> node_shapes_;
 
     struct FreeRegion {
         size_t offset, size;

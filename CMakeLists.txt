@@ -319,6 +319,7 @@ add_library(
   src/inference/graph/graph_key.cpp
   src/inference/graph/layer_graph_builder.cpp
   src/inference/graph/llama_graph_builder.cpp
+  src/inference/graph/graph_decode_kit.cpp
   src/inference/graph/deepseek_graph_builder.cpp
   src/inference/graph/qwen35_graph_builder.cpp
   src/inference/graph/qwen3vl_graph_builder.cpp

@@ -3,6 +3,7 @@
 #include <cstring>
 
 #include "forge/cuda_kernels.h"
+#include "forge/inference/graph/graph_decode_kit.h"
 #include "forge/inference/forward_request.h"
 #include "forge/inference/layer_execution_context.h"
 #include "forge/inference/layers/ffn_executor.h"
@@ -59,44 +60,12 @@ int Qwen3vlGraphBuilder::build_layer(const GraphBuildContext& bctx) {
     int after_attn_idx =
         graph.add_node("residual_add", OpType::ADD, {hidden_idx, ref(attn_out_idx)}, nullptr, dev);
 
-    // Pre-FFN norm (ffn_norm / post_attention_layernorm), exactly like
-    // GenericEngine::forward_layer's sequential residual path.
-    int ffn_norm_w_idx = graph.add_input(lw.ffn_norm());
-    int ffn_in_idx = graph.add_node("ffn_norm", OpType::RMS_NORM,
-                                    {ref(after_attn_idx), ffn_norm_w_idx}, eps_params, dev);
-
-    // FFN: encapsulate FfnExecutor::apply as a single node, mirroring
-    // GenericEngine::forward_layer's sequential FFN branch call-for-call.
-    // The executor dispatches to fused gate+up and fused down+residual kernels
-    // for decode (M=1, quantized weights); those kernels share the input
-    // quantization across w1/w3 and fold the residual add into the down_proj
-    // accumulator, so a graph built from separate MUL_MAT_TRANSB + silu + ADD
-    // primitives rounds differently at the ULP level and diverges from the
-    // imperative baseline within a few greedy decode steps.
-    //   inputs[0] = hidden_after_attn (residual), inputs[1] = ffn_normed.
-    int ffn_out_idx = graph.add_node(
-        "ffn", "ffn", {ref(after_attn_idx), ref(ffn_in_idx)},
-        [cfg, lw, seq_len, dev](const std::vector<TensorPtr>& inputs) mutable -> TensorPtr {
-            TensorPtr ffn_out =
-                FfnExecutor::apply(inputs[1], inputs[0], cfg, lw, seq_len, dev);
-            // Post-FFN norm (Gemma2 only; absent for qwen3vl, kept for parity
-            // with GenericEngine's sequential path).
-            if (cfg.has_post_ffn_norm) {
-                auto post_ffn_norm = lw.post_ffn_norm();
-                if (post_ffn_norm) {
-                    ffn_out = NormExecutor::apply(ffn_out, post_ffn_norm, nullptr,
-                                                  NormType::RMSNorm, cfg.rms_norm_eps);
-                }
-            }
-            // Only skip the residual add when a fused down_proj kernel already
-            // added it (same guard as GenericEngine).
-            if (FfnExecutor::residual_fused(cfg, lw, seq_len, dev))
-                return ffn_out;
-            return ops::add(inputs[0], ffn_out);
-        },
-        dev);
-
-    return ffn_out_idx;
+    // Phase 11: FFN 半段改用公共 kit 的 typed 构件（ffn_norm -> FFN_UP_FUSED ->
+    // FFN_DOWN_FUSED + 残差），与 llama builder 同一实现。原闭包之所以保留
+    // FfnExecutor::apply，是为了让 kernel 选择与命令式路径一致；emit_ffn 走的
+    // 是同一批融合内核（M==1 + 量化权重），因此数值一致，同时消除了闭包每步的
+    // 临时张量分配与拷贝。
+    return emit_ffn(bctx, after_attn_idx);
 }
 
 int Qwen3vlGraphBuilder::build_output(ComputeGraph& graph, int hidden_idx,
@@ -114,52 +83,11 @@ int Qwen3vlGraphBuilder::build_output(ComputeGraph& graph, int hidden_idx,
         output_weight = weights.token_embedding;
     }
     int out_w_idx = graph.add_input(output_weight);
-    return graph.add_node(
-        "output_proj", "output_proj", {ref(norm_idx), out_w_idx},
-        [output_weight](const std::vector<TensorPtr>& inputs) mutable -> TensorPtr {
-            auto x = inputs[0];
-            const int n_tokens = static_cast<int>(x->shape()[0]);
-            // Mirror TransformerEngine::forward_layers' decode dispatch: CUDA
-            // M=1 output projection runs specialized GEMV kernels (q4_0/q4_k/
-            // q5_k/q6_k) whose reduction order differs from the generic MMQ
-            // path ops::matmul_transB picks, so a plain MUL_MAT_TRANSB node
-            // shifts every decode step's logits by ULPs and flips greedy
-            // top-2 edges. Must keep the same kernel selection as imperative.
-            if (output_weight->device() == DeviceType::CUDA &&
-                x->device() == DeviceType::CUDA && n_tokens == 1) {
-#ifdef USE_CUDA
-                const int K = static_cast<int>(output_weight->shape()[1]);
-                const int N = static_cast<int>(output_weight->shape()[0]);
-                auto logits = std::make_shared<Tensor>(DataType::FP32,
-                                                       std::vector<int64_t>{1, N},
-                                                       DeviceType::CUDA);
-                const float* in_ptr = static_cast<const float*>(x->data());
-                float* out_ptr = static_cast<float*>(logits->data());
-                switch (output_weight->dtype()) {
-                    case DataType::Q4_0:
-                        cuda::launch_output_proj_q4_0(in_ptr, output_weight->data(), out_ptr, K,
-                                                      N);
-                        return logits;
-                    case DataType::Q4_K:
-                        cuda::launch_output_proj_q4_k(in_ptr, output_weight->data(), out_ptr, K,
-                                                      N);
-                        return logits;
-                    case DataType::Q5_K:
-                        cuda::launch_output_proj_q5_k(in_ptr, output_weight->data(), out_ptr, K,
-                                                      N);
-                        return logits;
-                    case DataType::Q6_K:
-                        cuda::launch_output_proj_q6_k(in_ptr, output_weight->data(), out_ptr, K,
-                                                      N);
-                        return logits;
-                    default:
-                        break;
-                }
-#endif
-            }
-            return ops::matmul_transB(x, output_weight);
-        },
-        dev);
+    // Phase 11: typed OUTPUT_PROJ（与 llama builder 一致）。kernel 侧按 M / 权重
+    // dtype 分发到同一批 launch_output_proj_q4_0/q4_k/q5_k/q6_k 内核，位级一致，
+    // 且不再有闭包分配，可被 CUDA Graph 捕获。
+    return graph.add_node("output_proj", OpType::OUTPUT_PROJ, {ref(norm_idx), out_w_idx}, nullptr,
+                          dev);
 }
 
 }  // namespace forge

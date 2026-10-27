@@ -299,6 +299,49 @@ void launch_sigmoid_multiply(const float* gate, float* data, int n,
     sigmoid_multiply_kernel<<<blocks, threads, 0, stream>>>(gate, data, n);
 }
 
+// Graph-typed Qwen3.5 split: one output half per launch (part 0 = q, 1 = gate).
+// The dst kernels have a single planned output each, so the joint
+// launch_split_q_gate (writes both halves) cannot target them.
+__global__ void split_q_half_kernel(const float* q_full, float* out, int seq_len, int num_heads,
+                                    int head_dim, int part) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = seq_len * num_heads * head_dim;
+    if (idx >= total)
+        return;
+
+    int d = idx % head_dim;
+    int h = (idx / head_dim) % num_heads;
+    int s = idx / (num_heads * head_dim);
+
+    int src_idx = s * num_heads * head_dim * 2 + h * head_dim * 2 + d + part * head_dim;
+    out[idx] = q_full[src_idx];
+}
+
+void launch_split_q_half(const float* q_full, float* out, int seq_len, int num_heads, int head_dim,
+                         int part, cudaStream_t stream) {
+    int n = seq_len * num_heads * head_dim;
+    int threads = 256;
+    int blocks = (n + threads - 1) / threads;
+    split_q_half_kernel<<<blocks, threads, 0, stream>>>(q_full, out, seq_len, num_heads, head_dim,
+                                                        part);
+}
+
+// Out-of-place gated attention: out = x * sigmoid(gate). (launch_sigmoid_multiply
+// is in-place on x; the dst kernel needs a separate planned output buffer.)
+__global__ void sigmoid_mul_kernel(const float* __restrict__ gate, const float* __restrict__ x,
+                                   float* __restrict__ out, int n) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n)
+        out[idx] = x[idx] * (1.0f / (1.0f + expf(-gate[idx])));
+}
+
+void launch_sigmoid_mul(const float* gate, const float* x, float* out, int n,
+                        cudaStream_t stream) {
+    int threads = 256;
+    int blocks = (n + threads - 1) / threads;
+    sigmoid_mul_kernel<<<blocks, threads, 0, stream>>>(gate, x, out, n);
+}
+
 // Phase 6-C-3: native FP8 E4M3 gated activations (fused single-kernel SiLU/GeGLU).
 // Storage FP8, FP32 compute of silu/gelu, FP8 output -- mirrors the 6-A-4 /
 // 6-B-3 gated policy and reuses the 6-C-2-perf vec16 FP8 codec. Helper names

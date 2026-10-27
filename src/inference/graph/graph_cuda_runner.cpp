@@ -67,6 +67,14 @@ static bool is_graph_safe_op(OpType op) {
     case OpType::CPY_V:
     case OpType::GET_K:
     case OpType::GET_V:
+    // Fused FFN / output projection — pure kernel launches writing into
+    // planned dst buffers (no alloc, no sync, stable pointers)
+    case OpType::FFN_UP_FUSED:
+    case OpType::FFN_DOWN_FUSED:
+    case OpType::OUTPUT_PROJ:
+    // Shared-x quantization — one quantize kernel launch + host slot
+    // bookkeeping; scratch comes from the pooled pool (no sync/alloc steady-state)
+    case OpType::SHARED_X_QUANT:
         return true;
 
     // Reduction — may involve synchronization; conservatively unsafe
@@ -195,6 +203,12 @@ bool CudaGraphRunner::try_replay_or_capture(ComputeGraph& graph,
     if (!enabled_) {
         return false;
     }
+    // Debug escape hatch: run the typed graph without ever capturing, to
+    // separate "typed graph is wrong" from "capture machinery is wrong".
+    static const bool no_capture = (std::getenv("FORGE_NO_CAPTURE") != nullptr);
+    if (no_capture) {
+        return false;
+    }
 
     // --- Fast path: replay existing captured graph ---
     if (has_graph() && !needs_capture_) {
@@ -224,13 +238,39 @@ bool CudaGraphRunner::try_replay_or_capture(ComputeGraph& graph,
 
     // --- Check compatibility before capture ---
     if (!is_compatible(graph)) {
-        // Not compatible — don't attempt capture, let caller use normal execution
+        // Diagnose the first offending node (visible at FORGE_LOG_LEVEL=info).
+        for (int i = 0; i < graph.num_nodes(); ++i) {
+            const auto& node = graph.node(i);
+            if (node.op_type == OpType::NONE)
+                continue;
+            const char* reason = nullptr;
+            if (node.device != DeviceType::CUDA)
+                reason = "node not on CUDA";
+            else if (node.compute_fn)
+                reason = "closure node";
+            else if (!is_graph_safe_op(node.op_type))
+                reason = "op not graph-safe";
+            if (reason) {
+                LOG_INFO("CudaGraphRunner: capture rejected at node " + std::to_string(i) + "/" +
+                         std::to_string(graph.num_nodes()) + " (" + reason + ", op=" +
+                         op_type_name(node.op_type) + ")");
+                break;
+            }
+        }
         return false;
     }
 
     // --- Capture path ---
     // We use cudaStreamCaptureModeGlobal which captures all work on the stream.
     // All CUDA kernels launched during execute_fn() will be captured into the graph.
+
+    // Step 0: allocate per-backend buffers BEFORE capture. execute() would do
+    // it lazily on first run, but cudaMalloc inside an active capture is
+    // illegal and would invalidate the whole capture.
+    if (!graph.has_per_backend_buffers() && !graph.allocate_graph()) {
+        LOG_WARN("CudaGraphRunner: graph buffer allocation failed, skipping capture");
+        return false;
+    }
 
     // Step 1: Begin stream capture
     cudaError_t err = cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal);
@@ -241,7 +281,10 @@ bool CudaGraphRunner::try_replay_or_capture(ComputeGraph& graph,
         return false;
     }
 
-    // Step 2: Execute the graph normally — all kernel launches are captured
+    // Step 2: Execute the graph normally — all kernel launches are captured.
+    // NOTE: the captured kernels do NOT really run during capture; the graph
+    // is launched once right after instantiation below, so this step still
+    // produces this step's real result (output buffer + KV writes).
     execute_fn();
 
     // Step 3: End stream capture
@@ -268,6 +311,18 @@ bool CudaGraphRunner::try_replay_or_capture(ComputeGraph& graph,
     err = cudaGraphInstantiate(&graph_exec_, graph_, 0);
     if (err != cudaSuccess) {
         LOG_WARN("CudaGraphRunner: cudaGraphInstantiate failed: " +
+                 std::string(cudaGetErrorString(err)));
+        destroy_graph();
+        fallback_count_++;
+        return false;
+    }
+
+    // Step 5b: launch immediately. Capture recorded the kernels without
+    // executing them; this launch produces the actual outputs and KV writes
+    // for the current step (the caller reads last_output() on success).
+    err = cudaGraphLaunch(graph_exec_, stream);
+    if (err != cudaSuccess) {
+        LOG_WARN("CudaGraphRunner: post-capture cudaGraphLaunch failed: " +
                  std::string(cudaGetErrorString(err)));
         destroy_graph();
         fallback_count_++;
