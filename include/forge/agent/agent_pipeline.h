@@ -52,6 +52,14 @@ public:
     /// part; the reasoning part is written to `reasoning_out` (may be null).
     std::string process_delta(const std::string& delta, std::string* reasoning_out);
 
+    /// The generation prompt ends inside a `<think>` block (the template
+    /// pre-filled the open tag): the stream starts mid-reasoning and only
+    /// ever emits `</think>`. Must be called before the first process_delta().
+    void begin_in_think() {
+        start_in_think_ = true;
+        filter_.begin_in_think();
+    }
+
     /// Final pass over the complete generated text. `allowed` (the registered
     /// tool names) also gates tool-call extraction: pass nullptr to skip
     /// parsing entirely (no-tools request) while still separating reasoning.
@@ -68,6 +76,7 @@ private:
     AgentPipelineConfig cfg_;
     const ToolCallDialect* prompt_dialect_ = nullptr;  // catalogue rendering
     ReasoningFilter filter_;                           // streaming state
+    bool start_in_think_ = false;                      // template pre-filled <think>
 };
 
 /// Build a config from the environment: FORGE_TOOL_DIALECT selects the

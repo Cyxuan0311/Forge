@@ -41,6 +41,15 @@ size_t longest_tag_suffix(const std::string& hold, const char* tag) {
     return 0;
 }
 
+/// Length of the whitespace prefix of `hold`.
+size_t leading_ws(const std::string& hold) {
+    size_t ws = 0;
+    while (ws < hold.size() &&
+           (hold[ws] == ' ' || hold[ws] == '\t' || hold[ws] == '\r' || hold[ws] == '\n'))
+        ++ws;
+    return ws;
+}
+
 }  // namespace
 
 void ReasoningFilter::flush_hold(std::string* visible, std::string* reasoning) {
@@ -59,8 +68,39 @@ void ReasoningFilter::flush_hold(std::string* visible, std::string* reasoning) {
     }
 }
 
+/// True when `hold` is leading whitespace followed by a *strict* prefix of
+/// `</think>`. While that can still turn out to close an implicitly-opened
+/// think block, keep holding.
+bool ReasoningFilter::implicit_open_matches(const std::string& hold) const {
+    static const size_t kCloseTagLen = std::string(kCloseTag).size();
+    const size_t ws = leading_ws(hold);
+    return hold.size() - ws < kCloseTagLen &&
+           std::char_traits<char>::compare(kCloseTag, hold.data() + ws, hold.size() - ws) == 0;
+}
+
 void ReasoningFilter::feed_byte(char c, std::string* visible, std::string* reasoning) {
     hold_ += c;
+    if (implicit_open_ && state_ == State::Passthrough) {
+        // Implicit think block (template pre-filled `<think>`): a leading
+        // (whitespace-permitted) `</think>` closes it; anything else proves
+        // the stream did not start inside a block.
+        static const size_t kCloseTagLen = std::string(kCloseTag).size();
+        const size_t ws = leading_ws(hold_);
+        const bool is_close =
+            hold_.size() - ws == kCloseTagLen &&
+            std::char_traits<char>::compare(kCloseTag, hold_.data() + ws, kCloseTagLen) == 0;
+        if (is_close) {
+            if (reasoning && ws > 0)
+                reasoning->append(hold_, 0, ws);  // block-leading whitespace
+            hold_.clear();
+            implicit_open_ = false;
+            return;  // block closed; nothing before it was visible
+        }
+        if (implicit_open_matches(hold_))
+            return;  // still ambiguous: keep holding
+        implicit_open_ = false;
+        // fall through to normal passthrough handling
+    }
     if (state_ == State::InThink) {
         if (hold_ == kCloseTag) {
             hold_.clear();
@@ -89,6 +129,12 @@ void ReasoningFilter::feed(const std::string& delta, std::string* visible,
         feed_byte(c, visible, reasoning);
 }
 
+void ReasoningFilter::begin_in_think() {
+    state_ = State::InThink;
+    implicit_open_ = false;
+    hold_.clear();
+}
+
 void ReasoningFilter::flush(std::string* visible, std::string* reasoning) {
     if (hold_.empty())
         return;
@@ -105,12 +151,30 @@ void ReasoningFilter::flush(std::string* visible, std::string* reasoning) {
 }
 
 void ReasoningFilter::strip(const std::string& text, std::string* visible,
-                            std::string* reasoning) {
+                            std::string* reasoning, bool start_in_think) {
     static const std::string open = kOpenTag;
     static const std::string close = kCloseTag;
     std::string vis;
     std::string rea;
     size_t pos = 0;
+    if (start_in_think) {
+        // The text begins inside an already-open think block (template
+        // pre-filled `<think>`): the first `</think>` is the boundary.
+        const size_t e = text.find(close);
+        if (e == std::string::npos) {
+            if (reasoning)
+                *reasoning = text;
+            if (visible)
+                visible->clear();
+            return;
+        }
+        rea += text.substr(0, e);
+        pos = e + close.size();
+    } else if (const size_t ws = leading_ws(text); text.compare(ws, close.size(), close) == 0) {
+        // Implicit close at the very start (nothing emitted before it).
+        rea += text.substr(0, ws);
+        pos = ws + close.size();
+    }
     while (true) {
         const size_t t = text.find(open, pos);
         if (t == std::string::npos) {

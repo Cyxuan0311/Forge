@@ -894,6 +894,28 @@ ChatCompletionResult ServerState::chat_completion(
             ")");
     }
 
+    // ---- Pre-filled <think> detection ----
+    // Some thinking templates (LFM3, ...) open the think block in the
+    // generation prompt, so the model output starts mid-reasoning and the
+    // first tag it can emit is `</think>`. The streaming ReasoningFilter must
+    // then begin inside the block or the whole reasoning leaks into the
+    // visible content. Detect from the tail of the final prompt (context
+    // shift may have replaced it above): the last `<think>` after the last
+    // `</think>` means the generation prompt ends inside an open block.
+    {
+        constexpr size_t kTailTokens = 64;
+        const size_t from = prompt_ids.size() > kTailTokens ? prompt_ids.size() - kTailTokens : 0;
+        const std::vector<int32_t> tail_ids(prompt_ids.begin() + from, prompt_ids.end());
+        const std::string tail_text = tokenizer_->decode(tail_ids, /*skip_special=*/false,
+                                                         /*strip_leading_space=*/false);
+        const size_t last_open = tail_text.rfind("<think>");
+        const size_t last_close = tail_text.rfind("</think>");
+        if (last_open != std::string::npos &&
+            (last_close == std::string::npos || last_close < last_open)) {
+            pipeline.begin_in_think();
+        }
+    }
+
     // OpenAI default: temperature=0 means greedy; other defaults are the
     // anti-degeneration choices in ChatCompletionRequest (repeat penalty etc.).
     // --perf-detail: open a fresh profiling window for this request. The

@@ -68,9 +68,15 @@ std::string AgentPipeline::process_delta(const std::string& delta, std::string* 
 AgentPipeline::Final AgentPipeline::finalize(const std::string& raw_text,
                                              const std::vector<std::string>* allowed) {
     Final f;
-    ReasoningFilter::strip(raw_text, &f.text, &f.reasoning);
-    // A stripped leading think block usually leaves blank lines behind.
-    if (raw_text.find("<think>") != std::string::npos) {
+    ReasoningFilter::strip(raw_text, &f.text, &f.reasoning, start_in_think_);
+    // A stripped think block (explicit `<think>`, an implicit one closed by a
+    // leading `</think>`, or a pre-filled block this request started inside)
+    // usually leaves blank lines behind.
+    const size_t first = raw_text.find_first_not_of(" \t\r\n");
+    const bool had_think =
+        start_in_think_ || raw_text.find("<think>") != std::string::npos ||
+        (first != std::string::npos && raw_text.compare(first, 8, "</think>") == 0);
+    if (had_think) {
         const size_t a = f.text.find_first_not_of(" \t\r\n");
         f.text = (a == std::string::npos) ? "" : f.text.substr(a);
     }
