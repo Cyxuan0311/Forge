@@ -1621,6 +1621,15 @@ TensorPtr TransformerEngine::forward_layers(const TensorPtr& hidden, const Forwa
     // Reference total for the leaf-sum residual. Must NOT nest with the leaf
     // probes: it is meant to be read as "whole forward" against their sum.
     SyncScopeTimer t_total("out/0_forward_total");
+    // TEMP diagnostic (FORGE_STEP_GPU_TIME=1): GPU busy time of one imperative
+    // forward on stream 0. Measurement only — forces a per-step drain.
+    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+    static const bool step_gpu_time = (std::getenv("FORGE_STEP_GPU_TIME") != nullptr);
+    if (step_gpu_time) {
+        cudaEventCreate(&ev0);
+        cudaEventCreate(&ev1);
+        cudaEventRecord(ev0, 0);
+    }
 #endif
 
     auto cur_hidden = hidden;
@@ -1805,6 +1814,23 @@ TensorPtr TransformerEngine::forward_layers(const TensorPtr& hidden, const Forwa
 
     auto t1 = std::chrono::steady_clock::now();
     double total_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+#ifdef USE_CUDA
+    if (step_gpu_time && ev0) {
+        cudaEventRecord(ev1, 0);
+        cudaEventSynchronize(ev1);
+        float ms = 0.f;
+        cudaEventElapsedTime(&ms, ev0, ev1);
+        static int n = 0;
+        static double acc = 0;
+        acc += ms;
+        if (++n % 16 == 0) {
+            std::fprintf(stderr, "[step-gpu] imperative avg %.3f ms over 16 steps\n", acc / 16);
+            acc = 0;
+        }
+        cudaEventDestroy(ev0);
+        cudaEventDestroy(ev1);
+    }
+#endif
 #if defined(FORGE_PROFILING) && FORGE_PROFILING == 1
     LOG_INFO("Forward total: " + std::to_string((int)total_ms) + "ms (seq_len=" +
              std::to_string(seq_len) + ", start_pos=" + std::to_string(start_pos) + ")");

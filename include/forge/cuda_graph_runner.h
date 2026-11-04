@@ -105,6 +105,14 @@ private:
     cudaGraph_t graph_ = nullptr;
     cudaGraphExec_t graph_exec_ = nullptr;
     CudaGraphKey cached_key_;
+    // Fast replay guard: node count captured at capture time. compute_key()
+    // walks every node building strings (O(nodes), ~ms for 500+ node decode
+    // graphs) and would sit in the per-step window where the GPU is already
+    // drained — the replay check therefore uses this O(1) guard instead and
+    // relies on the GraphRuntime contract: invalidate() is called on every
+    // graph rebuild; per-step mutations (input tensor swap, op-param patch)
+    // never change topology.
+    int cached_node_count_ = -1;
     std::vector<CudaGraphNodeSnapshot> node_snapshots_;
     bool needs_capture_ = true;  // True = next call should capture
 

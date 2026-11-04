@@ -9,6 +9,7 @@
 
 #include "forge/backend_scheduler.h"
 #include "forge/logger.h"
+#include "forge/op_enum.h"
 #include "forge/inference/layers/qwen35_recurrent_memory.h"
 
 #ifdef USE_CUDA
@@ -194,6 +195,11 @@ void GraphRuntime::build(const TensorPtr& hidden, const ModelConfig& cfg, ModelW
 
     int cur_idx = graph_->add_input(hidden);
 
+    // TEMP diagnostic (FORGE_DUMP_GRAPH=1): print the decoded node list once
+    // per build so the graph's op sequence can be diffed against the
+    // imperative path. Done after the full build below.
+    static const bool dump_graph = (std::getenv("FORGE_DUMP_GRAPH") != nullptr);
+
     for (int layer = 0; layer < cfg.num_layers; ++layer) {
         DeviceType dev = (layer < static_cast<int>(layer_devices.size())) ? layer_devices[layer].type
                                                                          : default_device;
@@ -237,6 +243,29 @@ void GraphRuntime::build(const TensorPtr& hidden, const ModelConfig& cfg, ModelW
     if (copies_inserted > 0) {
         LOG_INFO("GraphRuntime: " + std::to_string(copies_inserted) +
                  " cross-device copies inserted");
+    }
+
+    if (dump_graph) {
+        auto shape_to_str = [](const TensorPtr& t) {
+            if (!t) return std::string("null");
+            std::string s = "[";
+            for (size_t i = 0; i < t->shape().size(); ++i) {
+                if (i) s += ",";
+                s += std::to_string(t->shape()[i]);
+            }
+            s += "]";
+            return s;
+        };
+        for (int i = 0; i < graph_->num_nodes(); ++i) {
+            const auto& n = graph_->node(i);
+            std::string shapes;
+            for (const auto& in : n.resolved_inputs) {
+                shapes += shape_to_str(in) + ";";
+            }
+            shapes += " -> " + shape_to_str(n.output);
+            std::fprintf(stderr, "[graph-dump] %4d %-22s %s\n", i, op_type_name(n.op_type).c_str(),
+                         shapes.c_str());
+        }
     }
 }
 
@@ -344,13 +373,27 @@ TensorPtr GraphRuntime::run(const TensorPtr& hidden, const ForwardRequest& req, 
     bool executed = false;
 
 #ifdef USE_CUDA
+    // FORGE_NO_CAPTURE=1: build the graph but never capture/replay — every step
+    // runs graph->execute() host dispatch. Diagnostic A/B to separate "the built
+    // graph's kernels are slower" from "capture/replay overhead".
+    static const bool no_capture = (std::getenv("FORGE_NO_CAPTURE") != nullptr);
     const bool try_cuda_graph =
-        is_decode && cuda_graph_runner_ && cuda_graph_runner_->enabled();
+        is_decode && !no_capture && cuda_graph_runner_ && cuda_graph_runner_->enabled();
     if (try_cuda_graph) {
         // 6-A-6.4: capture/replay on the owned capture stream; the execute_fn
         // forwards the same stream so every kernel + D2D copy is capturable.
         // Falls back to stream 0 if stream creation failed.
         cudaStream_t cs = capture_stream();
+        // TEMP diagnostic (FORGE_STEP_GPU_TIME=1): GPU busy time of one decode
+        // step on the capture stream. Measurement only — forces a per-step
+        // drain, never enable in real runs.
+        cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+        static const bool step_gpu_time = (std::getenv("FORGE_STEP_GPU_TIME") != nullptr);
+        if (step_gpu_time) {
+            cudaEventCreate(&ev0);
+            cudaEventCreate(&ev1);
+            cudaEventRecord(ev0, cs);
+        }
         if (cs) {
             // Decode graphs read a STABLE input buffer: hidden lands at a new
             // address every step, but a replaying graph reads a baked pointer.
@@ -401,6 +444,21 @@ TensorPtr GraphRuntime::run(const TensorPtr& hidden, const ForwardRequest& req, 
                 decode_warmed_ = true;
                 executed = true;
             }
+        }
+        if (step_gpu_time && ev0) {
+            cudaEventRecord(ev1, cs);
+            cudaEventSynchronize(ev1);
+            float ms = 0.f;
+            cudaEventElapsedTime(&ms, ev0, ev1);
+            static int n = 0;
+            static double acc = 0;
+            acc += ms;
+            if (++n % 16 == 0) {
+                std::fprintf(stderr, "[step-gpu] cuda_graph avg %.3f ms over 16 steps\n", acc / 16);
+                acc = 0;
+            }
+            cudaEventDestroy(ev0);
+            cudaEventDestroy(ev1);
         }
     }
 #endif

@@ -148,6 +148,7 @@ void CudaGraphRunner::destroy_graph() {
         graph_ = nullptr;
     }
     cached_key_ = CudaGraphKey{};
+    cached_node_count_ = -1;
     node_snapshots_.clear();
     needs_capture_ = true;
 }
@@ -244,9 +245,17 @@ bool CudaGraphRunner::try_replay_or_capture(ComputeGraph& graph,
 
     // --- Fast path: replay existing captured graph ---
     if (has_graph() && !needs_capture_) {
-        // Check if key still matches (same topology)
-        CudaGraphKey cur_key = compute_key(graph);
-        if (cur_key == cached_key_) {
+        // O(1) topology guard instead of compute_key(): the key walk is
+        // O(nodes) with string building (~ms for 500+ node decode graphs) and
+        // runs per replay step while the GPU sits idle (the previous step's
+        // logits D2H already drained it), so it added directly to step
+        // latency. Correctness relies on the GraphRuntime contract: invalidate()
+        // fires on every graph rebuild (topology / baked-pointer change);
+        // per-step mutations (set_input with same-shape tensor, op-param
+        // patching) do not alter the captured topology. A node-count change
+        // (graph swap, shape-driven rebuild that skipped invalidate) falls
+        // back to re-capture, which recomputes the full key.
+        if (graph.num_nodes() == cached_node_count_) {
             // Replay the captured graph
             cudaError_t err = cudaGraphLaunch(graph_exec_, stream);
             if (err == cudaSuccess) {
@@ -263,7 +272,8 @@ bool CudaGraphRunner::try_replay_or_capture(ComputeGraph& graph,
         }
 
         // Key changed — need re-capture
-        LOG_INFO("CudaGraphRunner: key mismatch, re-capturing");
+        LOG_INFO("CudaGraphRunner: node count " + std::to_string(graph.num_nodes()) +
+                 " != captured " + std::to_string(cached_node_count_) + ", re-capturing");
         destroy_graph();
         // Fall through to capture
     }
@@ -363,6 +373,7 @@ bool CudaGraphRunner::try_replay_or_capture(ComputeGraph& graph,
 
     // Step 6: Snapshot key and node state
     cached_key_ = compute_key(graph);
+    cached_node_count_ = graph.num_nodes();
     snapshot_nodes(graph);
     needs_capture_ = false;
 
