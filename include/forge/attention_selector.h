@@ -130,6 +130,13 @@ struct AttentionProblem {
     bool paged = false;
     int seq_id = -1;
 
+    // sinks: per-head attention-sink logits (flint-style attention sink).
+    // When set, softmax streams an extra invisible position whose logit is
+    // sinks[h]: online-softmax state initializes to (m=sinks[h], l=1) and the
+    // KV stream runs above it. Restricts path selection to the materialized
+    // FP32 softmax paths on both devices.
+    bool has_sinks = false;
+
     // 6-A-7: Q dtype drives native-FP16 path selection. FP16 Q (+FP16 K/V,
     // enforced by the executor/dispatch layer) selects CUDA_F16_*; FP32 keeps
     // the existing paths. Pure input to choose_attention_path (testable).

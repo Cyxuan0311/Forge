@@ -22,9 +22,27 @@ public:
     // 层输出上的 per-layer embedding 残差。无 per-layer 权重时原样返回。
     TensorPtr apply_per_layer(const TensorPtr& output, const LayerExecutionContext& lctx);
 
+    // 稳定设备缓冲（per_layer_input_cache_ 的 CUDA 镜像）。指针恒定, 供图路径的
+    // per-layer embedding 节点作为图输入（按层偏移切视图）读取, 从而 CUDA Graph
+    // 捕获可跨步复用。每步由 GraphRuntime 经 pinned staging 上传刷新。
+    TensorPtr ple_device_buffer() const { return ple_dev_; }
+
+    // 分配/刷新稳定设备镜像 ple_dev_（尺寸变化才重分配; 内容随 host 缓存刷新）。
+    // embed() 与 apply_per_layer 的 CUDA 路径共用, 保证图构建前 ple_dev_ 已就绪。
+    void ensure_ple_dev();
+
+    // 把当前 host 缓存与稳定设备缓冲登记给 GraphRuntime, 使其每步上传刷新。
+    // host 缓存指针随请求重建而变化, 故每次 forward 都要调用。
+    void register_with_runtime(class GraphRuntime& rt);
+
 private:
     TensorPtr per_layer_proj_cache_;   // [n_tokens, n_layer * n_embd_per_layer]
     TensorPtr per_layer_input_cache_;  // [n_tokens, n_layer * n_embd_per_layer]
+
+    // Device mirror of per_layer_input_cache_, 稳定分配（指针恒定）。embed() 每步
+    // 重建 host 缓存, 但设备缓冲只按尺寸变化才重分配, 因此图路径可烤入其指针。
+    TensorPtr ple_dev_;
+    TensorPtr cached_host_;
 };
 
 }  // namespace forge

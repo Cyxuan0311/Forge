@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <numeric>
@@ -9,6 +10,7 @@
 #include <cstring>
 #include <fstream>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 #include "cpu/simd.h"
@@ -17,6 +19,7 @@
 #include "forge/context.h"
 #include "forge/cuda_kernels.h"
 #include "forge/inference_batch.h"
+#include "forge/inference/graph/batch_graph_hooks.h"
 #include "forge/kv_memory.h"
 #include "forge/kernel_selector.h"
 #include "forge/kv_sizing.h"
@@ -92,6 +95,7 @@ TransformerEngine::TransformerEngine(Model& model, InferenceContext& ctx)
     LOG_INFO("Execution plan: " + plan_.plan_id());
     graph_runtime_.set_builder(plan_.graph_builder);
     graph_runtime_.set_kv_memory(kv_memory_.get());
+    graph_runtime_.set_engine(this);
 }
 
 void TransformerEngine::reset() {
@@ -655,7 +659,190 @@ TensorPtr concat_rows(const std::vector<TensorPtr>& parts) {
 }
 }  // namespace
 
+// ---- 批式 decode(paged KV)公共路径 —— 差异点默认实现 ------------------
+
+bool TransformerEngine::batch_decode_supported(const ModelConfig&) const {
+    return false;  // 未接入批式路径的引擎保持基类逐序列路径
+}
+
+bool TransformerEngine::batch_graph_extra_gates(const InferenceBatch&) const {
+    return true;
+}
+
+bool TransformerEngine::batch_decode_entry_ready() {
+    return true;
+}
+
+bool TransformerEngine::batch_graph_layer_has_kv(int) const {
+    return true;
+}
+
+int TransformerEngine::batch_graph_kv_read_layer(int layer) const {
+    return layer;
+}
+
+TensorPtr TransformerEngine::batch_graph_embed(const TensorPtr& ids_on_dev, int /*rows*/) {
+    // plain lookup(行独立); gemma4 的 per-layer embedding 在其 override 内。
+    auto token_emb = model_.weights().get("token_embedding");
+    return ops::embedding(token_emb, ids_on_dev, weights_.token_embedding_fp32);
+}
+
+TensorPtr TransformerEngine::batch_graph_head(TensorPtr h, const ModelConfig& cfg,
+                                              bool set_last_hidden) {
+    // 设备对齐(同设备 transfer 直返, 对捕获区间是 no-op) + RMSNorm + lm_head。
+    if (weights_.output_norm && h->device() != weights_.output_norm->device())
+        h = transfer_hidden(h, DeviceTarget(weights_.output_norm->device()));
+    h = ops::rms_norm(h, weights_.output_norm, cfg.rms_norm_eps);
+    if (set_last_hidden)
+        last_hidden_ = h;
+    TensorPtr output_weight = weights_.output_weight;
+    if (!output_weight && cfg.tie_embeddings)
+        output_weight = weights_.token_embedding;
+    if (output_weight)
+        h = transfer_hidden(h, DeviceTarget(output_weight->device()));
+    return ops::matmul_transB(h, output_weight);
+}
+
+bool TransformerEngine::batched_decode_gate(const InferenceBatch& batch) {
+#ifdef USE_CUDA
+    const auto& cfg = model_.config();
+    // 真批量 decode: 每序列恰好 1 token 且 bs > 1, 仅 CUDA paged KV 且全部
+    // 层在同一 CUDA 设备, 且引擎架构门控通过。
+    if (!batch.is_decode() || batch.size() <= 1 || batch.all_logits)
+        return false;
+    if (!batch_decode_supported(cfg))
+        return false;
+    if (!kv_memory() || !kv_memory()->is_paged())
+        return false;
+    const DeviceTarget d0 = layer_device_target(0);
+    if (!d0.is_cuda())
+        return false;
+    for (int i = 0; i < cfg.num_layers; ++i) {
+        DeviceTarget t = layer_device_target(i);
+        if (!t.is_cuda() || t.device_id != d0.device_id)
+            return false;
+    }
+    return true;
+#else
+    (void)batch;
+    return false;
+#endif
+}
+
+TensorPtr TransformerEngine::forward_batch_decode(const InferenceBatch& batch) {
+    const auto& cfg = model_.config();
+
+    // batch 路径按 TransformerEngine::forward_batch 的约定用更多线程。
+    forge::cpu::set_num_threads(ctx_.params().n_threads_batch);
+
+#ifdef USE_CUDA
+    cudaSetDevice(layer_device_target(0).device_id);
+#endif
+    init_kv_cache(cfg);
+    if (!kv_memory_ || !kv_memory_->is_paged() ||
+        !batch_kv_dtype_supported(kv_memory_->storage()))
+        return forward_batch_fallback(batch);
+    if (!batch_decode_entry_ready())
+        return forward_batch_fallback(batch);
+
+    // CUDA Graph 批量 decode: FORGE_BATCH_GRAPH=1 开启。run 返回 nullptr
+    // (环境关闭/不可用/捕获失败/重放失败)时静默落入 flat 路径。
+    if (auto out = try_batch_graph(batch))
+        return out;
+    return forward_batch_decode_flat(batch);
+}
+
+TensorPtr TransformerEngine::try_batch_graph(const InferenceBatch& batch) {
+#ifdef USE_CUDA
+    // FORGE_BATCH_GRAPH=flat: 跳过图 runner 直接走 flat 批路径(诊断/对比基准)。
+    static const bool force_flat = [] {
+        const char* e = std::getenv("FORGE_BATCH_GRAPH");
+        return e && std::string_view(e) == "flat";
+    }();
+    if (force_flat)
+        return nullptr;
+    if (!batch_graph_hooks_)
+        batch_graph_hooks_ = std::make_unique<CommonBatchGraphHooks>(*this);
+    if (!batch_graph_runner_) {
+        // vocab 按 tie_embeddings 解析后的 output weight 行数(与 head 的解析
+        // 一致), 供 runner 分配稳定输出缓冲。
+        const auto& cfg = model_.config();
+        TensorPtr ow = weights_.output_weight;
+        if (!ow && cfg.tie_embeddings)
+            ow = weights_.token_embedding;
+        const int vocab = ow ? static_cast<int>(ow->shape()[0]) : 0;
+        batch_graph_runner_ = std::make_unique<BatchGraphRunner>(
+            batch_graph_hooks_.get(), cfg.num_layers, cfg.hidden_dim, vocab);
+    }
+    return batch_graph_runner_->run(batch);
+#else
+    (void)batch;
+    return nullptr;
+#endif
+}
+
+TensorPtr TransformerEngine::forward_batch_decode_flat(const InferenceBatch& batch) {
+#ifdef USE_CUDA
+    const auto& cfg = model_.config();
+    const DeviceTarget first_dev = layer_device_target(0);
+    const int bs = batch.size();
+
+    // ---- Step 1: flat embedding(行独立; 引擎差异经 batch_graph_embed) ----
+    auto flat_ids = std::make_shared<Tensor>(DataType::INT32, std::vector<int64_t>{bs},
+                                             DeviceType::CPU);
+    int32_t* ids_ptr = static_cast<int32_t*>(flat_ids->data());
+    for (const auto& item : batch.items)
+        *ids_ptr++ = item.tokens[0];
+    auto ids_on_dev = transfer_hidden(flat_ids, first_dev);
+    TensorPtr hidden = batch_graph_embed(ids_on_dev, bs);
+    if (!hidden) {
+        LOG_ERROR("forward_batch_decode_flat: embedding returned NULL");
+        return nullptr;
+    }
+    if (hidden->device() != first_dev.type)
+        hidden = transfer_hidden(hidden, first_dev);
+
+    // ---- Step 2: 逐层 flat 前向; forward_layer 检测 breq.batch 走批式分支 ----
+    ForwardRequest breq = ForwardRequest::from_hidden(bs, batch.items[0].start_pos,
+                                                      batch.items[0].seq_id);
+    breq.batch = &batch;
+
+    for (int layer = 0; layer < cfg.num_layers; ++layer) {
+        DeviceTarget layer_dev = layer_device_target(layer);
+        if (layer_dev.is_cuda())
+            cudaSetDevice(layer_dev.device_id);
+        hidden = transfer_hidden(hidden, layer_dev);
+        {
+            PERF_SCOPE_FMT("forward_batch/layer_%d", layer);
+            hidden = forward_layer(hidden, make_layer_context(layer, breq, layer_dev));
+        }
+        if (!hidden) {
+            LOG_ERROR("forward_batch_decode_flat: layer " + std::to_string(layer) +
+                      " returned NULL");
+            return nullptr;
+        }
+    }
+
+    // ---- Step 3: head(norm + lm_head + 引擎后处理), flat [bs, vocab] ----
+    // 第 i 行 = batch.items[i] 的 logits, 与 scheduler 的 batch_rid 映射一致。
+    return batch_graph_head(std::move(hidden), cfg, /*set_last_hidden=*/true);
+#else
+    (void)batch;
+    return nullptr;
+#endif
+}
+
 TensorPtr TransformerEngine::forward_batch(const InferenceBatch& batch) {
+    if (batch.empty())
+        return nullptr;
+    if (batched_decode_gate(batch))
+        return forward_batch_decode(batch);
+    return forward_batch_fallback(batch);
+}
+
+// 逐序列回退(原 forward_batch 实现体): micro-batch 切分 + 融合 embedding +
+// 逐序列 forward。批式图/flat 路径不可用时回到这里。
+TensorPtr TransformerEngine::forward_batch_fallback(const InferenceBatch& batch) {
     if (batch.empty())
         return nullptr;
 
@@ -888,6 +1075,23 @@ TensorPtr TransformerEngine::forward_batch(const InferenceBatch& batch) {
 
         vocab_size = static_cast<int>(logits_cpu->shape().back());
         const float* logits_data = static_cast<const float*>(logits_cpu->data());
+
+        // TEMP diagnostic (FORGE_LOGITS_DUMP=1): print top-8 logits of row 0 so
+        // run-to-run variation can be measured quantitatively (text A/B is
+        // unusable when the top-2 are near-tied).
+        {
+            static const bool dl = std::getenv("FORGE_LOGITS_DUMP") != nullptr;
+            if (dl) {
+                std::vector<int> ord(vocab_size);
+                for (int v = 0; v < vocab_size; ++v) ord[v] = v;
+                std::sort(ord.begin(), ord.end(),
+                          [&](int a, int b) { return logits_data[a] > logits_data[b]; });
+                std::fprintf(stderr, "[logits-dump]");
+                for (int i = 0; i < 8; ++i)
+                    std::fprintf(stderr, " %d:%.6f", ord[i], logits_data[ord[i]]);
+                std::fprintf(stderr, "\n");
+            }
+        }
 
         // Sparse path: `logits` has exactly one row per wanted entry, same order.
         for (int k = 0; k < static_cast<int>(wanted_items.size()); k++) {
@@ -1377,7 +1581,25 @@ TensorPtr TransformerEngine::forward_layers(const TensorPtr& hidden, const Forwa
     // imperative path, which resolves K/V through KVMemory and handles paging.
     auto* kv_mem = kv_memory();
     const bool paged_kv = kv_mem && kv_mem->is_paged();
-    const bool use_graph = use_graph_ && !captures_layer_hiddens() && !paged_kv;
+    // 混合 offload(部分层在 CPU)时, 要求全层同设备的引擎(见
+    // graph_requires_full_offload)必须走 imperative: graph 节点的 dst 是按
+    // GPU 布局预分配的, CPU 层内核会越界。
+    bool all_layers_cuda = true;
+    for (const auto& d : layer_devices_) {
+        if (d.type != DeviceType::CUDA) {
+            all_layers_cuda = false;
+            break;
+        }
+    }
+    const bool use_graph = use_graph_ && !captures_layer_hiddens() && !paged_kv &&
+                           (all_layers_cuda || !graph_requires_full_offload());
+    if (use_graph_ && !use_graph && graph_requires_full_offload() && !all_layers_cuda) {
+        static std::atomic<bool> warned{false};
+        if (!warned.exchange(true)) {
+            LOG_WARN("CUDA graph disabled: hybrid offload (some layers on CPU) is not "
+                     "supported by " + name() + " graph decode; running imperative");
+        }
+    }
 
     // Graph 执行。builder 由 ExecutionPlan 在构造时决定, 执行期不再按架构名查表。
     // 不支持 graph 的架构直接退回 imperative, 不使用 placeholder builder。
@@ -1587,6 +1809,32 @@ TensorPtr TransformerEngine::forward_layers(const TensorPtr& hidden, const Forwa
     LOG_INFO("Forward total: " + std::to_string((int)total_ms) + "ms (seq_len=" +
              std::to_string(seq_len) + ", start_pos=" + std::to_string(start_pos) + ")");
 #endif
+
+    // TEMP diagnostic (FORGE_LOGITS_DUMP=1): top-8 logits of the last row, so
+    // run-to-run variation can be measured quantitatively (text A/B is unusable
+    // when the top-2 are near-tied).
+    {
+        static const bool dl2 = std::getenv("FORGE_LOGITS_DUMP") != nullptr;
+        if (dl2 && logits) {
+            auto lc = logits;
+            if (lc->device() == DeviceType::CUDA) {
+                lc = std::make_shared<Tensor>(DataType::FP32, logits->shape(), DeviceType::CPU);
+                lc->copy_from(*logits);
+            }
+            const int vs = static_cast<int>(lc->shape().back());
+            const int rows = static_cast<int>(lc->shape()[0]);
+            const float* ld = static_cast<const float*>(lc->data()) +
+                              static_cast<int64_t>(rows - 1) * vs;
+            std::vector<int> ord(vs);
+            for (int v = 0; v < vs; ++v) ord[v] = v;
+            std::sort(ord.begin(), ord.end(), [&](int a, int b) { return ld[a] > ld[b]; });
+            std::fprintf(stderr, "[logits-dump] seq=%d pos=%lld", seq_len,
+                         static_cast<long long>(start_pos));
+            for (int i = 0; i < 8; ++i)
+                std::fprintf(stderr, " %d:%.6f", ord[i], ld[ord[i]]);
+            std::fprintf(stderr, "\n");
+        }
+    }
 
     return logits;
 }

@@ -459,7 +459,7 @@ AttentionExecutor::QKVResult AttentionExecutor::project_qkv(const TensorPtr& x,
 
 TensorPtr AttentionExecutor::attend(const TensorPtr& q, const ModelConfig& cfg, int layer_idx,
                                     int seq_len, DeviceType dev, const TensorPtr& mask, int seq_id,
-                                    bool causal, cudaStream_t stream) {
+                                    bool causal, cudaStream_t stream, const TensorPtr& sinks) {
     int num_heads = cfg.num_heads;
     int num_kv_heads = cfg.num_kv_heads;
     int head_dim = cfg.head_dim;
@@ -531,6 +531,18 @@ TensorPtr AttentionExecutor::attend(const TensorPtr& q, const ModelConfig& cfg, 
                 }
                 if (!k_out) k_out = storage_->read_key_seq(layer_idx, seq_id);
                 if (!k_out || !v_out) v_out = storage_->read_value_seq(layer_idx, seq_id);
+                // CUDA-backed pool: rows are only reachable through the page
+                // table (read_key* return null by design). Materialized paths
+                // that still end up here (attention sinks / FP32 softmax,
+                // flint prefill) gather the sequence window on device.
+                if (!k_out && dev == DeviceType::CUDA &&
+                    storage_->device() == DeviceType::CUDA) {
+                    TensorPtr mk, mv;
+                    if (storage_->read_window_device(layer_idx, seq_id, &mk, &mv)) {
+                        k_out = mk;
+                        v_out = mv;
+                    }
+                }
             }
             if (!k_out || !v_out) {
                 k_out = storage_->read_key(layer_idx);
@@ -585,6 +597,38 @@ TensorPtr AttentionExecutor::attend(const TensorPtr& q, const ModelConfig& cfg, 
         mask_data = static_cast<const float*>(mask_on_dev->data());
     }
 
+    // ---- attention sinks (flint-style) ----
+    // Normalize to an on-device FP32 [num_heads] pointer. The sink must be on
+    // the attention device when dispatching to the CUDA FP32 kernels; the CPU
+    // paths read it directly.
+    TensorPtr sinks_on_dev;
+    if (sinks && sinks->numel() > 0) {
+        if (sinks->dtype() != DataType::FP32) {
+            throw std::runtime_error(
+                "AttentionExecutor::attend: sinks must be FP32 (got " +
+                dtype_name(sinks->dtype()) + ")");
+        }
+        if (sinks->numel() != (size_t)num_heads) {
+            throw std::runtime_error(
+                "AttentionExecutor::attend: sinks size (" + std::to_string(sinks->numel()) +
+                ") must equal num_heads (" + std::to_string(num_heads) + ")");
+        }
+        if (dev == DeviceType::CUDA && sinks->device() == DeviceType::CPU) {
+            sinks_on_dev =
+                std::make_shared<Tensor>(DataType::FP32, sinks->shape(), DeviceType::CUDA);
+            sinks_on_dev->copy_from(*sinks);
+        } else if (sinks->device() != dev) {
+            throw std::runtime_error(
+                "AttentionExecutor::attend: sinks device mismatch (sinks=" +
+                std::to_string(int(sinks->device())) + ", attention dev=" +
+                std::to_string(int(dev)) + ")");
+        } else {
+            sinks_on_dev = sinks;
+        }
+    }
+    const float* sink_data =
+        sinks_on_dev ? static_cast<const float*>(sinks_on_dev->data()) : nullptr;
+
     // For decode with mask, the mask has already been sliced to a single row
     const float* mask_row = nullptr;
     if (mask && seq_len == 1 && mask->ndim() == 2) {
@@ -621,6 +665,7 @@ TensorPtr AttentionExecutor::attend(const TensorPtr& q, const ModelConfig& cfg, 
     problem.num_kv_heads = num_kv_heads;
     problem.head_dim = head_dim;
     problem.q_dtype = q->dtype();  // 6-A-7: drives CUDA_F16_* selection
+    problem.has_sinks = (sink_data != nullptr);
 
     // Quantized KV state for path selection.
     // - Paged CUDA decode: KV lives in pages; the storage reports the dtype.
@@ -676,6 +721,10 @@ TensorPtr AttentionExecutor::attend(const TensorPtr& q, const ModelConfig& cfg, 
     case AttentionPath::CPU_MHA: {
         TensorPtr k_sliced, v_sliced;
         get_kv_on_device(k_sliced, v_sliced);
+        if (sink_data) {
+            throw std::runtime_error(
+                "attention sinks are only supported on the CPU_GQA path (flint is GQA)");
+        }
         attn_out = ops::scaled_dot_product_attention_2d(q, k_sliced, v_sliced, seq_len, total_len,
                                                         num_heads, head_dim, mask, causal);
         break;
@@ -685,7 +734,7 @@ TensorPtr AttentionExecutor::attend(const TensorPtr& q, const ModelConfig& cfg, 
         get_kv_on_device(k_sliced, v_sliced);
         attn_out = ops::scaled_dot_product_attention_2d_gqa(q, k_sliced, v_sliced, seq_len,
                                                             total_len, num_heads, num_kv_heads,
-                                                            head_dim, mask, causal);
+                                                            head_dim, mask, causal, sink_data);
         break;
     }
     case AttentionPath::CUDA_GENERIC_MHA: {
@@ -724,7 +773,8 @@ TensorPtr AttentionExecutor::attend(const TensorPtr& q, const ModelConfig& cfg, 
         cuda::launch_flash_attention_gqa_vectorized(
             static_cast<const float*>(q->data()), static_cast<const float*>(k_sliced->data()),
             static_cast<const float*>(v_sliced->data()), static_cast<float*>(attn_out->data()),
-            seq_len, total_len, num_heads, num_kv_heads, head_dim, mask_data, causal, 0);
+            seq_len, total_len, num_heads, num_kv_heads, head_dim, mask_data, causal, 0,
+            sink_data);
 #else
         attn_out = ops::scaled_dot_product_attention_2d_gqa(q, k_sliced, v_sliced, seq_len,
                                                             total_len, num_heads, num_kv_heads,
@@ -835,7 +885,8 @@ TensorPtr AttentionExecutor::attend(const TensorPtr& q, const ModelConfig& cfg, 
         cuda::launch_flash_attention_gqa_decode(
             static_cast<const float*>(q->data()), static_cast<const float*>(k_sliced->data()),
             static_cast<const float*>(v_sliced->data()), static_cast<float*>(attn_out->data()),
-            total_len, num_heads, num_kv_heads, head_dim, mask_row, 0);
+            total_len, num_heads, num_kv_heads, head_dim, mask_row, 0,
+            nullptr, sink_data);
 #else
         attn_out = ops::scaled_dot_product_attention_2d_gqa(q, k_sliced, v_sliced, seq_len,
                                                             total_len, num_heads, num_kv_heads,

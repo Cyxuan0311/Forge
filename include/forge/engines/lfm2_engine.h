@@ -37,13 +37,16 @@ protected:
     TensorPtr forward_layer(const TensorPtr& hidden, const LayerExecutionContext& lctx) override;
     bool init_weights() override;
 
-private:
-    TensorPtr apply_ffn(const TensorPtr& hidden_after_attn, const LayerExecutionContext& lctx);
+protected:
+    // virtual at the Lfm2 level so Lfm3Engine (LFM3 sandwich norms + gated
+    // attention + factor-based partial RoPE) can override just these pieces
+    // while reusing the shortconv machinery wholesale.
+    virtual TensorPtr apply_ffn(const TensorPtr& hidden_after_attn, const LayerExecutionContext& lctx);
 
-    TensorPtr attention_cpu(const TensorPtr& normed, const LayerExecutionContext& lctx);
+    virtual TensorPtr attention_cpu(const TensorPtr& normed, const LayerExecutionContext& lctx);
     TensorPtr shortconv_cpu(const TensorPtr& normed, const LayerExecutionContext& lctx);
 #ifdef USE_CUDA
-    TensorPtr attention_cuda(const TensorPtr& normed, const LayerExecutionContext& lctx);
+    virtual TensorPtr attention_cuda(const TensorPtr& normed, const LayerExecutionContext& lctx);
     TensorPtr shortconv_cuda(const TensorPtr& normed, const LayerExecutionContext& lctx);
 #endif
 
@@ -62,7 +65,10 @@ private:
     float* conv_state(int seq_id, int layer_idx, int64_t start_pos, int seq_len, DeviceType dev,
                       int state_rows, int hidden_dim);
 
+    // protected: Lfm3Engine reuses the executor for its attention layers.
     AttentionExecutor attn_;
+
+private:
     std::unordered_map<int, std::vector<ConvStateEntry>> conv_states_;
 };
 

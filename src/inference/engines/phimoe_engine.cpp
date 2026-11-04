@@ -11,15 +11,22 @@
 
 #include "forge/inference/tensor_device_utils.h"
 #include "forge/inference_batch.h"
+#include "forge/inference/layers/paged_decode_batch.h"
+#include "forge/kv_storage.h"
 #include "forge/logger.h"
+#include "forge/inference/graph/batch_graph_hooks.h"
+#include "forge/inference/graph/graph_runtime.h"
 #include "forge/operators.h"
 #include "forge/perf_profiler.h"
+
+#include <string_view>
 
 #include "cpu/common/thread_pool.h"
 
 #ifdef USE_CUDA
 #    include <cuda_runtime.h>
 #    include "forge/cuda_kernels.h"
+#    include "forge/cuda_mem_pool.h"
 #endif
 
 namespace forge {
@@ -155,8 +162,15 @@ TensorPtr PhimoeEngine::moe_ffn_cpu(const TensorPtr& ffn_normed, const LayerWeig
         auto& shp = w3d->shape();
         if (shp.size() < 2) return w3d;
         if (shp.size() == 3 && expert_idx < shp[0]) {
+            // A Tensor built from slice()+view() carries metadata that pushes the
+            // downstream matmul into a pathological slow path (measured ~380x
+            // slower than a plain view over the SAME pointer: 16 ms vs 0.043 ms
+            // for one [172,2560]x[16,2560] GEMM). Build the 2D view with
+            // from_buffer(): same pointer, same storage sharing, fast form.
             auto expert_slice = w3d->slice(0, expert_idx, expert_idx + 1);
-            return std::make_shared<Tensor>(expert_slice.view({shp[1], shp[2]}));
+            return std::make_shared<Tensor>(Tensor::from_buffer(
+                expert_slice.data(), w3d->dtype(), std::vector<int64_t>{shp[1], shp[2]},
+                w3d->device(), /*own=*/false));
         }
         return w3d;
     };
@@ -361,6 +375,10 @@ TensorPtr PhimoeEngine::moe_ffn_cuda(const TensorPtr& ffn_normed, const LayerWei
             DataType::INT32, std::vector<int64_t>{n_ids}, DeviceType::CPU);
         moe_weights_h_ = std::make_shared<Tensor>(
             DataType::FP32, std::vector<int64_t>{n_ids}, DeviceType::CPU);
+        moe_packed_dev_ = std::make_shared<Tensor>(
+            DataType::INT32, std::vector<int64_t>{(int64_t)n_ids * 2}, DeviceType::CUDA);
+        moe_packed_h_ = std::make_shared<Tensor>(
+            DataType::INT32, std::vector<int64_t>{(int64_t)n_ids * 2}, DeviceType::CPU);
     }
     if (!moe_expert_out_ || moe_expert_out_->numel() < (size_t)seq_len * hidden_dim) {
         moe_expert_out_ = std::make_shared<Tensor>(
@@ -378,7 +396,8 @@ TensorPtr PhimoeEngine::moe_ffn_cuda(const TensorPtr& ffn_normed, const LayerWei
     const int* d_idx = static_cast<const int*>(moe_router_indices_->data());
     const float* d_w = static_cast<const float*>(moe_router_weights_->data());
 
-    // ---- All-device grouped path (IQ2_S): no D2H, no host loop, ~4 launches ----
+    // ---- All-device grouped path (IQ2_S, or IQ2_XS gate/up + IQ4_NL down):
+    // no D2H, no host loop, ~4 launches ----
     auto gate3d = lw.ffn_gate_exps();
     auto up3d = lw.ffn_up_exps();
     auto down3d = lw.ffn_down_exps();
@@ -386,10 +405,16 @@ TensorPtr PhimoeEngine::moe_ffn_cuda(const TensorPtr& ffn_normed, const LayerWei
     // consume paged per-expert weights. When paging is on we must take the
     // per-expert fallback path (which does) — otherwise paging would only pay
     // transfer cost while the compute still reads the whole 3D tensor.
+    const bool all_iq2s =
+        gate3d && up3d && down3d && gate3d->dtype() == DataType::IQ2_S &&
+        up3d->dtype() == DataType::IQ2_S && down3d->dtype() == DataType::IQ2_S;
+    // Phi-mini-MoE layout: expert gate/up are IQ2_XS, down is IQ4_NL.
+    const bool iq2xs_iq4nl =
+        gate3d && up3d && down3d && gate3d->dtype() == DataType::IQ2_XS &&
+        up3d->dtype() == DataType::IQ2_XS && down3d->dtype() == DataType::IQ4_NL;
     const bool grouped_ok =
         gate3d && up3d && down3d && gate3d->device() == DeviceType::CUDA &&
-        gate3d->dtype() == DataType::IQ2_S && up3d->dtype() == DataType::IQ2_S &&
-        down3d->dtype() == DataType::IQ2_S && !expert_paging_enabled() &&
+        (all_iq2s || iq2xs_iq4nl) && !expert_paging_enabled() &&
         std::getenv("FORGE_FORCE_MOE_FALLBACK") == nullptr;
 
     if (grouped_ok) {
@@ -402,36 +427,71 @@ TensorPtr PhimoeEngine::moe_ffn_cuda(const TensorPtr& ffn_normed, const LayerWei
             moe_gated_out_ = std::make_shared<Tensor>(DataType::FP32, shp, DeviceType::CUDA);
         }
 
-        // gate/up: shared input quantized once, both projections per slot.
-        cuda::launch_moe_expert_iq2_s_gateup(
-            static_cast<const float*>(ffn_normed->data()), gate3d->data(), up3d->data(),
-            static_cast<float*>(moe_gate_out_->data()),
-            static_cast<float*>(moe_up_out_->data()), d_idx, hidden_dim, n_ff, n_expert,
-            n_expert_used, seq_len);
-        check_err("gateup");
+        if (all_iq2s) {
+            // gate/up: shared input quantized once, both projections per slot.
+            cuda::launch_moe_expert_iq2_s_gateup(
+                static_cast<const float*>(ffn_normed->data()), gate3d->data(), up3d->data(),
+                static_cast<float*>(moe_gate_out_->data()),
+                static_cast<float*>(moe_up_out_->data()), d_idx, hidden_dim, n_ff, n_expert,
+                n_expert_used, seq_len);
+            check_err("gateup");
 
-        cuda::launch_silu_multiply(static_cast<const float*>(moe_gate_out_->data()),
-                                   static_cast<const float*>(moe_up_out_->data()),
-                                   static_cast<float*>(moe_gated_out_->data()),
-                                   static_cast<int>(n_gated));
-        check_err("silu");
+            cuda::launch_silu_multiply(static_cast<const float*>(moe_gate_out_->data()),
+                                       static_cast<const float*>(moe_up_out_->data()),
+                                       static_cast<float*>(moe_gated_out_->data()),
+                                       static_cast<int>(n_gated));
+            check_err("silu");
 
-        // down: per-token weighted accumulate in slot order (deterministic).
-        cuda::launch_moe_expert_iq2_s_down(
-            static_cast<const float*>(moe_gated_out_->data()), down3d->data(),
-            static_cast<float*>(moe_expert_out_->data()), d_idx, d_w, n_ff, hidden_dim,
-            n_expert, n_expert_used, seq_len);
-        check_err("down");
+            // down: per-token weighted accumulate in slot order (deterministic).
+            cuda::launch_moe_expert_iq2_s_down(
+                static_cast<const float*>(moe_gated_out_->data()), down3d->data(),
+                static_cast<float*>(moe_expert_out_->data()), d_idx, d_w, n_ff, hidden_dim,
+                n_expert, n_expert_used, seq_len);
+            check_err("down");
+        } else {
+            // IQ2_XS gate/up + IQ4_NL down: slot-strided grouped GEMVs reusing the
+            // dedicated decode-GEMV vec_dot primitives (cuda_gemv_common.cuh),
+            // correct disk layouts (IQ2_XS 256/74, IQ4_NL 32/18).
+            cuda::launch_moe_expert_gateup_slots<DataType::IQ2_XS>(
+                static_cast<const float*>(ffn_normed->data()), gate3d->data(), up3d->data(),
+                static_cast<float*>(moe_gate_out_->data()),
+                static_cast<float*>(moe_up_out_->data()), d_idx, hidden_dim, n_ff, n_expert,
+                n_expert_used, seq_len);
+            check_err("gateup");
+
+            cuda::launch_silu_multiply(static_cast<const float*>(moe_gate_out_->data()),
+                                       static_cast<const float*>(moe_up_out_->data()),
+                                       static_cast<float*>(moe_gated_out_->data()),
+                                       static_cast<int>(n_gated));
+            check_err("silu");
+
+            cuda::launch_moe_expert_down_slots<DataType::IQ4_NL>(
+                static_cast<const float*>(moe_gated_out_->data()), down3d->data(),
+                static_cast<float*>(moe_expert_out_->data()), d_idx, d_w, n_ff, hidden_dim,
+                n_expert, n_expert_used, seq_len);
+            check_err("down");
+        }
 
         return moe_expert_out_;
     }
 
     // ---- Fallback: per-expert path (non-IQ2_S dtypes) ----
     // Tiny host mirror drives expert slicing; all heavy compute stays on device.
-    moe_indices_h_->copy_from(*moe_router_indices_);
-    moe_weights_h_->copy_from(*moe_router_weights_);
-    const int* idx_data = static_cast<const int*>(moe_indices_h_->data());
-    const float* w_data = static_cast<const float*>(moe_weights_h_->data());
+    // The two router outputs are first packed into one device buffer with two
+    // ASYNC device-to-device copies, so the host read-back is a single blocking
+    // D2H. A blocking D2H drains every queued kernel; doing it twice per layer
+    // cost 64 full pipeline drains per token on this 32-layer model.
+    {
+        const size_t nb = (size_t)n_ids * sizeof(int32_t);
+        char* pd = static_cast<char*>(moe_packed_dev_->data());
+        cudaMemcpyAsync(pd, moe_router_indices_->data(), nb, cudaMemcpyDeviceToDevice);
+        cudaMemcpyAsync(pd + nb, moe_router_weights_->data(), nb, cudaMemcpyDeviceToDevice);
+        moe_packed_h_->copy_from(*moe_packed_dev_);
+    }
+    char* packed = static_cast<char*>(moe_packed_h_->data());
+    const size_t idx_bytes = (size_t)n_ids * sizeof(int32_t);
+    const int* idx_data = reinterpret_cast<const int*>(packed);
+    const float* w_data = reinterpret_cast<const float*>(packed + idx_bytes);
 
     moe_expert_out_->zero_();
     check_err("zero_");
@@ -454,8 +514,15 @@ TensorPtr PhimoeEngine::moe_ffn_cuda(const TensorPtr& ffn_normed, const LayerWei
         auto& shp = w3d->shape();
         if (shp.size() < 2) return w3d;
         if (shp.size() == 3 && expert_idx < shp[0]) {
+            // A Tensor built from slice()+view() carries metadata that pushes the
+            // downstream matmul into a pathological slow path (measured ~380x
+            // slower than a plain view over the SAME pointer: 16 ms vs 0.043 ms
+            // for one [172,2560]x[16,2560] GEMM). Build the 2D view with
+            // from_buffer(): same pointer, same storage sharing, fast form.
             auto expert_slice = w3d->slice(0, expert_idx, expert_idx + 1);
-            return std::make_shared<Tensor>(expert_slice.view({shp[1], shp[2]}));
+            return std::make_shared<Tensor>(Tensor::from_buffer(
+                expert_slice.data(), w3d->dtype(), std::vector<int64_t>{shp[1], shp[2]},
+                w3d->device(), /*own=*/false));
         }
         return w3d;
     };
@@ -515,6 +582,9 @@ TensorPtr PhimoeEngine::forward_layer(const TensorPtr& hidden, const LayerExecut
     const int64_t start_pos = lctx.start_pos();
     const DeviceType dev = lctx.device.type;
     const auto& lw = lctx.weights;
+    const int num_heads = cfg.num_heads;
+    const int num_kv_heads = cfg.num_kv_heads;
+    const int head_dim = cfg.head_dim;
 
     bool has_qkv_bias = (lw.bq() && lw.bq()->numel() > 0);
 
@@ -535,16 +605,68 @@ TensorPtr PhimoeEngine::forward_layer(const TensorPtr& hidden, const LayerExecut
         v = qkv.v;
     }
 
+    // 批量 decode: flat [rows, dim] 批式路径(行独立算子 + 批式 paged
+    // attention), 由 forward_batch_decode(_flat) 携带 batch 指针进入。
+    // 仅 CUDA 构建可能为真(forward_batch 门控); 基类路径不携带 batch 指针。
+#ifdef USE_CUDA
+    const bool batch_decode = lctx.request.batch && lctx.request.batch->is_decode();
+#else
+    const bool batch_decode = false;
+#endif
+
     // ---- 3. RoPE (weights pre-permuted to half-split, so standard RoPE applies) ----
     TensorPtr q_rope, k_rope;
-    {
+    if (batch_decode) {
+        PERF_SCOPE("layer/rope_batch");
+#ifdef USE_CUDA
+        const GraphBatchState* gb = lctx.request.batch_graph;
+        const int rows = seq_len;  // 图模式 = rows_cap, 非图 = bs
+        const int64_t* d_positions = nullptr;
+        // 非图: 就地 staging 位置数组(池块, 析构归还; 内核同流异步, 按流序安全)。
+        struct PosBuf {
+            void* p = nullptr;
+            ~PosBuf() {
+                if (p)
+                    cuda_mem::deallocate(p);
+            }
+        } pos_buf;
+        if (gb) {
+            d_positions = gb->d_pos;  // runner 每步刷新
+        } else {
+            std::vector<int64_t> pos(static_cast<size_t>(rows));
+            for (int i = 0; i < rows; ++i) {
+                const auto& item = lctx.request.batch->items[static_cast<size_t>(i)];
+                pos[static_cast<size_t>(i)] =
+                    item.positions.empty() ? item.start_pos : item.positions[0];
+            }
+            pos_buf.p = cuda_mem::allocate(sizeof(int64_t) * static_cast<size_t>(rows));
+            if (!pos_buf.p)
+                throw std::runtime_error("batch decode RoPE: position staging alloc failed");
+            cudaMemcpy(pos_buf.p, pos.data(), sizeof(int64_t) * static_cast<size_t>(rows),
+                       cudaMemcpyHostToDevice);
+            d_positions = static_cast<const int64_t*>(pos_buf.p);
+        }
+        if (q->device() != DeviceType::CUDA || k->device() != DeviceType::CUDA)
+            throw std::runtime_error(
+                "batch decode RoPE requires CUDA q/k (device gate in forward_batch)");
+        q_rope = std::make_shared<Tensor>(DataType::FP32, q->shape(), DeviceType::CUDA);
+        k_rope = std::make_shared<Tensor>(DataType::FP32, k->shape(), DeviceType::CUDA);
+        // NeoX 数学(phimoe 权重已预置换为 half-split), q_scale=1, 无 freq factors。
+        cuda::launch_rope_gemma4_gqa_rows(
+            static_cast<const float*>(q->data()), static_cast<const float*>(k->data()),
+            static_cast<float*>(q_rope->data()), static_cast<float*>(k_rope->data()), num_heads,
+            num_kv_heads, head_dim, rows, cfg.rope_theta, nullptr, 1.0f, d_positions, 0);
+#endif  // USE_CUDA
+    } else {
         PERF_SCOPE("layer/rope");
         auto rope_result = rope_executor_.apply(q, k, cfg, lctx.rope_pos(), seq_len, dev);
         q_rope = rope_result.q_rope;
         k_rope = rope_result.k_rope;
     }
 
-    // ---- 4. KV cache update ----
+    // ---- 4. KV cache update (批量 decode 跳过: KV 写由批式 attention 助手
+    //          完成 —— 图模式 scatter + runner 两相记账; 非图 write_kv 逐行) ----
+    if (!batch_decode)
     {
         PERF_SCOPE("layer/kv_cache_update");
 
@@ -608,7 +730,24 @@ TensorPtr PhimoeEngine::forward_layer(const TensorPtr& hidden, const LayerExecut
 
     // ---- 5. Attention ----
     TensorPtr attn_out;
-    {
+    if (batch_decode) {
+        PERF_SCOPE("layer/attention_batch");
+#ifdef USE_CUDA
+        if (!kv_memory_)
+            throw std::runtime_error("batch decode requires paged KV (gated in forward_batch)");
+        // 批式 paged KV 写 + 逐行 paged attention(图模式读 runner 设备数组,
+        // 非图就地 staging; 写失败/页池耗尽在助手内大声抛出)。
+        attn_out = paged_kv_write_and_attend_rows(
+            kv_memory_.get(), kv_memory_->storage(), layer_idx, q_rope, k_rope, v,
+            *lctx.request.batch, lctx.request.batch_graph, seq_len, num_heads, num_kv_heads,
+            head_dim);
+#endif
+        if (!attn_out) {
+            // forward_batch 的门控(CUDA paged + dtype 白名单)已排除全部已知
+            // 前置失败; 到这里说明门控被绕过, 大声失败而非静默出错码。
+            throw std::runtime_error("batch decode: batched paged attention unavailable");
+        }
+    } else {
         PERF_SCOPE("layer/attention");
         attn_out = attention_executor_.attend(q_rope, cfg, layer_idx, seq_len, dev,
                                               nullptr, lctx.seq_id());
@@ -672,6 +811,17 @@ TensorPtr PhimoeEngine::forward_request(const ForwardRequest& req) {
     }
     if (!hidden) return nullptr;
 
+    // Graph path: route through graph_runtime when a device builder is available.
+    // The phimoe builder's build_output applies output_norm_bias / output_bias and
+    // build_layer applies the per-layer norm biases, so this matches the inline path.
+    // Prefill stays on the inline path: a prefill graph is never captured (capture is
+    // decode-only), so routing it through the graph adds no speed but does add risk.
+    if (use_graph_ && graph_runtime_.has_builder() && !req.is_prefill) {
+        auto key = GraphKey::from_request(req, plan_.plan_id(), gpu_layers_, hidden->device());
+        return graph_runtime_.run(hidden, req, key, cfg, weights_, kv_cache_,
+                                 layer_devices_, model_.device());
+    }
+
     // Layer loop (inline — cannot use base forward_layers because the base head
     // has no norm_bias / output_bias support)
     auto cur_hidden = hidden;
@@ -715,7 +865,7 @@ TensorPtr PhimoeEngine::forward_request(const ForwardRequest& req) {
 // forward_batch (per-sequence fallback)
 // ----------------------------------------------------------------------------
 
-TensorPtr PhimoeEngine::forward_batch(const InferenceBatch& batch) {
+TensorPtr PhimoeEngine::forward_batch_per_seq(const InferenceBatch& batch) {
     if (batch.empty()) return nullptr;
 
     const auto& cfg = model_.config();
@@ -764,5 +914,88 @@ TensorPtr PhimoeEngine::forward_batch(const InferenceBatch& batch) {
 
     return result;
 }
+
+// ============================================================================
+// 批量 decode(paged KV)—— flat 批式路径 + CUDA Graph(BatchGraphRunner)
+// ============================================================================
+// 与 GenericEngine 同骨架, 差异仅:
+//   - MoE 门控放宽: moe_router / moe_expert_*_slots 内核均逐行独立, [rows, H]
+//     直接支持(router grid=rows, 专家内核 slot 布局 [n_tokens, top_k]);
+//   - 各处 norm 带 additive bias(rms_norm_with_bias), head 带 output_bias;
+//   - 无 embedding scale / softcap / suppress / post norms / qk-norm。
+
+bool PhimoeEngine::batch_decode_supported(const ModelConfig& cfg) const {
+    // 批式 RoPE 内核只覆盖 NeoX 数学(phimoe 权重已预置换为 half-split)。
+    if (cfg.rope_type != RopeType::NeoX)
+        return false;
+    if (cfg.n_swa > 0)
+        return false;
+    if (cfg.use_qk_norm)
+        return false;
+    if (cfg.norm_type != NormType::RMSNorm)
+        return false;
+    return true;
+}
+
+// ============================================================================
+// 批式 decode 差异点 —— 门控/入口/flat/图钩子骨架全部由 TransformerEngine
+// 公共路径 + CommonBatchGraphHooks 负责, 这里只保留 phimoe 的差异点。
+// ============================================================================
+
+// 逐序列回退(phimoe 自有实现, head 与 forward_request 的自定义 head 一致)。
+TensorPtr PhimoeEngine::forward_batch_fallback(const InferenceBatch& batch) {
+    return forward_batch_per_seq(batch);
+}
+
+// 捕获安全 gate: MoE 必须走 grouped 全设备路径(IQ2_S, 或 Phi-mini-MoE 的
+// IQ2_XS gate/up + IQ4_NL down); per-expert 回退路径含阻塞 D2H, 在捕获区
+// 内会大声失效 —— 直接门控到 flat/基类路径。
+bool PhimoeEngine::batch_graph_extra_gates(const InferenceBatch& batch) const {
+    (void)batch;
+    const auto& cfg = model_.config();
+    if (expert_paging_enabled())
+        return false;
+    if (std::getenv("FORGE_FORCE_MOE_FALLBACK"))
+        return false;
+    // 每层专家权重都必须支持 grouped 全设备内核。
+    for (int i = 0; i < cfg.num_layers; ++i) {
+        const auto& lw = weights_.layers[static_cast<size_t>(i)];
+        auto g3 = lw.ffn_gate_exps();
+        auto u3 = lw.ffn_up_exps();
+        auto d3 = lw.ffn_down_exps();
+        if (!g3 || !u3 || !d3 || g3->device() != DeviceType::CUDA)
+            return false;
+        const bool all_iq2s = g3->dtype() == DataType::IQ2_S &&
+                              u3->dtype() == DataType::IQ2_S &&
+                              d3->dtype() == DataType::IQ2_S;
+        const bool iq2xs_iq4nl = g3->dtype() == DataType::IQ2_XS &&
+                                 u3->dtype() == DataType::IQ2_XS &&
+                                 d3->dtype() == DataType::IQ4_NL;
+        if (!all_iq2s && !iq2xs_iq4nl)
+            return false;
+    }
+    return true;
+}
+
+// head: RMSNorm(+output_norm_bias) + lm_head(+output_bias), 与
+// forward_request 的自定义 head 逐位一致; 不回填 last_hidden_。
+TensorPtr PhimoeEngine::batch_graph_head(TensorPtr h, const ModelConfig& cfg,
+                                         bool /*set_last_hidden*/) {
+    h = rms_norm_with_bias(h, weights_.output_norm, weights_.output_norm_bias,
+                           cfg.rms_norm_eps);
+    TensorPtr output_weight = weights_.output_weight;
+    if (!output_weight && cfg.tie_embeddings)
+        output_weight = weights_.token_embedding;
+    if (output_weight)
+        h = transfer_hidden(h, DeviceTarget(output_weight->device()));
+    return ops::matmul_transB(h, output_weight, weights_.output_bias);
+}
+
+#ifdef USE_CUDA
+// 批式图钩子骨架(usable/stage/commit/region)已上收到
+// CommonBatchGraphHooks(inference/graph/batch_graph_hooks.cpp); 本引擎的
+// 差异点(batch_decode_supported / forward_batch_fallback /
+// batch_graph_extra_gates / batch_graph_head)在上方。
+#endif  // USE_CUDA
 
 }  // namespace forge

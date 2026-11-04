@@ -7,13 +7,21 @@
 
 #include "cpu/common/thread_pool.h"
 #include "forge/cuda_kernels.h"
+#include "forge/cuda_mem_pool.h"
+#include "forge/inference/graph/batch_graph_hooks.h"
 #include "forge/inference/layers/mellum_moe.h"
+#include "forge/inference/layers/moe_fused_common.h"
+#include "forge/inference/layers/paged_decode_batch.h"
 #include "forge/inference/layers/per_head_norm.h"
 #include "forge/inference/layers/yarn_rope.h"
 #include "forge/inference/tensor_device_utils.h"
+#include "forge/inference_batch.h"
+#include "forge/kv_storage.h"
 #include "forge/logger.h"
 #include "forge/operators.h"
 #include "forge/perf_profiler.h"
+
+#include <string_view>
 
 #ifdef USE_CUDA
 #include <cuda_runtime.h>
@@ -160,9 +168,65 @@ TensorPtr MellumEngine::forward_layer(const TensorPtr& hidden, const LayerExecut
     }
 
     // ---- RoPE: SWA 层 plain (freq_base_swa) / 全注意力层 yarn (freq_base) ----
+    // 批量 decode: flat [rows, dim] 批式路径(行独立算子 + 批式 paged
+    // attention), 由 forward_batch_decode(_flat) 携带 batch 指针进入。
+#ifdef USE_CUDA
+    const bool batch_decode = lctx.request.batch && lctx.request.batch->is_decode();
+#else
+    const bool batch_decode = false;
+#endif
     auto q_rope = std::make_shared<Tensor>(DataType::FP32, q->shape(), dev);
     auto k_rope = std::make_shared<Tensor>(DataType::FP32, k->shape(), dev);
-    if (is_swa || !cfg.rope_yarn_enabled) {
+    if (batch_decode) {
+        PERF_SCOPE("layer/rope_batch");
+#ifdef USE_CUDA
+        if (dev != DeviceType::CUDA)
+            throw std::runtime_error(
+                "batch decode RoPE requires CUDA layer (device gate in forward_batch)");
+        const GraphBatchState* gb = lctx.request.batch_graph;
+        const int rows = seq_len;  // 图模式 = rows_cap, 非图 = bs
+        const int64_t* d_positions = nullptr;
+        // 非图: 就地 staging 位置数组(池块, 析构归还; 内核同流异步, 按流序安全)。
+        struct PosBuf {
+            void* p = nullptr;
+            ~PosBuf() {
+                if (p)
+                    cuda_mem::deallocate(p);
+            }
+        } pos_buf;
+        if (gb) {
+            d_positions = gb->d_pos;  // runner 每步刷新
+        } else {
+            std::vector<int64_t> pos(static_cast<size_t>(rows));
+            for (int i = 0; i < rows; ++i) {
+                const auto& item = lctx.request.batch->items[static_cast<size_t>(i)];
+                pos[static_cast<size_t>(i)] =
+                    item.positions.empty() ? item.start_pos : item.positions[0];
+            }
+            pos_buf.p = cuda_mem::allocate(sizeof(int64_t) * static_cast<size_t>(rows));
+            if (!pos_buf.p)
+                throw std::runtime_error("batch decode RoPE: position staging alloc failed");
+            cudaMemcpy(pos_buf.p, pos.data(), sizeof(int64_t) * static_cast<size_t>(rows),
+                       cudaMemcpyHostToDevice);
+            d_positions = static_cast<const int64_t*>(pos_buf.p);
+        }
+        if (is_swa || !cfg.rope_yarn_enabled) {
+            const float theta = is_swa ? cfg.rope_theta_swa : cfg.rope_theta;
+            // plain 数学 = NeoX half-split, q_scale=1, 无 freq factors。
+            cuda::launch_rope_gemma4_gqa_rows(
+                static_cast<const float*>(q->data()), static_cast<const float*>(k->data()),
+                static_cast<float*>(q_rope->data()), static_cast<float*>(k_rope->data()),
+                num_heads, num_kv_heads, head_dim, rows, theta, nullptr, 1.0f, d_positions, 0);
+        } else {
+            // yarn 批式内核: 数学与 launch_rope_gqa_yarn 逐位一致, 位置逐行。
+            cuda::launch_rope_gqa_yarn_rows(
+                static_cast<const float*>(q->data()), static_cast<const float*>(k->data()),
+                static_cast<float*>(q_rope->data()), static_cast<float*>(k_rope->data()),
+                num_heads, num_kv_heads, head_dim, rows, cfg.rope_theta, yarn_pair_s_dev_ptr(),
+                yarn_mscale_, d_positions, 0);
+        }
+#endif  // USE_CUDA
+    } else if (is_swa || !cfg.rope_yarn_enabled) {
         const float theta = is_swa ? cfg.rope_theta_swa : cfg.rope_theta;
         if (dev == DeviceType::CUDA) {
 #ifdef USE_CUDA
@@ -199,6 +263,9 @@ TensorPtr MellumEngine::forward_layer(const TensorPtr& hidden, const LayerExecut
     }
 
     // ---- KV write (storage-aware: paged PagedKVStorage or contiguous KVCache) ----
+    // 批量 decode 跳过: KV 写由批式 attention 助手完成(图模式 scatter +
+    // runner 两相记账; 非图 write_kv 逐行)。
+    if (!batch_decode) {
     if (kv_memory_) {
         if (!kv_memory_->write_kv(lctx.layer_idx, lctx.seq_id(), lctx.start_pos(), seq_len, k_rope,
                                   v)) {
@@ -215,17 +282,53 @@ TensorPtr MellumEngine::forward_layer(const TensorPtr& hidden, const LayerExecut
                                      std::to_string(seq_len));
         }
     }
-
-    // ---- Attention (shared, storage-aware executor; scale 1/sqrt(head_dim) 内置) ----
-    // Bind the paged storage (if any) so attend reads K/V from kv_memory_ when
-    // paged; mirrors Qwen35FullAttention::attend.
-    if (kv_memory_) {
-        attn_.set_storage(kv_memory_->is_paged() ? &kv_memory_->storage() : nullptr);
     }
-    PERF_SCOPE("layer/attention");
-    TensorPtr attn_out =
-        attn_.attend(q_rope, cfg, lctx.layer_idx, seq_len, dev, nullptr, lctx.seq_id(),
-                     /*causal=*/true);
+
+    // ---- Attention ----
+    TensorPtr attn_out;
+    if (batch_decode) {
+        PERF_SCOPE("layer/attention_batch");
+#ifdef USE_CUDA
+        if (!kv_memory_ || !kv_memory_->is_paged())
+            throw std::runtime_error("batch decode requires paged KV (gated in forward_batch)");
+        // SWA 层: 可见段 [max(0, pos-n_swa+1), pos]。图模式用 runner 预上传的
+        // d_kv_start 第 [1] 半; 非图模式就地 staging 逐行窗口起点。
+        BatchKvWindow window;
+        std::vector<int32_t> swa_starts;
+        if (is_swa && cfg.n_swa > 0) {
+            window.kv_start_half = 1;
+            swa_starts.resize(static_cast<size_t>(seq_len));
+            for (int i = 0; i < seq_len; ++i) {
+                const auto& item = lctx.request.batch->items[static_cast<size_t>(i)];
+                const int64_t pos =
+                    item.positions.empty() ? item.start_pos : item.positions[0];
+                swa_starts[static_cast<size_t>(i)] =
+                    static_cast<int32_t>(std::max<int64_t>(0, pos + 1 - cfg.n_swa));
+            }
+            window.host_starts = swa_starts.data();
+        }
+        attn_out = paged_kv_write_and_attend_rows(
+            kv_memory_.get(), kv_memory_->storage(), lctx.layer_idx, q_rope, k_rope, v,
+            *lctx.request.batch, lctx.request.batch_graph, seq_len, num_heads, num_kv_heads,
+            head_dim, is_swa && cfg.n_swa > 0 ? &window : nullptr);
+        if (!attn_out) {
+            // forward_batch 的门控(paged + dtype 白名单)已排除全部已知前置
+            // 失败; 到这里说明门控被绕过, 大声失败而非静默出错码。
+            throw std::runtime_error("batch decode: batched paged attention unavailable");
+        }
+#endif
+    } else {
+        // (shared, storage-aware executor; scale 1/sqrt(head_dim) 内置)
+        // Bind the paged storage (if any) so attend reads K/V from kv_memory_ when
+        // paged; mirrors Qwen35FullAttention::attend.
+        if (kv_memory_) {
+            attn_.set_storage(kv_memory_->is_paged() ? &kv_memory_->storage() : nullptr);
+        }
+        PERF_SCOPE("layer/attention");
+        attn_out =
+            attn_.attend(q_rope, cfg, lctx.layer_idx, seq_len, dev, nullptr, lctx.seq_id(),
+                         /*causal=*/true);
+    }
 
     // ---- wo 投影 + 残差 ----
     {
@@ -238,5 +341,76 @@ TensorPtr MellumEngine::forward_layer(const TensorPtr& hidden, const LayerExecut
     TensorPtr moe_out = MellumMoe::apply(attn_residual, lctx, this);
     return ops::add(attn_residual, moe_out);
 }
+
+// ============================================================================
+// 批量 decode(paged KV)—— flat 批式路径 + CUDA Graph(BatchGraphRunner)
+// ============================================================================
+// 与 GenericEngine 同骨架, 差异仅:
+//   - RoPE 双模式: SWA 层 plain(批式 NeoX half-split 内核) / 全注意力层 yarn
+//     (launch_rope_gqa_yarn_rows, 数学与单序列 yarn 内核逐位一致, 位置逐行);
+//   - SWA 层 attention 用批式助手的 per-row kv_start 段
+//     ([max(0, pos-n_swa+1), pos], 页表仍绝对索引);
+//   - MoE fused 路径行独立, [rows, H] 直接支持(图路径跳过 router 上报 D2H);
+//   - per-head Q/K RMSNorm 行独立(launch_rms_norm 在 [rows*heads, head_dim])。
+
+bool MellumEngine::batch_decode_supported(const ModelConfig& cfg) const {
+    // yarn (全注意力层) 与 plain (SWA 层) 都有批式内核; per-head QK-norm
+    // 由 launch_rms_norm 逐头处理, 无需门控。
+    if (cfg.n_expert <= 0 || cfg.n_expert_used <= 0)
+        return false;
+    if (cfg.norm_type != NormType::RMSNorm)
+        return false;
+    return true;
+}
+
+// ============================================================================
+// 批式 decode 差异点 —— 门控/入口/flat/图钩子骨架全部由 TransformerEngine
+// 公共路径 + CommonBatchGraphHooks 负责, 这里只保留 mellum 的差异点。
+// ============================================================================
+
+// 捕获安全 gate: MoE 必须走 fused 全设备路径; 回退路径是 CPU 往返(不可
+// 捕获); per-head Q/K norm 权重的惰性 H2D 在捕获区内是非法 pageable 拷贝。
+bool MellumEngine::batch_graph_extra_gates(const InferenceBatch& batch) const {
+    (void)batch;
+    const auto& cfg = model_.config();
+    if (expert_paging_enabled())
+        return false;
+    if (std::getenv("FORGE_FORCE_MOE_FALLBACK"))
+        return false;
+    for (int i = 0; i < cfg.num_layers; ++i) {
+        const auto& lw = weights_.layers[static_cast<size_t>(i)];
+        auto g3 = lw.ffn_gate_exps();
+        auto u3 = lw.ffn_up_exps();
+        auto d3 = lw.ffn_down_exps();
+        if (!g3 || !u3 || !d3 || g3->device() != DeviceType::CUDA)
+            return false;
+        const bool widths_equal = g3->shape()[1] == u3->shape()[1];
+        if (!widths_equal)
+            return false;
+        if (!moe_kernel_supported(g3->dtype(), ctx_.params().n_batch) ||
+            !moe_kernel_supported(u3->dtype(), ctx_.params().n_batch) ||
+            !moe_kernel_supported(d3->dtype(), ctx_.params().n_batch))
+            return false;
+        if (!expert_axis_outermost(g3, cfg.n_expert) ||
+            !expert_axis_outermost(u3, cfg.n_expert) ||
+            !expert_axis_outermost(d3, cfg.n_expert))
+            return false;
+        // per-head Q/K norm 权重必须已在 CUDA: restore_device 的惰性 H2D
+        // 在捕获区内是非法 pageable 拷贝(单序列路径每次调用都会重拷, 捕获
+        // 区内不允许)。
+        if (lw.attn_q_norm() && lw.attn_q_norm()->device() != DeviceType::CUDA)
+            return false;
+        if (lw.attn_k_norm() && lw.attn_k_norm()->device() != DeviceType::CUDA)
+            return false;
+    }
+    return true;
+}
+
+#ifdef USE_CUDA
+// 批式图钩子骨架(usable/stage/commit/region, 含 SWA 窗口段填充与 fused MoE
+// 检查)已上收到 CommonBatchGraphHooks(inference/graph/batch_graph_hooks.cpp)
+// 与本引擎的 batch_graph_extra_gates; stage 的 SWA kv_start 公式由公共骨架
+// 统一按 cfg.n_swa 填充。
+#endif  // USE_CUDA
 
 }  // namespace forge

@@ -20,15 +20,24 @@ namespace forge {
 class PhimoeEngine : public TransformerEngine {
 public:
     PhimoeEngine(Model& model, InferenceContext& ctx);
+    ~PhimoeEngine() override = default;
 
     std::string name() const override { return "phimoe"; }
 
     TensorPtr forward_request(const ForwardRequest& req) override;
-    TensorPtr forward_batch(const InferenceBatch& batch) override;
+
+    // forward_batch 批量 decode 门控/图/flat 全部由基类公共路径负责;
+    // 差异点(fallback/extra_gates/head)见 private 区。
 
 protected:
     bool init_weights() override;
     TensorPtr forward_layer(const TensorPtr& hidden, const LayerExecutionContext& lctx) override;
+
+    // 批式图路径差异点: 逐序列回退 / MoE 捕获安全 gate / bias head。
+    TensorPtr forward_batch_fallback(const InferenceBatch& batch) override;
+    bool batch_graph_extra_gates(const InferenceBatch& batch) const override;
+    TensorPtr batch_graph_head(TensorPtr h, const ModelConfig& cfg,
+                               bool set_last_hidden) override;
 
 private:
     // Apply RMSNorm then add bias (broadcast 1D bias over rows). bias may be null.
@@ -52,6 +61,12 @@ private:
     TensorPtr moe_router_softmax_;
     TensorPtr moe_indices_h_;
     TensorPtr moe_weights_h_;
+    // Packed routing staging: [n_ids int32 indices][n_ids float weights] laid out
+    // contiguously on both sides, so the per-layer routing read-back is ONE
+    // blocking D2H instead of two. Each blocking copy drains the whole launch
+    // queue, and at 32 layers that was 64 drains per generated token.
+    TensorPtr moe_packed_dev_;
+    TensorPtr moe_packed_h_;
     TensorPtr moe_expert_out_;
     TensorPtr moe_gate_out_;
     TensorPtr moe_up_out_;
@@ -60,6 +75,13 @@ private:
 
     RopeExecutor rope_executor_;
     AttentionExecutor attention_executor_;
+
+private:
+    // ---- 批量 decode(paged)支持 ----
+    // 架构门控: 批式 RoPE 内核覆盖 NeoX 数学(phimoe 权重已预置换为 half-split);
+    // MoE 路由/专家内核逐行独立, 可直接在 [rows, ·] 上运行。
+    bool batch_decode_supported(const ModelConfig& cfg) const override;
+    TensorPtr forward_batch_per_seq(const InferenceBatch& batch);  // 原逐序列回退
 };
 
 }  // namespace forge

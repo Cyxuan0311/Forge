@@ -174,6 +174,7 @@ TensorPtr Lfm2Engine::shortconv_cpu(const TensorPtr& normed, const LayerExecutio
     // bcx = in_proj(normed): [T, 3H]; chunk order b|c|x (llama.cpp build_rs split).
     auto bcx = ensure_cpu(ops::matmul_transB(normed, lw.shortconv_in_proj()));
 
+
     auto bx = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{T, H}, DeviceType::CPU);
     auto gate = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{T, H}, DeviceType::CPU);
 
@@ -388,6 +389,7 @@ TensorPtr Lfm2Engine::attention_cuda(const TensorPtr& normed, const LayerExecuti
 
     TensorPtr attn_out = attn_.attend(q_rope, cfg, lctx.layer_idx, seq_len, DeviceType::CUDA,
                                       nullptr, lctx.seq_id(), /*causal=*/true, stream);
+
     return ops::matmul_transB(attn_out, lw.attn_output());
 }
 #endif

@@ -5,10 +5,27 @@
 #include <cstdio>
 
 #include "forge/kv_cache_dtype.h"
+#include "forge/quant_traits.h"
 
 namespace forge {
 
 AttentionPath choose_attention_path(const AttentionProblem& p) {
+    // ---- sinks 兼容性 ----
+    // attention-sink 架构 (flint) 的 per-head sink logit 需要 (m=sink, l=1)
+    // 的在线 softmax 初始化, 只有物化 FP32 softmax 路径实现了它。提供 sinks 时
+    // 直接锁定: CPU → GQA/MHA SDPA; CUDA → FP32 decode/prefill 内核。这里先
+    // 抛出 F16/BF16/quantized-KV 路径不支持 sinks 的显式错误, 防止静默丢失。
+    if (p.has_sinks && p.device == DeviceType::CUDA) {
+        if (p.q_dtype == DataType::FP16 || p.q_dtype == DataType::BF16) {
+            throw std::runtime_error(
+                "choose_attention_path: attention sinks require an FP32 softmax path, "
+                "but the native-FP16/BF16 kernels have no sink support (q dtype="
+                + dtype_name(p.q_dtype) + ").");
+        }
+        return (p.seq_len == 1) ? AttentionPath::CUDA_FP32_DECODE
+                                : AttentionPath::CUDA_FP32_PREFILL;
+    }
+
     // ---- CPU paths ----
     if (p.device == DeviceType::CPU) {
         bool is_gqa = (p.num_kv_heads > 0 && p.num_kv_heads < p.num_heads);

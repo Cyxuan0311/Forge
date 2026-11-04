@@ -2,21 +2,27 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <stdexcept>
 
 #include "forge/cuda_kernels.h"
+#include "forge/cuda_mem_pool.h"
 #include "forge/inference/forward_request.h"
+#include "forge/inference/graph/batch_graph_hooks.h"
 #include "forge/inference/layers/gemma4_moe.h"
 #include "forge/inference/tensor_device_utils.h"
 #include "forge/inference_batch.h"
 #include "forge/kv_cache_dtype.h"
+#include "forge/kv_memory.h"
 #include "forge/logger.h"
 #include "forge/operators.h"
 #include "forge/perf_profiler.h"
+#include "cpu/common/thread_pool.h"
 
 #ifdef USE_CUDA
+#    include <cuda_runtime.h>
 #    include "forge/backend.h"
 #endif
 
@@ -130,12 +136,14 @@ void Gemma4Engine::init_kv_cache(const ModelConfig& cfg) {
     }
 
     // ---- KV device ----
-    // Paged mode always uses a host-backed page pool: Gemma4Attention resolves
-    // K/V through per-sequence materialized reads (row mirrors / read_key_seq),
-    // which a CUDA-backed page pool does not support (its pages are reachable
-    // only through the fused paged attention kernels Gemma4Attention does not
-    // use). The host pool serves CUDA compute through the device row mirror, so
-    // every -ngl works.
+    // Paged mode now serves attention from the fused paged kernels on BOTH the
+    // prefill (attend_paged_prefill) and decode (attend_paged_decode) paths, so
+    // the page pool itself can live on CUDA. That is what removes the per-layer
+    // window materialization (a CUDA-backed pool has no host/device row mirror,
+    // read_window_* serves host pools only) and the write-side D2H staging.
+    // Kept on the host when the fused kernels cannot serve the configured KV:
+    // asymmetric -ctk/-ctv (no decode counterpart) and FP8 (needs per-layer
+    // scales the fused decode does not take).
     const bool paged = kv_memory_ && kv_memory_->is_paged();
 
     // layer_devices_ is the source of truth, not gpu_layers_: -1 means "auto =
@@ -143,17 +151,28 @@ void Gemma4Engine::init_kv_cache(const ModelConfig& cfg) {
     // cache land on the CPU, get allocated there, and then be copied to the GPU
     // by set_layer_devices() below. Mixed placement keeps KV on the CPU, since
     // attention for CPU-resident layers would otherwise fault on device pointers.
-    DeviceType kv_dev = DeviceType::CPU;
-    if (!paged && ctx_.params().offload_kqv) {
-        bool all_layers_cuda = !layer_devices_.empty();
-        for (const auto& t : layer_devices_) {
-            if (!t.is_cuda()) {
-                all_layers_cuda = false;
-                break;
-            }
+    bool all_layers_cuda = !layer_devices_.empty();
+    for (const auto& t : layer_devices_) {
+        if (!t.is_cuda()) {
+            all_layers_cuda = false;
+            break;
         }
-        kv_dev = all_layers_cuda ? DeviceType::CUDA : DeviceType::CPU;
     }
+    const KVCacheDType k_type = kv_cache_type_config_.type_k;
+    const KVCacheDType v_type = kv_cache_type_config_.type_v;
+    const bool fused_dtype_pair =
+        k_type == v_type && (k_type == KVCacheDType::FP32 || k_type == KVCacheDType::F16 ||
+                             k_type == KVCacheDType::Q8_0 || k_type == KVCacheDType::Q4_0);
+    // Diagnostic A/B (FORGE_GEMMA4_PAGED_HOST_POOL=1): keep the historical
+    // host-backed page pool, i.e. the materialized read path. Isolates the fused
+    // paged kernels from any other variable when a paged result looks wrong.
+    const bool force_host_pool = std::getenv("FORGE_GEMMA4_PAGED_HOST_POOL") != nullptr;
+    DeviceType kv_dev = DeviceType::CPU;
+    if (ctx_.params().offload_kqv && all_layers_cuda && (!paged || (fused_dtype_pair && !force_host_pool)))
+        kv_dev = DeviceType::CUDA;
+    if (paged && kv_dev == DeviceType::CPU)
+        LOG_INFO("Gemma4 paged KV: keeping the page pool on the host (fused paged "
+                 "kernels cannot serve this KV dtype pair, or FORGE_GEMMA4_PAGED_HOST_POOL=1)");
 
     // Gemma4: per-layer KV cache with different head dimensions
     // Full-attention layers use head_dim, SWA layers use head_dim_swa
@@ -307,7 +326,8 @@ void Gemma4Engine::init_kv_cache(const ModelConfig& cfg) {
     if (paged) {
         LOG_INFO("KV cache init (Gemma4 paged): layers=" + std::to_string(cfg.num_layers) +
                  ", max_seq_len=" + std::to_string(kv_max_seq) +
-                 ", host-backed page pool, head_dim=" + std::to_string(cfg.head_dim) +
+                 ", page pool dev=" + (kv_dev == DeviceType::CUDA ? "CUDA" : "CPU") +
+                 ", head_dim=" + std::to_string(cfg.head_dim) +
                  ", head_dim_swa=" + std::to_string(cfg.head_dim_swa) +
                  (kv_quantized
                       ? std::string(", K=") + kv_cache_dtype_name(kv_cache_type_config_.type_k) +
@@ -367,7 +387,14 @@ TensorPtr Gemma4Engine::forward_request(const ForwardRequest& req) {
 
     auto hidden = embedding_.embed(ids_on_dev, token_emb, weights_, cfg, first_dev, req.n_tokens);
 
-    auto logits = forward_layers(hidden, req);
+    // 登记 Gemma4 per-layer embedding 的稳定设备缓冲给 GraphRuntime, 使其每步上传
+    // 刷新（捕获路径使 per-layer embedding 节点可捕获）。必须在 embed() 之后（ple_dev_
+    // 已就绪）且在 forward_layers → graph build 之前调用。
+#ifdef USE_CUDA
+    embedding_.register_with_runtime(graph_runtime_);
+#endif
+
+    TensorPtr logits = forward_layers(hidden, req);
     apply_logit_postprocess(logits, cfg);
     return logits;
 }
@@ -423,107 +450,32 @@ void Gemma4Engine::apply_logit_postprocess(TensorPtr& logits, const ModelConfig&
     }
 }
 
-TensorPtr Gemma4Engine::forward_layer(const TensorPtr& hidden,
-                                      const LayerExecutionContext& lctx) {
-    const auto& cfg = lctx.config;
-    const auto& lw = lctx.weights;
+namespace {
+}  // namespace
 
-    // ---- Attention ----
-    TensorPtr normed;
-    {
-        PERF_SCOPE("layer/attn_norm");
-        normed = ops::rms_norm(hidden, lw.attn_norm(), cfg.rms_norm_eps);
-    }
+Gemma4Engine::~Gemma4Engine() = default;
 
-    auto attn_out = attention_.attend(normed, lctx);
+// ============================================================================
+// 批式 decode 差异点 —— 分档/稳定缓冲/捕获协议/重放骨架在
+// src/inference/graph/batch_graph_runner.cpp; 门控/入口/flat/钩子骨架在
+// TransformerEngine 公共路径 + CommonBatchGraphHooks。Gemma4 的差异点:
+// per-layer embedding(带 ple 稳定设备缓冲)、共享 KV 布局的读层映射、
+// embedding scale head(+logit 后处理)、弱化版 gate(flat 路径按层切设备)。
+// ============================================================================
 
-    {
-        PERF_SCOPE("layer/attn_proj");
-        attn_out = ops::matmul_transB(attn_out, lw.wo());
-    }
-    if (lw.attn_post_norm()) {
-        PERF_SCOPE("layer/attn_post_norm");
-        attn_out = ops::rms_norm(attn_out, lw.attn_post_norm(), cfg.rms_norm_eps);
-    }
-
-    auto attn_residual = ops::add(hidden, attn_out);
-
-    // ---- FFN ----
-    TensorPtr ffn_out;
-    if (lw.ffn_gate_inp()) {
-        ffn_out = Gemma4Moe::apply(attn_residual, lctx, this);
-    } else {
-        // Standard GeGLU FFN
-        PERF_SCOPE("layer/ffn");
-        auto ffn_normed = ops::rms_norm(attn_residual, lw.ffn_norm(), cfg.rms_norm_eps);
-
-#ifdef USE_CUDA
-        // Fused gate+up+GeGLU kernel for Q4_K weights on GPU
-        const int seq_len = lctx.seq_len();
-        auto w1_tensor = lw.w1();
-        auto w3_tensor = lw.w3();
-        if (seq_len == 1 && lctx.device == DeviceType::CUDA && w1_tensor && w3_tensor &&
-            w1_tensor->device() == DeviceType::CUDA && w3_tensor->device() == DeviceType::CUDA &&
-            w1_tensor->dtype() == DataType::Q4_K && w3_tensor->dtype() == DataType::Q4_K) {
-            // matmul_transB convention: b shape is [N, K] = [intermediate_dim, hidden_dim]
-            int K = cfg.hidden_dim;
-            int N = static_cast<int>(w1_tensor->shape()[0]);
-            auto gated = std::make_shared<Tensor>(DataType::FP32,
-                                                  std::vector<int64_t>{seq_len, N},
-                                                  DeviceType::CUDA);
-            cuda::launch_ffn_up_fused_q4_k_geglu_q8_1(static_cast<const float*>(ffn_normed->data()),
-                                                      w1_tensor->data(), w3_tensor->data(),
-                                                      static_cast<float*>(gated->data()), K, N);
-            ffn_out = ops::matmul_transB(gated, lw.w2());
-        } else
-#endif
-        {
-            auto gate = ops::matmul_transB(ffn_normed, lw.w1());
-            auto up = ops::matmul_transB(ffn_normed, lw.w3());
-            auto gated = ops::gelu_multiply(gate, up);
-            ffn_out = ops::matmul_transB(gated, lw.w2());
-        }
-    }
-
-    if (lw.post_ffn_norm()) {
-        PERF_SCOPE("layer/post_ffn_norm");
-        ffn_out = ops::rms_norm(ffn_out, lw.post_ffn_norm(), cfg.rms_norm_eps);
-    }
-
-    auto output = ops::add(attn_residual, ffn_out);
-
-    // ---- Per-layer embeddings ----
-    output = embedding_.apply_per_layer(output, lctx);
-
-    // ---- Layer output scale ----
-    if (lw.layer_out_scale()) {
-        auto scale_cpu = ensure_cpu(lw.layer_out_scale());
-        float s = static_cast<const float*>(scale_cpu->data())[0];
-#ifdef USE_CUDA
-        if (output->device() == DeviceType::CUDA) {
-            cuda::launch_scale(static_cast<float*>(output->data()), s,
-                               static_cast<int>(output->numel()));
-        } else
-#endif
-        {
-            output = ensure_cpu(output);
-            float* out_data = static_cast<float*>(output->data());
-            int n = static_cast<int>(output->numel());
-            for (int i = 0; i < n; ++i) {
-                out_data[i] *= s;
-            }
-        }
-    }
-
-    return output;
+// 弱化版 gate: 不要求全层同设备(flat 路径逐层 cudaSetDevice + transfer;
+// 图路径的 usable() 自会收紧到同设备)。仅 paged KV 启用: 连续批处理本身
+// 依赖 paged 存储(scheduler 给每个请求 current_pos 从 0 起, contiguous KV
+// 的物理行就是 pos, 多序列并存会互相覆盖)。
+bool Gemma4Engine::batched_decode_gate(const InferenceBatch& batch) {
+    return batch.is_decode() && batch.size() > 1 && !batch.all_logits &&
+           kv_memory() && kv_memory()->is_paged();
 }
 
-TensorPtr Gemma4Engine::forward_batch(const InferenceBatch& batch) {
-    // Gemma4 has custom embedding scaling + per-layer projection that
-    // the flat hidden state path doesn't handle. Fall back to per-sequence forward().
-    if (batch.empty())
-        return nullptr;
-
+// prefill / mixed 批: per-sequence forward()(Gemma4 定制 embedding 缩放与
+// per-layer 投影在 forward_request 内, flat hidden 路径不经过它们)。
+// 原实现逐字保留: 单序列失败跳过(零填充占位), vocab 取自实际输出。
+TensorPtr Gemma4Engine::forward_batch_fallback(const InferenceBatch& batch) {
     const auto& cfg = model_.config();
     init_kv_cache(cfg);
 
@@ -572,6 +524,193 @@ TensorPtr Gemma4Engine::forward_batch(const InferenceBatch& batch) {
     }
 
     return result;
+}
+
+TensorPtr Gemma4Engine::forward_batch_decode(const InferenceBatch& batch) {
+    const auto& cfg = model_.config();
+
+    // batch 路径按 TransformerEngine::forward_batch 的约定用更多线程。
+    forge::cpu::set_num_threads(ctx_.params().n_threads_batch);
+    init_kv_cache(cfg);
+    if (!kv_memory_ || !kv_memory_->is_paged() ||
+        !batch_kv_dtype_supported(kv_memory_->storage()))
+        return forward_batch_fallback(batch);
+
+    // CUDA Graph 批量 decode: FORGE_BATCH_GRAPH=1 开启(经 try_batch_graph;
+    // =flat 直接跳过图)。run 返回 nullptr 时静默落入 flat 路径。
+    if (auto out = try_batch_graph(batch))
+        return out;
+    return forward_batch_decode_flat(batch);
+}
+
+// 架构门控: Gemma4 全系支持(per-layer embedding / 共享 KV 由差异点承担)。
+bool Gemma4Engine::batch_decode_supported(const ModelConfig&) const {
+    return true;
+}
+
+// per-layer embedding + ple 稳定设备缓冲(图外; ple host 缓存每步重建, 指针
+// 变化触发的上传是 pageable H2D, 捕获区内非法)。
+TensorPtr Gemma4Engine::batch_graph_embed(const TensorPtr& ids_on_dev, int rows) {
+    const auto& cfg = model_.config();
+    auto token_emb = model_.weights().get("token_embedding");
+    auto hidden = embedding_.embed(ids_on_dev, token_emb, weights_, cfg,
+                                   layer_device_target(0).type, rows);
+    if (!hidden)
+        return nullptr;
+    embedding_.ensure_ple_dev();
+    return hidden;
+}
+
+// head: RMSNorm + lm_head + logit 后处理; 两路(flat/region)都回填
+// last_hidden_(与解耦前一致)。
+TensorPtr Gemma4Engine::batch_graph_head(TensorPtr h, const ModelConfig& cfg,
+                                         bool /*set_last_hidden*/) {
+    // 设备对齐(同设备 transfer 直返, 对捕获区间是 no-op), 与基类/旧 flat 一致。
+    if (weights_.output_norm && h->device() != weights_.output_norm->device())
+        h = transfer_hidden(h, DeviceTarget(weights_.output_norm->device()));
+    h = ops::rms_norm(h, weights_.output_norm, cfg.rms_norm_eps);
+    last_hidden_ = h;
+    TensorPtr output_weight = weights_.output_weight;
+    if (!output_weight && cfg.tie_embeddings)
+        output_weight = weights_.token_embedding;
+    if (output_weight)
+        h = transfer_hidden(h, DeviceTarget(output_weight->device()));
+    h = ops::matmul_transB(h, output_weight);
+    apply_logit_postprocess(h, cfg);
+    return h;
+}
+
+// 共享 KV 布局: 只有前 n_layer_kv_from_start 层有自有 KV(写账/写页表)。
+bool Gemma4Engine::batch_graph_layer_has_kv(int layer) const {
+    return layer < model_.config().n_layer_kv_from_start;
+}
+
+// 无自有 KV 的层读别的层: SWA 层读 from-2(SWA 窗口段语义), 其余读 from-1。
+int Gemma4Engine::batch_graph_kv_read_layer(int layer) const {
+    const auto& cfg = model_.config();
+    if (layer < cfg.n_layer_kv_from_start)
+        return layer;
+    const bool is_swa =
+        layer < static_cast<int>(cfg.swa_layers.size()) && cfg.swa_layers[layer] == 1;
+    return is_swa ? cfg.n_layer_kv_from_start - 2 : cfg.n_layer_kv_from_start - 1;
+}
+
+TensorPtr Gemma4Engine::forward_layer(const TensorPtr& hidden,
+                                      const LayerExecutionContext& lctx) {
+    const auto& cfg = lctx.config;
+    const auto& lw = lctx.weights;
+
+    // ---- Attention ----
+    TensorPtr normed;
+    {
+        PERF_SCOPE("layer/attn_norm");
+        normed = ops::rms_norm(hidden, lw.attn_norm(), cfg.rms_norm_eps);
+    }
+
+    TensorPtr attn_out = graph_attention_block(normed, lctx);
+    auto attn_residual = ops::add(hidden, attn_out);
+
+    // ---- FFN ----
+    TensorPtr ffn_out;
+    {
+        if (lw.ffn_gate_inp()) {
+            ffn_out = Gemma4Moe::apply(attn_residual, lctx, this);
+        } else {
+        // Standard GeGLU FFN
+        PERF_SCOPE("layer/ffn");
+        auto ffn_normed = ops::rms_norm(attn_residual, lw.ffn_norm(), cfg.rms_norm_eps);
+
+#ifdef USE_CUDA
+        // Fused gate+up+GeGLU kernel for Q4_K weights on GPU
+        const int seq_len = lctx.seq_len();
+        auto w1_tensor = lw.w1();
+        auto w3_tensor = lw.w3();
+        if (seq_len == 1 && lctx.device == DeviceType::CUDA && w1_tensor && w3_tensor &&
+            w1_tensor->device() == DeviceType::CUDA && w3_tensor->device() == DeviceType::CUDA &&
+            w1_tensor->dtype() == DataType::Q4_K && w3_tensor->dtype() == DataType::Q4_K) {
+            // matmul_transB convention: b shape is [N, K] = [intermediate_dim, hidden_dim]
+            int K = cfg.hidden_dim;
+            int N = static_cast<int>(w1_tensor->shape()[0]);
+            auto gated = std::make_shared<Tensor>(DataType::FP32,
+                                                  std::vector<int64_t>{seq_len, N},
+                                                  DeviceType::CUDA);
+            cuda::launch_ffn_up_fused_q4_k_geglu_q8_1(static_cast<const float*>(ffn_normed->data()),
+                                                      w1_tensor->data(), w3_tensor->data(),
+                                                      static_cast<float*>(gated->data()), K, N);
+            ffn_out = ops::matmul_transB(gated, lw.w2());
+        } else
+#endif
+        {
+            auto gate = ops::matmul_transB(ffn_normed, lw.w1());
+            auto up = ops::matmul_transB(ffn_normed, lw.w3());
+            auto gated = ops::gelu_multiply(gate, up);
+            ffn_out = ops::matmul_transB(gated, lw.w2());
+        }
+        }
+    }
+
+    if (lw.post_ffn_norm()) {
+        PERF_SCOPE("layer/post_ffn_norm");
+        ffn_out = ops::rms_norm(ffn_out, lw.post_ffn_norm(), cfg.rms_norm_eps);
+    }
+
+    auto output = ops::add(attn_residual, ffn_out);
+
+    // ---- Per-layer embeddings ----
+    output = graph_apply_per_layer(output, lctx);
+
+    // ---- Layer output scale ----
+    output = graph_layer_scale(output, lctx);
+
+    return output;
+}
+
+TensorPtr Gemma4Engine::graph_attention_block(const TensorPtr& normed,
+                                             const LayerExecutionContext& lctx) {
+    const auto& cfg = lctx.config;
+    const auto& lw = lctx.weights;
+    TensorPtr attn_out = attention_.attend(normed, lctx);
+    attn_out = ops::matmul_transB(attn_out, lw.wo());
+    if (lw.attn_post_norm()) {
+        attn_out = ops::rms_norm(attn_out, lw.attn_post_norm(), cfg.rms_norm_eps);
+    }
+    return attn_out;
+}
+
+TensorPtr Gemma4Engine::graph_apply_per_layer(const TensorPtr& output,
+                                             const LayerExecutionContext& lctx) {
+    return embedding_.apply_per_layer(output, lctx);
+}
+
+TensorPtr Gemma4Engine::graph_layer_scale(const TensorPtr& output,
+                                         const LayerExecutionContext& lctx) {
+    const auto& lw = lctx.weights;
+    if (!lw.layer_out_scale()) return output;
+    // layer_out_scale 常驻 CUDA; 每步同步 D2H 既慢又在批量图捕获步内非法,
+    // 缓存解码后的标量(warmup 首次填充, 之后直接命中)。
+    float s = 1.0f;
+    auto it = layer_scale_cache_.find(lctx.layer_idx);
+    if (it != layer_scale_cache_.end()) {
+        s = it->second;
+    } else {
+        auto scale_cpu = ensure_cpu(lw.layer_out_scale());
+        s = static_cast<const float*>(scale_cpu->data())[0];
+        layer_scale_cache_.emplace(lctx.layer_idx, s);
+    }
+#ifdef USE_CUDA
+    if (output->device() == DeviceType::CUDA) {
+        cuda::launch_scale(static_cast<float*>(output->data()), s,
+                           static_cast<int>(output->numel()));
+        return output;
+    }
+#endif
+    auto out = ensure_cpu(output);
+    float* out_data = static_cast<float*>(out->data());
+    int n = static_cast<int>(out->numel());
+    for (int i = 0; i < n; ++i) {
+        out_data[i] *= s;
+    }
+    return out;
 }
 
 }  // namespace forge

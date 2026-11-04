@@ -202,8 +202,10 @@ TensorPtr MellumMoe::apply(const TensorPtr& attn_residual, const LayerExecutionC
                            d_indices, d_weights, N_gate, cfg.hidden_dim, n_expert, n_expert_used,
                            seq_len);
 
-            // P0 hook: router top-k 上报 (expert paging)
-            if (engine) {
+            // P0 hook: router top-k 上报 (expert paging)。批式图捕获区间内
+            // ensure_cpu 是阻塞 D2H, 会大声失效捕获 —— 图路径跳过上报
+            // (图钩子 usable() 已排除 expert paging, 此处仅损失统计上报)。
+            if (engine && !lctx.request.batch_graph) {
                 auto idx_h = ensure_cpu(indices_tensor);
                 const int* id = static_cast<const int*>(idx_h->data());
                 std::vector<int> active(id, id + seq_len * n_expert_used);

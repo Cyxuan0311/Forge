@@ -1,10 +1,24 @@
 #include "forge/engines/generic_engine.h"
 
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <stdexcept>
+#include <string_view>
+#include <vector>
+
+#ifdef USE_CUDA
+#    include <cuda_runtime.h>
+#endif
 
 #include "forge/cuda_kernels.h"
+#include "forge/cuda_mem_pool.h"
+#include "forge/inference/graph/batch_graph_hooks.h"
 #include "forge/inference/layers/attn_rot_executor.h"
+#include "forge/inference/layers/paged_decode_batch.h"
+#include "forge/inference/tensor_device_utils.h"
+#include "forge/inference_batch.h"
+#include "forge/kv_storage.h"
 #include "forge/logger.h"
 #include "forge/model.h"
 #include "forge/operators.h"
@@ -145,6 +159,154 @@ TensorPtr GenericEngine::forward_request(const ForwardRequest& req) {
 }
 
 // ============================================================================
+// forward_batch() — 批量 decode 走 flat 批式路径, 其余保持基类行为
+// ============================================================================
+
+bool GenericEngine::batch_decode_supported(const ModelConfig& cfg) const {
+    // 批式 RoPE 内核(launch_rope_gemma4_gqa_rows, q_scale=1)只覆盖 NeoX 数学
+    // (Proportional 经 freq_factors 缩放频率, 数学相同); SWA 需要 per-query
+    // 窗口(kv_start 段), MoE/sinks/qk-norm/LayerNorm/embedding scale 各有
+    // 未批式化的算子 —— 这些模型保持基类逐序列路径, 不影响默认行为。
+    if (cfg.rope_type != RopeType::NeoX && cfg.rope_type != RopeType::Proportional)
+        return false;
+    if (cfg.n_swa > 0)
+        return false;
+    if (cfg.n_expert > 0 || cfg.n_routed_experts > 0)
+        return false;
+    if (cfg.has_attn_sinks)
+        return false;
+    if (cfg.use_qk_norm)
+        return false;
+    if (cfg.norm_type != NormType::RMSNorm)
+        return false;
+    // 0 = 字段未设置(llama 系解析器不写该字段, 语义即全部层有自有 KV);
+    // 非 0 时必须覆盖全部层(gemma4 类部分共享布局不进批式路径)。
+    if (cfg.n_layer_kv_from_start != 0 && cfg.n_layer_kv_from_start < cfg.num_layers)
+        return false;
+    // embedding scale(gemma 家族)在 forward_request 里做, 批式路径绕过了它;
+    // 支持它很简单但当前无目标模型, 先门控掉。
+    if (plan_.use_embedding_scale)
+        return false;
+    return true;
+}
+
+// ============================================================================
+// 批式 decode 差异点 —— 门控/入口/flat/图钩子骨架全部由 TransformerEngine
+// 公共路径 + CommonBatchGraphHooks 负责, 这里只保留 llama 系的差异点。
+// ============================================================================
+
+// 捕获安全 gate: Hadamard 旋转未批式化; Proportional 频率因子需预热设备
+// 副本(捕获区内不得有 pageable H2D)。
+bool GenericEngine::batch_graph_extra_gates(const InferenceBatch& batch) const {
+    (void)batch;
+    if (rope_k_quant())  // Hadamard 旋转未批式化
+        return false;
+    const auto& cfg = model_.config();
+    // Proportional 频率因子: 预热设备副本。
+    if (cfg.rope_type == RopeType::Proportional && !batch_rope_freq_factors(cfg))
+        return false;
+    return true;
+}
+
+// head: RMSNorm + lm_head + GPU logit 后处理; 两路(flat/region)都回填
+// last_hidden_(与解耦前一致)。
+TensorPtr GenericEngine::batch_graph_head(TensorPtr h, const ModelConfig& cfg,
+                                          bool /*set_last_hidden*/) {
+    if (weights_.output_norm && h->device() != weights_.output_norm->device())
+        h = transfer_hidden(h, DeviceTarget(weights_.output_norm->device()));
+    h = ops::rms_norm(h, weights_.output_norm, cfg.rms_norm_eps);
+    last_hidden_ = h;
+    TensorPtr output_weight = weights_.output_weight;
+    if (!output_weight && cfg.tie_embeddings)
+        output_weight = weights_.token_embedding;
+    if (output_weight)
+        h = transfer_hidden(h, DeviceTarget(output_weight->device()));
+    TensorPtr logits = ops::matmul_transB(h, output_weight);
+    apply_batch_logit_postprocess(logits, cfg);
+    return logits;
+}
+
+const float* GenericEngine::batch_rope_freq_factors(const ModelConfig& cfg) const {
+    if (cfg.rope_type != RopeType::Proportional)
+        return nullptr;
+    if (batch_freq_gpu_)
+        return static_cast<const float*>(batch_freq_gpu_->data());
+    // 与 init_weights 同源的解析(rope_freqs 全局张量, 退回逐层)。
+    auto rope_freqs = model_.weights().get("rope_freqs");
+    if (!rope_freqs) {
+        for (int i = 0; i < cfg.num_layers; ++i) {
+            rope_freqs = weights_.layers[i].rope_freqs();
+            if (rope_freqs)
+                break;
+        }
+    }
+    if (!rope_freqs)
+        return nullptr;
+    if (is_quantized_type(rope_freqs->dtype()))
+        rope_freqs = ops::dequantize_weight(rope_freqs);
+    if (rope_freqs->device() != DeviceType::CUDA) {
+        // 惰性上传一份设备副本; usable() 在图路径首步前调用本函数完成预热,
+        // 捕获区内只读常量指针。
+        auto gpu = std::make_shared<Tensor>(DataType::FP32, rope_freqs->shape(), DeviceType::CUDA);
+        gpu->copy_from(*rope_freqs);
+        batch_freq_gpu_ = gpu;
+    } else {
+        batch_freq_gpu_ = rope_freqs;
+    }
+    return static_cast<const float*>(batch_freq_gpu_->data());
+}
+
+void GenericEngine::apply_batch_logit_postprocess(TensorPtr& logits, const ModelConfig& cfg) {
+    const float cap = cfg.f_final_logit_softcapping;
+    const bool has_softcap = cap > 0.0f;
+    const bool has_suppress = !cfg.suppress_tokens.empty();
+    if (!has_softcap && !has_suppress)
+        return;
+    const int vocab_size = static_cast<int>(logits->shape().back());
+#ifdef USE_CUDA
+    if (logits->device() == DeviceType::CUDA) {
+        const int* d_suppress = nullptr;
+        int n_suppress = 0;
+        if (has_suppress) {
+            if (!suppress_tokens_gpu_) {
+                auto cpu_tokens = std::make_shared<Tensor>(
+                    DataType::INT32,
+                    std::vector<int64_t>{static_cast<int64_t>(cfg.suppress_tokens.size())},
+                    DeviceType::CPU);
+                int* cpu_data = static_cast<int*>(cpu_tokens->data());
+                for (size_t i = 0; i < cfg.suppress_tokens.size(); ++i)
+                    cpu_data[i] = cfg.suppress_tokens[i];
+                suppress_tokens_gpu_ = std::make_shared<Tensor>(
+                    DataType::INT32,
+                    std::vector<int64_t>{static_cast<int64_t>(cfg.suppress_tokens.size())},
+                    DeviceType::CUDA);
+                suppress_tokens_gpu_->copy_from(*cpu_tokens);
+            }
+            n_suppress = static_cast<int>(cfg.suppress_tokens.size());
+            d_suppress = static_cast<const int*>(suppress_tokens_gpu_->data());
+        }
+        cuda::launch_logit_softcap(static_cast<float*>(logits->data()), cap, has_softcap,
+                                   d_suppress, n_suppress, vocab_size);
+        return;
+    }
+#endif
+    // CPU 路径: 与 forward_request 的 softcap/suppress 语义逐位一致。
+    logits = ensure_cpu(logits);
+    float* data = static_cast<float*>(logits->data());
+    const int num_rows = static_cast<int>(logits->numel()) / vocab_size;
+    if (has_softcap) {
+        for (int i = 0; i < num_rows * vocab_size; ++i)
+            data[i] = std::tanh(data[i] / cap) * cap;
+    }
+    for (int tok_id : cfg.suppress_tokens) {
+        if (tok_id >= 0 && tok_id < vocab_size) {
+            for (int r = 0; r < num_rows; ++r)
+                data[static_cast<size_t>(r) * vocab_size + tok_id] = -INFINITY;
+        }
+    }
+}
+
+// ============================================================================
 // forward_layer — orchestration only; operators live in inference/layers/*
 // ============================================================================
 
@@ -201,9 +363,61 @@ TensorPtr GenericEngine::forward_layer(const TensorPtr& hidden,
         }
     }
 
+    // 批量 decode: flat [rows, dim] 批式路径(行独立算子 + 批式 paged
+    // attention), 由 forward_batch_decode(_flat) 携带 batch 指针进入。
+    // 仅 CUDA 构建可能为真(forward_batch 门控); 基类路径不携带 batch 指针。
+#ifdef USE_CUDA
+    const bool batch_decode = lctx.request.batch && lctx.request.batch->is_decode();
+#else
+    const bool batch_decode = false;
+#endif
+
     // ---- 4. RoPE ----
     TensorPtr q_rope, k_rope;
-    {
+    if (batch_decode) {
+        PERF_SCOPE("layer/rope_batch");
+#ifdef USE_CUDA
+        const GraphBatchState* gb = lctx.request.batch_graph;
+        const int rows = seq_len;  // 图模式 = rows_cap, 非图 = bs
+        const int64_t* d_positions = nullptr;
+        // 非图: 就地 staging 位置数组(池块, 析构归还; 内核同流异步, 按流序安全)。
+        struct PosBuf {
+            void* p = nullptr;
+            ~PosBuf() {
+                if (p)
+                    cuda_mem::deallocate(p);
+            }
+        } pos_buf;
+        if (gb) {
+            d_positions = gb->d_pos;  // runner 每步刷新
+        } else {
+            std::vector<int64_t> pos(static_cast<size_t>(rows));
+            for (int i = 0; i < rows; ++i) {
+                const auto& item = lctx.request.batch->items[static_cast<size_t>(i)];
+                pos[static_cast<size_t>(i)] =
+                    item.positions.empty() ? item.start_pos : item.positions[0];
+            }
+            pos_buf.p = cuda_mem::allocate(sizeof(int64_t) * static_cast<size_t>(rows));
+            if (!pos_buf.p)
+                throw std::runtime_error("batch decode RoPE: position staging alloc failed");
+            cudaMemcpy(pos_buf.p, pos.data(), sizeof(int64_t) * static_cast<size_t>(rows),
+                       cudaMemcpyHostToDevice);
+            d_positions = static_cast<const int64_t*>(pos_buf.p);
+        }
+        if (q->device() != DeviceType::CUDA || k->device() != DeviceType::CUDA)
+            throw std::runtime_error(
+                "batch decode RoPE requires CUDA q/k (device gate in forward_batch)");
+        q_rope = std::make_shared<Tensor>(DataType::FP32, q->shape(), DeviceType::CUDA);
+        k_rope = std::make_shared<Tensor>(DataType::FP32, k->shape(), DeviceType::CUDA);
+        // NeoX 数学, q_scale=1(通用模型无 Gemma 的 sqrt(head_dim) 预缩放);
+        // Proportional 经 freq_factors 缩放频率, 与 rope_executor_ 语义一致。
+        cuda::launch_rope_gemma4_gqa_rows(
+            static_cast<const float*>(q->data()), static_cast<const float*>(k->data()),
+            static_cast<float*>(q_rope->data()), static_cast<float*>(k_rope->data()), num_heads,
+            num_kv_heads, head_dim, rows, cfg.rope_theta, batch_rope_freq_factors(cfg), 1.0f,
+            d_positions, 0);
+#endif  // USE_CUDA
+    } else {
         PERF_SCOPE("layer/rope");
         auto rope_result = rope_executor_.apply(q, k, cfg, rope_pos, seq_len, dev);
         q_rope = rope_result.q_rope;
@@ -219,7 +433,7 @@ TensorPtr GenericEngine::forward_layer(const TensorPtr& hidden,
         const auto& kv_cfg = kv_cache_.kv_config();
         const bool k_q = kv_cfg.type_k != KVCacheDType::FP32 && kv_cfg.type_k != KVCacheDType::F16;
         const bool v_q = kv_cfg.type_v != KVCacheDType::FP32 && kv_cfg.type_v != KVCacheDType::F16;
-        if (rope_k_quant() && (k_q || v_q) && q_rope && k_rope && v) {
+        if (!batch_decode && rope_k_quant() && (k_q || v_q) && q_rope && k_rope && v) {
             // This must run on EVERY call, not once. Every new token contributes a
             // new K/V row, and a row that is not rotated before it reaches the
             // cache is read back as though it had been. The first version latched
@@ -237,7 +451,9 @@ TensorPtr GenericEngine::forward_layer(const TensorPtr& hidden,
     }
 
     // ---- 5. KV cache update ----
-    {
+    // 批量 decode 跳过: KV 写由批式 attention 助手完成(图模式 scatter +
+    // runner 两相记账; 非图 write_kv 逐行)。
+    if (!batch_decode) {
         PERF_SCOPE("layer/kv_cache_update");
 
         bool paged = kv_memory_ && kv_memory_->is_paged();
@@ -323,7 +539,24 @@ TensorPtr GenericEngine::forward_layer(const TensorPtr& hidden,
 
     // ---- 6. Attention ----
     TensorPtr attn_out;
-    {
+    if (batch_decode) {
+        PERF_SCOPE("layer/attention_batch");
+#ifdef USE_CUDA
+        if (!kv_memory_)
+            throw std::runtime_error("batch decode requires paged KV (gated in forward_batch)");
+        // 批式 paged KV 写 + 逐行 attention(图模式读 runner 设备数组,
+        // 非图就地 staging; 写失败/页池耗尽在助手内大声抛出)。
+        attn_out = paged_kv_write_and_attend_rows(
+            kv_memory_.get(), kv_memory_->storage(), layer_idx, q_rope, k_rope, v,
+            *lctx.request.batch, lctx.request.batch_graph, seq_len, num_heads, num_kv_heads,
+            head_dim);
+#endif
+        if (!attn_out) {
+            // forward_batch 的门控(CUDA paged + dtype 白名单)已排除全部已知
+            // 前置失败; 到这里说明门控被绕过, 大声失败而非静默出错码。
+            throw std::runtime_error("batch decode: batched paged attention unavailable");
+        }
+    } else {
         PERF_SCOPE("layer/attention");
         attn_out = attention_executor_.attend(q_rope, cfg, layer_idx, seq_len, dev,
                                               nullptr, lctx.seq_id());
@@ -453,6 +686,15 @@ TensorPtr GenericEngine::forward_layer(const TensorPtr& hidden,
 
     return output;
 }
+
+#ifdef USE_CUDA
+// 批式图钩子骨架(usable/stage/commit/region)已上收到
+// CommonBatchGraphHooks(inference/graph/batch_graph_hooks.cpp); 本引擎的
+// 差异点(batch_decode_supported / batch_graph_extra_gates /
+// batch_graph_head)在上方。
+#endif  // USE_CUDA
+
+GenericEngine::~GenericEngine() = default;
 
 // ============================================================================
 // init_kv_cache override (standard — same as base class)

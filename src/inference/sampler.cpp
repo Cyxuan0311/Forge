@@ -215,11 +215,18 @@ int Sampler::sample(const TensorPtr& logits, int64_t pos) {
 
 void Sampler::ensure_token_history_buffer(int n) {
 #ifdef USE_CUDA
-    if (n > d_token_history_capacity_) {
-        if (d_token_history_) cudaFree(d_token_history_);
-        cudaMalloc(&d_token_history_, n * sizeof(int32_t));
-        d_token_history_capacity_ = n;
-    }
+    if (n <= d_token_history_capacity_) return;
+    // Grow geometrically. hist_count is min(history_len, repeat_last_n), so it
+    // grows by one on every generated token until it reaches repeat_last_n;
+    // sizing the buffer to exactly n therefore made this cudaFree+cudaMalloc
+    // run on EVERY token (measured 4.1 ms/token on the 32k-vocab phimoe model,
+    // ~9% of decode). Doubling keeps reallocation at O(log n) over the whole
+    // generation instead of once per token.
+    int cap = d_token_history_capacity_ > 0 ? d_token_history_capacity_ : 256;
+    while (cap < n) cap *= 2;
+    if (d_token_history_) cudaFree(d_token_history_);
+    cudaMalloc(&d_token_history_, cap * sizeof(int32_t));
+    d_token_history_capacity_ = cap;
 #else
     (void)n;
 #endif

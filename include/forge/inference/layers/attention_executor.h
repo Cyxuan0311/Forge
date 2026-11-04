@@ -39,9 +39,13 @@ public:
     // seq_id: 当前序列 id (paged CUDA decode 用 per-seq page table; -1 = legacy)
     // 6-A-7: stream defaults to 0 (legacy stream). Native-FP16 kernels honor a
     // non-zero stream from day one; FP32 legacy launches keep stream 0.
+    // sinks: 可选 per-head attention sink logit (flint 等 attention-sink 架构),
+    // 形状 [num_heads] FP32。提供时强制走物化 FP32 softmax 路径 (CPU GQA SDPA /
+    // CUDA FP32 decode+prefill), 融合量化/F16/BF16/paged 内核不支持 sinks。
     TensorPtr attend(const TensorPtr& q, const ModelConfig& cfg, int layer_idx, int seq_len,
                      DeviceType dev, const TensorPtr& mask = nullptr, int seq_id = -1,
-                     bool causal = true, cudaStream_t stream = 0);
+                     bool causal = true, cudaStream_t stream = 0,
+                     const TensorPtr& sinks = nullptr);
 
     // GQA 的 KV head 复制。DeepSeek/Qwen3.5 的非 flash-attention 路径需要显式展开,
     // 因此放在这里共享, 不再由 TransformerEngine 提供 protected helper。

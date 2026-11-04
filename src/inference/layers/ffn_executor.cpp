@@ -15,6 +15,15 @@ namespace forge {
 bool FfnExecutor::residual_fused(const ModelConfig& cfg, const LayerWeights& lw, int seq_len,
                                  DeviceType dev) {
     if (cfg.ffn_type != FFNType::SiLUGated) return false;
+    // Sandwich-norm architectures (LFM2.5/LFM3, Qwen3-Next) apply
+    // rms_norm(post_ffn_norm) to the FFN output BEFORE the residual add
+    // (llama.cpp lfm3.cpp: cur = add(cur, rms_norm(ffn_out, ffn_post_norm))).
+    // The fused down+residual kernels compute down + residual directly and
+    // cannot express that ordering, so any model with a post-FFN norm must use
+    // the generic path. Without this guard the fused path silently skips the
+    // post-norm every decode step, corrupting K-quant models layer by layer
+    // (fine on archs without post norms, where the fused slot was introduced).
+    if (lw.post_ffn_norm()) return false;
     auto w2_dtype = lw.w2()->dtype();
     if (dev == DeviceType::CUDA && seq_len == 1) {
         return w2_dtype == DataType::Q3_K || w2_dtype == DataType::Q4_0 ||
@@ -32,7 +41,7 @@ bool FfnExecutor::residual_fused(const ModelConfig& cfg, const LayerWeights& lw,
 
 TensorPtr FfnExecutor::apply(const TensorPtr& x, const TensorPtr& residual, const ModelConfig& cfg,
                              const LayerWeights& lw, int seq_len, DeviceType dev) {
-    switch (cfg.ffn_type) {
+switch (cfg.ffn_type) {
         case FFNType::SiLUGated: {
             TensorPtr ffn_mid;
             {
@@ -110,8 +119,12 @@ TensorPtr FfnExecutor::apply(const TensorPtr& x, const TensorPtr& residual, cons
             TensorPtr ffn_out;
             {
                 PERF_SCOPE("layer/ffn_down");
-                // Fused down_proj + residual add for decode (M=1)
-                if (dev == DeviceType::CUDA && seq_len == 1) {
+                // Fused down_proj + residual add for decode (M=1). Only valid
+                // when the model has NO post-FFN norm: sandwich-norm models
+                // normalize the FFN output before the residual add, which the
+                // fused kernels cannot express (see residual_fused()).
+                const bool fused_down_ok = !lw.post_ffn_norm();
+                if (dev == DeviceType::CUDA && seq_len == 1 && fused_down_ok) {
                     int K_down = static_cast<int>(lw.w2()->shape()[1]);
                     int N_down = static_cast<int>(lw.w2()->shape()[0]);
                     ffn_out = std::make_shared<Tensor>(DataType::FP32,
@@ -149,39 +162,38 @@ TensorPtr FfnExecutor::apply(const TensorPtr& x, const TensorPtr& residual, cons
                     }
 #endif
                 } else if (dev == DeviceType::CPU && seq_len == 1 &&
-                           lw.w2()->dtype() == DataType::Q4_0) {
+                           fused_down_ok && lw.w2()->dtype() == DataType::Q4_0) {
                     ffn_out = ops::matmul_transB_fused_ffn_down_residual_q4_0(ffn_mid, lw.w2(),
                                                                               residual);
                 } else if (dev == DeviceType::CPU && seq_len == 1 &&
-                           lw.w2()->dtype() == DataType::Q4_1) {
+                           fused_down_ok && lw.w2()->dtype() == DataType::Q4_1) {
                     ffn_out = ops::matmul_transB_fused_ffn_down_residual_q4_1(ffn_mid, lw.w2(),
                                                                               residual);
                 } else if (dev == DeviceType::CPU && seq_len == 1 &&
-                           lw.w2()->dtype() == DataType::Q6_K) {
+                           fused_down_ok && lw.w2()->dtype() == DataType::Q6_K) {
                     ffn_out = ops::matmul_transB_fused_ffn_down_residual_q6_k(ffn_mid, lw.w2(),
                                                                               residual);
                 } else if (dev == DeviceType::CPU && seq_len == 1 &&
-                           lw.w2()->dtype() == DataType::Q4_K) {
+                           fused_down_ok && lw.w2()->dtype() == DataType::Q4_K) {
                     ffn_out = ops::matmul_transB_fused_ffn_down_residual_q4_k(ffn_mid, lw.w2(),
                                                                               residual);
                 } else if (dev == DeviceType::CPU && seq_len == 1 &&
-                           lw.w2()->dtype() == DataType::Q5_K) {
+                           fused_down_ok && lw.w2()->dtype() == DataType::Q5_K) {
                     ffn_out = ops::matmul_transB_fused_ffn_down_residual_q5_k(ffn_mid, lw.w2(),
                                                                               residual);
                 } else if (dev == DeviceType::CPU && seq_len == 1 &&
-                           lw.w2()->dtype() == DataType::Q2_K) {
+                           fused_down_ok && lw.w2()->dtype() == DataType::Q2_K) {
                     ffn_out = ops::matmul_transB_fused_ffn_down_residual_q2_k(ffn_mid, lw.w2(),
                                                                               residual);
                 } else if (dev == DeviceType::CPU && seq_len == 1 &&
-                           lw.w2()->dtype() == DataType::Q3_K) {
+                           fused_down_ok && lw.w2()->dtype() == DataType::Q3_K) {
                     ffn_out = ops::matmul_transB_fused_ffn_down_residual_q3_k(ffn_mid, lw.w2(),
                                                                                residual);
                 } else if (dev == DeviceType::CPU && seq_len == 1 &&
-                           lw.w2()->dtype() == DataType::IQ4_XS) {
+                           fused_down_ok && lw.w2()->dtype() == DataType::IQ4_XS) {
                     ffn_out = ops::matmul_transB_fused_ffn_down_residual_iq4_xs(ffn_mid, lw.w2(),
                                                                                 residual);
                 } else {
-                    SyncScopeTimer t("ffn/down_proj");
                     ffn_out = ops::matmul_transB(ffn_mid, lw.w2());
                 }
             }

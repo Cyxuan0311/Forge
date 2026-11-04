@@ -4,6 +4,7 @@
 #include "forge/engine.h"
 #include "forge/engines/expert_page_cache.h"
 #include "forge/inference/execution_plan.h"
+#include "forge/inference/graph/batch_graph_runner.h"
 #include "forge/inference/graph/graph_runtime.h"
 #include "forge/inference/layer_execution_context.h"
 #include "forge/kv_cache.h"
@@ -11,6 +12,9 @@
 #include "forge/model.h"
 
 namespace forge {
+
+class TransformerEngine;
+class CommonBatchGraphHooks;  // 批式图共享钩子(定义于 inference/graph)
 
 class TransformerEngine : public InferenceEngine {
 public:
@@ -31,6 +35,12 @@ public:
     // report the real backend, so the CLI still auto-tunes CPU threads instead
     // of silently leaving them at the default when GPU is unavailable.
     virtual bool uses_gpu() const { return gpu_layers_ != 0; }
+    // 单请求 graph decode 是否要求全部层都在 GPU 上。混合 offload 时部分层的
+    // matmul 落在 CPU 执行, graph 节点为 GPU 布局预分配的 dst 缓冲与 CPU 内核
+    // 的内存布局预期不一致(实测 gemma4 + Q3_K CPU 层在 gemm_q3_K_avx2 内越界
+    // 崩溃), 需要禁用 graph 的引擎 override 返回 true, forward_layers 会回退
+    // imperative 并给出告警。
+    virtual bool graph_requires_full_offload() const { return false; }
     void set_kv_cache_dtype(KVCacheDType dtype) {
         kv_cache_dtype_ = dtype;
         kv_cache_type_config_.type_k = dtype;
@@ -150,6 +160,17 @@ public:
     // 本 engine 的执行计划。在构造时生成一次, 执行期只读。
     const ExecutionPlan& plan() const { return plan_; }
 
+    // Graph builder hook: run one layer exactly as the imperative path does.
+    // Virtual so a whole-layer closure (e.g. Gemma4GraphBuilder) dispatches to the
+    // concrete engine's forward_layer. The closure captures the engine pointer via
+    // GraphBuildContext::engine and calls this with a per-step LayerExecutionContext
+    // built from GraphRuntimeState (start_pos / seq_id). Public so graph builders
+    // (separate translation units) can invoke it.
+    virtual TensorPtr graph_forward_layer(const TensorPtr& hidden,
+                                          const LayerExecutionContext& lctx) {
+        return forward_layer(hidden, lctx);
+    }
+
 protected:
     // 单层前向。所有运行时状态由 LayerExecutionContext 携带, 不再使用位置参数。
     virtual TensorPtr forward_layer(const TensorPtr& hidden,
@@ -225,6 +246,48 @@ protected:
     bool use_graph_ = false;
     // graph 的构建/缓存/执行全部由 GraphRuntime 负责, builder 来自 ExecutionPlan。
     GraphRuntime graph_runtime_;
+
+    // ---- 批式 decode(paged KV)公共路径 —— 五引擎共享 ------------------------
+    // (从 generic/phimoe/mellum/flint/gemma4 各自内嵌的实现上收; 差异点经
+    //  下方 batch_graph_* 虚函数注入, 不变量在基类与 CommonBatchGraphHooks。)
+    //
+    // forward_batch: gate 命中 → forward_batch_decode(图优先, 失败落 flat);
+    // 否则 → forward_batch_fallback(默认 = 原 micro-batch 逐序列实现)。
+    virtual bool batched_decode_gate(const InferenceBatch& batch);
+    virtual TensorPtr forward_batch_fallback(const InferenceBatch& batch);
+    // 公共 decode 入口: 线程/设备/init_kv_cache/dtype gate + entry_ready +
+    // try_batch_graph + flat。
+    virtual TensorPtr forward_batch_decode(const InferenceBatch& batch);
+    // 无图 flat 批式路径: flat ids → batch_graph_embed → layer 循环 → head。
+    TensorPtr forward_batch_decode_flat(const InferenceBatch& batch);
+    // hooks/runner 惰性创建(FORGE_BATCH_GRAPH=flat 跳过) + run; nullptr → 回退。
+    TensorPtr try_batch_graph(const InferenceBatch& batch);
+
+    // ---- 引擎差异点(默认实现 = llama 系 plain 行为; 各引擎按需 override) ----
+    // 架构门控: 模型是否支持批式 decode(环境/设备/KV 检查由公共骨架负责)。
+    virtual bool batch_decode_supported(const ModelConfig& cfg) const;
+    // 捕获安全附加 gate(引擎特有: MoE fused 内核/rope 旋转/sinks 齐备等)。
+    virtual bool batch_graph_extra_gates(const InferenceBatch& batch) const;
+    // decode 入口预备(flint: sinks 表构建 + sinks dtype 白名单)。false → 回退。
+    virtual bool batch_decode_entry_ready();
+    // 行嵌入(图外 staging 与 flat 路径共用; gemma4: per-layer embedding + ple)。
+    virtual TensorPtr batch_graph_embed(const TensorPtr& ids_on_dev, int rows);
+    // layer 输出 → logits: 设备对齐 + 输出 norm + lm_head(+ bias/后处理)。
+    // set_last_hidden=true(flat 路径)时回填 last_hidden_; 与解耦前各引擎的
+    // flat/region 行为一致(generic/gemma4 两路都回填, 在各自 override 内)。
+    virtual TensorPtr batch_graph_head(TensorPtr h, const ModelConfig& cfg,
+                                       bool set_last_hidden);
+    // 共享 KV 布局: 本层是否有自有 KV(写账/写页表过滤; gemma4 部分 KV 布局)。
+    virtual bool batch_graph_layer_has_kv(int layer) const;
+    // 本层 attention 实际读取 KV 的层(共享-KV 层读别的层; 默认 = 自身)。
+    virtual int batch_graph_kv_read_layer(int layer) const;
+
+#ifdef USE_CUDA
+    // 批式图状态: 共享钩子 + runner(档位/稳定缓冲/捕获协议/重放)。
+    std::unique_ptr<BatchGraphHooks> batch_graph_hooks_;    // CommonBatchGraphHooks
+    std::unique_ptr<BatchGraphRunner> batch_graph_runner_;
+#endif
+    friend class CommonBatchGraphHooks;
 };
 
 }  // namespace forge
