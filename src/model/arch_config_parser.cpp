@@ -352,6 +352,33 @@ ModelConfig parse_lfm2_config(ModelLoader& loader, const std::string& arch) {
 }
 
 // ============================================================================
+// LFM3 (LiquidAI): same hybrid shortconv + GQA topology as LFM2 (layer
+// classification semantics are identical), plus: sandwich norms, per-head
+// sigmoid output gate, interleaved SWA (per-layer rope theta) and partial
+// RoPE expressed as a global rope_freqs.weight divisor mask.
+// ============================================================================
+ModelConfig parse_lfm3_config(ModelLoader& loader, const std::string& arch) {
+    // Everything LFM2 parses applies verbatim (tie_embeddings, NeoX rope with
+    // the HF weight layout, per-layer head_count_kv topology, shortconv
+    // l_cache, rope dimension_count).
+    auto cfg = parse_lfm2_config(loader, arch);
+
+    // SWA: sliding_window_pattern marks which layers use the window; those
+    // layers additionally rotate with rope.freq_base_swa while full-attention
+    // layers use rope.freq_base (parse_common_gguf_config already read it).
+    cfg.n_swa = static_cast<int>(loader.get_metadata_int(arch + ".attention.sliding_window", 0));
+    auto swa_pattern =
+        loader.get_metadata_int_array(arch + ".attention.sliding_window_pattern", {});
+    cfg.swa_layers.assign(cfg.num_layers, 0);
+    for (size_t i = 0; i < swa_pattern.size() && i < (size_t)cfg.num_layers; ++i) {
+        cfg.swa_layers[i] = static_cast<int>(swa_pattern[i]);
+    }
+    cfg.rope_theta_swa = static_cast<float>(
+        loader.get_metadata_float(arch + ".rope.freq_base_swa", 10000.0));
+    return cfg;
+}
+
+// ============================================================================
 // BailingMoE3 (Ling 3.0): hybrid MoE + MLA + SSM/KDA recurrent attention.
 // Per-layer `attention.head_count_kv`: 0 => SSM/KDA recurrent branch,
 // >0 => MLA branch (kv heads = 1). Rope is NORM-style (interleaved pairs).
@@ -434,6 +461,88 @@ ModelConfig parse_bailingmoe3_config(ModelLoader& loader, const std::string& arc
     } else {
         cfg.n_nextn_layers = 0;
     }
+    return cfg;
+}
+
+// ============================================================================
+// Flint: GQA + per-head QK-norm + per-head attention sinks + per-layer RoPE
+// pattern + SWA (standard ring) + lead-dense / sigmoid MoE with shared expert
+// (mirrors llama.cpp flint.cpp). No MLA/SSM, no MoE routing bias tensor.
+// RoPE is plain half-split (rope_dimension_count = head_dim), applied only to
+// layers whose `attention.rope_pattern[i]` is true.
+// ============================================================================
+ModelConfig parse_flint_config(ModelLoader& loader, const std::string& arch) {
+    auto cfg = parse_common_gguf_config(loader, arch);
+    cfg.ffn_type = FFNType::MoE;
+    cfg.ffn_activation = ActivationType::SiLU_GELU;  // expert & shexp use SiLU(gate)*up
+    cfg.use_neox_rope = false;
+    cfg.rope_type = RopeType::Standard;
+    cfg.use_qk_norm = true;  // attn_q_norm / attn_k_norm (per-head RMS)
+
+    // MoE: sigmoid gating (expert_gating_func), no grouped routing, optional
+    // top-k weight normalization + scale, shared expert with its own FF length.
+    cfg.n_expert = static_cast<int>(loader.get_metadata_int(arch + ".expert_count", 0));
+    cfg.n_expert_used = static_cast<int>(loader.get_metadata_int(arch + ".expert_used_count", 0));
+    cfg.n_ff_exp =
+        static_cast<int>(loader.get_metadata_int(arch + ".expert_feed_forward_length", 0));
+    if (cfg.n_ff_exp == 0) {
+        auto arr = loader.get_metadata_int_array(arch + ".expert_feed_forward_length", {});
+        if (!arr.empty()) cfg.n_ff_exp = static_cast<int>(arr[0]);
+    }
+    cfg.moe_gating_func =
+        static_cast<int>(loader.get_metadata_int(arch + ".expert_gating_func", 1));
+    cfg.moe_weights_scale =
+        static_cast<float>(loader.get_metadata_float(arch + ".expert_weights_scale", 0.0f));
+    cfg.moe_weights_norm = loader.get_metadata_int(arch + ".expert_weights_norm", 0) != 0;
+    cfg.expert_shared_feed_forward_length = static_cast<int>(
+        loader.get_metadata_int(arch + ".expert_shared_feed_forward_length", 0));
+    if (cfg.expert_shared_feed_forward_length == 0) {
+        cfg.expert_shared_feed_forward_length = cfg.n_ff_exp * std::max(1, static_cast<int>(
+            loader.get_metadata_int(arch + ".expert_shared_count", 1)));
+    }
+    cfg.expert_shared_count =
+        static_cast<int>(loader.get_metadata_int(arch + ".expert_shared_count", 1));
+    cfg.leading_dense_block_count =
+        static_cast<int>(loader.get_metadata_int(arch + ".leading_dense_block_count", 0));
+    cfg.has_routing_bias = false;  // flint has no ffn_exp_probs_b
+
+    // SWA: explicit per-layer bool pattern + standard sliding window size
+    // (TransformerEngine ring semantics, llama.cpp swa_type STANDARD).
+    cfg.n_swa = static_cast<int>(loader.get_metadata_int(arch + ".attention.sliding_window", 0));
+    auto swa_pattern =
+        loader.get_metadata_int_array(arch + ".attention.sliding_window_pattern", {});
+    cfg.swa_layers.assign(cfg.num_layers, 0);
+    for (size_t i = 0; i < swa_pattern.size() && i < (size_t)cfg.num_layers; ++i) {
+        cfg.swa_layers[i] = static_cast<int>(swa_pattern[i]);
+    }
+    // Per-layer KV geometry: scalar head_count_kv for every layer.
+    cfg.head_dim_swa = cfg.head_dim;
+    cfg.num_heads_swa = cfg.num_heads;
+    cfg.num_kv_heads_swa = cfg.num_kv_heads;
+    cfg.rope_theta_swa = cfg.rope_theta;  // no separate SWA theta in flint
+    cfg.rope_dim_count = cfg.head_dim;
+    cfg.rope_dim_count_swa = cfg.head_dim;
+    cfg.rope_dimension_count = cfg.head_dim;
+    cfg.n_layer_kv_from_start = cfg.num_layers;
+
+    // Attention-sink capability: flint carries blk.{i}.attn_sinks [n_head] F32.
+    cfg.has_attn_sinks = loader.has_tensor("blk.0.attn_sinks.weight");
+
+    // Per-layer RoPE pattern: layer i rotates iff rope_pattern[i] is true.
+    auto rope_pat = loader.get_metadata_int_array(arch + ".attention.rope_pattern", {});
+    cfg.rope_pattern.assign(cfg.num_layers, 1);
+    if (!rope_pat.empty()) {
+        for (size_t i = 0; i < rope_pat.size() && i < (size_t)cfg.num_layers; ++i)
+            cfg.rope_pattern[i] = static_cast<int>(rope_pat[i]);
+    }
+
+    LOG_INFO("flint: n_expert=" + std::to_string(cfg.n_expert) +
+             " n_expert_used=" + std::to_string(cfg.n_expert_used) +
+             " n_ff_exp=" + std::to_string(cfg.n_ff_exp) +
+             " shexp=" + std::to_string(cfg.expert_shared_feed_forward_length) +
+             " dense_lead=" + std::to_string(cfg.leading_dense_block_count) +
+             " n_swa=" + std::to_string(cfg.n_swa) +
+             " sinks=" + (cfg.has_attn_sinks ? "yes" : "no"));
     return cfg;
 }
 

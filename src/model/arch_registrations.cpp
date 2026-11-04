@@ -23,7 +23,9 @@
 #include "forge/engines/gemma4_engine.h"
 #include "forge/engines/gemma_embedding2_engine.h"
 #include "forge/engines/generic_engine.h"
+#include "forge/engines/flint_engine.h"
 #include "forge/engines/lfm2_engine.h"
+#include "forge/engines/lfm3_engine.h"
 #include "forge/engines/mellum_engine.h"
 #include "forge/engines/phimoe_engine.h"
 #include "forge/engines/qwen35_engine.h"
@@ -264,6 +266,21 @@ static ArchCapabilityAutoRegister _cap_lfm2("lfm2",
                                                            .use_qk_norm = true});
 
 // ============================================================================
+// LFM3 (LiquidAI: same hybrid topology as LFM2 + sandwich norms + sigmoid
+// output gates + interleaved SWA + factor-based partial RoPE)
+// ============================================================================
+
+static EngineAutoRegister _eng_lfm3(
+    "lfm3", [](Model& m, InferenceContext& c) -> std::unique_ptr<InferenceEngine> {
+        return std::make_unique<Lfm3Engine>(m, c);
+    });
+static ConfigParserAutoRegister _cfg_lfm3("lfm3", parse_lfm3_config);
+static WeightInitAutoRegister _winit_lfm3("lfm3", init_lfm2_layer_weights);
+static ArchCapabilityAutoRegister _cap_lfm3("lfm3",
+                                            ArchCapability{.use_gqa = true,
+                                                           .use_qk_norm = true});
+
+// ============================================================================
 // BailingMoE3 (Ling 3.0: hybrid MoE + MLA + SSM/KDA recurrent attention)
 // ============================================================================
 // The engine is registered here (like every other architecture) rather than via
@@ -313,6 +330,24 @@ static ArchCapabilityAutoRegister _cap_mellum("mellum",
                                               ArchCapability{.use_gqa = true,
                                                              .ffn_activation = ActivationType::SiLU_GELU,
                                                              .use_qk_norm = true});
+
+// ============================================================================
+// Flint: plain GQA + per-head QK-norm + per-head attention sinks + per-layer
+// RoPE pattern + SWA + lead-dense/sigmoid-MoE + shared expert. Follows the
+// bailingmoe3 central-registration pattern: FORGE_REGISTER_ENGINE inside
+// flint_engine.cpp would let the linker drop the TU from static-library builds.
+// ============================================================================
+
+static EngineAutoRegister _eng_flint(
+    "flint", [](Model& m, InferenceContext& c) -> std::unique_ptr<InferenceEngine> {
+        return std::make_unique<FlintEngine>(m, c);
+    });
+static ConfigParserAutoRegister _cfg_flint("flint", parse_flint_config);
+static WeightInitAutoRegister _winit_flint("flint", init_flint_layer_weights);
+static ArchCapabilityAutoRegister _cap_flint("flint",
+                                             ArchCapability{.use_gqa = true,
+                                                            .ffn_activation = ActivationType::SiLU_GELU,
+                                                            .use_qk_norm = true});
 
 // ============================================================================
 // DFlash / DSPark (standalone lightweight drafter for speculative decoding)

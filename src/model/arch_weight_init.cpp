@@ -143,6 +143,12 @@ void init_lfm2_layer_weights(LayerWeightInitContext& ctx) {
     load_if_present(store, lw, "shortconv_conv", base + ".shortconv_conv");
     load_if_present(store, lw, "shortconv_in_proj", base + ".shortconv_in_proj");
     load_if_present(store, lw, "shortconv_out_proj", base + ".shortconv_out_proj");
+
+    // LFM3 extras, load_if_present no-ops for LFM2/LFM2.5 GGUFs (tensors
+    // absent): sandwich post norms + per-head sigmoid attention output gate.
+    load_if_present(store, lw, "attn_gate", base + ".attn_gate");
+    load_if_present(store, lw, "post_attention_norm", base + ".post_attention_norm");
+    load_if_present(store, lw, "post_ffn_norm", base + ".post_ffn_norm");
 }
 
 // Spark-X2.5: standard GQA slots (fused attn_qkv already split into wq/wk/wv by
@@ -244,6 +250,40 @@ void init_phimoe_layer_weights(LayerWeightInitContext& ctx) {
     load_if_present(store, lw, "ffn_gate_exps", base + ".ffn_gate_exps");
     load_if_present(store, lw, "ffn_up_exps", base + ".ffn_up_exps");
     load_if_present(store, lw, "ffn_down_exps", base + ".ffn_down_exps");
+}
+
+// Flint: plain GQA (gemma4-style canonical names) + per-head QK-norm +
+// per-head attention sinks + lead-dense / sigmoid-MoE + shared expert.
+void init_flint_layer_weights(LayerWeightInitContext& ctx) {
+    const auto& store = ctx.store;
+    auto& lw = ctx.lw;
+    std::string base = "layers." + std::to_string(ctx.layer_idx);
+
+    // Attention weights
+    load_if_present(store, lw, "attn_norm", base + ".attn_norm");
+    load_if_present(store, lw, "wq", base + ".wq");
+    load_if_present(store, lw, "wk", base + ".wk");
+    load_if_present(store, lw, "wv", base + ".wv");
+    load_if_present(store, lw, "wo", base + ".wo");
+    load_if_present(store, lw, "attn_q_norm", base + ".attn_q_norm");
+    load_if_present(store, lw, "attn_k_norm", base + ".attn_k_norm");
+    load_if_present(store, lw, "attn_sinks", base + ".attn_sinks");
+
+    // FFN norm + dense FFN (leading_dense_block_count layers; common
+    // gate_proj/down_proj/up_proj store keys, see the bailingmoe3 dense note)
+    load_if_present(store, lw, "ffn_norm", base + ".ffn_norm");
+    load_if_present(store, lw, "w1", base + ".gate_proj");
+    load_if_present(store, lw, "w2", base + ".down_proj");
+    load_if_present(store, lw, "w3", base + ".up_proj");
+
+    // MoE weights (layers >= leading_dense_block_count) + shared expert
+    load_if_present(store, lw, "ffn_gate_inp", base + ".ffn_gate_inp");
+    load_if_present(store, lw, "ffn_gate_exps", base + ".ffn_gate_exps");
+    load_if_present(store, lw, "ffn_up_exps", base + ".ffn_up_exps");
+    load_if_present(store, lw, "ffn_down_exps", base + ".ffn_down_exps");
+    load_if_present(store, lw, "ffn_gate_shexp", base + ".ffn_gate_shexp");
+    load_if_present(store, lw, "ffn_up_shexp", base + ".ffn_up_shexp");
+    load_if_present(store, lw, "ffn_down_shexp", base + ".ffn_down_shexp");
 }
 
 void init_bailingmoe3_layer_weights(LayerWeightInitContext& ctx) {

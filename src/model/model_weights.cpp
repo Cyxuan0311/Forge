@@ -124,6 +124,9 @@ bool ModelWeights::init(const WeightStore& store, const ModelConfig& config) {
     per_layer_model_proj = store.get("per_layer_model_proj");
     per_layer_proj_norm = store.get("per_layer_proj_norm");
 
+    // LFM3 global proportional-RoPE freq-factor divisor mask (rope_freqs.weight).
+    rope_freqs = store.get("rope_freqs");
+
     // DFlash / DSPark encoder weights (shared token_embd / lm_head come from target)
     dflash_fc = store.get("fc");
     if (!dflash_fc)
@@ -285,8 +288,8 @@ bool ModelWeights::init(const WeightStore& store, const ModelConfig& config) {
             bool is_recurrent = (i < (int)config.head_count_kv.size()) &&
                                 config.head_count_kv[i] == 0;
             lw.layer_type = is_recurrent ? LayerType::LinearAttention : LayerType::MLA;
-        } else if (config.arch_type == "lfm2") {
-            // LiquidAI LFM2: head_count_kv[i]==0 => shortconv operator layer,
+        } else if (config.arch_type == "lfm2" || config.arch_type == "lfm3") {
+            // LiquidAI LFM2/LFM3: head_count_kv[i]==0 => shortconv operator layer,
             // >0 => GQA full attention. The tensor presence check covers GGUFs
             // whose head_count_kv is scalar (parse_lfm2_config then fills the
             // array with the scalar for every layer).
@@ -333,7 +336,7 @@ bool ModelWeights::init(const WeightStore& store, const ModelConfig& config) {
         if (lw.layer_type == LayerType::FullAttention && !is_qwen35) {
             bool is_gemma4 = (config.arch_type == "gemma4" ||
                               config.arch_type == "gemma-embedding2");
-            bool is_lfm2 = (config.arch_type == "lfm2");
+            bool is_lfm2 = (config.arch_type == "lfm2" || config.arch_type == "lfm3");
             // Gemma4: wv is optional (may use wk as fallback);
             // lfm2 attention layers use the canonical attn_* names.
             if (is_lfm2) {

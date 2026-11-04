@@ -142,6 +142,32 @@ static const ArchWeightMapping lfm2_mapping = {
     .tie_embeddings = true,
 };
 
+// LFM3 keeps LFM2's GGUF tensor names but uses the standard output_norm and
+// adds the sandwich post norms + per-head sigmoid attention output gate.
+static const ArchWeightMapping lfm3_mapping = {
+    .token_embedding = {{"token_embd.weight"}},
+    .output_norm = {{"output_norm.weight"}},
+    .output_weight = {{"output.weight"}},  // absent -> tied to token_embd
+    .layer =
+        {
+            .attn_norm = {{"attn_norm.weight"}},
+            .ffn_norm = {{"ffn_norm.weight"}},
+            .gate_proj = {{"ffn_gate.weight"}},
+            .down_proj = {{"ffn_down.weight"}},
+            .up_proj = {{"ffn_up.weight"}},
+            .attn_q = {{"attn_q.weight"}},
+            .attn_k = {{"attn_k.weight"}},
+            .attn_v = {{"attn_v.weight"}},
+            .attn_output = {{"attn_output.weight"}},
+            .attn_q_norm = {{"attn_q_norm.weight"}},
+            .attn_k_norm = {{"attn_k_norm.weight"}},
+            .post_attention_norm = {{"post_attention_norm.weight"}},
+            .attn_gate = {{"attn_gate.weight"}},
+        },
+    .layer_prefix_pattern = "blk.{}",
+    .tie_embeddings = true,
+};
+
 static const std::unordered_map<std::string, const ArchWeightMapping*> arch_mappings = {
     {"llama", &llama_mapping},
     {"mistral", &mistral_mapping},
@@ -154,6 +180,7 @@ static const std::unordered_map<std::string, const ArchWeightMapping*> arch_mapp
     {"deepseek_v3", &deepseek_v2_mapping},
     {"qwen35", &qwen35_mapping},
     {"lfm2", &lfm2_mapping},
+    {"lfm3", &lfm3_mapping},
     {"gemma4", &llama_mapping},  // Gemma4 uses GGUF naming, not HuggingFace
 };
 

@@ -16,9 +16,61 @@
 #include "forge/ninf_model.h"
 #include "forge/operator_matmul.h"
 #include "forge/quant_policy.h"
+#include "forge/quant_traits.h"
 #include "forge/types.h"
 
 namespace forge {
+
+// 将 norm 类 1-D 张量提升到 FP32 (flint 等架构的 GGUF 会把 attn_norm / ffn_norm /
+// attn_{q,k}_norm / output_norm 存成 Q8_0 等量化类型)。ops::rms_norm 与 per-head
+// RMSNorm 只接受 FP32/FP16/BF16 权重, 量化 norm 若不提升会走 float* 直读被静默
+// 错读 (require_dtype_supported 对 CUDA 直接抛错)。CPU 反量化 (dequant 内核全部
+// 是 host 实现), 再拷回原设备。
+static TensorPtr dequant_norm_to_f32(const TensorPtr& t) {
+    if (!t || t->dtype() == DataType::FP32)
+        return t;
+
+    // FP16/BF16 由 rms_norm 原生支持, 无需提升。
+    if (t->dtype() == DataType::FP16 || t->dtype() == DataType::BF16)
+        return t;
+
+    TensorPtr cpu_src = t;
+    if (t->device() != DeviceType::CPU) {
+        cpu_src = std::make_shared<Tensor>(t->dtype(), t->shape(), DeviceType::CPU);
+        cpu_src->copy_from(*t);
+    }
+
+    auto out = std::make_shared<Tensor>(DataType::FP32, t->shape(), DeviceType::CPU);
+    float* dst = static_cast<float*>(out->data());
+
+    if (t->dtype() == DataType::FP8_E4M3) {
+        // FP8 E4M3: rms_norm 原生支持, 透传 (理论分支, flint 不会出现)。
+        return t;
+    }
+    if (!is_quantized_type(cpu_src->dtype())) {
+        return t;  // 未知宿主类型, 原样返回 (调用方按原 dtype 继续走)
+    }
+    auto dequant_fn = get_dequant_row_fn(cpu_src->dtype());
+    if (!dequant_fn) {
+        LOG_WARN("dequant_norm_to_f32: no dequant path for dtype '" +
+                 dtype_name(cpu_src->dtype()) + "', keeping source dtype");
+        return t;
+    }
+
+    const int64_t numel = cpu_src->numel();
+    const int64_t n_rows = cpu_src->ndim() >= 2 ? cpu_src->shape()[0] : 1;
+    const int64_t row_len = n_rows > 0 ? numel / n_rows : numel;
+    const uint8_t* q_data = static_cast<const uint8_t*>(cpu_src->data());
+    for (int64_t r = 0; r < n_rows; ++r)
+        dequant_fn(q_data, dst + r * row_len, static_cast<int>(row_len), static_cast<int>(r));
+
+    if (t->device() != DeviceType::CPU) {
+        auto dev_out = std::make_shared<Tensor>(DataType::FP32, t->shape(), t->device());
+        dev_out->copy_from(*out);
+        return dev_out;
+    }
+    return out;
+}
 
 static TensorPtr inverse_neox_permute_rows(const TensorPtr& tensor, int num_heads, int head_dim) {
     if (!tensor || tensor->ndim() != 2)
@@ -582,8 +634,12 @@ bool Model::load_from_loader(ModelLoader& loader, const std::vector<DeviceType>&
                 // (llama.cpp LLM_TENSOR_OUTPUT_NORM_LFM2).
                 on = load_tensor("token_embd_norm.weight", last_layer_dev);
             }
-            if (on)
+            if (on) {
+                // flint 的 output_norm 是 Q8_0 — rms_norm 只接受 FP32/16 核心。
+                if (config_.arch_type == "flint")
+                    on = dequant_norm_to_f32(std::move(on));
                 weight_store_.set("output_norm", on);
+            }
 
             auto ow = load_tensor("output.weight", last_layer_dev);
             if (ow) {
@@ -625,6 +681,14 @@ bool Model::load_from_loader(ModelLoader& loader, const std::vector<DeviceType>&
             if (rf)
                 weight_store_.set("rope_freqs", rf);
         }
+        // LFM3: global (not per-layer) rope_freqs.weight divisor mask — the
+        // converter dedupes it across the full-attention layers, the engine
+        // reads it once via model_.weights().get("rope_freqs").
+        if (config_.arch_type == "lfm3") {
+            auto rf = load_tensor("rope_freqs.weight", first_layer_dev);
+            if (rf)
+                weight_store_.set("rope_freqs", rf);
+        }
 
         // Build GGUF-specific layer mapping based on the arch mapping
         // GGUF uses "blk.{i}" prefix and names like attn_q.weight, ffn_gate.weight
@@ -637,6 +701,14 @@ bool Model::load_from_loader(ModelLoader& loader, const std::vector<DeviceType>&
                 auto t = load_tensor(gguf_name, layer_dev);
                 if (t)
                     weight_store_.set(canonical, t);
+            };
+
+            // Norm 类 1-D 张量加载即提升到 FP32 (量化 norm — 如 flint UD 量化的
+            // Q8_0 attn_norm/ffn_norm/attn_{q,k}_norm — 会被 ops::rms_norm 的
+            // float* 直读静默错读)。仅对量化/FP8 dtype 生效, FP32/F16/BF16 原样。
+            auto set_norm_if = [&](const std::string& canonical, const std::string& gguf_name) {
+                if (auto t = load_tensor(gguf_name, layer_dev))
+                    weight_store_.set(canonical, dequant_norm_to_f32(t));
             };
 
             // Common weights (same for all architectures)
@@ -709,6 +781,24 @@ bool Model::load_from_loader(ModelLoader& loader, const std::vector<DeviceType>&
                 set_if(base + ".attn_output", blk + ".attn_output.weight");
                 set_if(base + ".attn_q_norm", blk + ".attn_q_norm.weight");
                 set_if(base + ".attn_k_norm", blk + ".attn_k_norm.weight");
+                set_if(base + ".shortconv_conv", blk + ".shortconv.conv.weight");
+                set_if(base + ".shortconv_in_proj", blk + ".shortconv.in_proj.weight");
+                set_if(base + ".shortconv_out_proj", blk + ".shortconv.out_proj.weight");
+            } else if (config_.arch_type == "lfm3") {
+                // LFM3: LFM2's hybrid topology + sandwich norms + per-head
+                // sigmoid output gate + a global rope_freqs divisor mask for
+                // the full-attention layers (loaded once above). post norms
+                // use the gemma4-style GGUF names (post_attention_norm /
+                // post_ffw_norm).
+                set_if(base + ".attn_q", blk + ".attn_q.weight");
+                set_if(base + ".attn_k", blk + ".attn_k.weight");
+                set_if(base + ".attn_v", blk + ".attn_v.weight");
+                set_if(base + ".attn_output", blk + ".attn_output.weight");
+                set_if(base + ".attn_q_norm", blk + ".attn_q_norm.weight");
+                set_if(base + ".attn_k_norm", blk + ".attn_k_norm.weight");
+                set_if(base + ".attn_gate", blk + ".attn_gate.weight");
+                set_if(base + ".post_attention_norm", blk + ".post_attention_norm.weight");
+                set_if(base + ".post_ffn_norm", blk + ".post_ffw_norm.weight");
                 set_if(base + ".shortconv_conv", blk + ".shortconv.conv.weight");
                 set_if(base + ".shortconv_in_proj", blk + ".shortconv.in_proj.weight");
                 set_if(base + ".shortconv_out_proj", blk + ".shortconv.out_proj.weight");
@@ -802,6 +892,31 @@ bool Model::load_from_loader(ModelLoader& loader, const std::vector<DeviceType>&
                 if (i >= config_.leading_dense_block_count) {
                     set_if(base + ".ffn_gate_inp", blk + ".ffn_gate_inp.weight");
                     set_if(base + ".ffn_exp_probs_b", blk + ".ffn_exp_probs_b.bias");
+                    set_if(base + ".ffn_gate_exps", blk + ".ffn_gate_exps.weight");
+                    set_if(base + ".ffn_up_exps", blk + ".ffn_up_exps.weight");
+                    set_if(base + ".ffn_down_exps", blk + ".ffn_down_exps.weight");
+                    set_if(base + ".ffn_gate_shexp", blk + ".ffn_gate_shexp.weight");
+                    set_if(base + ".ffn_up_shexp", blk + ".ffn_up_shexp.weight");
+                    set_if(base + ".ffn_down_shexp", blk + ".ffn_down_shexp.weight");
+                }
+            } else if (config_.arch_type == "flint") {
+                // Flint: plain GQA (gemma4-style wq/wk/wv/wo canonical names)
+                // + per-head QK-norm + per-head attention sinks. FFN: leading
+                // dense blocks use the common gate/up/down above; remaining
+                // layers are MoE (sigmoid routing, no bias) + one shared expert.
+                set_if(base + ".wq", blk + ".attn_q.weight");
+                set_if(base + ".wk", blk + ".attn_k.weight");
+                set_if(base + ".wv", blk + ".attn_v.weight");
+                set_if(base + ".wo", blk + ".attn_output.weight");
+                set_norm_if(base + ".attn_q_norm", blk + ".attn_q_norm.weight");
+                set_norm_if(base + ".attn_k_norm", blk + ".attn_k_norm.weight");
+                set_if(base + ".attn_sinks", blk + ".attn_sinks.weight");
+                // flint 的 attn_norm / ffn_norm 也是 Q8_0 — 公共路径 set_if 存的
+                // 是原始量化张量, 这里用 FP32 提升版覆盖 (no-op for FP32/16 核心)。
+                set_norm_if(base + ".attn_norm", blk + ".attn_norm.weight");
+                set_norm_if(base + ".ffn_norm", blk + ".ffn_norm.weight");
+                if (i >= config_.leading_dense_block_count) {
+                    set_if(base + ".ffn_gate_inp", blk + ".ffn_gate_inp.weight");
                     set_if(base + ".ffn_gate_exps", blk + ".ffn_gate_exps.weight");
                     set_if(base + ".ffn_up_exps", blk + ".ffn_up_exps.weight");
                     set_if(base + ".ffn_down_exps", blk + ".ffn_down_exps.weight");

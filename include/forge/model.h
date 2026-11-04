@@ -119,6 +119,20 @@ struct ModelConfig {
         return (is_swa && num_kv_heads_swa > 0) ? num_kv_heads_swa : num_kv_heads;
     }
 
+    // flint: per-layer RoPE enable pattern (LLM_KV_ATTENTION_ROPE_PATTERN).
+    // When set, layer il applies RoPE iff rope_pattern[il] != 0; when unset
+    // every layer ropes (plain transformer behavior).
+    std::vector<int> rope_pattern;
+    bool has_rope(int layer) const {
+        if (layer < 0 || layer >= static_cast<int>(rope_pattern.size())) return true;
+        return rope_pattern[layer] != 0;
+    }
+
+    // flint: per-head attention-sink logits (blk.{i}.attn_sinks, [num_heads]
+    // F32). Configured by the arch parser; drives execution-plan engine
+    // selection and the attention executor's materialized-softmax requirement.
+    bool has_attn_sinks = false;
+
     float rope_theta_swa = 10000.0f;  // RoPE freq base for SWA layers
     int rope_dim_count = 0;           // RoPE dimension count for full-attention layers
     int rope_dim_count_swa = 0;       // RoPE dimension count for SWA layers
@@ -336,6 +350,9 @@ struct LayerWeights {
     // Gemma4 attention norms
     TensorPtr attn_post_norm() const { return get("attn_post_norm"); }
 
+    // Attention-sink logits ([num_heads] FP32, flint style). Present per layer.
+    TensorPtr attn_sinks() const { return get("attn_sinks"); }
+
     // Gemma4 MoE weights
     TensorPtr ffn_gate_inp() const { return get("ffn_gate_inp"); }
     TensorPtr ffn_gate_inp_s() const { return get("ffn_gate_inp_s"); }
@@ -410,6 +427,11 @@ struct ModelWeights {
     TensorPtr per_layer_tok_embd;
     TensorPtr per_layer_model_proj;
     TensorPtr per_layer_proj_norm;
+
+    // LFM3 global proportional-RoPE freq-factor divisor mask (rope_freqs.weight).
+    // Stored once at the model level (not per-layer); the graph builder reads it
+    // via GraphBuildContext::lfm3_freq_factors. nullptr when absent (e.g. LFM2).
+    TensorPtr rope_freqs;
 
     bool init(const WeightStore& store, const ModelConfig& config);
 
