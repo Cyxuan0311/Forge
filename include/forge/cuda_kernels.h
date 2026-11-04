@@ -119,6 +119,13 @@ void launch_gelu_multiply_fp8(const uint8_t* gate, const uint8_t* up, uint8_t* o
 void launch_gelu_multiply(const float* gate, const float* up, float* out, int n,
                           cudaStream_t stream = 0);
 
+// Gemma3/4 per-layer embedding gate: out[s][d] = gelu(gate[s][d]) *
+// ple[(row + s) * n_per * n_layer + layer_idx * n_per + d], where `row` comes
+// from row_offset_dev when non-null (CUDA-Graph capture safe) else row_offset.
+void launch_gelu_mul_per_layer(const float* gate, const float* ple, float* out, int seq_len,
+                               int n_per, int n_layer, int layer_idx, int row_offset,
+                               const int* row_offset_dev, cudaStream_t stream = 0);
+
 // Phase 6-A-8.0: native FP16 elementwise ADD / MUL (FP16 storage, FP32 compute
 // per element, FP16 output) -- the residual-add and gate*up nodes of the 6-A-8
 // end-to-end FP16 loop. Gated by op_supports_lowp (ADD / MUL).
@@ -210,6 +217,14 @@ void launch_rope_gqa_yarn(const float* q, const float* k, float* q_out, float* k
                           float theta, const float* pair_scale, float mscale,
                           cudaStream_t stream = 0);
 
+// YaRN row-batched decode RoPE: q/k hold `rows` consecutive one-token rows,
+// per-row positions from dev_positions [rows]. Math identical to
+// launch_rope_gqa_yarn. Stream-routed for CUDA Graph capture.
+void launch_rope_gqa_yarn_rows(const float* q, const float* k, float* q_out, float* k_out,
+                               int num_q_heads, int num_kv_heads, int head_dim, int rows,
+                               float theta, const float* pair_scale, float mscale,
+                               const int64_t* dev_positions, cudaStream_t stream = 0);
+
 void launch_rope_gemma4_gqa(const float* q, const float* k, float* q_out, float* k_out,
                             int num_q_heads, int num_kv_heads, int head_dim, int seq_len,
                             int64_t pos, float theta, const float* freq_factors,
@@ -218,6 +233,54 @@ void launch_rope_gemma4_gqa(const float* q, const float* k, float* q_out, float*
 void launch_rope_gemma4_q_only(const float* q, float* q_out, int num_heads, int head_dim,
                                int seq_len, int64_t pos, float theta, const float* freq_factors,
                                cudaStream_t stream = 0);
+
+// Batched decode RoPE: q/k hold `rows` consecutive one-token rows, each from a
+// different sequence, so the position comes from a device array
+// (dev_positions[row]) instead of a host scalar. Pass flat [rows, heads,
+// head_dim] buffers; q_out/k_out are flat as well.
+void launch_rope_gemma4_gqa_rows(const float* q, const float* k, float* q_out, float* k_out,
+                                 int num_q_heads, int num_kv_heads, int head_dim, int rows,
+                                 float theta, const float* freq_factors, float q_scale,
+                                 const int64_t* dev_positions, cudaStream_t stream = 0);
+
+// Q-only variant for layers that own no KV (Gemma4 shared-KV tail layers).
+void launch_rope_gemma4_q_only_rows(const float* q, float* q_out, int num_heads, int head_dim,
+                                    int rows, float theta, const float* freq_factors,
+                                    const int64_t* dev_positions, cudaStream_t stream = 0);
+
+// LFM3 RoPE: Gemma4 math without the sqrt(head_dim) Q pre-scale (attn_factor 1.0;
+// attention scale = 1/sqrt(head_dim) is applied by the SDPA).
+void launch_rope_lfm3_gqa(const float* q, const float* k, float* q_out, float* k_out,
+                          int num_q_heads, int num_kv_heads, int head_dim, int seq_len,
+                          int64_t pos, float theta, const float* freq_factors,
+                          cudaStream_t stream = 0);
+
+// LFM3 RoPE, single-sided (graph node processes one of Q/K). Same math as
+// launch_rope_lfm3_gqa's per-side launch: Gemma4 kernel with q_scale 1.0 and an
+// optional freq-factor divisor (nullptr => full rotation, used by SWA layers).
+// dev_pos (device int64) drives the per-step position under CUDA-graph capture
+// replay (nullptr => use host `pos`).
+void launch_rope_lfm3(const float* x, float* x_out, int num_heads, int head_dim,
+                      int seq_len, int64_t pos, float theta, const float* freq_factors,
+                      cudaStream_t stream = 0, const int64_t* dev_pos = nullptr);
+
+// Gemma4 RoPE, single-sided with an EXPLICIT scale: sqrt(head_dim) for the Q
+// side, 1.0 for K (LFM3 uses 1.0 on both sides and folds the attention scale
+// into the SDPA instead). dev_pos (device int64 = dev_dyn[0]) drives the
+// per-step position under CUDA-graph capture replay (nullptr => host `pos`).
+void launch_rope_gemma4_single(const float* x, float* x_out, int num_heads, int head_dim,
+                               int seq_len, int64_t pos, float theta, const float* freq_factors,
+                               float scale, cudaStream_t stream = 0,
+                               const int64_t* dev_pos = nullptr);
+
+// MRoPE (Qwen3-VL): rotate-half over the first n_rot dims, split into three
+// sections (temporal / height / width) that each use a distinct positional
+// coordinate. `pos3` (device [3] int64) supplies true t/h/w; when null all
+// sections use `pos` (text-degenerate). `dev_pos` (device int64) drives the
+// per-step position under CUDA-graph capture replay.
+void launch_rope_mrope(const float* x, float* x_out, int num_heads, int head_dim, int n_rot,
+                       int seq_len, int64_t pos, float theta, cudaStream_t stream = 0,
+                       const int64_t* dev_pos = nullptr, const int64_t* pos3 = nullptr);
 
 // Partial split-half RoPE (Spark-X2.5): rotate dims [0, n_rot) as pairs
 // (x[d], x[d + n_rot/2]), pass through dims [n_rot, head_dim).
@@ -312,6 +375,9 @@ void launch_ffn_up_fused_q4_k(const float* x, const void* q_w1, const void* q_w3
 void launch_ffn_up_fused_q4_k_q8_1(const float* x, const void* q_w1, const void* q_w3, float* out,
                                    int K, int intermediate_dim, cudaStream_t stream = 0);
 
+void launch_ffn_up_fused_q8_0(const float* x, const void* q_w1, const void* q_w3, float* out,
+                              int K, int intermediate_dim, cudaStream_t stream = 0);
+
 void launch_ffn_up_fused_iq4_xs_q8_1(const float* x, const void* q_w1, const void* q_w3, float* out,
                                      int K, int intermediate_dim, cudaStream_t stream = 0);
 
@@ -366,12 +432,18 @@ void launch_flash_attention_gqa(const float* Q, const float* K, const float* V, 
 void launch_flash_attention_gqa_vectorized(const float* Q, const float* K, const float* V, float* O,
                                            int q_len, int kv_len, int num_heads, int num_kv_heads,
                                            int head_dim, const float* mask = nullptr,
-                                           bool causal = true, cudaStream_t stream = 0);
+                                           bool causal = true, cudaStream_t stream = 0,
+                                           // per-head attention-sink logits ([num_heads]
+                                           // FP32, on the current device); nullptr = none.
+                                           const float* sinks = nullptr);
 
 void launch_flash_attention_gqa_decode(const float* Q, const float* K, const float* V, float* O,
                                        int kv_len, int num_heads, int num_kv_heads, int head_dim,
                                        const float* mask_row = nullptr, cudaStream_t stream = 0,
-                                       const int64_t* dev_kvlen = nullptr);
+                                       const int64_t* dev_kvlen = nullptr,
+                                       // per-head attention-sink logits ([num_heads] FP32,
+                                       // on the current device); nullptr = none.
+                                       const float* sinks = nullptr);
 
 // 6-A-7: native FP16 GQA decode (__half storage, FP32 QK^T/softmax/PV, __half
 // output). HD 16/32/64/96/128; larger dims rejected host-side, never fallback.
@@ -475,6 +547,11 @@ void launch_add_bias(const float* data, const float* bias, float* out, int n,
 void launch_multiply(const float* a, const float* b, float* out, int n, cudaStream_t stream = 0);
 
 void launch_scale(float* data, float s, int n, cudaStream_t stream = 0);
+
+// Out-of-place scale: y[i] = x[i] * s. The graph SCALE dst kernel writes a
+// planned dst buffer (not the input), which the in-place launch_scale cannot
+// express.
+void launch_scale_to(const float* x, float* y, float s, int n, cudaStream_t stream = 0);
 
 void launch_scale_accumulate(const float* src, float* dst, float s, int n, cudaStream_t stream = 0);
 
@@ -663,6 +740,18 @@ void launch_ffn_down_fused_q3_k(const float* ffn_mid, const void* q_w2, const fl
 void launch_ffn_down_fused_q6_k(const float* ffn_mid, const void* q_w2, const float* residual,
                                 float* out, int K, int hidden_dim, cudaStream_t stream = 0);
 
+// Sandwich-norm variant (LFM3): writes down_output into out[], records a per-block
+// sum-of-squares into the thread-local scratch pool, then a follow-up kernel does
+// the global rms_norm + residual add. Two kernels, no cooperative grid sync
+// (which CUDA-graph capture cannot record).
+void launch_ffn_down_fused_q6_k_postnorm(const float* ffn_mid, const void* q_w2,
+                                         const float* residual, const float* gamma, float eps,
+                                         float* out, int K, int hidden_dim,
+                                         cudaStream_t stream = 0);
+
+void launch_ffn_down_fused_q8_0(const float* ffn_mid, const void* q_w2, const float* residual,
+                                float* out, int K, int hidden_dim, cudaStream_t stream = 0);
+
 void launch_output_proj_q4_0(const float* x, const void* q_weight, float* out, int K, int N,
                              cudaStream_t stream = 0);
 
@@ -709,6 +798,15 @@ void launch_dequant_f16_matrix(const void* q_data, float* out, int num_rows, int
 void launch_kv_rows_write(const float* k_row, const float* v_row, void* k_store, void* v_store,
                           void* k_mirror, void* v_mirror, const int64_t* dev_pos, int64_t host_row,
                           int kv_dim, int max_rows, int dtype_code, cudaStream_t stream = 0);
+
+// Reorder a ring-buffer KV store (physical rotation) into logical order
+// [window, kv_dim]. start_pos = position of the just-written token; the newest
+// row sits at start_pos % window, the oldest at (start_pos + 1) % window. When
+// the buffer has not yet wrapped (filled <= window) the order is already linear.
+// start_pos is read from dev_pos (device dynamic-param buffer, capture-safe) when
+// non-null, else from host_row. dst must be a planned [window, kv_dim] buffer.
+void launch_ring_gather(const float* src, float* dst, int kv_dim, int window,
+                        const int64_t* dev_pos, int64_t host_row, cudaStream_t stream = 0);
 
 void launch_quantize_q8_0_matrix(const float* data, void* q_data, int num_rows, int row_len,
                                  cudaStream_t stream = 0);
@@ -867,42 +965,97 @@ FORGE_DECL_PAGED_PREFILL(launch_paged_flash_attention_gqa_prefill_fp8_e5m2);
 //   k_page_ptrs/v_page_ptrs / page_ids: as above
 //   O:                 device FP32 output, [num_heads, head_dim]
 //   q_row_size:        bytes per KV row (full kv_dim = num_kv_heads*head_dim)
+//   kv_start:          first logical position to attend (inclusive). Enables
+//                      sliding-window layers to read only their last n rows
+//                      without building an additive mask: the loop walks
+//                      [kv_start, kv_len) while page indexing stays absolute.
+//                      Added after mask_row so existing call sites (which pass
+//                      only mask_row and a stream 0) keep their meaning.
 
 void launch_kv_scatter(const float* k_src, const float* v_src, void* const* k_page_ptrs,
                        void* const* v_page_ptrs, const int32_t* page_ids, int n_tokens, int64_t pos,
                        int page_size, int kv_dim, size_t k_row_bytes, size_t v_row_bytes,
                        KVCacheDType type_k, KVCacheDType type_v, cudaStream_t stream = 0);
 
+// Row-batched scatter for real multi-sequence decode (CUDA Graph capture path):
+// one launch serves `rows` sequences, each writing its single K/V token at
+// logical position d_pos[r] through its OWN page table page_ids_by_row[r].
+// k_src/v_src are flat [rows, kv_dim] FP32. All per-row variation (position,
+// page table) comes from device arrays, so the launch shape is identical every
+// step and safe to capture.
+void launch_kv_scatter_rows(const float* k_src, const float* v_src, void* const* k_page_ptrs,
+                            void* const* v_page_ptrs, const int32_t* const* page_ids_by_row,
+                            const int64_t* d_pos, int rows, int page_size, int kv_dim,
+                            size_t k_row_bytes, size_t v_row_bytes, KVCacheDType type_k,
+                            KVCacheDType type_v, cudaStream_t stream = 0);
+
 void launch_paged_flash_attention_gqa_decode_q4_0(
     const float* Q, void* const* k_page_ptrs, void* const* v_page_ptrs, const int32_t* page_ids,
     float* O, int kv_len, int num_heads, int num_kv_heads, int head_dim, int page_size,
-    size_t q_row_size, const float* mask_row = nullptr, cudaStream_t stream = 0);
+    size_t q_row_size, const float* mask_row = nullptr, int kv_start = 0, cudaStream_t stream = 0);
 
 void launch_paged_flash_attention_gqa_decode_f16(const float* Q, void* const* k_page_ptrs,
                                                  void* const* v_page_ptrs, const int32_t* page_ids,
                                                  float* O, int kv_len, int num_heads,
                                                  int num_kv_heads, int head_dim, int page_size,
                                                  size_t q_row_size, const float* mask_row = nullptr,
-                                                 cudaStream_t stream = 0);
+                                                 int kv_start = 0, cudaStream_t stream = 0);
 
 void launch_paged_flash_attention_gqa_decode_q8_0(
     const float* Q, void* const* k_page_ptrs, void* const* v_page_ptrs, const int32_t* page_ids,
     float* O, int kv_len, int num_heads, int num_kv_heads, int head_dim, int page_size,
-    size_t q_row_size, const float* mask_row = nullptr, cudaStream_t stream = 0);
+    size_t q_row_size, const float* mask_row = nullptr, int kv_start = 0, cudaStream_t stream = 0);
 
 void launch_paged_flash_attention_gqa_decode_fp32(
     const float* Q, void* const* k_page_ptrs, void* const* v_page_ptrs, const int32_t* page_ids,
     float* O, int kv_len, int num_heads, int num_kv_heads, int head_dim, int page_size,
-    size_t q_row_size, const float* mask_row = nullptr, cudaStream_t stream = 0);
+    size_t q_row_size, const float* mask_row = nullptr, int kv_start = 0, cudaStream_t stream = 0);
 
 void launch_paged_flash_attention_gqa_decode_fp8_e4m3(
     const float* Q, void* const* k_page_ptrs, void* const* v_page_ptrs, const int32_t* page_ids,
     float* O, int kv_len, int num_heads, int num_kv_heads, int head_dim, int page_size,
-    size_t q_row_size, const float* mask_row = nullptr, cudaStream_t stream = 0);
+    size_t q_row_size, const float* mask_row = nullptr, int kv_start = 0, cudaStream_t stream = 0);
 void launch_paged_flash_attention_gqa_decode_fp8_e5m2(
     const float* Q, void* const* k_page_ptrs, void* const* v_page_ptrs, const int32_t* page_ids,
     float* O, int kv_len, int num_heads, int num_kv_heads, int head_dim, int page_size,
-    size_t q_row_size, const float* mask_row = nullptr, cudaStream_t stream = 0);
+    size_t q_row_size, const float* mask_row = nullptr, int kv_start = 0, cudaStream_t stream = 0);
+
+// ---- Row-batched paged decode ----
+// One launch for the whole batch: grid = rows * num_heads. Q/O are flat
+// [rows, num_heads * head_dim] FP32; every row is one token of its own
+// sequence, so the page table (page_ids_by_row[row]), kv_len[row] and
+// kv_start[row] come from device arrays. The launch shape and argument set
+// are step-independent (a precondition for graph capture).
+// max_kv_len is used only to size the FP32 kernel's shared-memory page-base
+// stage. mask_row is not supported (SWA decode uses per-row kv_start).
+#define FORGE_DECL_PAGED_DECODE_ROWS(NAME)                                                        \
+    void NAME(const float* Q, void* const* k_page_ptrs, void* const* v_page_ptrs,                 \
+              const int32_t* const* page_ids_by_row, float* O, int rows, const int* d_kv_len,       \
+              const int* d_kv_start, int num_heads, int num_kv_heads, int head_dim, int page_size,  \
+              size_t q_row_size, int max_kv_len, cudaStream_t stream = 0)
+
+FORGE_DECL_PAGED_DECODE_ROWS(launch_paged_flash_attention_gqa_decode_rows_fp32);
+// FP32 row-batched paged decode with attention sinks (flint-style): math
+// identical to the plain variant, plus per-head sink logits joined into the
+// online softmax (running max = sinks[h], running sum = 1). sinks = [num_heads]
+// FP32 device array; must be a stable pointer across graph replays.
+void launch_paged_flash_attention_gqa_decode_rows_fp32_sinks(
+    const float* Q, void* const* k_page_ptrs, void* const* v_page_ptrs,
+    const int32_t* const* page_ids_by_row, float* O, int rows, const int* d_kv_len,
+    const int* d_kv_start, int num_heads, int num_kv_heads, int head_dim, int page_size,
+    size_t q_row_size, int max_kv_len, cudaStream_t stream, const float* sinks);
+void launch_paged_flash_attention_gqa_decode_rows_q8_0_sinks(
+    const float* Q, void* const* k_page_ptrs, void* const* v_page_ptrs,
+    const int32_t* const* page_ids_by_row, float* O, int rows, const int* d_kv_len,
+    const int* d_kv_start, int num_heads, int num_kv_heads, int head_dim, int page_size,
+    size_t q_row_size, int max_kv_len, cudaStream_t stream, const float* sinks);
+FORGE_DECL_PAGED_DECODE_ROWS(launch_paged_flash_attention_gqa_decode_rows_f16);
+FORGE_DECL_PAGED_DECODE_ROWS(launch_paged_flash_attention_gqa_decode_rows_q8_0);
+FORGE_DECL_PAGED_DECODE_ROWS(launch_paged_flash_attention_gqa_decode_rows_q4_0);
+FORGE_DECL_PAGED_DECODE_ROWS(launch_paged_flash_attention_gqa_decode_rows_fp8_e4m3);
+FORGE_DECL_PAGED_DECODE_ROWS(launch_paged_flash_attention_gqa_decode_rows_fp8_e5m2);
+
+#undef FORGE_DECL_PAGED_DECODE_ROWS
 
 // ---- MoE Router ----
 void launch_moe_router(const float* logits, int* expert_indices, float* expert_weights,
@@ -1020,6 +1173,23 @@ void launch_ssm_gated_delta_net(const float* q, const float* k, const float* v, 
 
 void launch_ssm_gated_norm(float* delta_out, const float* z, const float* norm_w, int seq_len,
                            int head_v_dim, int num_v_heads, float eps, cudaStream_t stream = 0);
+
+// Graph-typed variants: dst 注入每节点只有一个计划输出, 多输出内核按 part 拆开,
+// 就地内核提供 out-of-place 版本（读计划输入, 写计划 dst）。
+// part 语义: preprocess 0=gate(softplus) 1=beta(sigmoid); silu_split 0=q 1=k 2=v。
+void launch_ssm_preprocess_part(const float* alpha, const float* beta, const float* dt_bias,
+                                const float* ssm_a, float* out, int seq_len, int num_v_heads,
+                                int part, cudaStream_t stream = 0);
+
+void launch_ssm_silu_split_part(const float* conv_out, float* out, int seq_len, int key_dim,
+                                int value_dim, int part, cudaStream_t stream = 0);
+
+void launch_ssm_per_head_l2norm_out(const float* in, float* out, int seq_len, int num_heads,
+                                    int head_dim, float eps, cudaStream_t stream = 0);
+
+void launch_ssm_gated_norm_out(const float* delta_in, const float* z, const float* norm_w,
+                               float* out, int seq_len, int head_v_dim, int num_v_heads, float eps,
+                               cudaStream_t stream = 0);
 
 // ---- LFM2 shortconv ----
 // Splits the fused shortconv in_proj output [T, 3H] (b|c|x chunks) into

@@ -6,23 +6,38 @@ typedef CUstream_st* cudaStream_t;
 namespace forge {
 namespace cuda {
 
+// NOTE: default arguments (stream = 0) for these functions live only in
+// include/forge/cuda_kernels.h. Do not repeat them here -- a default argument
+// may only be specified once per declaration across a translation unit.
 void launch_add_bias(const float* data, const float* bias, float* out, int n,
-                     cudaStream_t stream = 0);
+                     cudaStream_t stream);
 
-void launch_multiply(const float* a, const float* b, float* out, int n, cudaStream_t stream = 0);
+void launch_multiply(const float* a, const float* b, float* out, int n, cudaStream_t stream);
 
 void launch_silu_multiply(const float* gate, const float* up, float* out, int n,
-                          cudaStream_t stream = 0);
+                          cudaStream_t stream);
 
 void launch_gelu_multiply(const float* gate, const float* up, float* out, int n,
-                          cudaStream_t stream = 0);
+                          cudaStream_t stream);
+
+// Gemma3/4 per-layer embedding gate: out[s][d] = gelu(gate[s][d]) *
+// ple[(row + s) * n_per * n_layer + layer_idx * n_per + d].
+void launch_gelu_mul_per_layer(const float* gate, const float* ple, float* out, int seq_len,
+                               int n_per, int n_layer, int layer_idx, int row_offset,
+                               const int* row_offset_dev, cudaStream_t stream);
 
 void launch_split_q_gate(const float* q_full, float* q, float* gate,
                          int seq_len, int num_heads, int head_dim,
-                         cudaStream_t stream = 0);
+                         cudaStream_t stream);
 
 void launch_sigmoid_multiply(const float* gate, float* data, int n,
-                             cudaStream_t stream = 0);
+                             cudaStream_t stream);
+
+// LFM3 per-head gated attention (out-of-place): out[s,h*head_dim+d] =
+// x[s,h*head_dim+d] * sigmoid(gate[s,h]). gate is [M, n_head]; x is
+// [M, n_head*head_dim].
+void launch_sigmoid_mul_head(const float* gate, const float* x, float* out, int seq_len,
+                            int num_heads, int head_dim, cudaStream_t stream = 0);
 
 }  // namespace cuda
 }  // namespace forge

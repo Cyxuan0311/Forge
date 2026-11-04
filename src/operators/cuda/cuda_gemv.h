@@ -146,6 +146,12 @@ void launch_gemv_iq1_m_q8_1(const float* x, const void* q_weight, float* out, in
 void launch_gemv_iq1_m_q8_1_batch(const float* x, const void* q_weight, float* out,
                                     int M, int K, int N, cudaStream_t stream = 0);
 
+// ---- IQ1_S GEMV (Q8_1 + dp4a, 8x50B/256elem; requires ds.y sub-block sums) ----
+void launch_gemv_iq1_s_q8_1(const float* x, const void* q_weight, float* out, int K, int N,
+                              cudaStream_t stream = 0);
+void launch_gemv_iq1_s_q8_1_batch(const float* x, const void* q_weight, float* out,
+                                    int M, int K, int N, cudaStream_t stream = 0);
+
 // ---- Q4_1 GEMV (Q8_1 + dp4a, Phase 5) ----
 void launch_gemv_q4_1_q8_1(const float* x, const void* q_weight, float* out, int K, int N,
                              cudaStream_t stream = 0);

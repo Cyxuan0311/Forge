@@ -9,6 +9,7 @@
 #include "cuda_common.h"
 #include "cuda_rms_norm.h"
 #include "forge/fp8_utils.h"
+#include "forge/cuda_stream_route.h"  // CUDA Graph capture stream routing
 
 namespace forge {
 namespace cuda {
@@ -104,6 +105,7 @@ __global__ void rms_norm_kernel(const float* x, const float* weight, float* out,
 
 void launch_rms_norm(const float* x, const float* weight, float* out, int rows, int cols, float eps,
                      cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     int threads = std::min(cols, 1024);
     rms_norm_kernel<<<rows, threads, 0, stream>>>(x, weight, out, rows, cols, eps);
 }
@@ -162,6 +164,7 @@ __global__ void rms_norm_kernel_fp16(const __half* x, const __half* weight, __ha
 
 void launch_rms_norm_fp16(const __half* x, const __half* weight, __half* out, int rows, int cols,
                           float eps, cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     int threads = std::min(cols, 1024);
     rms_norm_kernel_fp16<<<rows, threads, 0, stream>>>(x, weight, out, rows, cols, eps);
 }
@@ -215,6 +218,7 @@ __global__ void rms_norm_unweighted_kernel(const float* x, float* out, int rows,
 
 void launch_rms_norm_unweighted(const float* x, float* out, int rows, int cols, float eps,
                                 cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     int threads = std::min(cols, 1024);
     rms_norm_unweighted_kernel<<<rows, threads, 0, stream>>>(x, out, rows, cols, eps);
 }
@@ -267,6 +271,7 @@ __global__ void rms_norm_unweighted_kernel_fp16(const __half* x, __half* out, in
 
 void launch_rms_norm_unweighted_fp16(const __half* x, __half* out, int rows, int cols, float eps,
                                      cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     int threads = std::min(cols, 1024);
     rms_norm_unweighted_kernel_fp16<<<rows, threads, 0, stream>>>(x, out, rows, cols, eps);
 }
@@ -326,6 +331,7 @@ __global__ void rms_norm_kernel_bf16(const __nv_bfloat16* x, const __nv_bfloat16
 
 void launch_rms_norm_bf16(const __nv_bfloat16* x, const __nv_bfloat16* weight, __nv_bfloat16* out,
                            int rows, int cols, float eps, cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     int threads = std::min(cols, 1024);
     rms_norm_kernel_bf16<<<rows, threads, 0, stream>>>(x, weight, out, rows, cols, eps);
 }
@@ -378,6 +384,7 @@ __global__ void rms_norm_unweighted_kernel_bf16(const __nv_bfloat16* x, __nv_bfl
 
 void launch_rms_norm_unweighted_bf16(const __nv_bfloat16* x, __nv_bfloat16* out, int rows, int cols,
                                      float eps, cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     int threads = std::min(cols, 1024);
     rms_norm_unweighted_kernel_bf16<<<rows, threads, 0, stream>>>(x, out, rows, cols, eps);
 }
@@ -514,6 +521,7 @@ __global__ void rms_norm_kernel_fp8_vec16(const uint8_t* x, const uint8_t* weigh
 
 void launch_rms_norm_fp8(const uint8_t* x, const uint8_t* weight, uint8_t* out, int rows, int cols,
                          float eps, cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     // 6-C-2.7: dispatch to the vectorized kernel only when every row start
     // keeps 16B alignment (cols % 16 == 0 plus aligned bases); otherwise the
     // scalar kernel stays the fallback for arbitrary layouts.
@@ -644,6 +652,7 @@ __global__ void rms_norm_unweighted_kernel_fp8_vec16(const uint8_t* x, uint8_t* 
 
 void launch_rms_norm_unweighted_fp8(const uint8_t* x, uint8_t* out, int rows, int cols, float eps,
                                     cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     bool vec_ok = (cols % 16 == 0) && (reinterpret_cast<uintptr_t>(x) % 16 == 0) &&
                   (reinterpret_cast<uintptr_t>(out) % 16 == 0);
     if (vec_ok) {

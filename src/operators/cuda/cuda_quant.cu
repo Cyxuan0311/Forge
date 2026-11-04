@@ -7,6 +7,7 @@
 #include "cuda_common.h"
 #include "forge/cuda_kernels.h"
 #include "forge/fp8_utils.h"
+#include "forge/cuda_stream_route.h"  // CUDA Graph capture stream routing
 
 namespace forge {
 
@@ -1204,6 +1205,7 @@ void launch_argmax(const float* data, int32_t* out_idx, int n, cudaStream_t stre
 
 void launch_cublas_sgemm(const float* A, const float* B, float* C, int M, int K, int N, bool transB,
                          cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
 #if FORGE_USE_CUBLAS
     cublasHandle_t handle = get_cublas_handle(stream);
 
@@ -1226,6 +1228,7 @@ void launch_cublas_sgemm(const float* A, const float* B, float* C, int M, int K,
 // accumulation still happens in FP32 (CUBLAS_COMPUTE_32F).
 void launch_cublas_gemm_fp16_fp32(const float* A, const void* B, float* C, int M, int K, int N,
                                   bool transB, cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
 #if FORGE_USE_CUBLAS
     cublasHandle_t handle = get_cublas_handle(stream);
 
@@ -1271,6 +1274,7 @@ void launch_cublas_gemm_fp16_fp32(const float* A, const void* B, float* C, int M
 // quantized weight, or launch_cublas_gemm_fp16_fp32, which produces FP32 output).
 void launch_cublas_gemm_fp16(const __half* A, const __half* B, __half* C, int M, int K, int N,
                              bool transB, cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
 #if FORGE_USE_CUBLAS
     cublasHandle_t handle = get_cublas_handle(stream);
 
@@ -1305,6 +1309,7 @@ void launch_cublas_gemm_fp16(const __half* A, const __half* B, __half* C, int M,
 // SIMT GEMM with no Tensor Core involvement.
 void launch_cublas_gemm_bf16_fp32(const float* A, const void* B, float* C, int M, int K, int N,
                                   bool transB, cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
 #if FORGE_USE_CUBLAS
     cublasHandle_t handle = get_cublas_handle(stream);
 
@@ -1349,6 +1354,7 @@ void launch_cublas_gemm_bf16_fp32(const float* A, const void* B, float* C, int M
 // Tensor::BF16 flows straight into cuBLAS with no FP32 detour.
 void launch_cublas_gemm_bf16(const __nv_bfloat16* A, const __nv_bfloat16* B, __nv_bfloat16* C, int M,
                              int K, int N, bool transB, cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
 #if FORGE_USE_CUBLAS
     cublasHandle_t handle = get_cublas_handle(stream);
 
@@ -1390,6 +1396,7 @@ void* dequant_scratch(size_t b_bytes);
 // computes each weight's FP16 form once and reuses it.
 bool launch_cublas_gemm_quant_fp16(DataType dt, const float* A, const void* B_q, float* C, int M,
                                    int K, int N, bool transB, cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
 #if FORGE_USE_CUBLAS
     switch (dt) {
     case DataType::Q4_0:
@@ -2730,12 +2737,15 @@ void launch_repeat_penalty(float* logits, const int32_t* token_history, int n_hi
 __global__ void kv_rows_write_f32_kernel(const float* __restrict__ k_row,
                                          const float* __restrict__ v_row,
                                          float* __restrict__ k_store, float* __restrict__ v_store,
-                                         int kv_dim, const int64_t* __restrict__ dev_row,
-                                         int64_t host_row) {
+                                         int kv_dim, int max_rows,
+                                         const int64_t* __restrict__ dev_row, int64_t host_row) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= kv_dim)
         return;
-    const int64_t row = dev_row ? *dev_row : host_row;
+    // row = pos % max_rows: 非 ring 层 max_rows = 总容量 > pos（恒等于 pos）；
+    // ring 层 max_rows = 窗口大小，写行环绕 —— 捕获安全（max_rows 在构建期烘焙）。
+    int64_t row = dev_row ? *dev_row : host_row;
+    if (max_rows > 0) row %= max_rows;
     k_store[row * kv_dim + i] = k_row[i];
     v_store[row * kv_dim + i] = v_row[i];
 }
@@ -2744,12 +2754,13 @@ __global__ void kv_rows_write_f16_kernel(const float* __restrict__ k_row,
                                          const float* __restrict__ v_row,
                                          __half* __restrict__ k_store, __half* __restrict__ v_store,
                                          float* __restrict__ k_mirror, float* __restrict__ v_mirror,
-                                         int kv_dim, const int64_t* __restrict__ dev_row,
-                                         int64_t host_row) {
+                                         int kv_dim, int max_rows,
+                                         const int64_t* __restrict__ dev_row, int64_t host_row) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= kv_dim)
         return;
-    const int64_t row = dev_row ? *dev_row : host_row;
+    int64_t row = dev_row ? *dev_row : host_row;
+    if (max_rows > 0) row %= max_rows;
     const __half kh = __float2half(k_row[i]);
     const __half vh = __float2half(v_row[i]);
     k_store[row * kv_dim + i] = kh;
@@ -2763,8 +2774,7 @@ __global__ void kv_rows_write_f16_kernel(const float* __restrict__ k_row,
 void launch_kv_rows_write(const float* k_row, const float* v_row, void* k_store, void* v_store,
                           void* k_mirror, void* v_mirror, const int64_t* dev_pos, int64_t host_row,
                           int kv_dim, int max_rows, int dtype_code, cudaStream_t stream) {
-    (void)max_rows;  // bounds validated host-side by cpy_k_kernel_dst (store sizing)
-    if (!k_row || !v_row || !k_store || !v_store || kv_dim <= 0)
+    if (!k_row || !v_row || !k_store || !v_store || kv_dim <= 0 || max_rows <= 0)
         return;
     int threads = 256;
     int blocks = (kv_dim + threads - 1) / threads;
@@ -2772,13 +2782,13 @@ void launch_kv_rows_write(const float* k_row, const float* v_row, void* k_store,
     case 0:  // KVCacheDType::FP32 (cuda_kernels.h only forward-declares the enum)
         kv_rows_write_f32_kernel<<<blocks, threads, 0, stream>>>(
             k_row, v_row, static_cast<float*>(k_store), static_cast<float*>(v_store), kv_dim,
-            dev_pos, host_row);
+            max_rows, dev_pos, host_row);
         break;
     case 1:  // KVCacheDType::F16
         kv_rows_write_f16_kernel<<<blocks, threads, 0, stream>>>(
             k_row, v_row, static_cast<__half*>(k_store), static_cast<__half*>(v_store),
-            static_cast<float*>(k_mirror), static_cast<float*>(v_mirror), kv_dim, dev_pos,
-            host_row);
+            static_cast<float*>(k_mirror), static_cast<float*>(v_mirror), kv_dim, max_rows,
+            dev_pos, host_row);
         break;
     default:
         fprintf(stderr, "[ERROR] launch_kv_rows_write: unsupported KV dtype_code=%d "
@@ -2786,6 +2796,48 @@ void launch_kv_rows_write(const float* k_row, const float* v_row, void* k_store,
                 dtype_code);
         break;
     }
+}
+
+// ---- Ring-buffer KV gather (SWA layers, decode graph path) ----
+// Produces a logically-ordered [window, kv_dim] view from the physically
+// rotated store. See launch_ring_gather() doc comment in cuda_kernels.h.
+// One-thread-per-element: the store is [window, kv_dim] (<=262KB for LFM3), so
+// launching a single 256-thread block left the GPU massively under-utilized and
+// each thread serialized kv_dim dependent loads -> ~720us per call. Gridding
+// over every element saturates the SMs and hides memory latency (<0.3ms).
+__global__ void ring_gather_kernel(const float* __restrict__ src, float* __restrict__ dst,
+                                   int kv_dim, int window, const int64_t* __restrict__ dev_pos,
+                                   int64_t host_row) {
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t total = static_cast<int64_t>(window) * kv_dim;
+    if (idx >= total)
+        return;
+    int64_t l = idx / kv_dim;  // logical row in [0, window)
+    int c = static_cast<int>(idx % kv_dim);
+    int64_t start_pos = dev_pos ? *dev_pos : host_row;
+    int64_t filled = start_pos + 1;
+    // Non-wrapped: rows [0 .. filled) already hold positions [0 .. start_pos]
+    // in linear order. Wrapped: rotate so the oldest ((start_pos+1) % window)
+    // comes first.
+    int src_row;
+    if (filled <= window) {
+        src_row = static_cast<int>(l);
+    } else {
+        int64_t cursor = (start_pos + 1) % window;  // oldest position
+        src_row = static_cast<int>((cursor + l) % window);
+    }
+    dst[idx] = src[static_cast<int64_t>(src_row) * kv_dim + c];
+}
+
+void launch_ring_gather(const float* src, float* dst, int kv_dim, int window,
+                        const int64_t* dev_pos, int64_t host_row, cudaStream_t stream) {
+    if (!src || !dst || kv_dim <= 0 || window <= 0)
+        return;
+    int64_t total = static_cast<int64_t>(window) * kv_dim;
+    int threads = 256;
+    int blocks = static_cast<int>((total + threads - 1) / threads);
+    ring_gather_kernel<<<blocks, threads, 0, stream>>>(src, dst, kv_dim, window, dev_pos,
+                                                      host_row);
 }
 
 }  // namespace cuda

@@ -251,6 +251,13 @@ int tc_min_m(DataType dt) {
 
 // M == 1 single-row GEMV selection. Env overrides never apply to decode (the
 // pre-Phase-4 M == 1 branch never consulted FORGE_MATMUL_PATH etc.).
+// Small output width: the quantized dp4a GEMV/MMQ kernels are run-to-run
+// non-deterministic for small N (e.g. LFM3's per-head attention gate, where
+// N == num_heads). That makes greedy generation vary between runs. Route these
+// through the deterministic on-device dequant + cuBLAS/GEMV path; small N is
+// cheap either way, and dequant is correct for every dtype with a dequant kernel.
+constexpr int kSmallOutWidth = 64;
+
 KernelVariant select_gemv(const KernelProblem& p) {
     // 6-C-4.2/4.3: FP8 E4M3 decode (M == 1) -> hand-written GEMV. M > 1 FP8 stays
     // on the CUTLASS GEMM path (select_matmul never sends M == 1 here), so FP8
@@ -259,6 +266,8 @@ KernelVariant select_gemv(const KernelProblem& p) {
         return fp8_gemm_supported() ? KernelVariant::MATMUL_FP8_E4M3_GEMV
                                     : KernelVariant::UNSUPPORTED;
     }
+    if (p.N <= kSmallOutWidth && lookup_dequant_matrix(p.dtype))
+        return KernelVariant::GEMV_DEQUANT_TRANSB;
     if (lookup_gemv(p.dtype))
         return KernelVariant::GEMV_Q8_1;
     if (is_quantized_type(p.dtype)) {
@@ -340,6 +349,11 @@ KernelVariant select_matmul(const KernelProblem& p) {
     // M > 1 (prefill / MMQ).
     if (!is_quantized_type(p.dtype))
         return KernelVariant::MATMUL_CUBLAS;
+    // Small output width: the dp4a MMQ kernel is run-to-run non-deterministic for
+    // small N (e.g. LFM3's per-head attention gate). Route through the
+    // deterministic on-device dequant + cuBLAS path. Small N is cheap either way.
+    if (p.N <= kSmallOutWidth && lookup_dequant_matrix(p.dtype))
+        return KernelVariant::MATMUL_DEQUANT_CUBLAS;
     // Quantized B. Two compute paths (Phase 3):
     //   * DP4A        — INT8 SIMT dot products (MMQ tiled kernel, or batched
     //                    GEMV for dtypes without an MMQ kernel).

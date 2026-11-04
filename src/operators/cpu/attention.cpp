@@ -32,7 +32,8 @@ namespace ops {
 static void flash_attn_prefill_head(
     const float* q_data, const float* k_data, const float* v_data,
     float* out_data, int q_len, int kv_len, int num_heads, int num_kv_heads,
-    int head_dim, int h, const float* mask_data, bool causal, float scale) {
+    int head_dim, int h, const float* mask_data, bool causal, float scale,
+    const float* sinks = nullptr) {
     const int kv_group_size = num_heads / num_kv_heads;
     const int kv_h = h / kv_group_size;
     const int q_stride  = num_heads * head_dim;
@@ -63,7 +64,12 @@ static void flash_attn_prefill_head(
             const float* qr = q_head + (size_t)(i + tq) * q_stride;
             std::memcpy(Q_q.data() + (size_t)tq * head_dim, qr, (size_t)head_dim * sizeof(float));
         }
-        for (int tq = 0; tq < tile_q; ++tq) { M[tq] = -1e30f; S[tq] = 0.0f; }
+        // Attention-sink init (flint-style): the per-head sink logit is a
+        // virtual first position (m=sinks[h], l=1, acc=0).
+        for (int tq = 0; tq < tile_q; ++tq) {
+            M[tq] = sinks ? sinks[h] : -1e30f;
+            S[tq] = sinks ? 1.0f : 0.0f;
+        }
         std::memset(VKQ32.data(), 0, (size_t)tile_q * head_dim * sizeof(float));
 
         for (int ic = 0; ic < kv_len; ic += BLOCK_KV) {
@@ -273,7 +279,7 @@ static void flash_attn_prefill_head_splitkv(const float* q_data, const float* k_
                                             const float* v_data, float* out_data, int q_len,
                                             int kv_len, int num_heads, int num_kv_heads,
                                             int head_dim, const float* mask_data, bool causal,
-                                            float scale) {
+                                            float scale, const float* sinks = nullptr) {
     const int row_elems = head_dim + 2;
     const int nth = forge::cpu::get_num_threads();
     // Target ~3x the core count of parallel units. For causal, chunk 0 is visible
@@ -301,7 +307,8 @@ static void flash_attn_prefill_head_splitkv(const float* q_data, const float* k_
         forge::cpu::parallel_for_chunks(num_heads, 1, [&](int h0, int h1) {
             for (int h = h0; h < h1; ++h) {
                 flash_attn_prefill_head(q_data, k_data, v_data, out_data, q_len, kv_len, num_heads,
-                                        num_kv_heads, head_dim, h, mask_data, causal, scale);
+                                        num_kv_heads, head_dim, h, mask_data, causal, scale,
+                                        sinks);
             }
         });
         return;
@@ -335,9 +342,12 @@ static void flash_attn_prefill_head_splitkv(const float* q_data, const float* k_
                 if (pc[0] > m_g) m_g = pc[0];
             }
             float* orow = out_head + (size_t)i * num_heads * head_dim;
+            // Attention-sink (flint-style): fold the per-head sink logit into
+            // the merged softmax as a virtual position (weight exp(sink-m), acc 0).
+            if (sinks) m_g = std::max(m_g, sinks[h]);
             if (m_g == -1e30f) { std::memset(orow, 0, head_dim * sizeof(float)); continue; }
             std::memset(acc.data(), 0, head_dim * sizeof(float));
-            float l_g = 0.0f;
+            float l_g = sinks ? std::exp(sinks[h] - m_g) : 0.0f;
             for (int c = 0; c < num_kv_chunks; ++c) {
                 const float* pc = partials.data() +
                     (size_t)((h * num_kv_chunks + c) * q_len + i) * row_elems;
@@ -705,7 +715,8 @@ TensorPtr scaled_dot_product_attention_2d_masked(const TensorPtr& q, const Tenso
 TensorPtr scaled_dot_product_attention_2d_gqa(const TensorPtr& q, const TensorPtr& k,
                                               const TensorPtr& v, int q_len, int kv_len,
                                               int num_heads, int num_kv_heads, int head_dim,
-                                              const TensorPtr& mask, bool causal) {
+                                              const TensorPtr& mask, bool causal,
+                                              const float* sinks) {
     // 6-B-1 (P1): reads Q/K/V (/mask) as float* below -- BF16 has no kernel.
     require_no_bf16("scaled_dot_product_attention_2d_gqa/q", OpType::FLASH_ATTN_GQA, q->dtype());
     require_no_bf16("scaled_dot_product_attention_2d_gqa/k", OpType::FLASH_ATTN_GQA, k->dtype());
@@ -753,7 +764,7 @@ TensorPtr scaled_dot_product_attention_2d_gqa(const TensorPtr& q, const TensorPt
             // Decode path (supported head_dim)
             cuda::launch_flash_attention_gqa_decode(q_data, k_data, v_data, out_data,
                                                      kv_len, num_heads, num_kv_heads, head_dim,
-                                                     mask_ptr);
+                                                     mask_ptr, nullptr, nullptr, sinks);
             return out;
         } else if (q_len > 1) {
             // Prefill path
@@ -799,7 +810,10 @@ TensorPtr scaled_dot_product_attention_2d_gqa(const TensorPtr& q, const TensorPt
                 const int kv_h = h / kv_group_size;
                 const float* q_row = q_data + h * head_dim;
                 float* out_row = host_out.data() + h * head_dim;
-                float max_val = -1e30f, sum_exp = 0.0f;
+                // Attention-sink init (flint-style): the per-head sink logit is
+                // a virtual first position (m=sinks[h], l=1, acc=0).
+                float max_val = sinks ? sinks[h] : -1e30f;
+                float sum_exp = sinks ? 1.0f : 0.0f;
                 std::memset(out_row, 0, head_dim * sizeof(float));
                 for (int j = 0; j < kv_len; ++j) {
                     const float* k_row =
@@ -886,7 +900,10 @@ TensorPtr scaled_dot_product_attention_2d_gqa(const TensorPtr& q, const TensorPt
                     const int64_t base = ((int64_t)h * num_kv_chunks + c) * pstride;
                     if (partials[base] > m_g) m_g = partials[base];
                 }
-                float l_g = 0.0f;
+                // Attention-sink (flint-style): fold the per-head sink logit
+                // into the merged softmax as a virtual position.
+                if (sinks) m_g = std::max(m_g, sinks[h]);
+                float l_g = sinks ? std::exp(sinks[h] - m_g) : 0.0f;
                 for (int c = 0; c < num_kv_chunks; ++c) {
                     const int64_t base = ((int64_t)h * num_kv_chunks + c) * pstride;
                     const float m_c = partials[base];
@@ -908,7 +925,7 @@ TensorPtr scaled_dot_product_attention_2d_gqa(const TensorPtr& q, const TensorPt
         PERF_SCOPE("attention/qk_dot");
         flash_attn_prefill_head_splitkv(q_data, k_data, v_data, host_out.data(), q_len, kv_len,
                                         num_heads, num_kv_heads, head_dim, mask_data, causal,
-                                        scale);
+                                        scale, sinks);
     }
 
     std::memcpy(out->data(), host_out.data(), host_out.size() * sizeof(float));

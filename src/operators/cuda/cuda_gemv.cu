@@ -4,6 +4,7 @@
 #include "forge/cuda_kernels.h"
 #include "../cpu/common/quant_tables_iq13.h"  // iq1s_grid, iq3xxs_grid (host)
 #include <cstdlib>                            // getenv/atoi (A/B 调试开关)
+#include "forge/cuda_stream_route.h"  // CUDA Graph capture stream routing
 
 // IQ-type constant tables.
 // NOTE: extern __constant__ does NOT reliably link across TUs with NVCC
@@ -13,27 +14,12 @@
 static __constant__ uint8_t  c_kmask_iq2xs[8];
 static __constant__ uint64_t c_iq2xxs_grid[256];
 static __constant__ uint64_t c_iq2s_grid[1024];
-static __constant__ int8_t   c_kvalues_iq4nl[16];
-static __constant__ uint8_t  c_ksigns_iq2xs[128];
-static __constant__ uint64_t c_iq2xs_grid[512];
 static __constant__ uint32_t c_iq3s_grid[512];
 static __constant__ uint32_t c_iq3xxs_grid[256];
 static __constant__ uint64_t c_iq1s_grid[2048];
 
 // IQ1_M delta correction (matches llama.cpp IQ1M_DELTA = 0.125f).
 static constexpr float FORGE_IQ1M_DELTA = 0.125f;
-
-// Host-side ksigns data (mirrors h_ksigns_iq2xs in cuda_quant.cu)
-static const uint8_t h_ksigns_iq2xs_gemv[128] = {
-      0, 129, 130,   3, 132,   5,   6, 135, 136,   9,  10, 139,  12, 141, 142,  15,
-    144,  17,  18, 147,  20, 149, 150,  23,  24, 153, 154,  27, 156,  29,  30, 159,
-    160,  33,  34, 163,  36, 165, 166,  39,  40, 169, 170,  43, 172,  45,  46, 175,
-     48, 177, 178,  51, 180,  53,  54, 183, 184,  57,  58, 187,  60, 189, 190,  63,
-    192,  65,  66, 195,  68, 197, 198,  71,  72, 201, 202,  75, 204,  77,  78, 207,
-     80, 209, 210,  83, 212,  85,  86, 215, 216,  89,  90, 219,  92, 221, 222,  95,
-     96, 225, 226,  99, 228, 101, 102, 231, 232, 105, 106, 235, 108, 237, 238, 111,
-    240, 113, 114, 243, 116, 245, 246, 119, 120, 249, 250, 123, 252, 125, 126, 255,
-};
 
 static const uint8_t h_kmask_iq2xs_gemv[8] = {1, 2, 4, 8, 16, 32, 64, 128};
 
@@ -254,14 +240,20 @@ __global__ void quantize_q8_1_kernel(
     for (int s = 0; s * 32 < n_el; ++s) {
         int send = min(32, n_el - s * 32);
         block_q8_1_gemv& blk = q8[gbase + s];
-        blk.ds = make_float2(d, 0.0f);
         int8_t* qs = blk.qs;
         int ebase = base + s * 32;
+        // IQ1_S 的 vec_dot 需要 llama.cpp block_q8_1.ds.y 语义:
+        // s = 本 32 元素子块的 x 求和 (delta 校正项 d * ds.y * delta 用它重建
+        // 1-bit 网格的均值偏移)。其余所有 kernel 只读 ds.x, 这里回填 ds.y 是
+        // 纯增量改动, 不影响既有数值路径。
+        float xsum = 0.0f;
         for (int j = 0; j < send; ++j) {
             float v = iscale * xr[ebase + j];
             v = fminf(fmaxf(v, -127.0f), 127.0f);
             qs[j] = static_cast<int8_t>(__float2int_rn(v));
+            xsum += xr[ebase + j];
         }
+        blk.ds = make_float2(d, xsum);
     }
 }
 
@@ -1233,13 +1225,19 @@ __global__ void gemv_q8_0_q8_1_kernel(
 
 void launch_gemv_q8_0_q8_1(const float* x, const void* q_weight, float* out,
                              int K, int N, cudaStream_t stream) {
-    int num_q8_blocks = (K + 31) / 32;
-    int nb = (K + 255) / 256;
-    size_t q8_bytes = (size_t)nb * 8 * sizeof(block_q8_1_gemv);
-    void* q8_buf = scratch_pool().ensure(q8_bytes);
-    auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    int q8_threads = 256, q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
-    quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, 1);
+    // Step 1: Quantize x to Q8_1 format (or reuse the shared-x slot, B4)
+    auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
+    if (x_q8 == nullptr) {
+        int num_q8_blocks = (K + 31) / 32;
+        int nb = (K + 255) / 256;
+        size_t q8_bytes = (size_t)nb * 8 * sizeof(block_q8_1_gemv);
+        void* q8_buf = scratch_pool().ensure(q8_bytes);
+        x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
+        int q8_threads = 256, q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
+        quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, 1);
+    }
+
+    // Step 2: Launch Q8_0 x Q8_1 GEMV kernel
     int warps_per_block = 8, threads = warps_per_block * 32;
     int grid_blocks = (N + warps_per_block - 1) / warps_per_block;
     gemv_q8_0_q8_1_kernel<<<grid_blocks, threads, 0, stream>>>(
@@ -1767,35 +1765,6 @@ void launch_gemv_q5_1_q8_1_batch(const float* x, const void* q_weight, float* ou
 // IQ4_NL GEMV - Q8_1 + table lookup (32 elem/block, 18 bytes)
 // ============================================================================
 
-static __device__ __forceinline__ float vec_dot_iq4_nl_q8_1(
-    const uint8_t* __restrict__ block_ptr,
-    const block_q8_1_gemv* __restrict__ q8_blk)
-{
-    float d = __half2float(reinterpret_cast<const __half&>(*(const uint16_t*)block_ptr));
-    float d8 = q8_blk->ds.x;
-
-    // IQ4_NL blocks are 18 bytes (2B half scale + 16B data), so (block_ptr + 2)
-    // is only 2-byte aligned when the block index is odd. Copy the 16 data bytes
-    // into an aligned local buffer before doing 4-byte int reads.
-    alignas(4) uint8_t tmp[16];
-#pragma unroll
-    for (int j = 0; j < 16; ++j)
-        tmp[j] = block_ptr[2 + j];
-    const int* qs = reinterpret_cast<const int*>(tmp);
-    const int* q8i = (const int*)q8_blk->qs;
-
-    int sumi = 0;
-    for (int j = 0; j < 4; ++j) {
-        // llama.cpp pairs v.x with q8[iqs+l] (activation [4j..4j+3]) and
-        // v.y with q8[iqs+l+4] (activation [4j+16..4j+19]).
-        const int2 v = get_int_from_table_16(qs[j], c_kvalues_iq4nl);
-        sumi = forge_dp4a(v.x, q8i[j], sumi);
-        sumi = forge_dp4a(v.y, q8i[j + 4], sumi);
-    }
-
-    return d * d8 * (float)sumi;
-}
-
 __global__ void gemv_iq4_nl_q8_1_kernel(
     const block_q8_1_gemv* __restrict__ x_q8,
     const uint8_t* __restrict__ q_weight, float* __restrict__ out, int K, int N)
@@ -1927,6 +1896,39 @@ static __device__ __forceinline__ float vec_dot_iq4_xs_q8_1(
         acc += d_s * d8 * (float)dot;
     }
     return acc;
+}
+
+// MoE DT 泛型内核用的 iq4_xs 适配形式: 子块级 (kbx=超块索引 0..7, iqs=32 元素
+// 子块 0..7)。数值与上面的整块形式逐位一致 (同一 scale/表格语义)。
+static __device__ __forceinline__ float vec_dot_iq4_xs_q8_1_moe(
+    const void* __restrict__ vbq, const block_q8_1_gemv* __restrict__ bq8_1,
+    const int& kbx, const int& iqs)
+{
+    const uint8_t* block_ptr = (const uint8_t*)vbq + kbx * 136;
+    float d = __half2float(reinterpret_cast<const __half&>(*(const uint16_t*)block_ptr));
+    uint16_t h = *(const uint16_t*)(block_ptr + 2);
+    const uint8_t* scales_l = block_ptr + 4;
+    const uint8_t* qs = block_ptr + 8;
+
+    int g = iqs;
+    int hbits = (h >> (2 * g)) & 0x3;
+    uint8_t ls_byte = scales_l[g / 2];
+    int ls_low = (g & 1) ? (ls_byte >> 4) : (ls_byte & 0xf);
+    int ls6 = ls_low | (hbits << 4);
+
+    const int* qs_g = (const int*)(qs + (size_t)g * 16);
+    const block_q8_1_gemv* q8b = bq8_1 + g;  // row_q8 已定位到本超块的 8 个子块
+    const int* q8i = (const int*)q8b->qs;
+    float d8 = q8b->ds.x;
+
+    int dot = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int2 v = get_int_from_table_16(qs_g[j], c_kvalues_iq4nl);
+        dot = forge_dp4a(v.x, q8i[j], dot);
+        dot = forge_dp4a(v.y, q8i[j + 4], dot);
+    }
+    return d * (float)(ls6 - 32) * d8 * (float)dot;
 }
 
 __global__ void gemv_iq4_xs_q8_1_kernel(
@@ -2509,6 +2511,14 @@ template <> struct MoeIqTraits<DataType::IQ1_M> {
     static constexpr int BS = 56;  // 32 + 16 + 8
     static constexpr int QI = 8;   // iqs stride 1
 };
+template <> struct MoeIqTraits<DataType::IQ1_S> {
+    static constexpr int BS = 50;   // 50 bytes per 256-element block (8 × 32-elem sub-blocks)
+    static constexpr int QI = 8;    // iqs stride 1
+};
+template <> struct MoeIqTraits<DataType::IQ4_XS> {
+    static constexpr int BS = 136;  // 2 + 2 + 4 + 128
+    static constexpr int QI = 8;    // iqs stride 1 (32-element sub-blocks)
+};
 
 // A/B 调试用: FORGE_MOE_RPB 覆盖每 warp 输出行数 (默认 16)。
 static inline int moe_rows_per_block_env() {
@@ -2526,6 +2536,12 @@ static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
 static __device__ __forceinline__ float vec_dot_iq1_m_q8_1(
     const void* __restrict__ vbq, const block_q8_1_gemv* __restrict__ bq8_1,
     const int& kbx, const int& iqs);
+static __device__ __forceinline__ float vec_dot_iq1_s_q8_1(
+    const void* __restrict__ vbq, const block_q8_1_gemv* __restrict__ bq8_1,
+    const int& kbx, const int& iqs);
+static __device__ __forceinline__ float vec_dot_iq4_xs_q8_1_moe(
+    const void* __restrict__ vbq, const block_q8_1_gemv* __restrict__ bq8_1,
+    const int& kbx, const int& iqs);
 
 template <DataType DT>
 __device__ __forceinline__ float moe_iq_vec_dot(
@@ -2538,6 +2554,10 @@ __device__ __forceinline__ float moe_iq_vec_dot(
         return vec_dot_iq2_s_q8_1(w_row, row_q8, bi, iqs);
     else if constexpr (DT == DataType::IQ3_XXS)
         return vec_dot_iq3_xxs_q8_1(w_row, row_q8, bi, iqs);
+    else if constexpr (DT == DataType::IQ1_S)
+        return vec_dot_iq1_s_q8_1(w_row, row_q8, bi, iqs);
+    else if constexpr (DT == DataType::IQ4_XS)
+        return vec_dot_iq4_xs_q8_1_moe(w_row, row_q8, bi, iqs);
     else
         return vec_dot_iq1_m_q8_1(w_row, row_q8, bi, iqs);
 }
@@ -2555,7 +2575,8 @@ __global__ void moe_expert_iq_gateup_kernel(
 {
     constexpr int BS = MoeIqTraits<DT>::BS;
     constexpr int QI = MoeIqTraits<DT>::QI;
-    constexpr int STEP = (DT == DataType::IQ1_M) ? 1 : 2;
+    constexpr int STEP = (DT == DataType::IQ1_M || DT == DataType::IQ1_S ||
+                          DT == DataType::IQ4_XS) ? 1 : 2;
     int num_blocks_row = (K + 255) / 256;
     int q8_blocks_row = (K + 31) / 32;
 
@@ -2619,7 +2640,8 @@ __global__ void moe_expert_iq_down_kernel(
 {
     constexpr int BS = MoeIqTraits<DT>::BS;
     constexpr int QI = MoeIqTraits<DT>::QI;
-    constexpr int STEP = (DT == DataType::IQ1_M) ? 1 : 2;
+    constexpr int STEP = (DT == DataType::IQ1_M || DT == DataType::IQ1_S ||
+                          DT == DataType::IQ4_XS) ? 1 : 2;
     int num_blocks_row = (K + 255) / 256;
     int q8_blocks_row = (K + 31) / 32;
 
@@ -2760,6 +2782,16 @@ void launch_moe_expert_iq_gateup_dt(
                 x, q_gate, q_up, out_gate, out_up, expert_indices,
                 K, N, n_expert, n_expert_used, n_tokens, stream);
             break;
+        case DataType::IQ1_S:
+            launch_moe_expert_iq_gateup_impl<DataType::IQ1_S>(
+                x, q_gate, q_up, out_gate, out_up, expert_indices,
+                K, N, n_expert, n_expert_used, n_tokens, stream);
+            break;
+        case DataType::IQ4_XS:
+            launch_moe_expert_iq_gateup_impl<DataType::IQ4_XS>(
+                x, q_gate, q_up, out_gate, out_up, expert_indices,
+                K, N, n_expert, n_expert_used, n_tokens, stream);
+            break;
         default:
             // Caller must fall back to the per-expert path for other dtypes.
             break;
@@ -2793,6 +2825,16 @@ void launch_moe_expert_iq_down_dt(
                 x, q_down, out, expert_indices, expert_weights,
                 K, N, n_expert, n_expert_used, n_tokens, stream);
             break;
+        case DataType::IQ1_S:
+            launch_moe_expert_iq_down_impl<DataType::IQ1_S>(
+                x, q_down, out, expert_indices, expert_weights,
+                K, N, n_expert, n_expert_used, n_tokens, stream);
+            break;
+        case DataType::IQ4_XS:
+            launch_moe_expert_iq_down_impl<DataType::IQ4_XS>(
+                x, q_down, out, expert_indices, expert_weights,
+                K, N, n_expert, n_expert_used, n_tokens, stream);
+            break;
         default:
             break;
     }
@@ -2805,46 +2847,6 @@ void launch_moe_expert_iq_down_dt(
 // ============================================================================
 
 // Expand 4 sign bits (low nibble of sb) into 4 byte-wide masks (0xFF per set bit).
-static __device__ __forceinline__ int expand_sign_mask_4(uint8_t sb, int half) {
-    uint32_t s = (half == 0) ? (sb & 0x0F) : ((sb >> 4) & 0x0F);
-    uint32_t bits = (s & 1) | ((s & 2) << 7) | ((s & 4) << 14) | ((s & 8) << 21);
-    return __vcmpne4(bits, 0u);
-}
-
-static __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(
-    const void* __restrict__ vbq, const block_q8_1_gemv* __restrict__ bq8_1,
-    const int& kbx, const int& iqs)
-{
-    const uint8_t* bq2 = (const uint8_t*)vbq + kbx * 74;
-    const float d = __half2float(reinterpret_cast<const __half&>(*(const uint16_t*)bq2));
-    const uint16_t* qs = (const uint16_t*)(bq2 + 2);     // 32 uint16_t
-    const uint8_t* scales = bq2 + 66;                     // 8 bytes
-
-    const int ib32 = iqs;  // 0..7
-    const float db0 = (0.5f + (scales[ib32] & 0xF)) * 0.25f;  // l=0,1
-    const float db1 = (0.5f + (scales[ib32] >> 4)) * 0.25f;   // l=2,3
-
-    const block_q8_1_gemv& q8 = bq8_1[ib32];
-    const float d_q8 = q8.ds.x;
-
-    int sum_l01 = 0, sum_l23 = 0;
-#pragma unroll
-    for (int l = 0; l < 4; ++l) {
-        const uint16_t q = qs[4 * ib32 + l];
-        const int* grid_ptr = (const int*)&c_iq2xs_grid[q & 511];
-        const uint8_t sb = c_ksigns_iq2xs[q >> 9];
-        const int smask_lo = expand_sign_mask_4(sb, 0);
-        const int smask_hi = expand_sign_mask_4(sb, 4);
-        const int sgrid_lo = __vsub4(grid_ptr[0] ^ smask_lo, smask_lo);
-        const int sgrid_hi = __vsub4(grid_ptr[1] ^ smask_hi, smask_hi);
-        const int u_lo = get_int_b4(q8.qs, l * 2 + 0);
-        const int u_hi = get_int_b4(q8.qs, l * 2 + 1);
-        const int dp = forge_dp4a(sgrid_lo, u_lo, 0) + forge_dp4a(sgrid_hi, u_hi, 0);
-        if (l < 2) sum_l01 += dp; else sum_l23 += dp;
-    }
-    return d * d_q8 * ((float)sum_l01 * db0 + (float)sum_l23 * db1);
-}
-
 __global__ void gemv_iq2_xs_q8_1_kernel(
     const block_q8_1_gemv* __restrict__ x_q8,
     const uint8_t* __restrict__ q_weight, float* __restrict__ out, int K, int N)
@@ -3265,6 +3267,50 @@ static __device__ __forceinline__ float vec_dot_iq1_m_q8_1(
     return d * ((sumi[0] + sumf[0]) * sc0 + (sumi[1] + sumf[1]) * sc1);
 }
 
+// ============================================================================
+// IQ1_S: 50 bytes per 256 elements (fp16 d + qs[32] + qh[8 x uint16]). One
+// block carries 8 x 32-element sub-blocks; sub-block iqs reads qs[4*iqs..+3]
+// and qh[iqs] (3 grid bits per 8-element grid + 3-bit scale in bits 12..14 +
+// delta sign in bit 15). Grid values come from the CPU iq1s_grid table, whose
+// bytes are int8 (-1/0/1) - dp4a consumes them two ints at a time just like
+// the IQ1_M path. delta is reconstructed as
+//   dot = d*scale*(ds.x*sum(v*q) + delta*ds.y)   with ds.y = sum(x).
+// ============================================================================
+static constexpr float FORGE_IQ1S_DELTA = 0.125f;
+
+static __device__ __forceinline__ float vec_dot_iq1_s_q8_1(
+    const void* __restrict__ vbq, const block_q8_1_gemv* __restrict__ bq8_1,
+    const int& kbx, const int& iqs)
+{
+    const uint8_t* bq1 = (const uint8_t*)vbq + kbx * 50;
+
+    const int qs_packed = get_int_b2(bq1 + 2, iqs);  // qs[4*iqs .. 4*iqs+3]
+    const uint8_t* qs = (const uint8_t*)&qs_packed;
+    const int qh = ((const uint16_t*)(bq1 + 2 + 32))[iqs];
+
+    int sumi = 0;
+    int sumy = 0;
+#pragma unroll
+    for (int l0 = 0; l0 < 8; l0 += 2) {
+        const uint64_t grid =
+            c_iq1s_grid[qs[l0 / 2] | (((qh >> 3 * (l0 / 2)) & 0x07) << 8)];
+        const int grid0 = static_cast<int>(grid);
+        const int grid1 = static_cast<int>(grid >> 32);
+        const int u0 = get_int_b4(bq8_1[iqs].qs, l0 + 0);
+        const int u1 = get_int_b4(bq8_1[iqs].qs, l0 + 1);
+        sumi = forge_dp4a(grid0, u0, sumi);
+        sumi = forge_dp4a(grid1, u1, sumi);
+        sumy = forge_dp4a(u0, 0x01010101, sumy);
+        sumy = forge_dp4a(u1, 0x01010101, sumy);
+    }
+
+    const float d = __half2float(reinterpret_cast<const __half&>(*(const uint16_t*)bq1)) *
+                    bq8_1[iqs].ds.x;
+    const float dl = d * (2.0f * ((qh >> 12) & 0x07) + 1.0f);
+    const float delta = (qh & 0x8000) ? -FORGE_IQ1S_DELTA : FORGE_IQ1S_DELTA;
+    return dl * (sumi + delta * sumy);
+}
+
 __global__ void gemv_iq1_m_q8_1_kernel(
     const block_q8_1_gemv* __restrict__ x_q8,
     const uint8_t* __restrict__ q_weight, float* __restrict__ out, int K, int N)
@@ -3363,6 +3409,111 @@ void launch_gemv_iq1_m_q8_1_batch(const float* x, const void* q_weight, float* o
 }
 
 // ============================================================================
+// IQ1_S GEMV — Q8_1 + 1-bit grid lookup (256 elem/block, 50 bytes). One
+// 50-byte block = 8 × 32-element sub-blocks (iqs 0..7); no cross-block scale
+// sharing, so each sub-block uses qh[iqs] for its own scale/delta.
+// NOTE: requires quantize_q8_1_kernel to fill block_q8_1_gemv.ds.y with the
+// 32-element sub-block sum of x (llama.cpp block_q8_1.s semantics).
+// ============================================================================
+
+__global__ void gemv_iq1_s_q8_1_kernel(
+    const block_q8_1_gemv* __restrict__ x_q8,
+    const uint8_t* __restrict__ q_weight, float* __restrict__ out, int K, int N)
+{
+    constexpr int BE = 256, BS = 50, QI = 8;
+    int num_blocks_row = (K + BE - 1) / BE;
+    const int q8_stride = 8;
+    int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    int lane = threadIdx.x % 32;
+    if (warp_id >= N) return;
+    const uint8_t* row_ptr = q_weight + (size_t)warp_id * num_blocks_row * BS;
+    float sum = 0.0f;
+    int blocks_per_thread = (num_blocks_row + 31) / 32;
+    for (int b = 0; b < blocks_per_thread; ++b) {
+        int bi = b * 32 + lane;
+        if (bi >= num_blocks_row) break;
+        const block_q8_1_gemv* row_q8 = x_q8 + (size_t)bi * q8_stride;
+#pragma unroll
+        for (int iqs = 0; iqs < QI; ++iqs) {
+            sum += vec_dot_iq1_s_q8_1(row_ptr, row_q8, bi, iqs);
+        }
+    }
+    sum += __shfl_down_sync(0xFFFFFFFF, sum, 16);
+    sum += __shfl_down_sync(0xFFFFFFFF, sum, 8);
+    sum += __shfl_down_sync(0xFFFFFFFF, sum, 4);
+    sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
+    sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
+    if (lane == 0) out[warp_id] = sum;
+}
+
+void launch_gemv_iq1_s_q8_1(const float* x, const void* q_weight, float* out,
+                            int K, int N, cudaStream_t stream) {
+    ensure_gemv_iq_tables();
+    int num_q8_blocks = (K + 31) / 32;
+    int nb = (K + 255) / 256;
+    size_t q8_bytes = (size_t)nb * 8 * sizeof(block_q8_1_gemv);
+    void* q8_buf = scratch_pool().ensure(q8_bytes);
+    auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
+    int q8_threads = 256, q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
+    quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, 1);
+    int warps_per_block = 8, threads = warps_per_block * 32;
+    int grid_blocks = (N + warps_per_block - 1) / warps_per_block;
+    gemv_iq1_s_q8_1_kernel<<<grid_blocks, threads, 0, stream>>>(
+        x_q8, static_cast<const uint8_t*>(q_weight), out, K, N);
+}
+
+__global__ void gemv_iq1_s_q8_1_batch_kernel(
+    const block_q8_1_gemv* __restrict__ x_q8,
+    const uint8_t* __restrict__ q_weight, float* __restrict__ out, int M, int K, int N)
+{
+    constexpr int BE = 256, BS = 50, QI = 8;
+    int num_blocks_row = (K + BE - 1) / BE;
+    const int q8_stride = 8;
+    int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    int lane = threadIdx.x % 32;
+    int total_warps = M * N;
+    if (warp_id >= total_warps) return;
+    int m = warp_id / N, n = warp_id % N;
+    const block_q8_1_gemv* x_row = x_q8 + (size_t)m * num_blocks_row * q8_stride;
+    const uint8_t* w_row = q_weight + (size_t)n * num_blocks_row * BS;
+    float sum = 0.0f;
+    int blocks_per_thread = (num_blocks_row + 31) / 32;
+    for (int b = 0; b < blocks_per_thread; ++b) {
+        int bi = b * 32 + lane;
+        if (bi >= num_blocks_row) break;
+        const block_q8_1_gemv* row_q8 = x_row + (size_t)bi * q8_stride;
+#pragma unroll
+        for (int iqs = 0; iqs < QI; ++iqs) {
+            sum += vec_dot_iq1_s_q8_1(w_row, row_q8, bi, iqs);
+        }
+    }
+    sum += __shfl_down_sync(0xFFFFFFFF, sum, 16);
+    sum += __shfl_down_sync(0xFFFFFFFF, sum, 8);
+    sum += __shfl_down_sync(0xFFFFFFFF, sum, 4);
+    sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
+    sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
+    if (lane == 0) out[m * N + n] = sum;
+}
+
+void launch_gemv_iq1_s_q8_1_batch(const float* x, const void* q_weight, float* out,
+                                  int M, int K, int N, cudaStream_t stream) {
+    ensure_gemv_iq_tables();
+    int k_per_row = (K + 31) / 32;
+    int num_q8_blocks = M * k_per_row;
+    int nb = (K + 255) / 256;
+    size_t q8_bytes = (size_t)M * nb * 8 * sizeof(block_q8_1_gemv);
+    void* q8_buf = scratch_pool().ensure(q8_bytes);
+    auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
+    int q8_threads = 256, q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
+    quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, M);
+    int warps_per_block = 8, threads = warps_per_block * 32;
+    int total_warps = M * N;
+    int grid_blocks = (total_warps + warps_per_block - 1) / warps_per_block;
+    gemv_iq1_s_q8_1_batch_kernel<<<grid_blocks, threads, 0, stream>>>(
+        x_q8, static_cast<const uint8_t*>(q_weight), out, M, K, N);
+}
+
+// ============================================================================
 // FFN Up Fused: Q3_K gate + Q4_K up (M=1, decode) - Q8_1 pre-quantization + dp4a
 // ============================================================================
 // Computes: out[i] = SiLU(x @ gate_row_i) * (x @ up_row_i)
@@ -3438,6 +3589,7 @@ __global__ void ffn_up_fused_q3k_q4k_kernel(
 
 void launch_ffn_up_fused_q3k_q4k(const float* x, const void* q_gate, const void* q_up,
                                    float* out, int K, int intermediate_dim, cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     // Step 1: Quantize x to Q8_1 ONCE (shared by both gate and up)
     int num_q8_blocks = (K + 31) / 32;
     int nb = (K + 255) / 256;
@@ -3530,6 +3682,7 @@ __global__ void ffn_up_fused_q3k_q3k_kernel(
 
 void launch_ffn_up_fused_q3k_q3k(const float* x, const void* q_gate, const void* q_up,
                                    float* out, int K, int intermediate_dim, cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     // Step 1: Quantize x to Q8_1 ONCE (shared by both gate and up)
     int num_q8_blocks = (K + 31) / 32;
     int nb = (K + 255) / 256;
@@ -3620,6 +3773,7 @@ __global__ void ffn_up_fused_q2k_q2k_kernel(
 
 void launch_ffn_up_fused_q2k_q2k(const float* x, const void* q_gate, const void* q_up,
                                    float* out, int K, int intermediate_dim, cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     // Step 1: Quantize x to Q8_1 ONCE (shared by both gate and up)
     int num_q8_blocks = (K + 31) / 32;
     int nb = (K + 255) / 256;
@@ -3757,6 +3911,7 @@ __global__ void ffn_up_fused_q4_0_q8_1_kernel(
 
 void launch_ffn_up_fused_q4_0_q8_1(const float* x, const void* q_w1, const void* q_w3,
                                      float* out, int K, int intermediate_dim, cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     // Step 1: Quantize x to Q8_1 format (shared between gate and up)
     int num_q8_blocks = (K + 31) / 32;
     int nb = (K + 255) / 256;

@@ -8,6 +8,7 @@
 #include "forge/perf_profiler.h"
 
 #include "forge/perf_profiler.h"
+#include "forge/cuda_stream_route.h"  // CUDA Graph capture stream routing
 
 #ifdef USE_CUDA
 
@@ -65,26 +66,56 @@ using internal::lookup_mmq;
 // recycled while the async GEMV that reads it is still in flight.
 struct DeviceScratch {
     void* ptr = nullptr;
+    bool owned = true;  // false => borrowed from the shared dequant cache
     ~DeviceScratch() {
-        if (ptr)
+        if (ptr && owned)
             forge::cuda_mem::deallocate(ptr);
     }
     DeviceScratch() = default;
-    explicit DeviceScratch(void* p) : ptr(p) {}
+    explicit DeviceScratch(void* p, bool own = true) : ptr(p), owned(own) {}
     DeviceScratch(const DeviceScratch&) = delete;
     DeviceScratch& operator=(const DeviceScratch&) = delete;
-    DeviceScratch(DeviceScratch&& o) noexcept : ptr(o.ptr) { o.ptr = nullptr; }
+    DeviceScratch(DeviceScratch&& o) noexcept : ptr(o.ptr), owned(o.owned) {
+        o.ptr = nullptr;
+        o.owned = false;
+    }
     float* as_float() { return static_cast<float*>(ptr); }
 };
 
 // Dequantize B on device into a pooled device scratch buffer.
-DeviceScratch dequant_b_on_device(DequantMatrixFn fn, const TensorPtr& b, int N, int K) {
+//
+// `stream` MUST be the caller's stream: under cudaStreamCaptureModeGlobal any
+// launch on the legacy default stream invalidates the whole capture, and a
+// cudaMalloc inside the capture is rejected outright ("operation not permitted
+// when stream is capturing"). The scratch is therefore cached across calls and
+// only (re)allocated outside a capture — warmup-before-capture primes it.
+DeviceScratch dequant_b_on_device(DequantMatrixFn fn, const TensorPtr& b, int N, int K,
+                                  cudaStream_t stream) {
     size_t fp32_bytes = (size_t)N * K * sizeof(float);
-    DeviceScratch scr(forge::cuda_mem::allocate(fp32_bytes));
-    if (!scr.ptr)
-        throw std::runtime_error("cuda_mem::allocate failed in dequant_b_on_device");
-    fn(b->data(), scr.as_float(), N, K, 0);
-    return scr;
+
+    static void* cache_ptr = nullptr;
+    static size_t cache_bytes = 0;
+
+    if (cache_bytes < fp32_bytes) {
+        cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+        cudaError_t qe = cudaStreamGetCaptureInfo_v2(stream, &st, nullptr, nullptr, nullptr);
+        const bool capturing = (qe == cudaSuccess && st != cudaStreamCaptureStatusNone);
+        if (capturing) {
+            throw std::runtime_error(
+                "dequant_b_on_device: weight-dequant scratch was not primed before "
+                "CUDA Graph capture (missing warmup pass)");
+        }
+        void* p = forge::cuda_mem::allocate(fp32_bytes);
+        if (!p)
+            throw std::runtime_error("cuda_mem::allocate failed in dequant_b_on_device");
+        if (cache_ptr)
+            forge::cuda_mem::deallocate(cache_ptr);
+        cache_ptr = p;
+        cache_bytes = fp32_bytes;
+    }
+
+    fn(b->data(), static_cast<float*>(cache_ptr), N, K, stream);
+    return DeviceScratch(cache_ptr, /*own=*/false);
 }
 
 // 6-C-4.1d: W8A8 FP8 E4M3 GEMM (CUTLASS, Ada). A is E4M3 row-major (M,K); B is
@@ -163,10 +194,11 @@ static void fp8_w8a8_gemv(const TensorPtr& a, const TensorPtr& b, float* o_row, 
 // capability failure for defence in depth.
 void gemv_dispatch_row(const TensorPtr& a, const TensorPtr& b, float* o_row, int K, int N_cols,
                        const char* op_name, cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     const float* a_data = static_cast<const float*>(a->data());
     const DataType dt = b->dtype();
 
-    PERF_SCOPE_FMT("cuda/gemv_%s", dtype_name(dt));
+    PERF_SCOPE_FMT("cuda/gemv_%s", dtype_name(dt).c_str());
 
     KernelProblem problem;
     problem.domain = KernelDomain::MatMul;
@@ -182,7 +214,7 @@ void gemv_dispatch_row(const TensorPtr& a, const TensorPtr& b, float* o_row, int
         if (!gemv)
             capability_failure(op_name, dt, 1, K, N_cols);
         gemv(a_data, b->data(), o_row, K, N_cols, stream);
-        return;
+        break;
     }
     case KernelVariant::GEMV_BATCH: {
         // No dedicated M == 1 kernel: reuse the batched GEMV (on-the-fly
@@ -191,15 +223,15 @@ void gemv_dispatch_row(const TensorPtr& a, const TensorPtr& b, float* o_row, int
         if (!gemv_batch)
             capability_failure(op_name, dt, 1, K, N_cols);
         gemv_batch(a_data, b->data(), o_row, 1, K, N_cols, stream);
-        return;
+        break;
     }
     case KernelVariant::GEMV_DEQUANT_TRANSB: {
         auto dequant_matrix = lookup_dequant_matrix(dt);
         if (!dequant_matrix)
             capability_failure(op_name, dt, 1, K, N_cols);
-        auto b_scratch = dequant_b_on_device(dequant_matrix, b, N_cols, K);
+        auto b_scratch = dequant_b_on_device(dequant_matrix, b, N_cols, K, stream);
         cuda::launch_gemv_transB(a_data, b_scratch.as_float(), o_row, K, N_cols, stream);
-        return;
+        break;
     }
     case KernelVariant::GEMV_FP32_TRANSB:
         cuda::launch_gemv_transB(a_data, static_cast<const float*>(b->data()), o_row, K, N_cols,
@@ -338,6 +370,7 @@ static void tc_numeric_selfcheck(DataType dt, const float* a_data, const void* b
 // M > 1 (prefill / speculative verification) dispatch.
 void matmul_multi_row(const TensorPtr& a, const TensorPtr& b, float* o_data, int M, int K, int N,
                       cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     const float* a_data = static_cast<const float*>(a->data());
     const DataType dt = b->dtype();
 
@@ -402,7 +435,7 @@ void matmul_multi_row(const TensorPtr& a, const TensorPtr& b, float* o_data, int
         auto dequant_matrix = lookup_dequant_matrix(dt);
         if (!dequant_matrix)
             capability_failure("matmul_transB", dt, M, K, N);
-        auto b_scratch = dequant_b_on_device(dequant_matrix, b, N, K);
+        auto b_scratch = dequant_b_on_device(dequant_matrix, b, N, K, stream);
         cuda::launch_cublas_sgemm(a_data, b_scratch.as_float(), o_data, M, K, N, true, stream);
         return;
     }
@@ -674,6 +707,15 @@ TensorPtr cuda_ffn_up_fused(const TensorPtr& input, const TensorPtr& w1, const T
             cuda::launch_ffn_up_fused_q2k_q2k(static_cast<const float*>(input->data()), w1->data(),
                                                w3->data(), static_cast<float*>(out->data()), K,
                                                intermediate_dim, stream);
+        } else {
+            return separate_path();
+        }
+    } else if (w1->dtype() == DataType::Q8_0 && w3->dtype() == DataType::Q8_0) {
+        if (M == 1) {
+            // Decode: Q8_0 gate + up fused with shared Q8_1 quantization + dp4a
+            cuda::launch_ffn_up_fused_q8_0(static_cast<const float*>(input->data()), w1->data(),
+                                           w3->data(), static_cast<float*>(out->data()), K,
+                                           intermediate_dim, stream);
         } else {
             return separate_path();
         }

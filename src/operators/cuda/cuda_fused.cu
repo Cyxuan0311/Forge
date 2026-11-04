@@ -2,7 +2,9 @@
 #include "cuda_elementwise.h"
 #include "cuda_fused.h"
 #include "cuda_gemv_tmpl.cuh"
+#include "cuda_gemv_common.cuh"
 #include "cuda_quant.h"
+#include "forge/cuda_stream_route.h"  // CUDA Graph capture stream routing
 
 namespace forge {
 namespace ops {
@@ -103,6 +105,7 @@ __global__ void ffn_up_fused_q4_0_kernel(const float* __restrict__ x,
 
 void launch_ffn_up_fused_q4_0(const float* x, const void* q_w1, const void* q_w3, float* out, int K,
                               int intermediate_dim, cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     int warps_per_block = 8;
     int threads = warps_per_block * 32;
     int blocks = (intermediate_dim + warps_per_block - 1) / warps_per_block;
@@ -184,6 +187,7 @@ __global__ void ffn_up_fused_q4_0_batch_gemv_kernel(const float* __restrict__ x,
 
 void launch_ffn_up_fused_q4_0_batch_gemv(const float* x, const void* q_w1, const void* q_w3,
                                          float* out, int M, int K, int N, cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     int total_warps = M * N;
     int warps_per_block = 8;
     int threads = warps_per_block * 32;
@@ -196,6 +200,7 @@ void launch_ffn_up_fused_q4_0_batch_gemv(const float* x, const void* q_w1, const
 
 void launch_ffn_up_fused_q4_0_batch(const float* x, const void* q_w1, const void* q_w3, float* out,
                                     int M, int K, int intermediate_dim, cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     size_t fp32_bytes = (size_t)intermediate_dim * K * sizeof(float);
     size_t result_bytes = (size_t)M * intermediate_dim * sizeof(float);
     size_t total_bytes = fp32_bytes * 2 + result_bytes * 2;
@@ -219,6 +224,7 @@ void launch_ffn_up_fused_q4_0_batch(const float* x, const void* q_w1, const void
 
 void launch_ffn_up_fused_q4_k_batch(const float* x, const void* q_w1, const void* q_w3, float* out,
                                     int M, int K, int intermediate_dim, cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     size_t fp32_bytes = (size_t)intermediate_dim * K * sizeof(float);
     size_t result_bytes = (size_t)M * intermediate_dim * sizeof(float);
     size_t total_bytes = fp32_bytes * 2 + result_bytes * 2;
@@ -750,6 +756,7 @@ __global__ void ffn_up_fused_q4_k_v2_kernel(const float* __restrict__ x,
 
 void launch_ffn_up_fused_q4_k(const float* x, const void* q_w1, const void* q_w3, float* out, int K,
                               int intermediate_dim, cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     int warps_per_block = 8;
     int threads = warps_per_block * 32;
     int blocks = (intermediate_dim + warps_per_block - 1) / warps_per_block;
@@ -1057,6 +1064,7 @@ __global__ void ffn_up_fused_iq4_xs_q8_1_kernel(const block_q8_1_fused* __restri
 
 void launch_ffn_up_fused_iq4_xs_q8_1(const float* x, const void* q_w1, const void* q_w3, float* out,
                                      int K, int intermediate_dim, cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     ensure_iq4xs_fused_tables();
     int num_q8_blocks = (K + 31) / 32;
     size_t q8_bytes = (size_t)num_q8_blocks * sizeof(block_q8_1_fused);
@@ -1075,6 +1083,7 @@ void launch_ffn_up_fused_iq4_xs_q8_1(const float* x, const void* q_w1, const voi
 
 void launch_ffn_up_fused_q4_k_q8_1(const float* x, const void* q_w1, const void* q_w3, float* out,
                                    int K, int intermediate_dim, cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     // Step 1: Quantize x to Q8_1 format
     int num_q8_blocks = (K + 31) / 32;
     size_t q8_bytes = (size_t)num_q8_blocks * sizeof(block_q8_1_fused);
@@ -1090,6 +1099,82 @@ void launch_ffn_up_fused_q4_k_q8_1(const float* x, const void* q_w1, const void*
     int threads = warps_per_block * 32;
     int grid_blocks = (intermediate_dim + warps_per_block - 1) / warps_per_block;
     ffn_up_fused_q4_k_q8_1_kernel<<<grid_blocks, threads, 0, stream>>>(
+        x_q8, static_cast<const uint8_t*>(q_w1), static_cast<const uint8_t*>(q_w3), out, K,
+        intermediate_dim);
+}
+
+// ============================================================================
+// FFN Up Fused Q8_0 (Q8_1 pre-quantization + dp4a, M=1, decode)
+// Q8_0 weight block = 32 elements / 34 bytes (d:f16 + qs:int8[32]); 1:1 mapping
+// with one Q8_1 activation block (32 elems), so this is simpler than Q4_K.
+// Computes SiLU(x@w1^T) * (x@w3^T) sharing the single quantized x across gate+up.
+// ============================================================================
+
+__global__ void ffn_up_fused_q8_0_kernel(const block_q8_1_fused* __restrict__ x_q8,
+                                          const uint8_t* __restrict__ q_w1,
+                                          const uint8_t* __restrict__ q_w3, float* __restrict__ out,
+                                          int K, int N) {
+    const int Q8_0_BLOCK_SIZE = 34;  // d(f16,2B) + qs[32](int8)
+    int num_blocks_row = (K + 31) / 32;
+
+    int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    int lane = threadIdx.x % 32;
+    if (warp_id >= N)
+        return;
+
+    const uint8_t* w1_row = q_w1 + (size_t)warp_id * num_blocks_row * Q8_0_BLOCK_SIZE;
+    const uint8_t* w3_row = q_w3 + (size_t)warp_id * num_blocks_row * Q8_0_BLOCK_SIZE;
+
+    float gate_sum = 0.0f;
+    float up_sum = 0.0f;
+    int blocks_per_thread = (num_blocks_row + 31) / 32;
+
+    for (int b = 0; b < blocks_per_thread; ++b) {
+        int bi = b * 32 + lane;
+        if (bi >= num_blocks_row)
+            break;
+        gate_sum += vec_dot_q8_0_q8_1(w1_row + (size_t)bi * Q8_0_BLOCK_SIZE,
+                                      reinterpret_cast<const block_q8_1_gemv*>(x_q8 + bi));
+        up_sum += vec_dot_q8_0_q8_1(w3_row + (size_t)bi * Q8_0_BLOCK_SIZE,
+                                    reinterpret_cast<const block_q8_1_gemv*>(x_q8 + bi));
+    }
+
+    // Warp reduce
+    gate_sum += __shfl_down_sync(0xFFFFFFFF, gate_sum, 16);
+    gate_sum += __shfl_down_sync(0xFFFFFFFF, gate_sum, 8);
+    gate_sum += __shfl_down_sync(0xFFFFFFFF, gate_sum, 4);
+    gate_sum += __shfl_down_sync(0xFFFFFFFF, gate_sum, 2);
+    gate_sum += __shfl_down_sync(0xFFFFFFFF, gate_sum, 1);
+
+    up_sum += __shfl_down_sync(0xFFFFFFFF, up_sum, 16);
+    up_sum += __shfl_down_sync(0xFFFFFFFF, up_sum, 8);
+    up_sum += __shfl_down_sync(0xFFFFFFFF, up_sum, 4);
+    up_sum += __shfl_down_sync(0xFFFFFFFF, up_sum, 2);
+    up_sum += __shfl_down_sync(0xFFFFFFFF, up_sum, 1);
+
+    if (lane == 0) {
+        float silu_gate = gate_sum / (1.0f + __expf(-gate_sum));
+        out[warp_id] = silu_gate * up_sum;
+    }
+}
+
+void launch_ffn_up_fused_q8_0(const float* x, const void* q_w1, const void* q_w3, float* out,
+                              int K, int intermediate_dim, cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
+    // Step 1: Quantize x to Q8_1 format (mirrors Q4_K Q8_1 up fused).
+    int num_q8_blocks = (K + 31) / 32;
+    size_t q8_bytes = (size_t)num_q8_blocks * sizeof(block_q8_1_fused);
+    void* q8_buf = scratch_pool().ensure(q8_bytes);
+    auto* x_q8 = static_cast<block_q8_1_fused*>(q8_buf);
+    int q8_threads = 256;
+    int q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
+    quantize_q8_1_fused_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K);
+
+    // Step 2: Launch fused gate+up+SiLU kernel
+    int warps_per_block = 8;
+    int threads = warps_per_block * 32;
+    int grid_blocks = (intermediate_dim + warps_per_block - 1) / warps_per_block;
+    ffn_up_fused_q8_0_kernel<<<grid_blocks, threads, 0, stream>>>(
         x_q8, static_cast<const uint8_t*>(q_w1), static_cast<const uint8_t*>(q_w3), out, K,
         intermediate_dim);
 }
@@ -1159,6 +1244,7 @@ __global__ void ffn_up_fused_q4_k_geglu_q8_1_kernel(const block_q8_1_fused* __re
 void launch_ffn_up_fused_q4_k_geglu_q8_1(const float* x, const void* q_w1, const void* q_w3,
                                          float* out, int K, int intermediate_dim,
                                          cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     // Step 1: Quantize x to Q8_1 format (shared by gate and up)
     int num_q8_blocks = (K + 31) / 32;
     size_t q8_bytes = (size_t)num_q8_blocks * sizeof(block_q8_1_fused);
@@ -1310,6 +1396,7 @@ __global__ void ffn_up_fused_q4_k_geglu_kernel(const float* __restrict__ x,
 
 void launch_ffn_up_fused_q4_k_geglu(const float* x, const void* q_w1, const void* q_w3, float* out,
                                     int K, int intermediate_dim, cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     int warps_per_block = 8;
     int threads = warps_per_block * 32;
     int blocks = (intermediate_dim + warps_per_block - 1) / warps_per_block;
@@ -1451,6 +1538,7 @@ __global__ void ffn_up_fused_q5_k_kernel(const float* __restrict__ x,
 
 void launch_ffn_up_fused_q5_k(const float* x, const void* q_w1, const void* q_w3, float* out, int K,
                               int intermediate_dim, cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     int warps_per_block = 8;
     int threads = warps_per_block * 32;
     int blocks = (intermediate_dim + warps_per_block - 1) / warps_per_block;
@@ -1734,6 +1822,81 @@ void launch_ffn_down_fused_q4_k_q8_1(const float* ffn_mid, const void* q_w2, con
         ffn_mid_q8, static_cast<const uint8_t*>(q_w2), residual, out, K, hidden_dim);
 }
 
+// ============================================================================
+// FFN Down Fused Q8_0 (M=1, decode, Q8_1 pre-quantization + dp4a)
+// ffn_mid (intermediate_dim) is quantized to Q8_1 once, then each output row's
+// down-projection dot is computed via vec_dot_q8_0_q8_1 and added to residual.
+// Q8_0 is 1:1 (32 weight elems <-> 1 Q8_1 block), so no Q4_K-style stride.
+// ============================================================================
+
+template <int ROWS_PER_WARP>
+__global__ void ffn_down_fused_q8_0_tiled_kernel(
+    const block_q8_1_fused* __restrict__ ffn_mid_q8, const uint8_t* __restrict__ q_w2,
+    const float* __restrict__ residual, float* __restrict__ out, int K, int N) {
+    const int Q8_0_BLOCK_SIZE = 34;
+    int num_blocks_row = (K + 31) / 32;
+    int global_warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    int lane = threadIdx.x % 32;
+    int first_row = global_warp_id * ROWS_PER_WARP;
+    if (first_row >= N)
+        return;
+
+    float sums[ROWS_PER_WARP];
+#pragma unroll
+    for (int r = 0; r < ROWS_PER_WARP; ++r)
+        sums[r] = 0.0f;
+
+    int blocks_per_thread = (num_blocks_row + 31) / 32;
+    for (int b = 0; b < blocks_per_thread; ++b) {
+        int bi = b * 32 + lane;
+        if (bi >= num_blocks_row)
+            break;
+        const block_q8_1_gemv* row_q8 = reinterpret_cast<const block_q8_1_gemv*>(ffn_mid_q8 + bi);
+#pragma unroll
+        for (int r = 0; r < ROWS_PER_WARP; ++r) {
+            int row = first_row + r;
+            if (row >= N)
+                break;
+            const uint8_t* w2_row = q_w2 + (size_t)row * num_blocks_row * Q8_0_BLOCK_SIZE;
+            sums[r] += vec_dot_q8_0_q8_1(w2_row + (size_t)bi * Q8_0_BLOCK_SIZE, row_q8);
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < ROWS_PER_WARP; ++r) {
+        int row = first_row + r;
+        if (row >= N)
+            break;
+        float s = sums[r];
+        s += __shfl_down_sync(0xFFFFFFFF, s, 16);
+        s += __shfl_down_sync(0xFFFFFFFF, s, 8);
+        s += __shfl_down_sync(0xFFFFFFFF, s, 4);
+        s += __shfl_down_sync(0xFFFFFFFF, s, 2);
+        s += __shfl_down_sync(0xFFFFFFFF, s, 1);
+        if (lane == 0)
+            out[row] = s + residual[row];
+    }
+}
+
+void launch_ffn_down_fused_q8_0(const float* ffn_mid, const void* q_w2, const float* residual,
+                                float* out, int K, int hidden_dim, cudaStream_t stream) {
+    int num_q8_blocks = (K + 31) / 32;
+    size_t q8_bytes = (size_t)num_q8_blocks * sizeof(block_q8_1_fused);
+    void* q8_buf = scratch_pool().ensure(q8_bytes);
+    auto* ffn_mid_q8 = static_cast<block_q8_1_fused*>(q8_buf);
+    int q8_threads = 256;
+    int q8_blocks_grid = (num_q8_blocks + q8_threads - 1) / q8_threads;
+    quantize_q8_1_fused_kernel<<<q8_blocks_grid, q8_threads, 0, stream>>>(ffn_mid, ffn_mid_q8, K);
+
+    const int ROWS_PER_WARP = 4;
+    int warps_per_block = 8;
+    int threads = warps_per_block * 32;
+    int num_warps = (hidden_dim + ROWS_PER_WARP - 1) / ROWS_PER_WARP;
+    int blocks = (num_warps + warps_per_block - 1) / warps_per_block;
+    ffn_down_fused_q8_0_tiled_kernel<ROWS_PER_WARP><<<blocks, threads, 0, stream>>>(
+        ffn_mid_q8, static_cast<const uint8_t*>(q_w2), residual, out, K, hidden_dim);
+}
+
 // ---- FFN Down Fused Q5_K (M=1, decode) ----
 
 template <int ROWS_PER_WARP>
@@ -1973,6 +2136,181 @@ void launch_ffn_down_fused_q6_k(const float* ffn_mid, const void* q_w2, const fl
     int blocks = (num_warps + warps_per_block - 1) / warps_per_block;
     ffn_down_fused_q6_k_tiled_kernel<ROWS_PER_WARP><<<blocks, threads, 0, stream>>>(
         ffn_mid, static_cast<const uint8_t*>(q_w2), residual, out, K, hidden_dim);
+}
+
+// Sandwich-norm down: rms_norm(ffn_out, gamma, eps) THEN residual add. The plain
+// down+residual kernel cannot express that ordering, so this variant splits the
+// work into two kernels (grid-sync would break CUDA-graph capture):
+//   kernel 1: GEMV down_output -> out[], and each block reduces its rows' squared
+//             sum into sumsq[blockIdx.x];
+//   kernel 2: one block sums sumsq[], computes rms scale, then
+//             out[i] = residual[i] + out[i] * scale * gamma[i].
+template <int ROWS_PER_WARP>
+__global__ void ffn_down_fused_q6_k_postnorm_kernel(const float* __restrict__ ffn_mid,
+                                                    const uint8_t* __restrict__ q_w2,
+                                                    const float* __restrict__ residual,
+                                                    float* __restrict__ out, int K, int N,
+                                                    float* __restrict__ sumsq) {
+    const int QK_K = 256;
+    const int Q6_K_BLOCK_SIZE = 210;
+    int blocks_per_row = (K + QK_K - 1) / QK_K;
+
+    int global_warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    int lane = (blockIdx.x * blockDim.x + threadIdx.x) % 32;
+    int warp_id = threadIdx.x / 32;
+    extern __shared__ float s_block_sq[];
+    s_block_sq[warp_id] = 0.0f;  // guard against early-returning warps leaving it stale
+
+    int first_row = global_warp_id * ROWS_PER_WARP;
+    if (first_row >= N)
+        return;
+
+    float sums[ROWS_PER_WARP];
+#pragma unroll
+    for (int r = 0; r < ROWS_PER_WARP; ++r)
+        sums[r] = 0.0f;
+
+    for (int bi = 0; bi < blocks_per_row; ++bi) {
+        float x_vals[8];
+        {
+            int base = bi * QK_K;
+            if (base + lane < K)
+                x_vals[0] = ffn_mid[base + lane];
+            else
+                x_vals[0] = 0.0f;
+            if (base + 32 + lane < K)
+                x_vals[1] = ffn_mid[base + 32 + lane];
+            else
+                x_vals[1] = 0.0f;
+            if (base + 64 + lane < K)
+                x_vals[2] = ffn_mid[base + 64 + lane];
+            else
+                x_vals[2] = 0.0f;
+            if (base + 96 + lane < K)
+                x_vals[3] = ffn_mid[base + 96 + lane];
+            else
+                x_vals[3] = 0.0f;
+            if (base + 128 + lane < K)
+                x_vals[4] = ffn_mid[base + 128 + lane];
+            else
+                x_vals[4] = 0.0f;
+            if (base + 160 + lane < K)
+                x_vals[5] = ffn_mid[base + 160 + lane];
+            else
+                x_vals[5] = 0.0f;
+            if (base + 192 + lane < K)
+                x_vals[6] = ffn_mid[base + 192 + lane];
+            else
+                x_vals[6] = 0.0f;
+            if (base + 224 + lane < K)
+                x_vals[7] = ffn_mid[base + 224 + lane];
+            else
+                x_vals[7] = 0.0f;
+        }
+
+#pragma unroll
+        for (int r = 0; r < ROWS_PER_WARP; ++r) {
+            int row = first_row + r;
+            if (row >= N)
+                break;
+
+            const uint8_t* row_ptr = q_w2 + (size_t)row * blocks_per_row * Q6_K_BLOCK_SIZE;
+            const uint8_t* block_ptr = row_ptr + bi * Q6_K_BLOCK_SIZE;
+
+            const uint8_t* ql = block_ptr;
+            const uint8_t* qh = ql + 128;
+            const int8_t* sc = reinterpret_cast<const int8_t*>(qh + 64);
+            uint16_t d_bits;
+            memcpy(&d_bits, sc + 16, 2);
+            float d = __half2float(reinterpret_cast<const __half&>(d_bits));
+
+            for (int n = 0; n < QK_K; n += 128) {
+                int x_off = n >> 5;
+                const uint8_t* ql_cur = ql + (n >> 1);
+                const uint8_t* qh_cur = qh + (n >> 2);
+                const int8_t* sc_cur = sc + (n >> 4);
+
+                int is_ = lane / 16;
+
+                int8_t q1 = (int8_t)((ql_cur[lane] & 0xF) | (((qh_cur[lane] >> 0) & 3) << 4)) - 32;
+                int8_t q2 =
+                    (int8_t)((ql_cur[lane + 32] & 0xF) | (((qh_cur[lane] >> 2) & 3) << 4)) - 32;
+                int8_t q3 = (int8_t)((ql_cur[lane] >> 4) | (((qh_cur[lane] >> 4) & 3) << 4)) - 32;
+                int8_t q4 =
+                    (int8_t)((ql_cur[lane + 32] >> 4) | (((qh_cur[lane] >> 6) & 3) << 4)) - 32;
+
+                sums[r] += x_vals[x_off + 0] * d * sc_cur[is_ + 0] * static_cast<float>(q1);
+                sums[r] += x_vals[x_off + 1] * d * sc_cur[is_ + 2] * static_cast<float>(q2);
+                sums[r] += x_vals[x_off + 2] * d * sc_cur[is_ + 4] * static_cast<float>(q3);
+                sums[r] += x_vals[x_off + 3] * d * sc_cur[is_ + 6] * static_cast<float>(q4);
+            }
+        }
+    }
+
+    float warp_ss = 0.0f;
+#pragma unroll
+    for (int r = 0; r < ROWS_PER_WARP; ++r) {
+        int row = first_row + r;
+        if (row >= N)
+            break;
+        float s = sums[r];
+        s += __shfl_down_sync(0xFFFFFFFF, s, 16);
+        s += __shfl_down_sync(0xFFFFFFFF, s, 8);
+        s += __shfl_down_sync(0xFFFFFFFF, s, 4);
+        s += __shfl_down_sync(0xFFFFFFFF, s, 2);
+        s += __shfl_down_sync(0xFFFFFFFF, s, 1);
+        if (lane == 0) {
+            out[row] = s;  // down_output, residual added by the post-norm kernel
+            warp_ss += s * s;
+        }
+    }
+    s_block_sq[warp_id] = warp_ss;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float total = 0.0f;
+        int warps = blockDim.x / 32;
+        for (int w = 0; w < warps; ++w)
+            total += s_block_sq[w];
+        sumsq[blockIdx.x] = total;
+    }
+}
+
+__global__ void ffn_down_postnorm_kernel(const float* __restrict__ residual,
+                                         const float* __restrict__ gamma, float eps,
+                                         float* __restrict__ sumsq, float* __restrict__ out,
+                                         int num_blocks, int N) {
+    float total = 0.0f;
+    if (threadIdx.x == 0) {
+        for (int i = 0; i < num_blocks; ++i)
+            total += sumsq[i];
+    }
+    __shared__ float s_total;
+    if (threadIdx.x == 0)
+        s_total = total;
+    __syncthreads();
+    total = s_total;
+    float scale = rsqrtf(total / (float)N + eps);
+    for (int i = threadIdx.x; i < N; i += blockDim.x) {
+        out[i] = residual[i] + out[i] * scale * gamma[i];
+    }
+}
+
+void launch_ffn_down_fused_q6_k_postnorm(const float* ffn_mid, const void* q_w2,
+                                         const float* residual, const float* gamma, float eps,
+                                         float* out, int K, int hidden_dim,
+                                         cudaStream_t stream) {
+    const int ROWS_PER_WARP = 4;
+    int warps_per_block = 8;
+    int threads = warps_per_block * 32;
+    int num_warps = (hidden_dim + ROWS_PER_WARP - 1) / ROWS_PER_WARP;
+    int blocks = (num_warps + warps_per_block - 1) / warps_per_block;
+    float* sumsq = static_cast<float*>(scratch_pool().ensure((size_t)blocks * sizeof(float)));
+    ffn_down_fused_q6_k_postnorm_kernel<ROWS_PER_WARP>
+        <<<blocks, threads, warps_per_block * sizeof(float), stream>>>(
+            ffn_mid, static_cast<const uint8_t*>(q_w2), residual, out, K, hidden_dim, sumsq);
+    int norm_threads = (hidden_dim < 256) ? hidden_dim : 256;
+    ffn_down_postnorm_kernel<<<1, norm_threads, 0, stream>>>(residual, gamma, eps, sumsq, out,
+                                                             blocks, hidden_dim);
 }
 
 // ---- FFN Down Fused Q3_K (M=1, decode) ----

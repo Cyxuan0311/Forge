@@ -363,6 +363,31 @@ struct CudaQuantTraits<DataType::Q3_K> {
     }
 };
 
+// ---- IQ2_XS / IQ4_NL: 仅供分组 MoE 核 (moe_expert_*_slots) 使用 ----
+// 这些 dtype 的 per-token GEMV 走各自专用内核 (gemv_iq2_xs_q8_1_kernel /
+// gemv_iq4_nl_q8_1_kernel), 不实例化下面的模板 GEMV, 所以这里只需给出分组
+// 核要用的 block 常量。值取自 QuantTraits (磁盘布局), 与专用 GEMV 核里的
+// BE/BS 完全一致: IQ2_XS 256/74, IQ4_NL 32/18 (注意: 绝非 MMQ 块大小 144)。
+template <>
+struct CudaQuantTraits<DataType::IQ2_XS> {
+    static constexpr int block_elements = QuantTraits<DataType::IQ2_XS>::block_elements;  // 256
+    static constexpr int block_size = QuantTraits<DataType::IQ2_XS>::block_size;            // 74
+
+    static __device__ __forceinline__ float dot_block(const uint8_t*, const float*, int, int) {
+        return 0.0f;  // 未使用 (无模板 GEMV 实例化)
+    }
+};
+
+template <>
+struct CudaQuantTraits<DataType::IQ4_NL> {
+    static constexpr int block_elements = QuantTraits<DataType::IQ4_NL>::block_elements;  // 32
+    static constexpr int block_size = QuantTraits<DataType::IQ4_NL>::block_size;            // 18
+
+    static __device__ __forceinline__ float dot_block(const uint8_t*, const float*, int, int) {
+        return 0.0f;  // 未使用 (无模板 GEMV 实例化)
+    }
+};
+
 // ============================================================================
 // Template GEMV kernels
 // ============================================================================

@@ -26,6 +26,7 @@
 #include "forge/cuda_kernels.h"
 #include "forge/fp8_utils.h"
 #include "forge/kv_cache.h"  // KVCacheDType full definition (for switch in launch_kv_scatter)
+#include "forge/cuda_stream_route.h"  // CUDA Graph capture stream routing
 
 //
 // q4_0 nibble decode. The nibble is stored UNSIGNED and OFFSET BY 8: both
@@ -318,6 +319,78 @@ void launch_kv_scatter(const float* k_src, const float* v_src, void* const* k_pa
 }
 
 // =========================================================================
+// kv_scatter_rows_kernel — row-batched variant for real multi-sequence decode.
+// One block per row: row r writes its single K/V token at logical position
+// d_pos[r] through ITS OWN page table page_ids_by_row[r]. Everything that
+// varies per step (position, page table) is read from device arrays, so the
+// launch shape and argument set are identical every step — capturable.
+// =========================================================================
+template <typename KRowFn, typename VRowFn>
+__global__ void kv_scatter_rows_kernel(const float* __restrict__ k_src,
+                                       const float* __restrict__ v_src,
+                                       void* const* __restrict__ k_page_ptrs,
+                                       void* const* __restrict__ v_page_ptrs,
+                                       const int32_t* const* __restrict__ page_ids_by_row,
+                                       const int64_t* __restrict__ d_pos, int rows, int page_size,
+                                       int kv_dim, size_t k_row_bytes, size_t v_row_bytes) {
+    int r = blockIdx.x;
+    if (r >= rows)
+        return;
+    const int64_t abs_pos = d_pos[r];
+    const int32_t* page_ids = page_ids_by_row[r];
+    int page_idx = (int)(abs_pos / page_size);
+    int offset = (int)(abs_pos - (int64_t)page_idx * page_size);
+    int page_id = page_ids[page_idx];
+
+    uint8_t* k_dst = static_cast<uint8_t*>(k_page_ptrs[page_id]) + (size_t)offset * k_row_bytes;
+    uint8_t* v_dst = static_cast<uint8_t*>(v_page_ptrs[page_id]) + (size_t)offset * v_row_bytes;
+
+    KRowFn()(k_src + (size_t)r * kv_dim, k_dst, kv_dim);
+    __syncthreads();
+    VRowFn()(v_src + (size_t)r * kv_dim, v_dst, kv_dim);
+}
+
+// type_k and type_v are separate because -ctk/-ctv allow an asymmetric pair.
+template <typename KRowFn, typename VRowFn>
+static void scatter_rows_with(int rows, const float* k_src, const float* v_src,
+                              void* const* k_page_ptrs, void* const* v_page_ptrs,
+                              const int32_t* const* page_ids_by_row, const int64_t* d_pos,
+                              int page_size, int kv_dim, size_t k_row_bytes, size_t v_row_bytes,
+                              cudaStream_t stream) {
+    kv_scatter_rows_kernel<KRowFn, VRowFn><<<rows, 256, 0, stream>>>(
+        k_src, v_src, k_page_ptrs, v_page_ptrs, page_ids_by_row, d_pos, rows, page_size, kv_dim,
+        k_row_bytes, v_row_bytes);
+}
+
+void launch_kv_scatter_rows(const float* k_src, const float* v_src, void* const* k_page_ptrs,
+                            void* const* v_page_ptrs, const int32_t* const* page_ids_by_row,
+                            const int64_t* d_pos, int rows, int page_size, int kv_dim,
+                            size_t k_row_bytes, size_t v_row_bytes, KVCacheDType type_k,
+                            KVCacheDType type_v, cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
+    if (rows <= 0)
+        return;
+    const auto kfn = [&](auto kf, auto vf) {
+        scatter_rows_with<decltype(kf), decltype(vf)>(rows, k_src, v_src, k_page_ptrs, v_page_ptrs,
+                                                      page_ids_by_row, d_pos, page_size, kv_dim,
+                                                      k_row_bytes, v_row_bytes, stream);
+    };
+    if (type_k == KVCacheDType::F16 && type_v == KVCacheDType::F16) kfn(RowFnF16{}, RowFnF16{});
+    else if (type_k == KVCacheDType::F16 && type_v == KVCacheDType::Q8_0) kfn(RowFnF16{}, RowFnQ8_0{});
+    else if (type_k == KVCacheDType::F16 && type_v == KVCacheDType::Q4_0) kfn(RowFnF16{}, RowFnQ4_0{});
+    else if (type_k == KVCacheDType::Q8_0 && type_v == KVCacheDType::F16) kfn(RowFnQ8_0{}, RowFnF16{});
+    else if (type_k == KVCacheDType::Q8_0 && type_v == KVCacheDType::Q8_0) kfn(RowFnQ8_0{}, RowFnQ8_0{});
+    else if (type_k == KVCacheDType::Q8_0 && type_v == KVCacheDType::Q4_0) kfn(RowFnQ8_0{}, RowFnQ4_0{});
+    else if (type_k == KVCacheDType::Q4_0 && type_v == KVCacheDType::F16) kfn(RowFnQ4_0{}, RowFnF16{});
+    else if (type_k == KVCacheDType::Q4_0 && type_v == KVCacheDType::Q8_0) kfn(RowFnQ4_0{}, RowFnQ8_0{});
+    else if (type_k == KVCacheDType::Q4_0 && type_v == KVCacheDType::Q4_0) kfn(RowFnQ4_0{}, RowFnQ4_0{});
+    else {
+        fprintf(stderr, "[ERROR] launch_kv_scatter_rows: unsupported dtype pair K=%d V=%d\n",
+                static_cast<int>(type_k), static_cast<int>(type_v));
+    }
+}
+
+// =========================================================================
 // Paged Flash Attention GQA Decode kernels.
 //
 // Identical math to the fused (contiguous) decode kernels in cuda_fused_attn.cu,
@@ -333,10 +406,30 @@ __global__ void paged_attn_q4_0_decode_kernel(const float* __restrict__ Q,
                                               const int32_t* __restrict__ page_ids,
                                               float* __restrict__ O, int kv_len, int num_heads,
                                               int num_kv_heads, int page_size, size_t q_row_size,
-                                              const float* __restrict__ mask_row) {
-    int h = blockIdx.x;
+                                              const float* __restrict__ mask_row, int kv_start,
+                                              int q_row_elems = 0,
+                                              const int32_t* const* page_ids_by_row = nullptr,
+                                              const int* d_kv_len = nullptr,
+                                              const int* d_kv_start = nullptr) {
+    // Row-aware indexing: q_row_elems > 0 marks a batched decode launch where
+    // Q/O hold `rows` consecutive [num_heads * head_dim] rows, so blockIdx.x
+    // maps to (row, head) and the per-row scalars are read from device arrays
+    // (page table / kv_len / kv_start may differ per sequence). With the
+    // default 0 the kernel behaves exactly as the single-sequence form.
+    const int row = (q_row_elems > 0) ? (blockIdx.x / num_heads) : 0;
+    int h = (q_row_elems > 0) ? (blockIdx.x - row * num_heads) : blockIdx.x;
     if (h >= num_heads)
         return;
+    if (q_row_elems > 0) {
+        Q += (size_t)row * q_row_elems;
+        O += (size_t)row * q_row_elems;
+    }
+    if (page_ids_by_row != nullptr)
+        page_ids = page_ids_by_row[row];
+    if (d_kv_len != nullptr)
+        kv_len = d_kv_len[row];
+    if (d_kv_start != nullptr)
+        kv_start = d_kv_start[row];
 
     int kv_groups = num_heads / num_kv_heads;
     int kv_h = h / kv_groups;
@@ -367,7 +460,7 @@ __global__ void paged_attn_q4_0_decode_kernel(const float* __restrict__ Q,
     for (int d = 0; d < HEAD_DIM; ++d)
         local_acc[d] = 0.0f;
 
-    for (int j = tid; j < kv_len; j += block_size) {
+    for (int j = kv_start + tid; j < kv_len; j += block_size) {
         if (mask_row != nullptr && mask_row[j] < -1e20f)
             continue;
 
@@ -462,10 +555,30 @@ __global__ void paged_attn_f16_decode_kernel(const float* __restrict__ Q,
                                              const int32_t* __restrict__ page_ids,
                                              float* __restrict__ O, int kv_len, int num_heads,
                                              int num_kv_heads, int page_size, size_t q_row_size,
-                                             const float* __restrict__ mask_row) {
-    int h = blockIdx.x;
+                                              const float* __restrict__ mask_row, int kv_start,
+                                              int q_row_elems = 0,
+                                              const int32_t* const* page_ids_by_row = nullptr,
+                                              const int* d_kv_len = nullptr,
+                                              const int* d_kv_start = nullptr) {
+    // Row-aware indexing: q_row_elems > 0 marks a batched decode launch where
+    // Q/O hold `rows` consecutive [num_heads * head_dim] rows, so blockIdx.x
+    // maps to (row, head) and the per-row scalars are read from device arrays
+    // (page table / kv_len / kv_start may differ per sequence). With the
+    // default 0 the kernel behaves exactly as the single-sequence form.
+    const int row = (q_row_elems > 0) ? (blockIdx.x / num_heads) : 0;
+    int h = (q_row_elems > 0) ? (blockIdx.x - row * num_heads) : blockIdx.x;
     if (h >= num_heads)
         return;
+    if (q_row_elems > 0) {
+        Q += (size_t)row * q_row_elems;
+        O += (size_t)row * q_row_elems;
+    }
+    if (page_ids_by_row != nullptr)
+        page_ids = page_ids_by_row[row];
+    if (d_kv_len != nullptr)
+        kv_len = d_kv_len[row];
+    if (d_kv_start != nullptr)
+        kv_start = d_kv_start[row];
 
     int kv_groups = num_heads / num_kv_heads;
     int kv_h = h / kv_groups;
@@ -492,7 +605,7 @@ __global__ void paged_attn_f16_decode_kernel(const float* __restrict__ Q,
     for (int d = 0; d < HEAD_DIM; ++d)
         local_acc[d] = 0.0f;
 
-    for (int j = tid; j < kv_len; j += block_size) {
+    for (int j = kv_start + tid; j < kv_len; j += block_size) {
         if (mask_row != nullptr && mask_row[j] < -1e20f)
             continue;
 
@@ -559,10 +672,31 @@ __global__ void paged_attn_q8_0_decode_kernel(const float* __restrict__ Q,
                                               const int32_t* __restrict__ page_ids,
                                               float* __restrict__ O, int kv_len, int num_heads,
                                               int num_kv_heads, int page_size, size_t q_row_size,
-                                              const float* __restrict__ mask_row) {
-    int h = blockIdx.x;
+                                              const float* __restrict__ mask_row, int kv_start,
+                                              int q_row_elems = 0,
+                                              const int32_t* const* page_ids_by_row = nullptr,
+                                              const int* d_kv_len = nullptr,
+                                              const int* d_kv_start = nullptr,
+                                              const float* sinks = nullptr) {
+    // Row-aware indexing: q_row_elems > 0 marks a batched decode launch where
+    // Q/O hold `rows` consecutive [num_heads * head_dim] rows, so blockIdx.x
+    // maps to (row, head) and the per-row scalars are read from device arrays
+    // (page table / kv_len / kv_start may differ per sequence). With the
+    // default 0 the kernel behaves exactly as the single-sequence form.
+    const int row = (q_row_elems > 0) ? (blockIdx.x / num_heads) : 0;
+    int h = (q_row_elems > 0) ? (blockIdx.x - row * num_heads) : blockIdx.x;
     if (h >= num_heads)
         return;
+    if (q_row_elems > 0) {
+        Q += (size_t)row * q_row_elems;
+        O += (size_t)row * q_row_elems;
+    }
+    if (page_ids_by_row != nullptr)
+        page_ids = page_ids_by_row[row];
+    if (d_kv_len != nullptr)
+        kv_len = d_kv_len[row];
+    if (d_kv_start != nullptr)
+        kv_start = d_kv_start[row];
 
     int kv_groups = num_heads / num_kv_heads;
     int kv_h = h / kv_groups;
@@ -586,14 +720,17 @@ __global__ void paged_attn_q8_0_decode_kernel(const float* __restrict__ Q,
 
     const float scale = 1.0f / sqrtf(static_cast<float>(HEAD_DIM));
 
-    float local_max = -1e30f;
-    float local_sum = 0.0f;
+    // Attention sinks (flint-style): per-head sink logit joins the online
+    // softmax as (m=sinks[h], l=1) initial state. nullptr = plain causal
+    // decode (all other engines).
+    float local_max = sinks ? sinks[h] : -1e30f;
+    float local_sum = sinks ? 1.0f : 0.0f;
     float local_acc[HEAD_DIM];
 #pragma unroll
     for (int d = 0; d < HEAD_DIM; ++d)
         local_acc[d] = 0.0f;
 
-    for (int j = tid; j < kv_len; j += block_size) {
+    for (int j = kv_start + tid; j < kv_len; j += block_size) {
         if (mask_row != nullptr && mask_row[j] < -1e20f)
             continue;
 
@@ -687,10 +824,32 @@ __global__ void paged_attn_fp32_decode_kernel(const float* __restrict__ Q,
                                               const int32_t* __restrict__ page_ids,
                                               float* __restrict__ O, int kv_len, int num_heads,
                                               int num_kv_heads, int page_size, size_t q_row_size,
-                                              const float* __restrict__ mask_row) {
-    int h = blockIdx.x;
+                                              const float* __restrict__ mask_row, int kv_start,
+                                              int q_row_elems = 0,
+                                              const int32_t* const* page_ids_by_row = nullptr,
+                                              const int* d_kv_len = nullptr,
+                                              const int* d_kv_start = nullptr,
+                                              int smem_npages = 0,
+                                              const float* sinks = nullptr) {
+    // Row-aware indexing: q_row_elems > 0 marks a batched decode launch where
+    // Q/O hold `rows` consecutive [num_heads * head_dim] rows, so blockIdx.x
+    // maps to (row, head) and the per-row scalars are read from device arrays
+    // (page table / kv_len / kv_start may differ per sequence). With the
+    // default 0 the kernel behaves exactly as the single-sequence form.
+    const int row = (q_row_elems > 0) ? (blockIdx.x / num_heads) : 0;
+    int h = (q_row_elems > 0) ? (blockIdx.x - row * num_heads) : blockIdx.x;
     if (h >= num_heads)
         return;
+    if (q_row_elems > 0) {
+        Q += (size_t)row * q_row_elems;
+        O += (size_t)row * q_row_elems;
+    }
+    if (page_ids_by_row != nullptr)
+        page_ids = page_ids_by_row[row];
+    if (d_kv_len != nullptr)
+        kv_len = d_kv_len[row];
+    if (d_kv_start != nullptr)
+        kv_start = d_kv_start[row];
 
     int kv_groups = num_heads / num_kv_heads;
     int kv_h = h / kv_groups;
@@ -712,14 +871,17 @@ __global__ void paged_attn_fp32_decode_kernel(const float* __restrict__ Q,
     // KV row in the main loop. Tables larger than the 48KB default dynamic
     // shared budget skip the stage (kernel and launcher compute the same
     // predicate; smem is then passed as 0) and resolve rows per iteration.
+    // smem_npages is the capacity the launcher allocated (0 = no staging); in
+    // a batched launch it is sized from the longest row, because each block
+    // resolves its own row's table and the row lengths may differ.
     const int npages = (kv_len + page_size - 1) / page_size;
-    const bool staged = (2 * (size_t)npages * sizeof(void*)) <= (48 * 1024);
+    const bool staged = smem_npages > 0 && npages <= smem_npages;
     uint8_t** s_kbase = nullptr;
     uint8_t** s_vbase = nullptr;
     if (staged) {
         extern __shared__ char s_pages_raw[];
         s_kbase = reinterpret_cast<uint8_t**>(s_pages_raw);
-        s_vbase = s_kbase + npages;
+        s_vbase = s_kbase + smem_npages;
         for (int p = tid; p < npages; p += block_size) {
             const int pid = page_ids[p];
             s_kbase[p] = static_cast<uint8_t*>(k_page_ptrs[pid]);
@@ -730,14 +892,17 @@ __global__ void paged_attn_fp32_decode_kernel(const float* __restrict__ Q,
 
     const float scale = 1.0f / sqrtf(static_cast<float>(HEAD_DIM));
 
-    float local_max = -1e30f;
-    float local_sum = 0.0f;
+    // Attention sinks (flint-style): the per-head sink logit joins the online
+    // softmax as a pre-seeded running max with weight 1 (math identical to
+    // flash_attn_gqa sinks). nullptr = plain causal decode (all other engines).
+    float local_max = sinks ? sinks[h] : -1e30f;
+    float local_sum = sinks ? 1.0f : 0.0f;
     float local_acc[HEAD_DIM];
 #pragma unroll
     for (int d = 0; d < HEAD_DIM; ++d)
         local_acc[d] = 0.0f;
 
-    for (int j = tid; j < kv_len; j += block_size) {
+    for (int j = kv_start + tid; j < kv_len; j += block_size) {
         if (mask_row != nullptr && mask_row[j] < -1e20f)
             continue;
 
@@ -810,14 +975,14 @@ void launch_paged_flash_attention_gqa_decode_q4_0(const float* Q, void* const* k
                                                   void* const* v_page_ptrs, const int32_t* page_ids,
                                                   float* O, int kv_len, int num_heads,
                                                   int num_kv_heads, int head_dim, int page_size,
-                                                  size_t q_row_size, const float* mask_row,
+                                                  size_t q_row_size, const float* mask_row, int kv_start,
                                                   cudaStream_t stream) {
     int blocks = num_heads;
 
 #define LAUNCH(HD)                                                                                \
     paged_attn_q4_0_decode_kernel<HD, 4>                                                          \
         <<<blocks, 128, 0, stream>>>(Q, k_page_ptrs, v_page_ptrs, page_ids, O, kv_len, num_heads, \
-                                     num_kv_heads, page_size, q_row_size, mask_row)
+                                     num_kv_heads, page_size, q_row_size, mask_row, kv_start)
 
     switch (head_dim) {
     case 64:
@@ -846,14 +1011,14 @@ void launch_paged_flash_attention_gqa_decode_f16(const float* Q, void* const* k_
                                                  void* const* v_page_ptrs, const int32_t* page_ids,
                                                  float* O, int kv_len, int num_heads,
                                                  int num_kv_heads, int head_dim, int page_size,
-                                                 size_t q_row_size, const float* mask_row,
+                                                 size_t q_row_size, const float* mask_row, int kv_start,
                                                  cudaStream_t stream) {
     int blocks = num_heads;
 
 #define LAUNCH(HD)                                                                                \
     paged_attn_f16_decode_kernel<HD, 4>                                                           \
         <<<blocks, 128, 0, stream>>>(Q, k_page_ptrs, v_page_ptrs, page_ids, O, kv_len, num_heads, \
-                                     num_kv_heads, page_size, q_row_size, mask_row)
+                                     num_kv_heads, page_size, q_row_size, mask_row, kv_start)
 
     switch (head_dim) {
     case 64:
@@ -882,14 +1047,14 @@ void launch_paged_flash_attention_gqa_decode_q8_0(const float* Q, void* const* k
                                                   void* const* v_page_ptrs, const int32_t* page_ids,
                                                   float* O, int kv_len, int num_heads,
                                                   int num_kv_heads, int head_dim, int page_size,
-                                                  size_t q_row_size, const float* mask_row,
+                                                  size_t q_row_size, const float* mask_row, int kv_start,
                                                   cudaStream_t stream) {
     int blocks = num_heads;
 
 #define LAUNCH(HD)                                                                                \
     paged_attn_q8_0_decode_kernel<HD, 4>                                                          \
         <<<blocks, 128, 0, stream>>>(Q, k_page_ptrs, v_page_ptrs, page_ids, O, kv_len, num_heads, \
-                                     num_kv_heads, page_size, q_row_size, mask_row)
+                                     num_kv_heads, page_size, q_row_size, mask_row, kv_start)
 
     switch (head_dim) {
     case 64:
@@ -918,7 +1083,7 @@ void launch_paged_flash_attention_gqa_decode_fp32(const float* Q, void* const* k
                                                   void* const* v_page_ptrs, const int32_t* page_ids,
                                                   float* O, int kv_len, int num_heads,
                                                   int num_kv_heads, int head_dim, int page_size,
-                                                  size_t q_row_size, const float* mask_row,
+                                                  size_t q_row_size, const float* mask_row, int kv_start,
                                                   cudaStream_t stream) {
     int blocks = num_heads;
     // Shared-memory stage of the resolved page bases inside the kernel. Must
@@ -927,13 +1092,15 @@ void launch_paged_flash_attention_gqa_decode_fp32(const float* Q, void* const* k
     // per-iteration instead.
     const int npages = (kv_len + page_size - 1) / page_size;
     const size_t smem = 2 * (size_t)npages * sizeof(void*);
-    const int smem_arg = (smem <= 48 * 1024) ? (int)smem : 0;
+    const int smem_npages = (smem <= 48 * 1024) ? npages : 0;
+    const int smem_arg = (int)(2 * (size_t)smem_npages * sizeof(void*));
 
 #define LAUNCH(HD)                                                                                    \
     paged_attn_fp32_decode_kernel<HD, 4>                                                              \
         <<<blocks, 128, smem_arg, stream>>>(Q, k_page_ptrs, v_page_ptrs, page_ids, O, kv_len,         \
                                             num_heads, num_kv_heads, page_size, q_row_size,           \
-                                            mask_row)
+                                            mask_row, kv_start, 0, nullptr, nullptr, nullptr,         \
+                                            smem_npages, nullptr)
 
     switch (head_dim) {
     case 64:
@@ -959,6 +1126,139 @@ void launch_paged_flash_attention_gqa_decode_fp32(const float* Q, void* const* k
 }
 
 // =========================================================================
+// Row-batched launchers: one launch for the whole decode batch.
+// grid = rows * num_heads; the per-row page table / kv_len / kv_start are
+// read from device arrays inside the kernel, so the launch shape and
+// argument set are step-independent (capturable). max_kv_len sizes the FP32
+// kernel's shared-memory page-base stage from the longest row.
+// =========================================================================
+
+#define FORGE_ROWS_LAUNCH(NAME, KERNEL, EXTRA_PARAMS)                                 \
+    void NAME(const float* Q, void* const* k_page_ptrs, void* const* v_page_ptrs,                 \
+              const int32_t* const* page_ids_by_row, float* O, int rows, const int* d_kv_len,     \
+              const int* d_kv_start, int num_heads, int num_kv_heads, int head_dim,               \
+              int page_size, size_t q_row_size, int max_kv_len, cudaStream_t stream) {            \
+        stream = ::forge::cuda::route(stream);  /* CUDA Graph capture routing */                  \
+        const int blocks = rows * num_heads;                                                      \
+        const int q_row_elems = num_heads * head_dim;                                             \
+        (void)max_kv_len;                                                                         \
+        switch (head_dim) {                                                                       \
+        case 64: KERNEL<64, 4><<<blocks, 128, 0, stream>>>(EXTRA_PARAMS); break;                  \
+        case 96: KERNEL<96, 4><<<blocks, 128, 0, stream>>>(EXTRA_PARAMS); break;                  \
+        case 128: KERNEL<128, 4><<<blocks, 128, 0, stream>>>(EXTRA_PARAMS); break;                \
+        case 256: KERNEL<256, 4><<<blocks, 128, 0, stream>>>(EXTRA_PARAMS); break;                \
+        case 512: KERNEL<512, 4><<<blocks, 128, 0, stream>>>(EXTRA_PARAMS); break;                \
+        default:                                                                                  \
+            fprintf(stderr, "[ERROR] %s: unsupported head_dim=%d\n", #NAME, head_dim);            \
+            break;                                                                                \
+        }                                                                                         \
+    }
+
+#define FORGE_ROWS_ARGS                                                                           \
+    Q, k_page_ptrs, v_page_ptrs, nullptr, O, 0, num_heads, num_kv_heads, page_size, q_row_size,   \
+        nullptr, 0, q_row_elems, page_ids_by_row, d_kv_len, d_kv_start
+
+FORGE_ROWS_LAUNCH(launch_paged_flash_attention_gqa_decode_rows_q4_0, paged_attn_q4_0_decode_kernel,
+                  FORGE_ROWS_ARGS)
+FORGE_ROWS_LAUNCH(launch_paged_flash_attention_gqa_decode_rows_f16, paged_attn_f16_decode_kernel,
+                  FORGE_ROWS_ARGS)
+FORGE_ROWS_LAUNCH(launch_paged_flash_attention_gqa_decode_rows_q8_0, paged_attn_q8_0_decode_kernel,
+                  FORGE_ROWS_ARGS)
+
+#undef FORGE_ROWS_ARGS
+#undef FORGE_ROWS_LAUNCH
+
+void launch_paged_flash_attention_gqa_decode_rows_fp32_sinks(
+    const float* Q, void* const* k_page_ptrs, void* const* v_page_ptrs,
+    const int32_t* const* page_ids_by_row, float* O, int rows, const int* d_kv_len,
+    const int* d_kv_start, int num_heads, int num_kv_heads, int head_dim, int page_size,
+    size_t q_row_size, int max_kv_len, cudaStream_t stream, const float* sinks) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
+    const int blocks = rows * num_heads;
+    const int q_row_elems = num_heads * head_dim;
+    // Shared-memory stage of the resolved page bases, sized from the longest
+    // row (each block stages its own row's table; the kernel re-checks its
+    // row's npages against this capacity). Over the 48KB default budget the
+    // stage is skipped and rows are resolved per-iteration.
+    const int npages = (max_kv_len + page_size - 1) / page_size;
+    const size_t smem = 2 * (size_t)npages * sizeof(void*);
+    const int smem_npages = (smem <= 48 * 1024) ? npages : 0;
+    const int smem_arg = (int)(2 * (size_t)smem_npages * sizeof(void*));
+
+#define LAUNCH(HD)                                                                                    \
+    paged_attn_fp32_decode_kernel<HD, 4>                                                              \
+        <<<blocks, 128, smem_arg, stream>>>(Q, k_page_ptrs, v_page_ptrs, nullptr, O, 0, num_heads,    \
+                                            num_kv_heads, page_size, q_row_size, nullptr, 0,          \
+                                            q_row_elems, page_ids_by_row, d_kv_len, d_kv_start,       \
+                                            smem_npages, sinks)
+
+    switch (head_dim) {
+    case 64:
+        LAUNCH(64);
+        break;
+    case 96:
+        LAUNCH(96);
+        break;
+    case 128:
+        LAUNCH(128);
+        break;
+    case 256:
+        LAUNCH(256);
+        break;
+    case 512:
+        LAUNCH(512);
+        break;
+    default:
+        fprintf(stderr, "[ERROR] paged_attn_fp32_decode_rows: unsupported head_dim=%d\n", head_dim);
+        break;
+    }
+#undef LAUNCH
+}
+
+// Row-batched Q8_0 decode with attention sinks (flint). Same shape as the
+// plain rows launcher — the Q8_0 kernel has no shared-memory page stage, so
+// max_kv_len is unused and rows resolve their pages per-iteration.
+void launch_paged_flash_attention_gqa_decode_rows_q8_0_sinks(
+    const float* Q, void* const* k_page_ptrs, void* const* v_page_ptrs,
+    const int32_t* const* page_ids_by_row, float* O, int rows, const int* d_kv_len,
+    const int* d_kv_start, int num_heads, int num_kv_heads, int head_dim, int page_size,
+    size_t q_row_size, int max_kv_len, cudaStream_t stream, const float* sinks) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
+    const int blocks = rows * num_heads;
+    const int q_row_elems = num_heads * head_dim;
+    (void)max_kv_len;
+
+#define LAUNCH(HD)                                                                                    \
+    paged_attn_q8_0_decode_kernel<HD, 4>                                                              \
+        <<<blocks, 128, 0, stream>>>(Q, k_page_ptrs, v_page_ptrs, nullptr, O, 0, num_heads,           \
+                                     num_kv_heads, page_size, q_row_size, nullptr, 0, q_row_elems,    \
+                                     page_ids_by_row, d_kv_len, d_kv_start, sinks)
+
+    switch (head_dim) {
+    case 64:
+        LAUNCH(64);
+        break;
+    case 96:
+        LAUNCH(96);
+        break;
+    case 128:
+        LAUNCH(128);
+        break;
+    case 256:
+        LAUNCH(256);
+        break;
+    case 512:
+        LAUNCH(512);
+        break;
+    default:
+        fprintf(stderr, "[ERROR] paged_attn_q8_0_decode_rows_sinks: unsupported head_dim=%d\n",
+                head_dim);
+        break;
+    }
+#undef LAUNCH
+}
+
+// =========================================================================
 // FP8 Paged GQA Decode Kernel（E4M3 / E5M2）
 // 与 paged f16 decode 同构，K/V 以 fp8（1 字节/元素）在线反量化。
 // =========================================================================
@@ -970,10 +1270,30 @@ __global__ void paged_attn_fp8_decode_kernel(const float* __restrict__ Q,
                                              const int32_t* __restrict__ page_ids,
                                              float* __restrict__ O, int kv_len, int num_heads,
                                              int num_kv_heads, int page_size, size_t q_row_size,
-                                             const float* __restrict__ mask_row) {
-    int h = blockIdx.x;
+                                              const float* __restrict__ mask_row, int kv_start,
+                                              int q_row_elems = 0,
+                                              const int32_t* const* page_ids_by_row = nullptr,
+                                              const int* d_kv_len = nullptr,
+                                              const int* d_kv_start = nullptr) {
+    // Row-aware indexing: q_row_elems > 0 marks a batched decode launch where
+    // Q/O hold `rows` consecutive [num_heads * head_dim] rows, so blockIdx.x
+    // maps to (row, head) and the per-row scalars are read from device arrays
+    // (page table / kv_len / kv_start may differ per sequence). With the
+    // default 0 the kernel behaves exactly as the single-sequence form.
+    const int row = (q_row_elems > 0) ? (blockIdx.x / num_heads) : 0;
+    int h = (q_row_elems > 0) ? (blockIdx.x - row * num_heads) : blockIdx.x;
     if (h >= num_heads)
         return;
+    if (q_row_elems > 0) {
+        Q += (size_t)row * q_row_elems;
+        O += (size_t)row * q_row_elems;
+    }
+    if (page_ids_by_row != nullptr)
+        page_ids = page_ids_by_row[row];
+    if (d_kv_len != nullptr)
+        kv_len = d_kv_len[row];
+    if (d_kv_start != nullptr)
+        kv_start = d_kv_start[row];
 
     int kv_groups = num_heads / num_kv_heads;
     int kv_h = h / kv_groups;
@@ -1000,7 +1320,7 @@ __global__ void paged_attn_fp8_decode_kernel(const float* __restrict__ Q,
     for (int d = 0; d < HEAD_DIM; ++d)
         local_acc[d] = 0.0f;
 
-    for (int j = tid; j < kv_len; j += block_size) {
+    for (int j = kv_start + tid; j < kv_len; j += block_size) {
         if (mask_row != nullptr && mask_row[j] < -1e20f)
             continue;
 
@@ -1062,14 +1382,15 @@ __global__ void paged_attn_fp8_decode_kernel(const float* __restrict__ Q,
 #define LAUNCH_PAGED_FP8(FMT, HD)                                                                 \
     paged_attn_fp8_decode_kernel<FMT, HD, 4>                                                      \
         <<<blocks, 128, 0, stream>>>(Q, k_page_ptrs, v_page_ptrs, page_ids, O, kv_len, num_heads, \
-                                     num_kv_heads, page_size, q_row_size, mask_row)
+                                     num_kv_heads, page_size, q_row_size, mask_row, kv_start)
 
 void launch_paged_flash_attention_gqa_decode_fp8_e4m3(const float* Q, void* const* k_page_ptrs,
                                                       void* const* v_page_ptrs,
                                                       const int32_t* page_ids, float* O, int kv_len,
                                                       int num_heads, int num_kv_heads, int head_dim,
                                                       int page_size, size_t q_row_size,
-                                                      const float* mask_row, cudaStream_t stream) {
+                                                      const float* mask_row, int kv_start,
+                                                      cudaStream_t stream) {
     int blocks = num_heads;
     switch (head_dim) {
     case 64:
@@ -1098,7 +1419,8 @@ void launch_paged_flash_attention_gqa_decode_fp8_e5m2(const float* Q, void* cons
                                                       const int32_t* page_ids, float* O, int kv_len,
                                                       int num_heads, int num_kv_heads, int head_dim,
                                                       int page_size, size_t q_row_size,
-                                                      const float* mask_row, cudaStream_t stream) {
+                                                      const float* mask_row, int kv_start,
+                                                      cudaStream_t stream) {
     int blocks = num_heads;
     switch (head_dim) {
     case 64:
@@ -1121,6 +1443,74 @@ void launch_paged_flash_attention_gqa_decode_fp8_e5m2(const float* Q, void* cons
         break;
     }
 #undef LAUNCH_PAGED_FP8
+}
+
+void launch_paged_flash_attention_gqa_decode_rows_fp8_e4m3(
+    const float* Q, void* const* k_page_ptrs, void* const* v_page_ptrs,
+    const int32_t* const* page_ids_by_row, float* O, int rows, const int* d_kv_len,
+    const int* d_kv_start, int num_heads, int num_kv_heads, int head_dim, int page_size,
+    size_t q_row_size, int max_kv_len, cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
+    const int blocks = rows * num_heads;
+    const int q_row_elems = num_heads * head_dim;
+    (void)max_kv_len;
+#define LAUNCH(HD)                                                                                \
+    paged_attn_fp8_decode_kernel<Fp8E4M3, HD, 4>                                                  \
+        <<<blocks, 128, 0, stream>>>(Q, k_page_ptrs, v_page_ptrs, nullptr, O, 0, num_heads,       \
+                                     num_kv_heads, page_size, q_row_size, nullptr, 0,             \
+                                     q_row_elems, page_ids_by_row, d_kv_len, d_kv_start)
+    switch (head_dim) {
+    case 64: LAUNCH(64); break;
+    case 96: LAUNCH(96); break;
+    case 128: LAUNCH(128); break;
+    case 256: LAUNCH(256); break;
+    case 512: LAUNCH(512); break;
+    default:
+        fprintf(stderr, "[ERROR] paged_attn_fp8_e4m3_decode_rows: unsupported head_dim=%d\n",
+                head_dim);
+        break;
+    }
+#undef LAUNCH
+}
+
+void launch_paged_flash_attention_gqa_decode_rows_fp8_e5m2(
+    const float* Q, void* const* k_page_ptrs, void* const* v_page_ptrs,
+    const int32_t* const* page_ids_by_row, float* O, int rows, const int* d_kv_len,
+    const int* d_kv_start, int num_heads, int num_kv_heads, int head_dim, int page_size,
+    size_t q_row_size, int max_kv_len, cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
+    const int blocks = rows * num_heads;
+    const int q_row_elems = num_heads * head_dim;
+    (void)max_kv_len;
+#define LAUNCH(HD)                                                                                \
+    paged_attn_fp8_decode_kernel<Fp8E5M2, HD, 4>                                                  \
+        <<<blocks, 128, 0, stream>>>(Q, k_page_ptrs, v_page_ptrs, nullptr, O, 0, num_heads,       \
+                                     num_kv_heads, page_size, q_row_size, nullptr, 0,             \
+                                     q_row_elems, page_ids_by_row, d_kv_len, d_kv_start)
+    switch (head_dim) {
+    case 64: LAUNCH(64); break;
+    case 96: LAUNCH(96); break;
+    case 128: LAUNCH(128); break;
+    case 256: LAUNCH(256); break;
+    case 512: LAUNCH(512); break;
+    default:
+        fprintf(stderr, "[ERROR] paged_attn_fp8_e5m2_decode_rows: unsupported head_dim=%d\n",
+                head_dim);
+        break;
+    }
+#undef LAUNCH
+}
+
+// Plain 15-arg fp32 rows variant (no sinks) — kept for gemma4_attention's
+// paged batch decode path; forwards to the sinks variant with nullptr.
+void launch_paged_flash_attention_gqa_decode_rows_fp32(
+    const float* Q, void* const* k_page_ptrs, void* const* v_page_ptrs,
+    const int32_t* const* page_ids_by_row, float* O, int rows, const int* d_kv_len,
+    const int* d_kv_start, int num_heads, int num_kv_heads, int head_dim, int page_size,
+    size_t q_row_size, int max_kv_len, cudaStream_t stream) {
+    launch_paged_flash_attention_gqa_decode_rows_fp32_sinks(
+        Q, k_page_ptrs, v_page_ptrs, page_ids_by_row, O, rows, d_kv_len, d_kv_start, num_heads,
+        num_kv_heads, head_dim, page_size, q_row_size, max_kv_len, stream, nullptr);
 }
 
 }  // namespace cuda

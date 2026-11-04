@@ -1,6 +1,7 @@
 #include <cmath>
 
 #include "cuda_rope.h"
+#include "forge/cuda_stream_route.h"  // CUDA Graph capture stream routing
 
 namespace forge {
 namespace cuda {
@@ -206,6 +207,64 @@ void launch_rope_gqa_yarn(const float* q, const float* k, float* q_out, float* k
                                                        pos, theta, pair_scale, mscale);
 }
 
+// YaRN row-batched variant: per-row positions from a device array (batch decode
+// / CUDA Graph capture). Math identical to rope_yarn_kernel with (pos+s) →
+// row_pos, launched over [rows, heads*head_dim] flat tensors. Stream is routed
+// for graph capture.
+__global__ void rope_yarn_rows_kernel(const float* x, float* x_out, int rows, int num_heads,
+                                      int head_dim, float theta,
+                                      const float* __restrict__ pair_scale, float mscale,
+                                      const int64_t* __restrict__ dev_positions) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = rows * num_heads * head_dim;
+    if (idx >= total)
+        return;
+
+    int d = idx % head_dim;
+    int half_dim = head_dim / 2;
+    if (d >= half_dim)
+        return;
+
+    int h = (idx / head_dim) % num_heads;
+    int row = idx / (num_heads * head_dim);
+
+    float inv_freq = 1.0f / powf(theta, (2.0f * d) / head_dim);
+    float angle = (float)dev_positions[row] * inv_freq * pair_scale[d];
+    float cos_a = cosf(angle) * mscale;
+    float sin_a = sinf(angle) * mscale;
+
+    int i0 = idx;
+    int i1 = row * num_heads * head_dim + h * head_dim + d + half_dim;
+
+    float x0 = x[i0], x1 = x[i1];
+    x_out[i0] = x0 * cos_a - x1 * sin_a;
+    x_out[i1] = x0 * sin_a + x1 * cos_a;
+}
+
+void launch_rope_gqa_yarn_rows(const float* q, const float* k, float* q_out, float* k_out,
+                               int num_q_heads, int num_kv_heads, int head_dim, int rows,
+                               float theta, const float* pair_scale, float mscale,
+                               const int64_t* dev_positions, cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
+    int threads = 256;
+
+    int q_total = rows * num_q_heads * head_dim;
+    if (q_total > 0) {
+        int q_blocks = (q_total + threads - 1) / threads;
+        rope_yarn_rows_kernel<<<q_blocks, threads, 0, stream>>>(q, q_out, rows, num_q_heads,
+                                                                head_dim, theta, pair_scale,
+                                                                mscale, dev_positions);
+    }
+
+    int k_total = rows * num_kv_heads * head_dim;
+    if (k_total > 0) {
+        int k_blocks = (k_total + threads - 1) / threads;
+        rope_yarn_rows_kernel<<<k_blocks, threads, 0, stream>>>(k, k_out, rows, num_kv_heads,
+                                                                head_dim, theta, pair_scale,
+                                                                mscale, dev_positions);
+    }
+}
+
 __global__ void expand_kv_kernel(const float* kv, float* out, int seq_len, int num_heads,
                                  int num_kv_heads, int head_dim) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -233,14 +292,90 @@ void launch_expand_kv(const float* kv, float* out, int seq_len, int num_heads, i
                                                      head_dim);
 }
 
+// MRoPE (Qwen3-VL): head_dim split into three equal sections; each section's
+// rotation pairs use a distinct positional coordinate (t, h, w). For the
+// text-degenerate case (t = h = w = pos) this matches the imperative engine's
+// single-position MRoPE. `pos3` (device [3] int64) supplies true t/h/w when
+// available; `dev_pos` (device int64) drives the per-step position under
+// CUDA-graph capture replay.
+__global__ void rope_mrope_kernel(const float* x, float* x_out, int seq_len, int num_heads,
+                                   int head_dim, int n_rot, int64_t pos, float theta,
+                                   const int64_t* dev_pos, const int64_t* pos3) {
+    int64_t p = pos;
+    if (dev_pos) p = *dev_pos;
+    int64_t pt = p, ph = p, pw = p;
+    if (pos3) {
+        pt = pos3[0];
+        ph = pos3[1];
+        pw = pos3[2];
+    }
+    const int n_half = n_rot / 2;
+    const int per_head_work = n_half + (head_dim - n_rot);
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = seq_len * num_heads * per_head_work;
+    if (idx >= total)
+        return;
+
+    int d = idx % per_head_work;
+    int h = (idx / per_head_work) % num_heads;
+    int s = idx / (per_head_work * num_heads);
+
+    int base = s * num_heads * head_dim + h * head_dim;
+    int64_t p_d;
+    if (d < n_half) {
+        // Three equal sections over the [0, n_rot/2) rotation pairs.
+        if (d < n_rot / 6)
+            p_d = pt;
+        else if (d < n_rot / 3)
+            p_d = ph;
+        else
+            p_d = pw;
+        float freq = 1.0f / powf(theta, (2.0f * d) / n_rot);
+        float angle = (p_d + s) * freq;
+        float cos_a = cosf(angle);
+        float sin_a = sinf(angle);
+        int i0 = base + d;
+        int i1 = base + d + n_half;
+        float x0 = x[i0], x1 = x[i1];
+        x_out[i0] = x0 * cos_a - x1 * sin_a;
+        x_out[i1] = x0 * sin_a + x1 * cos_a;
+    } else {
+        int pass_idx = base + n_rot + (d - n_half);
+        x_out[pass_idx] = x[pass_idx];
+    }
+}
+
+void launch_rope_mrope(const float* x, float* x_out, int num_heads, int head_dim, int n_rot,
+                       int seq_len, int64_t pos, float theta, cudaStream_t stream,
+                       const int64_t* dev_pos, const int64_t* pos3) {
+    int threads = 256;
+    const int n_half = n_rot / 2;
+    const int per_head_work = n_half + (head_dim - n_rot);
+    int work = seq_len * num_heads * per_head_work;
+    if (work > 0) {
+        int blocks = (work + threads - 1) / threads;
+        rope_mrope_kernel<<<blocks, threads, 0, stream>>>(x, x_out, seq_len, num_heads, head_dim,
+                                                         n_rot, pos, theta, dev_pos, pos3);
+    }
+}
+
 // Gemma4-style RoPE: supports freq_factors (proportional RoPE) and q_scale (sqrt(head_dim))
 __global__ void rope_gemma4_kernel(
     const float* x, float* x_out,
     int seq_len, int num_heads, int head_dim,
     int64_t pos, float theta,
     const float* freq_factors,  // nullptr or [head_dim/2] per-dim scale
-    float scale)                // 1.0 for K, sqrt(head_dim) for Q
+    float scale,               // 1.0 for K, sqrt(head_dim) for Q
+    const int64_t* dev_pos = nullptr,  // non-null => load pos from device (CUDA Graph capture)
+    const int64_t* dev_positions = nullptr)  // non-null => per-token positions (batched decode)
 {
+    // CUDA Graph capture: when dev_pos is set the true position is loaded from the
+    // device-side dynamic param buffer (dev_dyn[0]) so replay tracks the per-step
+    // position without re-issuing kernel params.
+    // dev_positions goes one step further for real batched decode: every row is a
+    // different sequence with its own position, so the position cannot be a
+    // scalar at all. (Each row is exactly one token in that mode, i.e. s indexes
+    // the row.)
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     int total = seq_len * num_heads * head_dim;
     if (idx >= total)
@@ -254,9 +389,11 @@ __global__ void rope_gemma4_kernel(
     int h = (idx / head_dim) % num_heads;
     int s = idx / (num_heads * head_dim);
 
+    int64_t row_pos = dev_positions ? dev_positions[s] : (dev_pos ? *dev_pos : pos) + s;
+
     float base_freq = 1.0f / powf(theta, (2.0f * d) / head_dim);
     float freq = freq_factors ? base_freq / freq_factors[d] : base_freq;
-    float angle = (pos + s) * freq;
+    float angle = static_cast<float>(row_pos) * freq;
     float cos_a = cosf(angle);
     float sin_a = sinf(angle);
 
@@ -289,9 +426,50 @@ void launch_rope_gemma4_gqa(
         head_dim, pos, theta, freq_factors, 1.0f);
 }
 
-// Q-only RoPE for non-KV layers (Gemma4)
-void launch_rope_gemma4_q_only(
+// Batched decode RoPE: `rows` one-token rows from different sequences, each
+// with its own position (device array). Same math as the scalar-position form.
+void launch_rope_gemma4_gqa_rows(
+    const float* q, const float* k, float* q_out, float* k_out,
+    int num_q_heads, int num_kv_heads, int head_dim, int rows,
+    float theta, const float* freq_factors, float q_scale,
+    const int64_t* dev_positions, cudaStream_t stream)
+{
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
+    if (rows <= 0)
+        return;
+    int threads = 256;
+
+    int q_total = rows * num_q_heads * head_dim;
+    int q_blocks = (q_total + threads - 1) / threads;
+    rope_gemma4_kernel<<<q_blocks, threads, 0, stream>>>(q, q_out, rows, num_q_heads,
+        head_dim, 0, theta, freq_factors, q_scale, nullptr, dev_positions);
+
+    int k_total = rows * num_kv_heads * head_dim;
+    int k_blocks = (k_total + threads - 1) / threads;
+    rope_gemma4_kernel<<<k_blocks, threads, 0, stream>>>(k, k_out, rows, num_kv_heads,
+        head_dim, 0, theta, freq_factors, 1.0f, nullptr, dev_positions);
+}
+
+void launch_rope_gemma4_q_only_rows(
     const float* q, float* q_out,
+    int num_heads, int head_dim, int rows,
+    float theta, const float* freq_factors,
+    const int64_t* dev_positions, cudaStream_t stream)
+{
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
+    if (rows <= 0)
+        return;
+    int threads = 256;
+    float q_scale = sqrtf(static_cast<float>(head_dim));
+
+    int q_total = rows * num_heads * head_dim;
+    int q_blocks = (q_total + threads - 1) / threads;
+    rope_gemma4_kernel<<<q_blocks, threads, 0, stream>>>(q, q_out, rows, num_heads,
+        head_dim, 0, theta, freq_factors, q_scale, nullptr, dev_positions);
+}
+
+// Q-only RoPE for non-KV layers (Gemma4)
+void launch_rope_gemma4_q_only(const float* q, float* q_out,
     int num_heads, int head_dim,
     int seq_len, int64_t pos, float theta,
     const float* freq_factors,  // nullptr or [head_dim/2]
@@ -304,6 +482,56 @@ void launch_rope_gemma4_q_only(
     int q_blocks = (q_total + threads - 1) / threads;
     rope_gemma4_kernel<<<q_blocks, threads, 0, stream>>>(q, q_out, seq_len, num_heads,
         head_dim, pos, theta, freq_factors, q_scale);
+}
+
+void launch_rope_gemma4_single(
+    const float* x, float* x_out,
+    int num_heads, int head_dim,
+    int seq_len, int64_t pos, float theta,
+    const float* freq_factors,  // nullptr or [head_dim/2]
+    float scale,                // sqrt(head_dim) for Q, 1.0 for K
+    cudaStream_t stream,
+    const int64_t* dev_pos)     // non-null => load pos from dev_dyn[0] (capture)
+{
+    int threads = 256;
+    int total = seq_len * num_heads * head_dim;
+    int blocks = (total + threads - 1) / threads;
+    rope_gemma4_kernel<<<blocks, threads, 0, stream>>>(x, x_out, seq_len, num_heads,
+        head_dim, pos, theta, freq_factors, scale, dev_pos);
+}
+
+// LFM3 RoPE: identical math to the Gemma4 kernel (NeoX split-half, optional
+// per-dim freq-factor divisor scaling the base frequency) but with NO Q
+// pre-scaling — llama.cpp LFM3 uses attn_factor 1.0 on both Q and K and folds
+// the attention scale into the SDPA (1/sqrt(head_dim)).
+void launch_rope_lfm3_gqa(
+    const float* q, const float* k, float* q_out, float* k_out,
+    int num_q_heads, int num_kv_heads, int head_dim,
+    int seq_len, int64_t pos, float theta,
+    const float* freq_factors,  // nullptr or [head_dim/2]
+    cudaStream_t stream)
+{
+    int threads = 256;
+
+    int q_total = seq_len * num_q_heads * head_dim;
+    int q_blocks = (q_total + threads - 1) / threads;
+    rope_gemma4_kernel<<<q_blocks, threads, 0, stream>>>(q, q_out, seq_len, num_q_heads,
+        head_dim, pos, theta, freq_factors, 1.0f);
+
+    int k_total = seq_len * num_kv_heads * head_dim;
+    int k_blocks = (k_total + threads - 1) / threads;
+    rope_gemma4_kernel<<<k_blocks, threads, 0, stream>>>(k, k_out, seq_len, num_kv_heads,
+        head_dim, pos, theta, freq_factors, 1.0f);
+}
+
+void launch_rope_lfm3(const float* x, float* x_out, int num_heads, int head_dim, int seq_len,
+                      int64_t pos, float theta, const float* freq_factors, cudaStream_t stream,
+                      const int64_t* dev_pos) {
+    int threads = 256;
+    int total = seq_len * num_heads * head_dim;
+    int blocks = (total + threads - 1) / threads;
+    rope_gemma4_kernel<<<blocks, threads, 0, stream>>>(x, x_out, seq_len, num_heads, head_dim,
+        pos, theta, freq_factors, 1.0f, dev_pos);
 }
 
 }  // namespace cuda

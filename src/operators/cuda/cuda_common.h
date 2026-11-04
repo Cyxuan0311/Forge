@@ -6,6 +6,10 @@
 #    include <cublas_v2.h>
 #endif
 #include <cstdint>
+#include <cstdio>
+#include <vector>
+
+#include "forge/cuda_stream_route.h"  // CUDA Graph capture stream routing
 
 namespace forge {
 namespace cuda {
@@ -21,15 +25,32 @@ namespace cuda {
 struct CudaScratchPool {
     void* ptr = nullptr;
     size_t capacity = 0;
+    // CUDA Graph capture safety: different call sites need different scratch
+    // sizes (MMQ: K=hidden vs K=intermediate), so capacity ping-pongs between
+    // sizes during a normal step. Inside an active capture a cudaFree would
+    // invalidate the graph, so blocks swapped out during capture are parked
+    // here and released at destruction instead.
+    std::vector<void*> retired_;
     ~CudaScratchPool() {
         if (ptr)
             cudaFree(ptr);
+        for (void* p : retired_)
+            cudaFree(p);
     }
     void* ensure(size_t bytes) {
         if (bytes > capacity) {
-            if (ptr)
-                cudaFree(ptr);
-            cudaMalloc(&ptr, bytes);
+            void* np = nullptr;
+            if (cudaMalloc(&np, bytes) != cudaSuccess) {
+                std::fprintf(stderr, "[cuda_scratch] cudaMalloc(%zu) failed\n", bytes);
+                return nullptr;
+            }
+            if (ptr) {
+                if (route_target)  // active capture: cudaFree would invalidate it
+                    retired_.push_back(ptr);
+                else
+                    cudaFree(ptr);
+            }
+            ptr = np;
             capacity = bytes;
         }
         return ptr;

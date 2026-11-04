@@ -335,6 +335,186 @@ void launch_ssm_gated_norm(
 }
 
 // ============================================================================
+// Graph-typed variants (dst injection has ONE planned output per node, so the
+// multi-output kernels above get part variants, and the in-place kernels get
+// out variants that read a separate planned input buffer).
+// ============================================================================
+
+// SSM Preprocess, one output per launch: part 0 = gate (softplus path),
+// part 1 = beta (sigmoid path).
+__global__ void ssm_preprocess_part_kernel(
+    const float* __restrict__ alpha,
+    const float* __restrict__ beta,
+    const float* __restrict__ dt_bias,
+    const float* __restrict__ ssm_a,
+    float* __restrict__ out,
+    int seq_len, int num_v_heads, int part) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = seq_len * num_v_heads;
+    if (idx >= total) return;
+
+    int s = idx / num_v_heads;
+    int j = idx % num_v_heads;
+
+    if (part == 0) {
+        // alpha: softplus(alpha + dt_bias) * ssm_a
+        float t = alpha[s * num_v_heads + j] + dt_bias[j];
+        t = logf(1.0f + expf(t));
+        out[idx] = t * ssm_a[j];
+    } else {
+        // beta: sigmoid
+        out[idx] = 1.0f / (1.0f + expf(-beta[s * num_v_heads + j]));
+    }
+}
+
+void launch_ssm_preprocess_part(
+    const float* alpha, const float* beta,
+    const float* dt_bias, const float* ssm_a,
+    float* out, int seq_len, int num_v_heads, int part,
+    cudaStream_t stream) {
+    int total = seq_len * num_v_heads;
+    if (total <= 0) return;
+    int threads = 256;
+    int blocks = (total + threads - 1) / threads;
+    ssm_preprocess_part_kernel<<<blocks, threads, 0, stream>>>(
+        alpha, beta, dt_bias, ssm_a, out, seq_len, num_v_heads, part);
+}
+
+// SSM SiLU + one slice per launch: part 0 = q [key_dim], 1 = k [key_dim],
+// 2 = v [value_dim]. conv row layout is [q | k | v].
+__global__ void ssm_silu_split_part_kernel(
+    const float* __restrict__ conv_out,
+    float* __restrict__ out,
+    int seq_len, int key_dim, int value_dim, int part) {
+    const int conv_channels = 2 * key_dim + value_dim;
+    const int width = (part == 2) ? value_dim : key_dim;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = seq_len * width;
+    if (idx >= total) return;
+
+    int s = idx / width;
+    int i = idx % width;
+    int c = (part == 0) ? i : (part == 1) ? key_dim + i : 2 * key_dim + i;
+
+    float x = conv_out[s * conv_channels + c];
+    out[idx] = x / (1.0f + expf(-x));
+}
+
+void launch_ssm_silu_split_part(
+    const float* conv_out, float* out,
+    int seq_len, int key_dim, int value_dim, int part,
+    cudaStream_t stream) {
+    const int width = (part == 2) ? value_dim : key_dim;
+    int total = seq_len * width;
+    if (total <= 0) return;
+    int threads = 256;
+    int blocks = (total + threads - 1) / threads;
+    ssm_silu_split_part_kernel<<<blocks, threads, 0, stream>>>(
+        conv_out, out, seq_len, key_dim, value_dim, part);
+}
+
+// Per-head L2 norm, out-of-place: out = l2norm(in) per (seq, head) slice.
+__global__ void ssm_per_head_l2norm_out_kernel(
+    const float* __restrict__ in,
+    float* __restrict__ out,
+    int seq_len, int num_heads, int head_dim, float eps) {
+    int head_idx = blockIdx.x;
+    int total_heads = seq_len * num_heads;
+    if (head_idx >= total_heads) return;
+
+    int s = head_idx / num_heads;
+    int h = head_idx % num_heads;
+    const float* in_head = in + s * num_heads * head_dim + h * head_dim;
+    float* out_head = out + s * num_heads * head_dim + h * head_dim;
+
+    float sum_sq = 0.0f;
+    for (int i = threadIdx.x; i < head_dim; i += blockDim.x) {
+        sum_sq += in_head[i] * in_head[i];
+    }
+
+    // 与 ssm_per_head_l2norm_kernel 相同的确定性树形折半归约（运行间可复现）。
+    extern __shared__ float red[];
+    red[threadIdx.x] = sum_sq;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) {
+            red[threadIdx.x] += red[threadIdx.x + stride];
+        }
+        __syncthreads();
+    }
+
+    float inv_rms = rsqrtf(red[0] + eps);
+
+    for (int i = threadIdx.x; i < head_dim; i += blockDim.x) {
+        out_head[i] = in_head[i] * inv_rms;
+    }
+}
+
+void launch_ssm_per_head_l2norm_out(
+    const float* in, float* out,
+    int seq_len, int num_heads, int head_dim, float eps,
+    cudaStream_t stream) {
+    int total_heads = seq_len * num_heads;
+    if (total_heads <= 0) return;
+    int threads = std::min(head_dim, 1024);
+    ssm_per_head_l2norm_out_kernel<<<total_heads, threads, threads * sizeof(float), stream>>>(
+        in, out, seq_len, num_heads, head_dim, eps);
+}
+
+// Gated norm, out-of-place: out = l2norm_per_head(in) * norm_w * silu(z).
+__global__ void ssm_gated_norm_out_kernel(
+    const float* __restrict__ delta_in,
+    const float* __restrict__ z,
+    const float* __restrict__ norm_w,
+    float* __restrict__ out,
+    int seq_len, int head_v_dim, int num_v_heads, float eps) {
+    int head_idx = blockIdx.x;
+    int total_heads = seq_len * num_v_heads;
+    if (head_idx >= total_heads) return;
+
+    int s = head_idx / num_v_heads;
+    int hv = head_idx % num_v_heads;
+
+    const float* in_head = delta_in + s * num_v_heads * head_v_dim + hv * head_v_dim;
+    const float* z_head = z + s * num_v_heads * head_v_dim + hv * head_v_dim;
+    float* out_head = out + s * num_v_heads * head_v_dim + hv * head_v_dim;
+
+    float sum_sq = 0.0f;
+    for (int i = threadIdx.x; i < head_v_dim; i += blockDim.x) {
+        sum_sq += in_head[i] * in_head[i];
+    }
+
+    // 与 ssm_gated_norm_kernel 相同的确定性树形折半归约。
+    extern __shared__ float red[];
+    red[threadIdx.x] = sum_sq;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) {
+            red[threadIdx.x] += red[threadIdx.x + stride];
+        }
+        __syncthreads();
+    }
+
+    float inv_rms = rsqrtf(red[0] / head_v_dim + eps);
+
+    for (int i = threadIdx.x; i < head_v_dim; i += blockDim.x) {
+        float gz = z_head[i] / (1.0f + expf(-z_head[i]));
+        out_head[i] = in_head[i] * inv_rms * norm_w[i] * gz;
+    }
+}
+
+void launch_ssm_gated_norm_out(
+    const float* delta_in, const float* z, const float* norm_w, float* out,
+    int seq_len, int head_v_dim, int num_v_heads, float eps,
+    cudaStream_t stream) {
+    int total_heads = seq_len * num_v_heads;
+    if (total_heads <= 0) return;
+    int threads = std::min(head_v_dim, 1024);
+    ssm_gated_norm_out_kernel<<<total_heads, threads, threads * sizeof(float), stream>>>(
+        delta_in, z, norm_w, out, seq_len, head_v_dim, num_v_heads, eps);
+}
+
+// ============================================================================
 // LFM2 shortconv: split the fused in_proj output [T, 3H] (chunks b|c|x) into
 //   bx[s,c]   = b[s,c] * x[s,c]   (conv input)
 //   gate[s,c] = c[s,c]            (post-conv gate)

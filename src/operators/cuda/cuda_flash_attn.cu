@@ -221,7 +221,8 @@ __global__ void flash_attn_gqa_kernel(const float* Q, const float* K, const floa
 template <int HEAD_DIM, int BLOCK_SIZE>
 __global__ void flash_attn_gqa_kernel_vectorized(const float* Q, const float* K, const float* V,
                                                   float* O, int q_len, int kv_len, int num_heads,
-                                                  int num_kv_heads, const float* mask, bool causal) {
+                                                  int num_kv_heads, const float* mask, bool causal,
+                                                  const float* sinks) {
     int h = blockIdx.y;
     int qi = blockIdx.x;
     if (h >= num_heads || qi >= q_len) return;
@@ -245,8 +246,11 @@ __global__ void flash_attn_gqa_kernel_vectorized(const float* Q, const float* K,
     for (int d = tid; d < HEAD_DIM; d += BLOCK_SIZE) s_q[d] = q_row[d];
     __syncthreads();
 
-    float local_max = -1e30f;
-    float local_sum = 0.0f;
+    // Attention-sink init (flint-style): the per-head sink logit enters the
+    // online softmax as a virtual position with V contribution 0 (acc stays 0)
+    // and running weight 1. Every subsequent rescale folds it correctly.
+    float local_max = sinks ? sinks[h] : -1e30f;
+    float local_sum = sinks ? 1.0f : 0.0f;
     float local_acc[HEAD_DIM];
 #pragma unroll
     for (int d = 0; d < HEAD_DIM; ++d) local_acc[d] = 0.0f;
@@ -328,10 +332,10 @@ void launch_flash_attention_gqa(const float* Q, const float* K, const float* V, 
 void launch_flash_attention_gqa_vectorized(const float* Q, const float* K, const float* V, float* O,
                                             int q_len, int kv_len, int num_heads, int num_kv_heads,
                                             int head_dim, const float* mask, bool causal,
-                                            cudaStream_t stream) {
+                                            cudaStream_t stream, const float* sinks) {
     dim3 grid(q_len, num_heads);
     int threads = 128;
-#define LAUNCH(HD) flash_attn_gqa_kernel_vectorized<HD, 128><<<grid, threads, 0, stream>>>(Q, K, V, O, q_len, kv_len, num_heads, num_kv_heads, mask, causal)
+#define LAUNCH(HD) flash_attn_gqa_kernel_vectorized<HD, 128><<<grid, threads, 0, stream>>>(Q, K, V, O, q_len, kv_len, num_heads, num_kv_heads, mask, causal, sinks)
     switch (head_dim) {
     case 16:  LAUNCH(16);  break;
     case 32:  LAUNCH(32);  break;
@@ -368,6 +372,7 @@ __global__ void flash_attn_gqa_decode_kernel(const float* __restrict__ Q,
                                              const float* __restrict__ V, float* __restrict__ O,
                                              int kv_len, int num_heads, int num_kv_heads,
                                              const float* __restrict__ mask_row,
+                                             const float* __restrict__ sinks,
                                              const int64_t* __restrict__ dev_kvlen = nullptr) {
     // CUDA Graph capture: when dev_kvlen is set the true length is loaded from
     // the device-side dynamic param buffer so replay tracks KV growth without
@@ -390,8 +395,10 @@ __global__ void flash_attn_gqa_decode_kernel(const float* __restrict__ Q,
     const float scale = 1.0f / sqrtf(static_cast<float>(HEAD_DIM));
     constexpr int VEC_COUNT = HEAD_DIM / 4;
 
-    float local_max = -1e30f;
-    float local_sum = 0.0f;
+    // Attention-sink init (flint-style): sink logit = a virtual position before
+    // the KV stream, V contribution 0 (acc stays 0), running weight 1.
+    float local_max = sinks ? sinks[h] : -1e30f;
+    float local_sum = sinks ? 1.0f : 0.0f;
     float local_acc[HEAD_DIM];
 #pragma unroll
     for (int d = 0; d < HEAD_DIM; ++d) local_acc[d] = 0.0f;
@@ -536,15 +543,19 @@ __global__ void flash_attn_gqa_decode_large_online_kernel(
 
 void launch_flash_attention_gqa_decode(const float* Q, const float* K, const float* V, float* O,
                                        int kv_len, int num_heads, int num_kv_heads, int head_dim,
-                                       const float* mask_row, cudaStream_t stream) {
+                                       const float* mask_row, cudaStream_t stream,
+                                       const float* sinks) {
     int blocks = num_heads;
 
 #define LAUNCH_SMALL(HD, NW)              \
     flash_attn_gqa_decode_kernel<HD, NW>  \
-        <<<blocks, 128, 0, stream>>>(Q, K, V, O, kv_len, num_heads, num_kv_heads, mask_row)
+        <<<blocks, 128, 0, stream>>>(Q, K, V, O, kv_len, num_heads, num_kv_heads, mask_row, sinks)
 
-#define LAUNCH_LARGE(HD, NW)                           \
-    flash_attn_gqa_decode_large_online_kernel<HD, NW>  \
+#define LAUNCH_LARGE(HD, NW)                                              \
+    if (sinks) fprintf(stderr,                                            \
+        "[ERROR] attention sinks unsupported for head_dim=%d "            \
+        "(FP32 decode with sinks covers <= 128)\n", HD);                  \
+    flash_attn_gqa_decode_large_online_kernel<HD, NW>                     \
         <<<blocks, (NW)*32, 0, stream>>>(Q, K, V, O, kv_len, num_heads, num_kv_heads, mask_row)
 
     switch (head_dim) {
@@ -572,7 +583,7 @@ void launch_flash_attention_gqa_decode(const float* Q, const float* K, const flo
 
 #define LAUNCH_SMALL_DYN(HD, NW)          \
     flash_attn_gqa_decode_kernel<HD, NW>  \
-        <<<blocks, 128, 0, stream>>>(Q, K, V, O, kv_len, num_heads, num_kv_heads, mask_row, dev_kvlen)
+        <<<blocks, 128, 0, stream>>>(Q, K, V, O, kv_len, num_heads, num_kv_heads, mask_row, nullptr, dev_kvlen)
 
 #define LAUNCH_LARGE_DYN(HD, NW)                       \
     flash_attn_gqa_decode_large_online_kernel<HD, NW>  \
@@ -590,6 +601,42 @@ void launch_flash_attention_gqa_decode(const float* Q, const float* K, const flo
     }
 #undef LAUNCH_SMALL_DYN
 #undef LAUNCH_LARGE_DYN
+}
+
+// Full graph-capture variant: device kv-len slot AND per-head attention sinks.
+// The small-HEAD_DIM kernel (<= 128) supports both natively; the large online
+// kernel (256/512) supports dev_kvlen only -- sinks are rejected there, same as
+// the sinks-only overload above. This is the overload cuda_kernels.h declares
+// and the attention executor / dst attention kernel call.
+void launch_flash_attention_gqa_decode(const float* Q, const float* K, const float* V, float* O,
+                                       int kv_len, int num_heads, int num_kv_heads, int head_dim,
+                                       const float* mask_row, cudaStream_t stream,
+                                       const int64_t* dev_kvlen, const float* sinks) {
+    int blocks = num_heads;
+
+#define LAUNCH_SMALL_DYN_SINKS(HD, NW)    \
+    flash_attn_gqa_decode_kernel<HD, NW>  \
+        <<<blocks, 128, 0, stream>>>(Q, K, V, O, kv_len, num_heads, num_kv_heads, mask_row, sinks, dev_kvlen)
+
+#define LAUNCH_LARGE_DYN_SINKS(HD, NW)                                    \
+    if (sinks) fprintf(stderr,                                            \
+        "[ERROR] attention sinks unsupported for head_dim=%d "            \
+        "(FP32 decode with sinks covers <= 128)\n", HD);                  \
+    flash_attn_gqa_decode_large_online_kernel<HD, NW>                     \
+        <<<blocks, (NW)*32, 0, stream>>>(Q, K, V, O, kv_len, num_heads, num_kv_heads, mask_row, dev_kvlen)
+
+    switch (head_dim) {
+    case 16:  LAUNCH_SMALL_DYN_SINKS(16, 4);   break;
+    case 32:  LAUNCH_SMALL_DYN_SINKS(32, 4);   break;
+    case 64:  LAUNCH_SMALL_DYN_SINKS(64, 4);   break;
+    case 96:  LAUNCH_SMALL_DYN_SINKS(96, 4);   break;
+    case 128: LAUNCH_SMALL_DYN_SINKS(128, 4);  break;
+    case 256: LAUNCH_LARGE_DYN_SINKS(256, 4);  break;
+    case 512: LAUNCH_LARGE_DYN_SINKS(512, 4);  break;
+    default:  fprintf(stderr, "[ERROR] flash_attn_gqa_decode(dyn+sinks): unsupported head_dim=%d\n", head_dim); break;
+    }
+#undef LAUNCH_SMALL_DYN_SINKS
+#undef LAUNCH_LARGE_DYN_SINKS
 }
 
 // =========================================================================

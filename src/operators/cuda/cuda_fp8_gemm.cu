@@ -26,6 +26,7 @@
 #include <cstdio>
 
 #include "forge/fp8_gemm.h"
+#include "forge/cuda_stream_route.h"  // CUDA Graph capture stream routing
 
 #if FORGE_FP8_GEMM_IMPL
 #    include "cutlass/cutlass.h"
@@ -148,6 +149,7 @@ namespace cuda {
 
 bool launch_fp8_gemm_e4m3_fp32(const uint8_t* A_fp8, const uint8_t* B_fp8, float* D_fp32, int M,
                                int K, int N, const Fp8W8A8Scales& sc, cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
 #if FORGE_FP8_GEMM_IMPL
     if (!fp8_gemm_supported())
         return false;

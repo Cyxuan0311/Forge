@@ -24,7 +24,14 @@ void launch_flash_attention_gqa(const float* Q, const float* K, const float* V, 
 void launch_flash_attention_gqa_vectorized(const float* Q, const float* K, const float* V, float* O,
                                             int q_len, int kv_len, int num_heads, int num_kv_heads,
                                             int head_dim, const float* mask = nullptr,
-                                            bool causal = true, cudaStream_t stream = 0);
+                                            bool causal = true, cudaStream_t stream = 0,
+                                            // per-head attention-sink logits ([num_heads]
+                                            // FP32, on the current device); nullptr = none.
+                                            // Must match the forge/cuda_kernels.h declaration
+                                            // exactly: overload mangled names differ, and a
+                                            // mismatch here makes TUs that include this
+                                            // header fail to link (undefined reference).
+                                            const float* sinks = nullptr);
 
 void launch_flash_attention_gqa_decode(const float* Q, const float* K, const float* V, float* O,
                                        int kv_len, int num_heads, int num_kv_heads, int head_dim,

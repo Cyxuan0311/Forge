@@ -5,6 +5,7 @@
 #include <cuda_fp8.h>
 
 #include "cuda_activation.h"
+#include "forge/cuda_stream_route.h"  // CUDA Graph capture stream routing
 #include "forge/fp8_utils.h"
 
 namespace forge {
@@ -70,6 +71,7 @@ __global__ void gelu_kernel(const float* x, float* out, int n) {
 }
 
 void launch_gelu(const float* x, float* out, int n, cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     int threads = 256;
     int blocks = (n + threads - 1) / threads;
     gelu_kernel<<<blocks, threads, 0, stream>>>(x, out, n);

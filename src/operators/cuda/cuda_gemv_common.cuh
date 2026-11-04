@@ -298,3 +298,122 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1(
 
     return d * sumf;
 }
+
+// ============================================================================
+// IQ2_XS / IQ4_NL dequant tables + dot products.
+//
+// Shared by the decode GEMV kernels (cuda_gemv.cu) AND the grouped MoE kernel
+// (cuda_moe.cu) so the MoE path reuses the exact same dp4a numerics instead of
+// a scalar re-implementation. These are `static` (per-TU) on purpose: the
+// project convention (header top) is that __constant__ tables must NOT be
+// shared across TUs via extern — each consumer TU gets its own copy and uploads
+// it from host. cuda_gemv.cu uploads its copy via ensure_gemv_iq_tables();
+// cuda_moe.cu uploads its copy via ensure_iq_moe_tables() (called from the MoE
+// launch path before first use).
+// ============================================================================
+static __constant__ int8_t   c_kvalues_iq4nl[16];
+static __constant__ uint8_t  c_ksigns_iq2xs[128];
+static __constant__ uint64_t c_iq2xs_grid[512];
+
+// Host-side ksigns data (mirrors h_ksigns_iq2xs in cuda_quant.cu).
+static const uint8_t h_ksigns_iq2xs_gemv[128] = {
+      0, 129, 130,   3, 132,   5,   6, 135, 136,   9,  10, 139,  12, 141, 142,  15,
+    144,  17,  18, 147,  20, 149, 150,  23,  24, 153, 154,  27, 156,  29,  30, 159,
+    160,  33,  34, 163,  36, 165, 166,  39,  40, 169, 170,  43, 172,  45,  46, 175,
+     48, 177, 178,  51, 180,  53,  54, 183, 184,  57,  58, 187,  60, 189, 190,  63,
+    192,  65,  66, 195,  68, 197, 198,  71,  72, 201, 202,  75, 204,  77,  78, 207,
+     80, 209, 210,  83, 212,  85,  86, 215, 216,  89,  90, 219,  92, 221, 222,  95,
+     96, 225, 226,  99, 228, 101, 102, 231, 232, 105, 106, 235, 108, 237, 238, 111,
+    240, 113, 114, 243, 116, 245, 246, 119, 120, 249, 250, 123, 252, 125, 126, 255,
+};
+
+// Host source arrays (defined in cpu/matmul.cpp as forge::ops::*).
+namespace forge {
+namespace ops {
+extern const int8_t   kvalues_iq4nl[16];
+extern const uint64_t iq2xs_grid[512];
+}  // namespace ops
+}  // namespace forge
+
+// Expand the 8 sign bits of an IQ2_XS ksign byte into a 4-lane sign mask.
+static __device__ __forceinline__ int expand_sign_mask_4(uint8_t sb, int half) {
+    uint32_t s = (half == 0) ? (sb & 0x0F) : ((sb >> 4) & 0x0F);
+    uint32_t bits = (s & 1) | ((s & 2) << 7) | ((s & 4) << 14) | ((s & 8) << 21);
+    return __vcmpne4(bits, 0u);
+}
+
+// IQ4_NL block = 32 elements / 18 bytes, 1:1 with a single Q8_1 block.
+static __device__ __forceinline__ float vec_dot_iq4_nl_q8_1(
+    const uint8_t* __restrict__ block_ptr,
+    const block_q8_1_gemv* __restrict__ q8_blk)
+{
+    float d = __half2float(reinterpret_cast<const __half&>(*(const uint16_t*)block_ptr));
+    float d8 = q8_blk->ds.x;
+
+    // IQ4_NL blocks are 18 bytes (2B half scale + 16B data), so (block_ptr + 2)
+    // is only 2-byte aligned when the block index is odd. Copy the 16 data bytes
+    // into an aligned local buffer before doing 4-byte int reads.
+    alignas(4) uint8_t tmp[16];
+#pragma unroll
+    for (int j = 0; j < 16; ++j)
+        tmp[j] = block_ptr[2 + j];
+    const int* qs = reinterpret_cast<const int*>(tmp);
+    const int* q8i = (const int*)q8_blk->qs;
+
+    int sumi = 0;
+    for (int j = 0; j < 4; ++j) {
+        const int2 v = get_int_from_table_16(qs[j], c_kvalues_iq4nl);
+        sumi = forge::cuda::forge_dp4a(v.x, q8i[j], sumi);
+        sumi = forge::cuda::forge_dp4a(v.y, q8i[j + 4], sumi);
+    }
+
+    return d * d8 * (float)sumi;
+}
+
+// IQ2_XS block = 256 elements / 74 bytes, 8 Q8_1 sub-blocks (q8_stride = 8).
+static __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(
+    const void* __restrict__ vbq, const block_q8_1_gemv* __restrict__ bq8_1,
+    const int& kbx, const int& iqs)
+{
+    const uint8_t* bq2 = (const uint8_t*)vbq + kbx * 74;
+    const float d = __half2float(reinterpret_cast<const __half&>(*(const uint16_t*)bq2));
+    const uint16_t* qs = (const uint16_t*)(bq2 + 2);     // 32 uint16_t
+    const uint8_t* scales = bq2 + 66;                     // 8 bytes
+
+    const int ib32 = iqs;  // 0..7
+    const float db0 = (0.5f + (scales[ib32] & 0xF)) * 0.25f;  // l=0,1
+    const float db1 = (0.5f + (scales[ib32] >> 4)) * 0.25f;   // l=2,3
+
+    const block_q8_1_gemv& q8 = bq8_1[ib32];
+    const float d_q8 = q8.ds.x;
+
+    int sum_l01 = 0, sum_l23 = 0;
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const uint16_t q = qs[4 * ib32 + l];
+        const int* grid_ptr = (const int*)&c_iq2xs_grid[q & 511];
+        const uint8_t sb = c_ksigns_iq2xs[q >> 9];
+        const int smask_lo = expand_sign_mask_4(sb, 0);
+        const int smask_hi = expand_sign_mask_4(sb, 4);
+        const int sgrid_lo = __vsub4(grid_ptr[0] ^ smask_lo, smask_lo);
+        const int sgrid_hi = __vsub4(grid_ptr[1] ^ smask_hi, smask_hi);
+        const int u_lo = get_int_b4(q8.qs, l * 2 + 0);
+        const int u_hi = get_int_b4(q8.qs, l * 2 + 1);
+        const int dp = forge::cuda::forge_dp4a(sgrid_lo, u_lo, 0) + forge::cuda::forge_dp4a(sgrid_hi, u_hi, 0);
+        if (l < 2) sum_l01 += dp; else sum_l23 += dp;
+    }
+    return d * d_q8 * ((float)sum_l01 * db0 + (float)sum_l23 * db1);
+}
+
+// Upload the IQ2_XS / IQ4_NL dequant tables for the CURRENT TU. Each TU that
+// uses the vec_dot above (cuda_gemv.cu via ensure_gemv_iq_tables, cuda_moe.cu
+// via this helper) must call it from a host context at least once before
+// launching the kernels. Self-guarding so repeated calls are cheap.
+static inline void ensure_iq_moe_tables() {
+    static bool uploaded = false;
+    if (uploaded) return;
+    cudaMemcpyToSymbol(c_kvalues_iq4nl, forge::ops::kvalues_iq4nl, sizeof(int8_t) * 16);
+    cudaMemcpyToSymbol(c_ksigns_iq2xs, h_ksigns_iq2xs_gemv, sizeof(uint8_t) * 128);
+    cudaMemcpyToSymbol(c_iq2xs_grid, forge::ops::iq2xs_grid, sizeof(uint64_t) * 512);
+    uploaded = true;
+}

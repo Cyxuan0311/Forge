@@ -4,6 +4,7 @@
 #include "cuda_common.h"
 #include "cuda_gemv_common.cuh"  // block_q8_1_gemv, vec_dot_*_q8_1, GEMV_Q*_K macros
 #include "cuda_gemv_tmpl.cuh"
+#include "forge/cuda_stream_route.h"  // CUDA Graph capture stream routing
 
 namespace forge {
 namespace cuda {
@@ -96,6 +97,7 @@ void launch_moe_router(
     float* softmax_buf, int n_expert, int n_expert_used, int seq_len,
     cudaStream_t stream)
 {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     int threads = min(n_expert, 256);
     moe_router_kernel<<<seq_len, threads, 0, stream>>>(
         logits, expert_indices, expert_weights, softmax_buf,
@@ -199,6 +201,7 @@ void launch_moe_router_sigmoid(
     int n_expert, int n_expert_used, int n_group, int n_group_used,
     int norm_w, float w_scale, int seq_len, cudaStream_t stream)
 {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     const int threads = min(n_expert, 256);
     moe_router_sigmoid_kernel<<<seq_len, threads, 0, stream>>>(
         logits, bias, expert_indices, expert_weights,
@@ -249,6 +252,7 @@ void launch_moe_router_scale(
     int hidden_dim, float inv_sqrt, float eps, int seq_len,
     cudaStream_t stream)
 {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     int threads = min(hidden_dim, 1024);
     moe_router_scale_kernel<<<seq_len, threads, 0, stream>>>(
         x, scale, out, hidden_dim, inv_sqrt, eps, seq_len);
@@ -395,6 +399,29 @@ __device__ __forceinline__ float moe_dot_q8_1<DataType::Q5_0>(
     return vec_dot_q5_0_q8_1(row_ptr + (size_t)bi * 22, x_q8_token + bi);
 }
 
+// phimoe MoE 专家: gate/up = IQ2_XS, down = IQ4_NL。复用专用 GEMV 核的 vec_dot
+// (cuda_gemv_common.cuh 中定义, 跨 TU 可见), 块布局 (BS/BE) 取 QuantTraits
+// 磁盘布局: IQ4_NL 32/18 (单 Q8_1 块, 同 Q4_0), IQ2_XS 256/74 (8 子块, 同 Q4_K)。
+// 注意绝不能用 MMQ 块大小。ensure_iq_moe_tables() 已在对应 launcher 顶部调用。
+template <>
+__device__ __forceinline__ float moe_dot_q8_1<DataType::IQ4_NL>(
+    const uint8_t* __restrict__ row_ptr, int bi,
+    const block_q8_1_gemv* __restrict__ x_q8_token) {
+    return vec_dot_iq4_nl_q8_1(row_ptr + (size_t)bi * 18, x_q8_token + bi);
+}
+
+template <>
+__device__ __forceinline__ float moe_dot_q8_1<DataType::IQ2_XS>(
+    const uint8_t* __restrict__ row_ptr, int bi,
+    const block_q8_1_gemv* __restrict__ x_row) {
+    constexpr int q8_stride = 8;  // 与 gemv_iq2_xs_q8_1_kernel 一致
+    const block_q8_1_gemv* row_q8 = x_row + (size_t)bi * q8_stride;
+    float sum = 0.0f;
+    for (int iqs = 0; iqs < 8; ++iqs)
+        sum += vec_dot_iq2_xs_q8_1(row_ptr, row_q8, bi, iqs);
+    return sum;
+}
+
 template <DataType DT>
 __global__ void moe_expert_gemv_kernel(
     const block_q8_1_gemv* __restrict__ x_q8,   // [n_tokens, K/32] pre-quantized
@@ -457,6 +484,7 @@ void launch_moe_expert_gemv(
     int K, int N, int n_expert, int n_expert_used, int n_tokens,
     cudaStream_t stream, bool apply_weight)
 {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     // Phase 1-A: quantize the activation x ([n_tokens, K]) to Q8_1 ONCE. All
     // routed experts for a token share the same activation, so a single
     // quantization is reused across every (token, expert) GEMV — this is the
@@ -634,11 +662,23 @@ __global__ void moe_expert_down_slots_kernel(
     }
 }
 
+// 每块行数可用 FORGE_MOE_SLOTS_RPB 覆盖（A/B 并行度）。默认 32（4 行/warp）：
+// 128 会让每 warp 串行 16 行、warp 总数不足以填满 SM —— 4B MoE decode 的小 N
+// 下实测慢 ~18%（41.7 vs 34.3 ms/tok，Phi-mini-MoE）；8 又偏碎（35.8）。
+static inline int moe_slots_rows_per_block_env() {
+    const char* e = getenv("FORGE_MOE_SLOTS_RPB");
+    if (!e) return 32;
+    int v = atoi(e);
+    return v > 0 ? v : 32;
+}
+
 template <DataType DT>
 void launch_moe_expert_gateup_slots(const float* x, const void* q_gate, const void* q_up,
                                     float* out_gate, float* out_up, const int* expert_indices,
                                     int K, int N, int n_expert, int n_expert_used, int n_tokens,
                                     cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
+    if (DT == DataType::IQ2_XS || DT == DataType::IQ4_NL) ensure_iq_moe_tables();
     // x 只需量化一次: 同一 token 的所有 slot 共享激活。
     int num_q8_blocks = (K + 31) / 32;
     size_t q8_bytes = (size_t)n_tokens * num_q8_blocks * sizeof(block_q8_1_gemv);
@@ -650,7 +690,7 @@ void launch_moe_expert_gateup_slots(const float* x, const void* q_gate, const vo
     quantize_q8_1_batch_kernel<<<q_groups, q_threads, 0, stream>>>(x, x_q8, K, n_tokens);
 
     const int warps_per_block = 8;
-    const int rows_per_block = 128;
+    const int rows_per_block = moe_slots_rows_per_block_env();
     const int threads = warps_per_block * 32;
     int chunks = (N + rows_per_block - 1) / rows_per_block;
     dim3 grid(n_tokens * n_expert_used, chunks);
@@ -665,6 +705,8 @@ void launch_moe_expert_down_slots(const float* x, const void* q_down, float* out
                                   const int* expert_indices, const float* expert_weights, int K,
                                   int N, int n_expert, int n_expert_used, int n_tokens,
                                   cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
+    if (DT == DataType::IQ2_XS || DT == DataType::IQ4_NL) ensure_iq_moe_tables();
     // 这里的 x 是 gated [n_tokens*n_expert_used, K]: 每个 slot 一行, 需整批量化。
     int num_q8_blocks = (K + 31) / 32;
     int n_rows = n_tokens * n_expert_used;
@@ -677,7 +719,7 @@ void launch_moe_expert_down_slots(const float* x, const void* q_down, float* out
     quantize_q8_1_batch_kernel<<<q_groups, q_threads, 0, stream>>>(x, x_q8, K, n_rows);
 
     const int warps_per_block = 8;
-    const int rows_per_block = 128;
+    const int rows_per_block = moe_slots_rows_per_block_env();
     const int threads = warps_per_block * 32;
     int chunks = (N + rows_per_block - 1) / rows_per_block;
     dim3 grid(n_tokens, chunks);
@@ -699,6 +741,9 @@ FORGE_INSTANTIATE_MOE_SLOTS(DataType::Q4_K)
 FORGE_INSTANTIATE_MOE_SLOTS(DataType::Q5_0)
 FORGE_INSTANTIATE_MOE_SLOTS(DataType::Q6_K)
 FORGE_INSTANTIATE_MOE_SLOTS(DataType::Q8_0)
+// phimoe: gate/up = IQ2_XS, down = IQ4_NL
+FORGE_INSTANTIATE_MOE_SLOTS(DataType::IQ2_XS)
+FORGE_INSTANTIATE_MOE_SLOTS(DataType::IQ4_NL)
 
 #undef FORGE_INSTANTIATE_MOE_SLOTS
 

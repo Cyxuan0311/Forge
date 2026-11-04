@@ -595,8 +595,16 @@ TensorPtr matmul_transB_batched_pairs(const TensorPtr& inputs,
 
 TensorPtr matmul_transB(const TensorPtr& a, const TensorPtr& b, const TensorPtr& bias,
                         cudaStream_t stream) {
-    if (a->ndim() != 2 || b->ndim() != 2)
-        throw std::runtime_error("matmul_transB expects 2D tensors");
+    if (a->ndim() != 2 || b->ndim() != 2) {
+        auto ss = [](const TensorPtr& t) {
+            std::string s = std::to_string(t->ndim()) + "D[";
+            for (size_t i = 0; i < t->shape().size(); ++i)
+                s += std::to_string(t->shape()[i]) + (i + 1 < t->shape().size() ? "," : "");
+            return s + "]";
+        };
+        throw std::runtime_error("matmul_transB expects 2D tensors (a=" + ss(a) + " b=" + ss(b) +
+                                 ") dev=" + (a->device() == DeviceType::CUDA ? "cuda" : "cpu"));
+    }
 
     int M = static_cast<int>(a->shape()[0]);
     int K = static_cast<int>(a->shape()[1]);

@@ -1,6 +1,7 @@
 #include <cmath>
 
 #include "cuda_common.h"
+#include "forge/cuda_stream_route.h"  // CUDA Graph capture stream routing
 
 namespace forge {
 namespace cuda {
@@ -36,6 +37,7 @@ void launch_logit_softcap(
     const int* suppress_tokens, int num_suppress,
     int vocab_size, cudaStream_t stream)
 {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     int threads = 256;
     int blocks = (vocab_size + threads - 1) / threads;
     logit_softcap_kernel<<<blocks, threads, 0, stream>>>(

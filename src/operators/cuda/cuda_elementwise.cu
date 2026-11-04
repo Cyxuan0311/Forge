@@ -7,6 +7,7 @@
 
 #include "cuda_elementwise.h"
 #include "forge/fp8_utils.h"
+#include "forge/cuda_stream_route.h"  // CUDA Graph capture stream routing
 
 namespace forge {
 namespace cuda {
@@ -19,6 +20,7 @@ __global__ void add_bias_kernel(const float* data, const float* bias, float* out
 }
 
 void launch_add_bias(const float* data, const float* bias, float* out, int n, cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     int threads = 256;
     int blocks = (n + threads - 1) / threads;
     add_bias_kernel<<<blocks, threads, 0, stream>>>(data, bias, out, n);
@@ -32,6 +34,7 @@ __global__ void multiply_kernel(const float* a, const float* b, float* out, int 
 }
 
 void launch_multiply(const float* a, const float* b, float* out, int n, cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     int threads = 256;
     int blocks = (n + threads - 1) / threads;
     multiply_kernel<<<blocks, threads, 0, stream>>>(a, b, out, n);
@@ -48,6 +51,7 @@ __global__ void silu_multiply_kernel(const float* gate, const float* up, float* 
 
 void launch_silu_multiply(const float* gate, const float* up, float* out, int n,
                           cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     int threads = 256;
     int blocks = (n + threads - 1) / threads;
     silu_multiply_kernel<<<blocks, threads, 0, stream>>>(gate, up, out, n);
@@ -62,11 +66,47 @@ __global__ void gelu_multiply_kernel(const float* gate, const float* up, float* 
     }
 }
 
+// Gemma3/4 per-layer embeddings: out[s][d] = gelu(gate[s][d]) *
+// ple[(row_offset + s) * n_per * n_layer + layer_idx * n_per + d].
+// The per-layer slice is strided (rows are interleaved by layer), so the fused
+// launch_gelu_multiply form cannot express it. row_offset_dev, when non-null,
+// supplies the (per-step) row offset from device memory so the call is
+// capture-safe under CUDA Graph.
+__global__ void gelu_mul_per_layer_kernel(const float* __restrict__ gate,
+                                          const float* __restrict__ ple,
+                                          float* __restrict__ out, int seq_len, int n_per,
+                                          int n_layer, int layer_idx, int row_offset,
+                                          const int* __restrict__ row_offset_dev) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int n = seq_len * n_per;
+    if (idx >= n) return;
+    const int s = idx / n_per;
+    const int d = idx % n_per;
+    const int ro = row_offset_dev ? *row_offset_dev : row_offset;
+    const float g = gate[idx];
+    const float gelu_v = 0.5f * g * (1.0f + erff(g * 0.7071067811865475f));
+    out[idx] = gelu_v * ple[(ro + s) * n_per * n_layer + layer_idx * n_per + d];
+}
+
 void launch_gelu_multiply(const float* gate, const float* up, float* out, int n,
                           cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     int threads = 256;
     int blocks = (n + threads - 1) / threads;
     gelu_multiply_kernel<<<blocks, threads, 0, stream>>>(gate, up, out, n);
+}
+
+void launch_gelu_mul_per_layer(const float* gate,   // [seq, n_per]
+                               const float* ple,    // [n_tokens, n_per * n_layer] per-layer embeddings
+                               float* out,          // [seq, n_per]
+                               int seq_len, int n_per, int n_layer, int layer_idx, int row_offset,
+                               const int* row_offset_dev,  // optional device scalar (capture-safe)
+                               cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
+    int threads = 256;
+    int blocks = (seq_len * n_per + threads - 1) / threads;
+    gelu_mul_per_layer_kernel<<<blocks, threads, 0, stream>>>(
+        gate, ple, out, seq_len, n_per, n_layer, layer_idx, row_offset, row_offset_dev);
 }
 
 // Phase 6-A-4: real native FP16 gated activations (FP16 storage, FP32 compute of
@@ -83,6 +123,7 @@ __global__ void silu_multiply_kernel_fp16(const __half* gate, const __half* up, 
 
 void launch_silu_multiply_fp16(const __half* gate, const __half* up, __half* out, int n,
                                cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     int threads = 256;
     int blocks = (n + threads - 1) / threads;
     silu_multiply_kernel_fp16<<<blocks, threads, 0, stream>>>(gate, up, out, n);
@@ -100,6 +141,7 @@ __global__ void gelu_multiply_kernel_fp16(const __half* gate, const __half* up, 
 
 void launch_gelu_multiply_fp16(const __half* gate, const __half* up, __half* out, int n,
                                cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     int threads = 256;
     int blocks = (n + threads - 1) / threads;
     gelu_multiply_kernel_fp16<<<blocks, threads, 0, stream>>>(gate, up, out, n);
@@ -119,6 +161,7 @@ __global__ void silu_multiply_kernel_bf16(const __nv_bfloat16* gate, const __nv_
 
 void launch_silu_multiply_bf16(const __nv_bfloat16* gate, const __nv_bfloat16* up,
                                __nv_bfloat16* out, int n, cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     int threads = 256;
     int blocks = (n + threads - 1) / threads;
     silu_multiply_kernel_bf16<<<blocks, threads, 0, stream>>>(gate, up, out, n);
@@ -136,6 +179,7 @@ __global__ void gelu_multiply_kernel_bf16(const __nv_bfloat16* gate, const __nv_
 
 void launch_gelu_multiply_bf16(const __nv_bfloat16* gate, const __nv_bfloat16* up,
                                __nv_bfloat16* out, int n, cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     int threads = 256;
     int blocks = (n + threads - 1) / threads;
     gelu_multiply_kernel_bf16<<<blocks, threads, 0, stream>>>(gate, up, out, n);
@@ -151,6 +195,7 @@ __global__ void add_fp16_kernel(const __half* a, const __half* b, __half* out, i
 }
 
 void launch_add_fp16(const __half* a, const __half* b, __half* out, int n, cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     int threads = 256;
     int blocks = (n + threads - 1) / threads;
     add_fp16_kernel<<<blocks, threads, 0, stream>>>(a, b, out, n);
@@ -165,6 +210,7 @@ __global__ void multiply_fp16_kernel(const __half* a, const __half* b, __half* o
 
 void launch_multiply_fp16(const __half* a, const __half* b, __half* out, int n,
                           cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     int threads = 256;
     int blocks = (n + threads - 1) / threads;
     multiply_fp16_kernel<<<blocks, threads, 0, stream>>>(a, b, out, n);
@@ -184,6 +230,7 @@ __global__ void add_bf16_kernel(const __nv_bfloat16* a, const __nv_bfloat16* b,
 
 void launch_add_bf16(const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* out, int n,
                      cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     int threads = 256;
     int blocks = (n + threads - 1) / threads;
     add_bf16_kernel<<<blocks, threads, 0, stream>>>(a, b, out, n);
@@ -199,6 +246,7 @@ __global__ void multiply_bf16_kernel(const __nv_bfloat16* a, const __nv_bfloat16
 
 void launch_multiply_bf16(const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* out, int n,
                            cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     int threads = 256;
     int blocks = (n + threads - 1) / threads;
     multiply_bf16_kernel<<<blocks, threads, 0, stream>>>(a, b, out, n);
@@ -212,6 +260,7 @@ __global__ void scale_kernel(float* data, float s, int n) {
 }
 
 void launch_scale(float* data, float s, int n, cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     int threads = 256;
     int blocks = (n + threads - 1) / threads;
     scale_kernel<<<blocks, threads, 0, stream>>>(data, s, n);
@@ -225,9 +274,25 @@ __global__ void scale_accumulate_kernel(const float* src, float* dst, float s, i
 }
 
 void launch_scale_accumulate(const float* src, float* dst, float s, int n, cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     int threads = 256;
     int blocks = (n + threads - 1) / threads;
     scale_accumulate_kernel<<<blocks, threads, 0, stream>>>(src, dst, s, n);
+}
+
+// Out-of-place scale: y[i] = x[i] * s (graph SCALE dst kernel).
+__global__ void scale_to_kernel(const float* x, float* y, float s, int n) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) {
+        y[idx] = x[idx] * s;
+    }
+}
+
+void launch_scale_to(const float* x, float* y, float s, int n, cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
+    int threads = 256;
+    int blocks = (n + threads - 1) / threads;
+    scale_to_kernel<<<blocks, threads, 0, stream>>>(x, y, s, n);
 }
 
 // GELU(tanh) activation + element-wise multiply with per-layer embedding slice
@@ -254,6 +319,7 @@ __global__ void gelu_tanh_multiply_kernel(
 
 void launch_gelu_tanh_multiply(float* x, const float* y, int n_per, int n_layer,
                                int layer_idx, int seq_len, cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     int n_total = seq_len * n_per;
     int threads = 256;
     int blocks = (n_total + threads - 1) / threads;
@@ -279,6 +345,7 @@ __global__ void split_q_gate_kernel(const float* q_full, float* q, float* gate,
 void launch_split_q_gate(const float* q_full, float* q, float* gate,
                          int seq_len, int num_heads, int head_dim,
                          cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     int n = seq_len * num_heads * head_dim;
     int threads = 256;
     int blocks = (n + threads - 1) / threads;
@@ -294,6 +361,7 @@ __global__ void sigmoid_multiply_kernel(const float* gate, float* data, int n) {
 
 void launch_sigmoid_multiply(const float* gate, float* data, int n,
                              cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     int threads = 256;
     int blocks = (n + threads - 1) / threads;
     sigmoid_multiply_kernel<<<blocks, threads, 0, stream>>>(gate, data, n);
@@ -319,6 +387,7 @@ __global__ void split_q_half_kernel(const float* q_full, float* out, int seq_len
 
 void launch_split_q_half(const float* q_full, float* out, int seq_len, int num_heads, int head_dim,
                          int part, cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     int n = seq_len * num_heads * head_dim;
     int threads = 256;
     int blocks = (n + threads - 1) / threads;
@@ -337,9 +406,35 @@ __global__ void sigmoid_mul_kernel(const float* __restrict__ gate, const float* 
 
 void launch_sigmoid_mul(const float* gate, const float* x, float* out, int n,
                         cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     int threads = 256;
     int blocks = (n + threads - 1) / threads;
     sigmoid_mul_kernel<<<blocks, threads, 0, stream>>>(gate, x, out, n);
+}
+
+// LFM3 per-head gated attention (out-of-place): out[s,h*head_dim+d] =
+// x[s,h*head_dim+d] * sigmoid(gate[s,h]). gate is [M, n_head]; x is
+// [M, n_head*head_dim].
+__global__ void sigmoid_mul_head_kernel(const float* __restrict__ gate,
+                                        const float* __restrict__ x, float* __restrict__ out,
+                                        int num_heads, int head_dim, int n) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n)
+        return;
+    int per = num_heads * head_dim;
+    int h = (idx / head_dim) % num_heads;
+    int s = idx / per;
+    float g = 1.0f / (1.0f + expf(-gate[s * num_heads + h]));
+    out[idx] = x[idx] * g;
+}
+
+void launch_sigmoid_mul_head(const float* gate, const float* x, float* out, int seq_len,
+                            int num_heads, int head_dim, cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
+    int n = seq_len * num_heads * head_dim;
+    int threads = 256;
+    int blocks = (n + threads - 1) / threads;
+    sigmoid_mul_head_kernel<<<blocks, threads, 0, stream>>>(gate, x, out, num_heads, head_dim, n);
 }
 
 // Phase 6-C-3: native FP8 E4M3 gated activations (fused single-kernel SiLU/GeGLU).
@@ -466,6 +561,7 @@ __global__ void gelu_multiply_kernel_fp8_vec16(const uint8_t* gate, const uint8_
 
 void launch_silu_multiply_fp8(const uint8_t* gate, const uint8_t* up, uint8_t* out, int n,
                               cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     int threads = 256;
     int ngroups = n / 16;
     if (ngroups > 0) {
@@ -482,6 +578,7 @@ void launch_silu_multiply_fp8(const uint8_t* gate, const uint8_t* up, uint8_t* o
 
 void launch_gelu_multiply_fp8(const uint8_t* gate, const uint8_t* up, uint8_t* out, int n,
                               cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     int threads = 256;
     int ngroups = n / 16;
     if (ngroups > 0) {
