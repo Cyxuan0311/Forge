@@ -375,16 +375,8 @@ __global__ void gemv_q3_k_q8_1_kernel(
 
 void launch_gemv_q3_k_smem(const float* x, const void* q_weight, float* out,
                             int K, int N, cudaStream_t stream) {
-    // Step 1: Quantize x to Q8_1 format (external, one-time per GEMV call)
-    int num_q8_blocks = (K + 31) / 32;
-    int nb = (K + 255) / 256;
-    size_t q8_bytes = (size_t)nb * 8 * sizeof(block_q8_1_gemv);
-    void* q8_buf = scratch_pool().ensure(q8_bytes);
-    auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-
-    int q8_threads = 256;
-    int q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
-    quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, 1);
+    // Step 1: Quantize x to Q8_1 (shared-x slot aware; self-quantizes on miss)
+    auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
 
     // Step 2: Launch Q3_K × Q8_1 GEMV kernel
     int warps_per_block = 8;
@@ -516,16 +508,8 @@ __global__ void gemv_q2_k_q8_1_kernel(
 
 void launch_gemv_q2_k_q8_1(const float* x, const void* q_weight, float* out,
                              int K, int N, cudaStream_t stream) {
-    // Step 1: Quantize x to Q8_1 format
-    int num_q8_blocks = (K + 31) / 32;
-    int nb = (K + 255) / 256;
-    size_t q8_bytes = (size_t)nb * 8 * sizeof(block_q8_1_gemv);
-    void* q8_buf = scratch_pool().ensure(q8_bytes);
-    auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-
-    int q8_threads = 256;
-    int q8_blocks_grid = (num_q8_blocks + q8_threads - 1) / q8_threads;
-    quantize_q8_1_kernel<<<q8_blocks_grid, q8_threads, 0, stream>>>(x, x_q8, K, 1);
+    // Step 1: Quantize x to Q8_1 (shared-x slot aware; self-quantizes on miss)
+    auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
 
     // Step 2: Launch Q2_K × Q8_1 GEMV kernel
     int warps_per_block = 8;
@@ -1133,13 +1117,7 @@ __global__ void gemv_q4_1_q8_1_kernel(
 
 void launch_gemv_q4_1_q8_1(const float* x, const void* q_weight, float* out,
                              int K, int N, cudaStream_t stream) {
-    int num_q8_blocks = (K + 31) / 32;
-    int nb = (K + 255) / 256;
-    size_t q8_bytes = (size_t)nb * 8 * sizeof(block_q8_1_gemv);
-    void* q8_buf = scratch_pool().ensure(q8_bytes);
-    auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    int q8_threads = 256, q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
-    quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, 1);
+    auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
     int warps_per_block = 8, threads = warps_per_block * 32;
     int grid_blocks = (N + warps_per_block - 1) / warps_per_block;
     gemv_q4_1_q8_1_kernel<<<grid_blocks, threads, 0, stream>>>(
@@ -1394,13 +1372,7 @@ __global__ void gemv_q5_k_q8_1_kernel(
 
 void launch_gemv_q5_k_q8_1(const float* x, const void* q_weight, float* out,
                              int K, int N, cudaStream_t stream) {
-    int num_q8_blocks = (K + 31) / 32;
-    int nb = (K + 255) / 256;
-    size_t q8_bytes = (size_t)nb * 8 * sizeof(block_q8_1_gemv);
-    void* q8_buf = scratch_pool().ensure(q8_bytes);
-    auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    int q8_threads = 256, q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
-    quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, 1);
+    auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
     int warps_per_block = 8, threads = warps_per_block * 32;
     int grid_blocks = (N + warps_per_block - 1) / warps_per_block;
     gemv_q5_k_q8_1_kernel<<<grid_blocks, threads, 0, stream>>>(
@@ -1496,13 +1468,7 @@ __global__ void gemv_q6_k_q8_1_kernel(
 
 void launch_gemv_q6_k_q8_1(const float* x, const void* q_weight, float* out,
                              int K, int N, cudaStream_t stream) {
-    int num_q8_blocks = (K + 31) / 32;
-    int nb = (K + 255) / 256;
-    size_t q8_bytes = (size_t)nb * 8 * sizeof(block_q8_1_gemv);
-    void* q8_buf = scratch_pool().ensure(q8_bytes);
-    auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    int q8_threads = 256, q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
-    quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, 1);
+    auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
     int warps_per_block = 8, threads = warps_per_block * 32;
     int grid_blocks = (N + warps_per_block - 1) / warps_per_block;
     gemv_q6_k_q8_1_kernel<<<grid_blocks, threads, 0, stream>>>(
@@ -1591,13 +1557,7 @@ __global__ void gemv_q5_0_q8_1_kernel(
 
 void launch_gemv_q5_0_q8_1(const float* x, const void* q_weight, float* out,
                              int K, int N, cudaStream_t stream) {
-    int num_q8_blocks = (K + 31) / 32;
-    int nb = (K + 255) / 256;
-    size_t q8_bytes = (size_t)nb * 8 * sizeof(block_q8_1_gemv);
-    void* q8_buf = scratch_pool().ensure(q8_bytes);
-    auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    int q8_threads = 256, q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
-    quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, 1);
+    auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
     int warps_per_block = 8, threads = warps_per_block * 32;
     int grid_blocks = (N + warps_per_block - 1) / warps_per_block;
     gemv_q5_0_q8_1_kernel<<<grid_blocks, threads, 0, stream>>>(
@@ -1703,13 +1663,7 @@ __global__ void gemv_q5_1_q8_1_kernel(
 
 void launch_gemv_q5_1_q8_1(const float* x, const void* q_weight, float* out,
                              int K, int N, cudaStream_t stream) {
-    int num_q8_blocks = (K + 31) / 32;
-    int nb = (K + 255) / 256;
-    size_t q8_bytes = (size_t)nb * 8 * sizeof(block_q8_1_gemv);
-    void* q8_buf = scratch_pool().ensure(q8_bytes);
-    auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    int q8_threads = 256, q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
-    quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, 1);
+    auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
     int warps_per_block = 8, threads = warps_per_block * 32;
     int grid_blocks = (N + warps_per_block - 1) / warps_per_block;
     gemv_q5_1_q8_1_kernel<<<grid_blocks, threads, 0, stream>>>(
@@ -1793,13 +1747,7 @@ __global__ void gemv_iq4_nl_q8_1_kernel(
 void launch_gemv_iq4_nl_q8_1(const float* x, const void* q_weight, float* out,
                                int K, int N, cudaStream_t stream) {
     ensure_gemv_iq_tables();
-    int num_q8_blocks = (K + 31) / 32;
-    int nb = (K + 255) / 256;
-    size_t q8_bytes = (size_t)nb * 8 * sizeof(block_q8_1_gemv);
-    void* q8_buf = scratch_pool().ensure(q8_bytes);
-    auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    int q8_threads = 256, q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
-    quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, 1);
+    auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
     int warps_per_block = 8, threads = warps_per_block * 32;
     int grid_blocks = (N + warps_per_block - 1) / warps_per_block;
     gemv_iq4_nl_q8_1_kernel<<<grid_blocks, threads, 0, stream>>>(
@@ -1959,13 +1907,7 @@ __global__ void gemv_iq4_xs_q8_1_kernel(
 void launch_gemv_iq4_xs_q8_1(const float* x, const void* q_weight, float* out,
                               int K, int N, cudaStream_t stream) {
     ensure_gemv_iq_tables();
-    int num_q8_blocks = (K + 31) / 32;
-    int nb = (K + 255) / 256;
-    size_t q8_bytes = (size_t)nb * 8 * sizeof(block_q8_1_gemv);
-    void* q8_buf = scratch_pool().ensure(q8_bytes);
-    auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    int q8_threads = 256, q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
-    quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, 1);
+    auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
     int warps_per_block = 8, threads = warps_per_block * 32;
     int grid_blocks = (N + warps_per_block - 1) / warps_per_block;
     gemv_iq4_xs_q8_1_kernel<<<grid_blocks, threads, 0, stream>>>(
@@ -2089,13 +2031,7 @@ __global__ void gemv_iq2_xxs_q8_1_kernel(
 void launch_gemv_iq2_xxs_q8_1(const float* x, const void* q_weight, float* out,
                                 int K, int N, cudaStream_t stream) {
     ensure_gemv_iq_tables();
-    int num_q8_blocks = (K + 31) / 32;
-    int nb = (K + 255) / 256;
-    size_t q8_bytes = (size_t)nb * 8 * sizeof(block_q8_1_gemv);
-    void* q8_buf = scratch_pool().ensure(q8_bytes);
-    auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    int q8_threads = 256, q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
-    quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, 1);
+    auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
     int warps_per_block = 8, threads = warps_per_block * 32;
     int grid_blocks = (N + warps_per_block - 1) / warps_per_block;
     gemv_iq2_xxs_q8_1_kernel<<<grid_blocks, threads, 0, stream>>>(
@@ -2237,13 +2173,7 @@ __global__ void gemv_iq2_s_q8_1_kernel(
 void launch_gemv_iq2_s_q8_1(const float* x, const void* q_weight, float* out,
                               int K, int N, cudaStream_t stream) {
     ensure_gemv_iq_tables();
-    int num_q8_blocks = (K + 31) / 32;
-    int nb = (K + 255) / 256;
-    size_t q8_bytes = (size_t)nb * 8 * sizeof(block_q8_1_gemv);
-    void* q8_buf = scratch_pool().ensure(q8_bytes);
-    auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    int q8_threads = 256, q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
-    quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, 1);
+    auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
     int warps_per_block = 8, threads = warps_per_block * 32;
     int grid_blocks = (N + warps_per_block - 1) / warps_per_block;
     gemv_iq2_s_q8_1_kernel<<<grid_blocks, threads, 0, stream>>>(
@@ -2880,13 +2810,7 @@ __global__ void gemv_iq2_xs_q8_1_kernel(
 void launch_gemv_iq2_xs_q8_1(const float* x, const void* q_weight, float* out,
                               int K, int N, cudaStream_t stream) {
     ensure_gemv_iq_tables();
-    int num_q8_blocks = (K + 31) / 32;
-    int nb = (K + 255) / 256;
-    size_t q8_bytes = (size_t)nb * 8 * sizeof(block_q8_1_gemv);
-    void* q8_buf = scratch_pool().ensure(q8_bytes);
-    auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    int q8_threads = 256, q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
-    quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, 1);
+    auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
     int warps_per_block = 8, threads = warps_per_block * 32;
     int grid_blocks = (N + warps_per_block - 1) / warps_per_block;
     gemv_iq2_xs_q8_1_kernel<<<grid_blocks, threads, 0, stream>>>(
@@ -3022,13 +2946,7 @@ __global__ void gemv_iq3_s_q8_1_kernel(
 void launch_gemv_iq3_s_q8_1(const float* x, const void* q_weight, float* out,
                              int K, int N, cudaStream_t stream) {
     ensure_gemv_iq_tables();
-    int num_q8_blocks = (K + 31) / 32;
-    int nb = (K + 255) / 256;
-    size_t q8_bytes = (size_t)nb * 8 * sizeof(block_q8_1_gemv);
-    void* q8_buf = scratch_pool().ensure(q8_bytes);
-    auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    int q8_threads = 256, q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
-    quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, 1);
+    auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
     int warps_per_block = 8, threads = warps_per_block * 32;
     int grid_blocks = (N + warps_per_block - 1) / warps_per_block;
     gemv_iq3_s_q8_1_kernel<<<grid_blocks, threads, 0, stream>>>(
@@ -3159,13 +3077,7 @@ __global__ void gemv_iq3_xxs_q8_1_kernel(
 void launch_gemv_iq3_xxs_q8_1(const float* x, const void* q_weight, float* out,
                               int K, int N, cudaStream_t stream) {
     ensure_gemv_iq_tables();
-    int num_q8_blocks = (K + 31) / 32;
-    int nb = (K + 255) / 256;
-    size_t q8_bytes = (size_t)nb * 8 * sizeof(block_q8_1_gemv);
-    void* q8_buf = scratch_pool().ensure(q8_bytes);
-    auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    int q8_threads = 256, q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
-    quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, 1);
+    auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
     int warps_per_block = 8, threads = warps_per_block * 32;
     int grid_blocks = (N + warps_per_block - 1) / warps_per_block;
     gemv_iq3_xxs_q8_1_kernel<<<grid_blocks, threads, 0, stream>>>(
@@ -3344,13 +3256,7 @@ __global__ void gemv_iq1_m_q8_1_kernel(
 void launch_gemv_iq1_m_q8_1(const float* x, const void* q_weight, float* out,
                             int K, int N, cudaStream_t stream) {
     ensure_gemv_iq_tables();
-    int num_q8_blocks = (K + 31) / 32;
-    int nb = (K + 255) / 256;
-    size_t q8_bytes = (size_t)nb * 8 * sizeof(block_q8_1_gemv);
-    void* q8_buf = scratch_pool().ensure(q8_bytes);
-    auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    int q8_threads = 256, q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
-    quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, 1);
+    auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
     int warps_per_block = 8, threads = warps_per_block * 32;
     int grid_blocks = (N + warps_per_block - 1) / warps_per_block;
     gemv_iq1_m_q8_1_kernel<<<grid_blocks, threads, 0, stream>>>(
@@ -3449,13 +3355,7 @@ __global__ void gemv_iq1_s_q8_1_kernel(
 void launch_gemv_iq1_s_q8_1(const float* x, const void* q_weight, float* out,
                             int K, int N, cudaStream_t stream) {
     ensure_gemv_iq_tables();
-    int num_q8_blocks = (K + 31) / 32;
-    int nb = (K + 255) / 256;
-    size_t q8_bytes = (size_t)nb * 8 * sizeof(block_q8_1_gemv);
-    void* q8_buf = scratch_pool().ensure(q8_bytes);
-    auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    int q8_threads = 256, q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
-    quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, 1);
+    auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
     int warps_per_block = 8, threads = warps_per_block * 32;
     int grid_blocks = (N + warps_per_block - 1) / warps_per_block;
     gemv_iq1_s_q8_1_kernel<<<grid_blocks, threads, 0, stream>>>(
@@ -3591,15 +3491,7 @@ void launch_ffn_up_fused_q3k_q4k(const float* x, const void* q_gate, const void*
                                    float* out, int K, int intermediate_dim, cudaStream_t stream) {
     stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     // Step 1: Quantize x to Q8_1 ONCE (shared by both gate and up)
-    int num_q8_blocks = (K + 31) / 32;
-    int nb = (K + 255) / 256;
-    size_t q8_bytes = (size_t)nb * 8 * sizeof(block_q8_1_gemv);
-    void* q8_buf = scratch_pool().ensure(q8_bytes);
-    auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-
-    int q8_threads = 256;
-    int q8_blocks_grid = (num_q8_blocks + q8_threads - 1) / q8_threads;
-    quantize_q8_1_kernel<<<q8_blocks_grid, q8_threads, 0, stream>>>(x, x_q8, K, 1);
+    auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
 
     // Step 2: Launch fused gate+up kernel
     int warps_per_block = 8;
@@ -3684,15 +3576,7 @@ void launch_ffn_up_fused_q3k_q3k(const float* x, const void* q_gate, const void*
                                    float* out, int K, int intermediate_dim, cudaStream_t stream) {
     stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     // Step 1: Quantize x to Q8_1 ONCE (shared by both gate and up)
-    int num_q8_blocks = (K + 31) / 32;
-    int nb = (K + 255) / 256;
-    size_t q8_bytes = (size_t)nb * 8 * sizeof(block_q8_1_gemv);
-    void* q8_buf = scratch_pool().ensure(q8_bytes);
-    auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-
-    int q8_threads = 256;
-    int q8_blocks_grid = (num_q8_blocks + q8_threads - 1) / q8_threads;
-    quantize_q8_1_kernel<<<q8_blocks_grid, q8_threads, 0, stream>>>(x, x_q8, K, 1);
+    auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
 
     // Step 2: Launch fused gate+up kernel
     int warps_per_block = 8;
@@ -3775,15 +3659,7 @@ void launch_ffn_up_fused_q2k_q2k(const float* x, const void* q_gate, const void*
                                    float* out, int K, int intermediate_dim, cudaStream_t stream) {
     stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     // Step 1: Quantize x to Q8_1 ONCE (shared by both gate and up)
-    int num_q8_blocks = (K + 31) / 32;
-    int nb = (K + 255) / 256;
-    size_t q8_bytes = (size_t)nb * 8 * sizeof(block_q8_1_gemv);
-    void* q8_buf = scratch_pool().ensure(q8_bytes);
-    auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-
-    int q8_threads = 256;
-    int q8_blocks_grid = (num_q8_blocks + q8_threads - 1) / q8_threads;
-    quantize_q8_1_kernel<<<q8_blocks_grid, q8_threads, 0, stream>>>(x, x_q8, K, 1);
+    auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
 
     // Step 2: Launch fused gate+up kernel
     int warps_per_block = 8;
@@ -3912,16 +3788,8 @@ __global__ void ffn_up_fused_q4_0_q8_1_kernel(
 void launch_ffn_up_fused_q4_0_q8_1(const float* x, const void* q_w1, const void* q_w3,
                                      float* out, int K, int intermediate_dim, cudaStream_t stream) {
     stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
-    // Step 1: Quantize x to Q8_1 format (shared between gate and up)
-    int num_q8_blocks = (K + 31) / 32;
-    int nb = (K + 255) / 256;
-    size_t q8_bytes = (size_t)nb * 8 * sizeof(block_q8_1_gemv);
-    void* q8_buf = scratch_pool().ensure(q8_bytes);
-    auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-
-    int q8_threads = 256;
-    int q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
-    quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, 1);
+    // Step 1: Quantize x to Q8_1 (shared-x slot aware; self-quantizes on miss)
+    auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
 
     // Step 2: Launch fused gate+up+SiLU kernel
     constexpr int warps_per_block = 8;
@@ -4160,15 +4028,7 @@ __global__ void output_proj_q4_0_q8_1_kernel(
 void launch_output_proj_q4_0_q8_1(const float* x, const void* q_weight, float* out,
                                     int K, int N, cudaStream_t stream) {
     // Step 1: Quantize x to Q8_1 format
-    int num_q8_blocks = (K + 31) / 32;
-    int nb = (K + 255) / 256;
-    size_t q8_bytes = (size_t)nb * 8 * sizeof(block_q8_1_gemv);
-    void* q8_buf = scratch_pool().ensure(q8_bytes);
-    auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-
-    int q8_threads = 256;
-    int q8_blocks_grid = (num_q8_blocks + q8_threads - 1) / q8_threads;
-    quantize_q8_1_kernel<<<q8_blocks_grid, q8_threads, 0, stream>>>(x, x_q8, K, 1);
+    auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
 
     // Step 2: one block per output row (split-K), cooperative block reduction.
     int num_blocks_row = (K + 31) / 32;
@@ -4250,13 +4110,7 @@ void launch_gdn_proj_fused_impl(const float* x, const void* const* w,
     const int total = Ns[0] + Ns[1] + Ns[2] + Ns[3];
     if (total <= 0) return;
 
-    int num_q8_blocks = (K + 31) / 32;
-    int nb = (K + 255) / 256;
-    size_t q8_bytes = (size_t)nb * 8 * sizeof(block_q8_1_gemv);
-    void* q8_buf = scratch_pool().ensure(q8_bytes);
-    auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    int q8_threads = 256, q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
-    quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, 1);
+    auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
 
     int warps_per_block = 8, threads = warps_per_block * 32;
     int grid_blocks = (total + warps_per_block - 1) / warps_per_block;
