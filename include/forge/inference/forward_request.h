@@ -16,6 +16,21 @@
 
 namespace forge {
 
+struct InferenceBatch;
+
+// CUDA Graph 批量 decode 的逐步 staging 状态（由 engine 侧的 runner 拥有）。
+// 捕获的图把这里的设备指针烤进 kernel 参数；每次重放前 runner 刷新它们的内容
+// （pinned staging → 恒定设备缓冲）。所有逐行/逐层变化的量都走设备数组，
+// launch 形状与每步取值无关 —— 这是可捕获的前提。
+struct GraphBatchState {
+    int rows_cap = 0;  // 固定捕获行数（实际 bs 不足时补行）
+    const int64_t* d_pos = nullptr;        // [rows_cap] 每行 RoPE/KV 写位置
+    const int* d_kv_len = nullptr;         // [rows_cap] 注意力可见长度 (pos+1)
+    const int* d_kv_start = nullptr;       // [2][rows_cap] [0]=全因果, [1]=SWA 窗口起点
+    const int32_t* const* d_tables_attn = nullptr;  // [n_layers][rows_cap] 读页表
+    const int32_t* const* d_tables_write = nullptr; // [n_layers][rows_cap] 写页表
+};
+
 struct ForwardRequest {
     // 输入 token id。从 hidden state 直接进入时(forward_from_hidden)为空。
     TensorPtr input_ids;
@@ -57,6 +72,18 @@ struct ForwardRequest {
 
     // 是否返回所有位置的 logits, 而不是仅最后一个位置。
     bool return_all_logits = false;
+
+    // 多序列批量 decode: 非空时 n_tokens 行 = 每序列恰好一个 decode token,
+    // 行 i 对应 batch->items[i]。行独立的算子(norm / GEMM / FFN / per-layer
+    // embedding)直接在 flat [n_tokens, dim] 上运行; 位置相关的算子(RoPE /
+    // KV 写 / attention)由 attention 侧按 items 拆分。仅 Gemma4 批量 decode
+    // 使用, 生命周期由调用方保证覆盖本次前向。
+    const InferenceBatch* batch = nullptr;
+
+    // CUDA Graph 批量 decode: 非空时本前向处于图捕获/重放模式, attention 的
+    // KV 写与读取全部走 GraphBatchState 的预上传设备数组, 且不得在捕获区内
+    // 做 host 侧存储记账（由 runner 在图外按 prepare/commit 两相完成）。
+    const GraphBatchState* batch_graph = nullptr;
 
     // 本次请求结束后的位置, 便于调用方推进 cursor。
     int64_t end_pos() const { return start_pos + static_cast<int64_t>(n_tokens); }

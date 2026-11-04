@@ -18,6 +18,7 @@ const char* to_string(EngineKind k) {
         case EngineKind::Gemma4:       return "gemma4";
         case EngineKind::Phimoe:       return "phimoe";
         case EngineKind::Bailingmoe3:  return "bailingmoe3";
+        case EngineKind::Flint:        return "flint";
     }
     return "?";
 }
@@ -118,6 +119,7 @@ const char* engine_name_for(EngineKind kind) {
         case EngineKind::Gemma4:       return "gemma4";
         case EngineKind::Phimoe:       return "phimoe";
         case EngineKind::Bailingmoe3:  return "bailingmoe3";
+        case EngineKind::Flint:        return "flint";
     }
     return "llama";
 }
@@ -133,7 +135,16 @@ ExecutionPlan build_execution_plan(const std::string& arch, const ModelConfig& c
 
     // ---- attention / engine / memory ----
     // 三者一起决定, 不允许只看单个 bool 做 fallback。
-    if (arch == "bailingmoe3") {
+    // Flint 必须显式置于 SSM/MLA 判断之前 (无 mla/ssm), 且早于 gemma4_layout
+    // 通配分支: flint 的 per-layer SWA pattern 会使 !cfg.swa_layers.empty()
+    // 成立, 误选 Gemma4Engine。
+    if (arch == "flint") {
+        // GQA + per-head QK-norm + per-head attention sinks + per-layer RoPE
+        // pattern + SWA + lead-dense/sigmoid-MoE + shared expert.
+        plan.attention_kind = AttentionKind::GQA;
+        plan.engine_kind = EngineKind::Flint;
+        plan.memory_kind = MemoryKind::KV;
+    } else if (arch == "bailingmoe3") {
         // BailingMoE3 (Ling 3.0): hybrid of absorbed MLA + GDN/KDA recurrent
         // layers, with a MoE FFN. It declares both use_mla and use_ssm, so it
         // must be selected explicitly before the generic SSM/MLA branches below.

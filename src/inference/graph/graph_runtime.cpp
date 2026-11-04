@@ -1,15 +1,24 @@
 #include "forge/inference/graph/graph_runtime.h"
 
 #include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
 
 #include "forge/backend_scheduler.h"
 #include "forge/logger.h"
+#include "forge/inference/layers/qwen35_recurrent_memory.h"
 
 #ifdef USE_CUDA
 #    include <cuda_runtime.h>
 #endif
 
 namespace forge {
+
+// dev_dyn_ 动态参数槽数量: [0]=start_pos [1]=kv_len [2]=ring kv_len（窗口夹紧）。
+static constexpr int kNumDynParams = 3;
 
 #ifdef USE_CUDA
 GraphRuntime::~GraphRuntime() {
@@ -26,6 +35,10 @@ GraphRuntime::~GraphRuntime() {
     if (dev_dyn_) {
         cudaFree(dev_dyn_);
         dev_dyn_ = nullptr;
+    }
+    if (ple_host_staging_) {
+        cudaFreeHost(ple_host_staging_->data());
+        ple_host_staging_ = nullptr;
     }
 }
 
@@ -58,14 +71,15 @@ bool GraphRuntime::ensure_dyn_params() {
     if (dev_dyn_)
         return true;
     if (!host_dyn_) {
-        cudaError_t err = cudaHostAlloc(&host_dyn_, 2 * sizeof(int64_t), cudaHostAllocDefault);
+        cudaError_t err = cudaHostAlloc(&host_dyn_, kNumDynParams * sizeof(int64_t),
+                                        cudaHostAllocDefault);
         if (err != cudaSuccess) {
             LOG_WARN("GraphRuntime: cudaHostAlloc for dyn params failed: " +
                      std::string(cudaGetErrorString(err)));
             return false;
         }
     }
-    cudaError_t err = cudaMalloc(&dev_dyn_, 2 * sizeof(int64_t));
+    cudaError_t err = cudaMalloc(&dev_dyn_, kNumDynParams * sizeof(int64_t));
     if (err != cudaSuccess) {
         LOG_WARN("GraphRuntime: cudaMalloc for dyn params failed: " +
                  std::string(cudaGetErrorString(err)));
@@ -90,18 +104,68 @@ bool GraphRuntime::ensure_decode_input_buf(const TensorPtr& hidden, bool& graph_
     graph_invalidated = true;
     return decode_input_buf_ != nullptr;
 }
+
+// 每步把 per-layer embedding 的 host 缓存拷入恒定 pinned staging。捕获的 H2D
+// 节点引用恒定的 staging 指针, 重放读到刷新后的内容; 直接拷自每步重建的
+// pageable host 指针会在捕获中烤死（重放读悬垂内存 → 发散）。staging 只增不减
+// （指针跨请求恒定, 已捕获图的 H2D 节点不会指向被释放的内存）; 上传字节数取
+// 本步实际大小, 不用 staging 容量, 否则会写穿较小的 decode 设备缓冲。
+void GraphRuntime::refresh_ple_staging() {
+    if (!ple_dev_buf_ || !ple_host_cache_)
+        return;
+    const size_t nbytes = ple_host_cache_->nbytes();
+    if (!ple_host_staging_ || ple_host_staging_->nbytes() < nbytes) {
+        if (ple_host_staging_) {
+            cudaFreeHost(ple_host_staging_->data());
+            ple_host_staging_ = nullptr;
+        }
+        void* p = nullptr;
+        cudaError_t err = cudaHostAlloc(&p, nbytes, cudaHostAllocDefault);
+        if (err != cudaSuccess) {
+            LOG_WARN("GraphRuntime: cudaHostAlloc for ple staging failed: " +
+                     std::string(cudaGetErrorString(err)));
+            ple_staging_bytes_ = 0;
+            return;
+        }
+        ple_host_staging_ = std::make_shared<Tensor>(Tensor::from_buffer(
+            p, DataType::FP32,
+            std::vector<int64_t>{static_cast<int64_t>(nbytes / sizeof(float))}, DeviceType::CPU,
+            /*own=*/false));
+    }
+    std::memcpy(ple_host_staging_->data(), ple_host_cache_->data(), nbytes);
+    ple_staging_bytes_ = nbytes;
+}
 #else
 GraphRuntime::~GraphRuntime() = default;
 #endif
+
+void GraphRuntime::set_ple(const TensorPtr& host_cache, const TensorPtr& dev_buf) {
+    // The builder bakes the per-layer device buffer pointer into GELU_MUL_PER_LAYER
+    // params. That pointer is stable within one request, but reallocates when the
+    // cache row count changes (prefill N rows -> decode 1 row). A graph built with
+    // the old pointer would replay against the stale buffer, so rebuild whenever
+    // the pointer changes.
+    const bool ptr_changed =
+        ple_dev_buf_ && dev_buf && ple_dev_buf_->data() != dev_buf->data();
+    ple_host_cache_ = host_cache;
+    ple_dev_buf_ = dev_buf;
+    if (ptr_changed)
+        invalidate();
+}
 
 void GraphRuntime::inject_runtime(ComputeGraph& graph, std::vector<StartPosSlot>& slots,
                                   const ForwardRequest& req) {
     runtime_state_->start_pos = req.start_pos;
     runtime_state_->seq_id = req.seq_id;
     for (const auto& slot : slots) {
-        const int64_t value = (slot.kind == GraphParamSlotKind::KvLen)
-                                  ? req.end_pos()      // start_pos + n_tokens
-                                  : req.start_pos;
+        int64_t value;
+        if (slot.kind == GraphParamSlotKind::KvLen) {
+            value = req.end_pos();  // start_pos + n_tokens
+            if (slot.window > 0 && value > slot.window)
+                value = slot.window;  // SWA ring: 可见长度不超过窗口
+        } else {
+            value = req.start_pos;
+        }
         graph.patch_node_param_i64(slot.node_idx, slot.int32_offset, value);
     }
 #ifdef USE_CUDA
@@ -111,6 +175,11 @@ void GraphRuntime::inject_runtime(ComputeGraph& graph, std::vector<StartPosSlot>
     if (host_dyn_) {
         host_dyn_i64()[0] = req.start_pos;
         host_dyn_i64()[1] = req.end_pos();
+        // [2] = SWA ring 层的可见长度: end_pos 超过窗口时必须夹紧, 否则注意力
+        // 会读越出 ring 窗口的未定义行。非 ring 模型 window<=0 → 与 [1] 相同。
+        const int64_t end_pos = req.end_pos();
+        host_dyn_i64()[2] =
+            (dyn_ring_window_ > 0 && end_pos > dyn_ring_window_) ? dyn_ring_window_ : end_pos;
     }
 #endif
 }
@@ -121,6 +190,7 @@ void GraphRuntime::build(const TensorPtr& hidden, const ModelConfig& cfg, ModelW
     graph_ = std::make_unique<ComputeGraph>();
     start_pos_slots_.clear();
     kv_write_layers_.clear();
+    ssm_baked_seq_ = -1;  // builder 在烤入状态指针时重写（见 baked_seq_slot）
 
     int cur_idx = graph_->add_input(hidden);
 
@@ -133,11 +203,16 @@ void GraphRuntime::build(const TensorPtr& hidden, const ModelConfig& cfg, ModelW
         GraphBuildContext bctx{*graph_,     cfg,   weights.layers[layer], kv_cache,
                                runtime_state_, &start_pos_slots_,
                                /*dev_dyn_params=*/{}, /*kv_write_layers=*/{},
+                               /*engine=*/engine_,
                                hidden_ref, layer,
                                seq_len,     dev,   recurrent_memory_};
         bctx.dev_dyn_params = dev_dyn_;  // null → host-param fallback, no capture
         bctx.kv_write_layers = &kv_write_layers_;
         bctx.kv_memory = kv_memory_;
+        bctx.baked_seq_slot = &ssm_baked_seq_;
+        bctx.lfm3_freq_factors = weights.rope_freqs ? &weights.rope_freqs : nullptr;
+        bctx.engine = engine_;
+        bctx.ple_device_buffer = ple_dev_buf_;
         cur_idx = builder_->build_layer(bctx);
     }
 
@@ -194,12 +269,32 @@ TensorPtr GraphRuntime::run(const TensorPtr& hidden, const ForwardRequest& req, 
 
     auto t0 = std::chrono::steady_clock::now();
 
+    // 构建期 bake（SSM conv/ssm 状态指针、start_pos 槽初值）读取
+    // runtime_state_。它原本只在 inject_runtime（build 之后）更新 —— 首次
+    // 构建会拿到构造初值而不是本请求的值。提前在这里刷新, inject_runtime
+    // 再写一遍是幂等的。
+    runtime_state_->start_pos = req.start_pos;
+    runtime_state_->seq_id = req.seq_id;
+
     // decode (non-prefill, seq_len==1) 使用独立图槽, 与 prefill 图共存; 跨
     // reset_kv_cache 复用, 避免每轮首 token 重建 decode 图(1757ms 级别的一次性开销)。
     const bool is_decode = !key.is_prefill;
     std::unique_ptr<ComputeGraph>& active_graph = is_decode ? decode_graph_ : graph_;
     GraphKey& active_cached_key = is_decode ? decode_cached_key_ : cached_key_;
     std::vector<StartPosSlot>& active_slots = is_decode ? decode_start_pos_slots_ : start_pos_slots_;
+
+    // SSM typed 链把 conv/ssm 状态指针（按 seq_id 惰性分配）烤进 op_params。
+    // seq 变化（新会话/分支）使烤死指针失效, 必须丢弃缓存图重建。
+    if (ssm_baked_seq_ >= 0 && ssm_baked_seq_ != req.seq_id) {
+        graph_.reset();
+        decode_graph_.reset();
+        cached_key_ = GraphKey{};
+        decode_cached_key_ = GraphKey{};
+        ssm_baked_seq_ = -1;
+#ifdef USE_CUDA
+        if (cuda_graph_runner_) cuda_graph_runner_->invalidate();
+#endif
+    }
 
     const bool reuse = active_graph && key == active_cached_key;
     if (reuse) {
@@ -232,7 +327,16 @@ TensorPtr GraphRuntime::run(const TensorPtr& hidden, const ForwardRequest& req, 
 #endif
     }
 
+    // ring（SWA）窗口每次请求都刷新: inject_runtime 用它夹紧 dev_dyn_[2]。
+    dyn_ring_window_ = static_cast<int64_t>(kv_cache.window_size());
     inject_runtime(*active_graph, active_slots, req);
+
+    // 每步把 per-layer embedding host 缓存拷入恒定 pinned staging（host 拷贝,
+    // 在捕获/执行前完成）。捕获的 H2D 节点引用恒定的 staging 指针, 重放读到
+    // 刷新后的内容; 直接拷自每步重建的 pageable host 指针会在捕获中烤死。
+#ifdef USE_CUDA
+    refresh_ple_staging();
+#endif
 
     // Phase 10: Try CUDA Graph replay/capture first.
     // CUDA Graph is only used for decode (non-prefill) on compatible graphs.
@@ -266,8 +370,17 @@ TensorPtr GraphRuntime::run(const TensorPtr& hidden, const ForwardRequest& req, 
                 // regular ordered H2D.
                 auto execute_fn = [this, cs, g = active_graph.get()]() {
                     if (dev_dyn_) {
-                        cudaMemcpyAsync(dev_dyn_, host_dyn_, 2 * sizeof(int64_t),
+                        cudaMemcpyAsync(dev_dyn_, host_dyn_, kNumDynParams * sizeof(int64_t),
                                         cudaMemcpyHostToDevice, cs);
+                    }
+                    // Per-step per-layer embedding cache upload (pinned-staging
+                    // H2D into the stable device buffer). The captured memcpy node
+                    // references the CONSTANT staging pointer; its contents were
+                    // refreshed on the host each step (see refresh_ple_staging),
+                    // so replays read fresh data.
+                    if (ple_dev_buf_ && ple_host_staging_ && ple_staging_bytes_ > 0) {
+                        cudaMemcpyAsync(ple_dev_buf_->data(), ple_host_staging_->data(),
+                                        ple_staging_bytes_, cudaMemcpyHostToDevice, cs);
                     }
                     g->execute(cs);
                 };
@@ -299,7 +412,13 @@ TensorPtr GraphRuntime::run(const TensorPtr& hidden, const ForwardRequest& req, 
         // Per-step dynamic values reach the kernels via dev_dyn_ when the graph
         // was built with it; upload before the stream-0 kernels read it.
         if (dev_dyn_) {
-            cudaMemcpyAsync(dev_dyn_, host_dyn_, 2 * sizeof(int64_t), cudaMemcpyHostToDevice, 0);
+            cudaMemcpyAsync(dev_dyn_, host_dyn_, kNumDynParams * sizeof(int64_t),
+                            cudaMemcpyHostToDevice, 0);
+        }
+        // Per-layer embedding cache upload (non-captured execute path).
+        if (ple_dev_buf_ && ple_host_staging_ && ple_staging_bytes_ > 0) {
+            cudaMemcpyAsync(ple_dev_buf_->data(), ple_host_staging_->data(), ple_staging_bytes_,
+                            cudaMemcpyHostToDevice, 0);
         }
 #endif
         result = active_graph->execute();

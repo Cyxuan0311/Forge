@@ -30,6 +30,8 @@ static bool is_graph_safe_op(OpType op) {
     case OpType::SILU:
     case OpType::GELU:
     case OpType::GELU_TANH:
+    case OpType::GELU_MUL:
+    case OpType::GELU_MUL_PER_LAYER:
     case OpType::RELU:
     case OpType::NEG:
     case OpType::SQR:
@@ -38,6 +40,8 @@ static bool is_graph_safe_op(OpType op) {
     case OpType::LOG:
     // Binary element-wise — safe
     case OpType::ADD:
+    case OpType::ADD_BIAS:
+    case OpType::LFM_BCX_SPLIT:
     case OpType::SUB:
     case OpType::MUL:
     case OpType::DIV:
@@ -58,6 +62,15 @@ static bool is_graph_safe_op(OpType op) {
     case OpType::FLASH_ATTN_GQA:
     // Position encoding — safe
     case OpType::ROPE:
+    case OpType::ROPE_MROPE:
+    // LFM3 proportional RoPE — safe: the freq-factor pointer is a model weight
+    // (stable address) and the position comes from the device dynamic-param
+    // buffer, so replays stay correct without re-issuing params.
+    case OpType::ROPE_LFM3:
+    // Gemma4 proportional RoPE — same safety profile as ROPE_LFM3: the
+    // freq-factor pointer is a model weight (stable address) and the position
+    // comes from the device dynamic-param buffer.
+    case OpType::ROPE_GEMMA4:
     // Embedding — safe
     case OpType::EMBEDDING:
     // GLU — safe
@@ -67,14 +80,39 @@ static bool is_graph_safe_op(OpType op) {
     case OpType::CPY_V:
     case OpType::GET_K:
     case OpType::GET_V:
+    case OpType::RING_GATHER:
     // Fused FFN / output projection — pure kernel launches writing into
     // planned dst buffers (no alloc, no sync, stable pointers)
     case OpType::FFN_UP_FUSED:
     case OpType::FFN_DOWN_FUSED:
     case OpType::OUTPUT_PROJ:
+    // Qwen3.5 typed full-attn primitives — pure kernel launches on planned
+    // buffers (split/norm/elementwise; no sync, no alloc)
+    case OpType::SPLIT_Q:
+    case OpType::SPLIT_Q_GATE:
+    case OpType::QK_NORM:
+    case OpType::SIGMOID_MUL:
+    // LFM3 per-head sigmoid gate — pure kernel launch, no allocation.
+    case OpType::SIGMOID_MUL_HEAD:
+    // Qwen3.5 SSM (Gated Delta Net) primitives — pure kernel launches; the
+    // baked conv/ssm state pointers are stable device buffers (graph is
+    // invalidated on seq change), so replays stay address-stable.
+    case OpType::SSM_PREPROCESS:
+    case OpType::SSM_CONV1D:
+    case OpType::SSM_SILU_SPLIT:
+    case OpType::SSM_L2NORM:
+    case OpType::SSM_GATED_DELTA_NET:
+    case OpType::SSM_GATED_NORM:
     // Shared-x quantization — one quantize kernel launch + host slot
     // bookkeeping; scratch comes from the pooled pool (no sync/alloc steady-state)
     case OpType::SHARED_X_QUANT:
+    // Phimoe typed MoE — pure kernel launches (grouped slots GEMVs + router);
+    // scratch from the pooled pool, router indices/weights live in the planned
+    // dst buffer. No sync, no D2H, no steady-state alloc.
+    case OpType::MOE_ROUTER:
+    case OpType::MOE_GATEUP:
+    case OpType::MOE_SILU_MUL:
+    case OpType::MOE_DOWN:
         return true;
 
     // Reduction — may involve synchronization; conservatively unsafe
@@ -203,12 +241,6 @@ bool CudaGraphRunner::try_replay_or_capture(ComputeGraph& graph,
     if (!enabled_) {
         return false;
     }
-    // Debug escape hatch: run the typed graph without ever capturing, to
-    // separate "typed graph is wrong" from "capture machinery is wrong".
-    static const bool no_capture = (std::getenv("FORGE_NO_CAPTURE") != nullptr);
-    if (no_capture) {
-        return false;
-    }
 
     // --- Fast path: replay existing captured graph ---
     if (has_graph() && !needs_capture_) {
@@ -253,7 +285,7 @@ bool CudaGraphRunner::try_replay_or_capture(ComputeGraph& graph,
             if (reason) {
                 LOG_INFO("CudaGraphRunner: capture rejected at node " + std::to_string(i) + "/" +
                          std::to_string(graph.num_nodes()) + " (" + reason + ", op=" +
-                         op_type_name(node.op_type) + ")");
+                         op_type_name(node.op_type) + ", name=" + node.name + ")");
                 break;
             }
         }

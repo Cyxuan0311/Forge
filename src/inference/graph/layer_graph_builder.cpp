@@ -1,7 +1,10 @@
 #include "forge/inference/graph/layer_graph_builder.h"
 
 #include "forge/inference/graph/deepseek_graph_builder.h"
+#include "forge/inference/graph/gemma4_graph_builder.h"
 #include "forge/inference/graph/llama_graph_builder.h"
+#include "forge/inference/graph/lfm_graph_builder.h"
+#include "forge/inference/graph/phimoe_graph_builder.h"
 #include "forge/inference/graph/qwen35_graph_builder.h"
 #include "forge/inference/graph/qwen3vl_graph_builder.h"
 
@@ -19,6 +22,14 @@ std::shared_ptr<LayerGraphBuilder> create_graph_builder(const std::string& arch)
         return std::make_shared<LlamaGraphBuilder>();
     }
 
+    // Gemma4: whole-layer closure builder (graph path, bit-identical to the
+    // command path; no CUDA Graph capture yet -- the closure holds host KV
+    // writes and dynamic positions). Nodeization for the decode speed-up is the
+    // next step.
+    if (arch == "gemma4") {
+        return std::make_shared<Gemma4GraphBuilder>();
+    }
+
     // DeepSeek 系列: deepseek / deepseek_v2 / deepseek_v3 共用同一 builder。
     if (arch == "deepseek" || arch == "deepseek_v2" || arch == "deepseek_v3") {
         return std::make_shared<DeepSeekGraphBuilder>();
@@ -32,6 +43,26 @@ std::shared_ptr<LayerGraphBuilder> create_graph_builder(const std::string& arch)
     // Qwen3-VL: standard GQA decoder with per-head QK-Norm + MRoPE.
     if (arch == "qwen3vl") {
         return std::make_shared<Qwen3vlGraphBuilder>();
+    }
+
+    // Phi-MoE: standard GQA decoder with a top-k MoE FFN. The device builder
+    // nodes the attention (+ norm/qkv biases) and routes the MoE through the
+    // same per-expert GEMV ops as the imperative path.
+    if (arch == "phimoe") {
+        return std::make_shared<PhimoeGraphBuilder>();
+    }
+
+    // LiquidAI LFM2: hybrid full-attention / shortconv decoder. Both layer kinds
+    // are nodeized with typed ops (the shortconv's persistent state is baked into
+    // SSM_CONV1D params), so the decode graph carries no host closures.
+    // lfm3 shares this stack plus sandwich norms, frequency-factor RoPE and a
+    // per-head sigmoid gate; those are nodeized (ROPE_LFM3 / SIGMOID_MUL_HEAD /
+    // RMS_NORM+ADD) and A/B-verified text-identical against Lfm3Engine.
+    if (arch == "lfm2") {
+        return std::make_shared<LfmGraphBuilder>(/*is_lfm3=*/false);
+    }
+    if (arch == "lfm3") {
+        return std::make_shared<LfmGraphBuilder>(/*is_lfm3=*/true);
     }
 
     return nullptr;

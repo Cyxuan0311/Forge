@@ -22,6 +22,8 @@ namespace forge {
 
 class Qwen35RecurrentMemory;
 class KVMemory;
+class TransformerEngine;  // graph builders (whole-layer closure) reach the engine
+                          // to run one layer exactly as the imperative path.
 
 struct GraphBuildContext {
     ComputeGraph& graph;
@@ -45,6 +47,11 @@ struct GraphBuildContext {
     // 调 note_graph_write() 补元数据记账，因为 typed 内核不经过 kv_cache.update()。
     std::vector<int>* kv_write_layers = nullptr;
 
+    // 拥有本图的 engine 指针。整层闭包 builder（gemma4 等自定义架构）捕获它,
+    // 以 graph_forward_layer() 运行与命令式完全一致的单层前向。非自定义架构时为
+    // nullptr, builder 不得使用。
+    TransformerEngine* engine = nullptr;
+
     int hidden_idx = 0;
     int layer_idx = 0;
     int seq_len = 0;
@@ -59,6 +66,23 @@ struct GraphBuildContext {
     // 闭包（闭包内经 kv_memory_->write_kv 分派）。null = 纯连续 KVCache。
     KVMemory* kv_memory = nullptr;
 
+    // SSM typed 链烤入状态指针时把 req.seq_id 写进 *baked_seq_slot（构建开始
+    // 时 GraphRuntime 先清为 -1）。运行期 GraphRuntime 每步比对 req.seq_id,
+    // 变化则重建图 —— 状态缓冲按 seq_id 惰性分配, 烤死的指针跨 seq 无效。
+    int64_t* baked_seq_slot = nullptr;
+
+    // LFM3 global proportional-RoPE freq-factor divisor mask (rope_freqs.weight).
+    // nullptr for architectures without it (LFM2). The builder bakes the device
+    // pointer into the ROPE_LFM3 node params; stable for the graph's lifetime.
+    const TensorPtr* lfm3_freq_factors = nullptr;
+
+    // Gemma4 per-layer embedding stable device buffer (pointer constant across
+    // decode steps, refreshed each step by GraphRuntime via pinned staging). The
+    // builder bakes views of it into the GELU_MUL_PER_LAYER node params so the
+    // per-layer embedding gate is CUDA-Graph capture-safe. nullptr when the emb
+    // should stay a closure (prefill / no per-layer embedding / non-CUDA).
+    TensorPtr ple_device_buffer;
+
     void record_start_pos_slot(int node_idx, int int32_offset) const {
         if (start_pos_slots) {
             start_pos_slots->push_back(StartPosSlot{node_idx, int32_offset,
@@ -67,10 +91,11 @@ struct GraphBuildContext {
     }
 
     // Phase 11: 登记一个“注意力可见 KV 行数”参数槽，执行前回填 req.end_pos()。
-    void record_kv_len_slot(int node_idx, int int32_offset) const {
+    // window>0（SWA ring 层）时回填 min(end_pos, window)。
+    void record_kv_len_slot(int node_idx, int int32_offset, int window = 0) const {
         if (start_pos_slots) {
-            start_pos_slots->push_back(StartPosSlot{node_idx, int32_offset,
-                                                    GraphParamSlotKind::KvLen});
+            start_pos_slots->push_back(
+                StartPosSlot{node_idx, int32_offset, GraphParamSlotKind::KvLen, window});
         }
     }
 };

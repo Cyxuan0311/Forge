@@ -36,6 +36,10 @@ struct DecodeKitConfig {
     // [rope_rot_dim, head_dim) 透传。0 = 整个 head_dim（默认）。
     int rope_rot_dim = 0;
 
+    // 多段 MRoPE (Qwen3-VL): head_dim 拆成 t/h/w 三段分别用不同位置旋转。
+    // 文本退化情形 t=h=w=pos 时退化为单位置 partial rotary（与命令式引擎一致）。
+    bool use_mrope = false;
+
     // true: 注意力读整块 KV store（指针每步恒定, 无 slice 分配），
     //       可见行数由 op_params 里的 kv_len 槽给出。
     // false: 注意力读 kv_cache.get_key_filled() 的 [filled, kv_dim] 切片视图
@@ -54,6 +58,9 @@ struct KVNodes {
     // 用正数下标引用）; false = 节点下标（闭包模式, 必须 ref() 成负数引用）。
     // 两者都是正数, 不能靠符号区分 —— 这是 dst KV 写入链路引入时的实际 bug。
     bool stores_as_inputs = false;
+    // >0: 本层是 SWA ring 层且走 dst 路径。k_idx/v_idx 是 RING_GATHER 节点下标,
+    // 输出为逻辑序 [window, kv_dim]; 注意力 kv_len 需夹紧到 window。
+    int ring_window = 0;
 };
 
 // RoPE op_params 布局（与 op_kernels.cpp 的 rope_kernel 一致）:
@@ -68,8 +75,13 @@ constexpr int kRopeStartPosOffset = 4;
 //   [5..6] kv_len (int64, <=0 表示从 K 张量形状推导)
 constexpr int kAttnKvLenOffset = 5;
 
+// dev_dyn: 设备侧动态参数缓冲（GraphRuntime::dev_dyn_，[0]=start_pos）。非 null 时
+// 烤进 [10..11]，rope 内核直接解引用取位置 —— CUDA Graph 捕获下这是唯一能在 replay
+// 时推进位置的通道：op_params 本身被烤死，host 侧 record_start_pos_slot 补丁对已捕获
+// 的图无效，漏传会让 decode 每步复用捕获时的位置（输出退化）。null = host 补丁回退。
 void pack_rope_params(int32_t* p, int is_q, int num_h, int head_dim, int seq_len, float theta,
-                      bool use_neox, DeviceType dev, int n_rot = 0);
+                      bool use_neox, DeviceType dev, int n_rot = 0,
+                      const void* dev_dyn = nullptr);
 
 // 添加一个 RoPE 节点并登记 start_pos 回填槽（漏登记会导致 decode 每步
 // 复用构建时的位置 -> 输出退化）。
@@ -80,8 +92,12 @@ int emit_rope_node(const GraphBuildContext& bctx, int src_idx, int is_q, int num
 // 不能只靠索引顺序（写入快照先于读取会拿到旧数据）。
 // ring buffer (SWA) 层自动退回切片视图: 其物理行序被旋转, 整块视图 +
 // 线性 kv_len 会读错顺序。
+// read_layer: 实际读取 KV 的层（默认 = 本层; Gemma4 的共享-KV 层无自有 KV,
+//   从 n_layer_kv_from_start-1(全) / -2(SWA) 层的 store 读, 用以支持无闭包 typed）。
+// do_write: 是否发射 KV 写节点（CPY_K / kv_cache.update）。共享-KV 层设 false
+//   —— 它们只读不写, 否则会错误地往共享源的 store 重复写入。
 KVNodes emit_kv_nodes(const GraphBuildContext& bctx, int k_rope_idx, int v_idx,
-                      bool full_view = true);
+                      bool full_view = true, int read_layer = -1, bool do_write = true);
 
 // 添加 GQA 注意力节点并登记 kv_len 回填槽。
 int emit_flash_attn_node(const GraphBuildContext& bctx, int q_rope_idx, const KVNodes& kv,

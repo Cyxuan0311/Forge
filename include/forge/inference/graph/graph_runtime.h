@@ -27,6 +27,7 @@ namespace forge {
 
 class Qwen35RecurrentMemory;
 class KVMemory;
+class TransformerEngine;
 
 class GraphRuntime {
 public:
@@ -48,6 +49,18 @@ public:
     // is_paged() 时, 解码层的 KV 写/读不得用 typed 节点（它们固定绑定连续
     // KVCache）, 必须退回闭包。
     void set_kv_memory(KVMemory* mem) { kv_memory_ = mem; }
+
+    // 拥有本 runtime 的 engine。整层闭包 builder 经 bctx.engine 读到它, 调用
+    // engine->graph_forward_layer() 运行与命令式一致的单层前向。
+    void set_engine(TransformerEngine* e) { engine_ = e; }
+
+    // Gemma4 per-layer embedding 稳定设备缓冲登记。host 缓存指针随请求重建而
+    // 变化, dev 缓冲指针恒定; GraphRuntime 每步经图首 memcpy 把 host 缓存上传到
+    // dev 缓冲, 使 GELU_MUL_PER_LAYER 节点（烤入 dev 缓冲指针）跨步稳定、可捕获。
+    // 每步 forward 前调用（host 缓存已是本请求最新）。
+    // 设备缓冲尺寸变化（prefill N 行 -> decode 1 行）会重分配, 烤入旧指针的图必须
+    // 重建, 否则重放读旧缓冲的陈旧内容。
+    void set_ple(const TensorPtr& host_cache, const TensorPtr& dev_buf);
 
     void invalidate() {
         graph_.reset();
@@ -93,6 +106,10 @@ private:
     void inject_runtime(ComputeGraph& graph, std::vector<StartPosSlot>& slots,
                         const ForwardRequest& req);
 
+    // 每步把 per-layer embedding host 缓存拷入恒定 pinned staging（捕获安全）;
+    // 见 graph_runtime.cpp。仅 USE_CUDA 下有效。
+    void refresh_ple_staging();
+
     std::shared_ptr<LayerGraphBuilder> builder_;
     std::unique_ptr<ComputeGraph> graph_;
     // seq_len==1 的 decode 图独立缓存, 与 prefill 图共存, 跨 reset_kv_cache 复用。
@@ -104,14 +121,26 @@ private:
     std::vector<StartPosSlot> decode_start_pos_slots_;
     Qwen35RecurrentMemory* recurrent_memory_ = nullptr;
     KVMemory* kv_memory_ = nullptr;
+    TransformerEngine* engine_ = nullptr;
+
+    // SSM typed 链烤入的 seq_id（builder 经 bctx.baked_seq_slot 写入）。>= 0
+    // 时每步与 req.seq_id 比对, 变化则重建图（状态指针按 seq 分配）。
+    int64_t ssm_baked_seq_ = -1;
 
     // Decode 图设备侧动态参数缓冲（捕获路径）: host_dyn_ 是 pinned 暂存,
     // dev_dyn_ 是其 device 镜像。ROPE/CPY_K/ATTN 节点在构建时把 dev_dyn_
-    // 烤进 op_params；每次重放由图首的 memcpy 节点刷新 [0]=start_pos / [1]=kv_len。
+    // 烤进 op_params；每次重放由图首的 memcpy 节点刷新三个槽:
+    //   [0] = start_pos        [1] = kv_len (end_pos, 未夹紧)
+    //   [2] = ring kv_len      SWA ring 层专用: min(end_pos, window_size_)
+    // ring 层不能用 [1]: 上下文超过窗口后 end_pos 会越过 ring store 窗口,
+    // 注意力会读到未定义的行。
     // 分配失败则保持 null → 节点回退 host 参数路径, 不捕获。
     int64_t* host_dyn_ = nullptr;
     int64_t* dev_dyn_ = nullptr;
     int64_t* host_dyn_i64() { return host_dyn_; }
+    // 当前 KV cache 的 ring（SWA）窗口; 0 表示没有 ring 层。由 run() 每次从
+    // kv_cache 刷新, inject_runtime 用它算 [2]。
+    int64_t dyn_ring_window_ = 0;
 
     // 使用 typed CPY_K 写 KV 的层（非闭包）: 图执行后对这些层补元数据记账
     // （typed 内核不经过 kv_cache.update()）。
@@ -121,6 +150,18 @@ private:
     // decode 图稳定输入缓冲: hidden 每步地址不同, 重放图读烤死的指针, 故先拷入此缓冲。
     TensorPtr decode_input_buf_;
     bool decode_warmed_ = false;  // warmup-before-capture 标志
+
+    // Gemma4 per-layer embedding 稳定设备缓冲（捕获路径）。ple_host_cache_ 是
+    // 每步刷新的 host 缓存（指针随请求变化, 仅作数据源）, ple_dev_buf_ 是指针
+    // 恒定的 device 镜像（节点烤入其指针 + 设备 row-offset）。每步先把它拷入
+    // 指针恒定的 pinned staging（ple_host_staging_）, 再经图首 memcpy 上传到 dev,
+    // 使 GELU_MUL_PER_LAYER 节点可捕获且重放读到刷新后的数据（直接拷来自每步
+    // 重建的 pageable host 指针会在捕获中烤死, 重放读悬垂内存 → 发散）。
+    TensorPtr ple_host_cache_;
+    TensorPtr ple_dev_buf_;
+    TensorPtr ple_host_staging_;   // 恒定 pinned host 暂存, 内容每步刷新
+    size_t ple_staging_bytes_ = 0; // 本步实际要上传的字节数（staging 容量可能更大）
+
 
     // Phase 10: CUDA Graph runner (lazy-created when enabled)
 #ifdef USE_CUDA
