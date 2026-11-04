@@ -290,21 +290,21 @@ KVNodes emit_kv_nodes(const GraphBuildContext& bctx, int k_rope_idx, int v_idx, 
 }
 
 // Phase 11-B4: 共享 x 量化节点。见头文件注释。
-void maybe_emit_shared_x_quant(const GraphBuildContext& bctx, int normed_idx) {
+void maybe_emit_shared_x_quant_ws(const GraphBuildContext& bctx, int normed_idx,
+                                  const std::vector<TensorPtr>& ws, int uses) {
 #ifndef USE_CUDA
     (void)bctx;
     (void)normed_idx;
+    (void)ws;
+    (void)uses;
 #else
     if (bctx.device != DeviceType::CUDA || bctx.seq_len != 1) return;
-
-    const auto& lw = bctx.weights;
-    // Llama 系把 QKV 存为 wq/wk/wv; LFM2 系存为 attn_q/attn_k/attn_v。两者取其一。
-    auto wq = lw.wq() ? lw.wq() : lw.attn_q();
-    auto wk = lw.wk() ? lw.wk() : lw.attn_k();
-    auto wv = lw.wv() ? lw.wv() : lw.attn_v();
-    if (!wq || !wk || !wv) return;
-    const DataType dt = wq->dtype();
-    if (wk->dtype() != dt || wv->dtype() != dt) return;
+    if (ws.empty() || uses <= 0) return;
+    for (const auto& w : ws)
+        if (!w) return;
+    const DataType dt = ws.front()->dtype();
+    for (const auto& w : ws)
+        if (w->dtype() != dt) return;
     // 只有这些 launcher 接入了 gemv_take_x_q8(); 其它 dtype 的 GEMV 不会消费
     // 槽位, 留在原地反而可能污染后续 matmul。
     if (dt != DataType::Q4_0 && dt != DataType::Q4_K && dt != DataType::Q8_0) return;
@@ -317,11 +317,26 @@ void maybe_emit_shared_x_quant(const GraphBuildContext& bctx, int normed_idx) {
 
     ComputeGraph& graph = bctx.graph;
     // SHARED_X_QUANT dst 节点: 无闭包, 可被 CUDA Graph 捕获。内核就地量化 x 到
-    // 共享槽（uses=3 匹配 q/k/v 三个投影), 不分配输出（dst 缓冲被内核忽略）。
+    // 共享槽（uses 匹配消费 GEMV 数）, 不分配输出（dst 缓冲被内核忽略）。
     int32_t sx_params[OP_PARAMS_MAX_SIZE / sizeof(int32_t)] = {};
-    sx_params[0] = 3;  // uses: q/k/v 共享这份量化
+    sx_params[0] = uses;
     graph.add_node("qkv_x_quant", OpType::SHARED_X_QUANT, {ref(normed_idx)}, sx_params,
                    DeviceType::CUDA);
+#endif
+}
+
+void maybe_emit_shared_x_quant(const GraphBuildContext& bctx, int normed_idx) {
+#ifndef USE_CUDA
+    (void)bctx;
+    (void)normed_idx;
+#else
+    const auto& lw = bctx.weights;
+    // Llama 系把 QKV 存为 wq/wk/wv; LFM2 系存为 attn_q/attn_k/attn_v。两者取其一。
+    auto wq = lw.wq() ? lw.wq() : lw.attn_q();
+    auto wk = lw.wk() ? lw.wk() : lw.attn_k();
+    auto wv = lw.wv() ? lw.wv() : lw.attn_v();
+    if (!wq || !wk || !wv) return;
+    maybe_emit_shared_x_quant_ws(bctx, normed_idx, {wq, wk, wv}, /*uses=*/3);
 #endif
 }
 

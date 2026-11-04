@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -13,6 +14,7 @@
 #include "forge/host_mem_pool.h"
 #include "forge/logger.h"
 #include "forge/memory_planner.h"
+#include "forge/op_enum.h"
 
 #ifdef USE_CUDA
 #    include <cuda_runtime.h>
@@ -309,6 +311,19 @@ TensorPtr ComputeGraph::execute(cudaStream_t stream) {
         }
     }
 
+    // FORGE_NODE_GPU_TIME=1 diagnostic: transient per-node CUDA event pairs
+    // around each dispatch (non-captured path only; spans include launch gaps).
+#ifdef USE_CUDA
+    struct NodeTiming {
+        cudaEvent_t beg, end;
+        std::string op;
+    };
+    static const bool node_gpu_time = (std::getenv("FORGE_NODE_GPU_TIME") != nullptr);
+    std::vector<NodeTiming> node_timings;
+    if (node_gpu_time)
+        node_timings.reserve(nodes_.size());
+#endif
+
     for (int i : exec_order) {
         auto& node = nodes_[i];
         bool use_dst = false;
@@ -354,6 +369,18 @@ TensorPtr ComputeGraph::execute(cudaStream_t stream) {
         }
 
         // Execute
+        bool timed_node = false;
+        cudaEvent_t t_beg = nullptr, t_end = nullptr;
+#ifdef USE_CUDA
+        if (node_gpu_time && node.device == DeviceType::CUDA) {
+            cudaEventCreate(&t_beg);
+            cudaEventCreate(&t_end);
+            if (t_beg && t_end && cudaEventRecord(t_beg, stream) == cudaSuccess)
+                timed_node = true;
+            else
+                t_beg = nullptr;
+        }
+#endif
         if (node.compute_fn) {
             node.output = node.compute_fn(node.resolved_inputs);
             if (node_trace_env_enabled())
@@ -489,6 +516,12 @@ TensorPtr ComputeGraph::execute(cudaStream_t stream) {
             if (node_trace_env_enabled())
                 fprintf(stderr, "[node %d done] dispatch\n", i);
         }
+#ifdef USE_CUDA
+        if (timed_node) {
+            cudaEventRecord(t_end, stream);
+            node_timings.push_back({t_beg, t_end, op_type_name(node.op_type)});
+        }
+#endif
 
         // Track peak memory
         if (node.output) {
@@ -546,6 +579,43 @@ TensorPtr ComputeGraph::execute(cudaStream_t stream) {
         if (node_trace_env_enabled())
             fprintf(stderr, "[node %d done] release\n", i);
     }
+
+#ifdef USE_CUDA
+    if (node_gpu_time && !node_timings.empty()) {
+        cudaStreamSynchronize(stream);
+        // Reset aggregation when the graph shape changes (prefill vs decode).
+        static size_t last_size = 0;
+        static std::map<std::string, double> acc_ms;
+        static std::map<std::string, long long> acc_cnt;
+        static int graphs = 0;
+        if (nodes_.size() != last_size) {
+            last_size = nodes_.size();
+            acc_ms.clear();
+            acc_cnt.clear();
+            graphs = 0;
+        }
+        for (auto& t : node_timings) {
+            float ms = 0.f;
+            cudaEventElapsedTime(&ms, t.beg, t.end);
+            acc_ms[t.op] += ms;
+            acc_cnt[t.op]++;
+            cudaEventDestroy(t.beg);
+            cudaEventDestroy(t.end);
+        }
+        if (++graphs % 16 == 0) {
+            double total = 0;
+            for (auto& [k, v] : acc_ms) total += v;
+            fprintf(stderr, "[node-gpu] %zu-node graph, %d graphs, GPU ms totals:\n",
+                    nodes_.size(), graphs);
+            for (auto& [k, v] : acc_ms) {
+                long long c = acc_cnt[k];
+                fprintf(stderr, "  %-22s %9.3f ms  (%.1f us x %lld)\n", k.c_str(), v,
+                        graphs ? v * 1000.0 / (c / graphs) : 0.0, c);
+            }
+            fprintf(stderr, "  %-22s %9.3f ms\n", "TOTAL(kernels)", total);
+        }
+    }
+#endif
     if (node_trace_env_enabled())
         fprintf(stderr, "[execute] loop finished, returning last_output\n");
 

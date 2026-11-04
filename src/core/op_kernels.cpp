@@ -1259,7 +1259,7 @@ void flash_attn_gqa_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr d
 // closure so is_compatible() keeps decode graphs capture-eligible. K is read
 // from the input shape ([1, K] decode), uses=3 matches q/k/v consumers.
 void shared_x_quant_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst,
-                               const int32_t*, cudaStream_t stream) {
+                               const int32_t* params, cudaStream_t stream) {
     (void)dst;
     if (inputs.empty() || !inputs[0])
         return;
@@ -1269,7 +1269,11 @@ void shared_x_quant_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr d
         x->shape().size() < 2)
         return;
     const int K = static_cast<int>(x->shape()[1]);
-    cuda::gemv_prepare_shared_x(static_cast<const float*>(x->data()), K, /*M=*/1, /*uses=*/3,
+    // uses 由节点 op_params[0] 给出（qwen35 GDN 的 qkvz 是 4 个消费者）; 缺省 3
+    // （q/k/v）。必须与紧随其后的消费 GEMV 数一致, 否则槽残留可能污染后续
+    // 复用同地址缓冲的 matmul。
+    const int uses = (params && params[0] > 0) ? params[0] : 3;
+    cuda::gemv_prepare_shared_x(static_cast<const float*>(x->data()), K, /*M=*/1, uses,
                                 stream);
 #endif
 }

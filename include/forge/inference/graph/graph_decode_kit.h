@@ -114,4 +114,10 @@ int emit_ffn(const GraphBuildContext& bctx, int after_attn_idx);
 // 不会被消费，留在原地可能污染后续不相关的 matmul。
 void maybe_emit_shared_x_quant(const GraphBuildContext& bctx, int normed_idx);
 
+// 泛化版: ws 是共享同一份 normed x 的量化 GEMV 权重列表（例如 qwen35 GDN 的
+// qkvz 四个投影）, uses 必须等于紧随其后的消费 GEMV 数（槽按 uses_left 计数
+// 耗尽后清空; 不匹配会让槽残留, 可能污染复用同地址缓冲的后续 matmul）。
+void maybe_emit_shared_x_quant_ws(const GraphBuildContext& bctx, int normed_idx,
+                                  const std::vector<TensorPtr>& ws, int uses);
+
 }  // namespace forge
