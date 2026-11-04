@@ -358,6 +358,54 @@ void test_reasoning_filter() {
     f.flush(&sv, &sr);
     CHECK(sv == "<");
     CHECK(sr == "secret");
+
+    // Pre-filled think block (template opened `<think>` in the prompt): the
+    // output begins mid-reasoning and only ever emits `</think>`. One-shot
+    // strip (start_in_think) and streaming (begin_in_think) agree.
+    ReasoningFilter::strip("reasoning first</think> visible answer", &vis, &rea, true);
+    CHECK(vis == " visible answer");
+    CHECK(rea == "reasoning first");
+
+    ReasoningFilter::strip("unclosed reasoning, no close tag", &vis, &rea, true);
+    CHECK(vis.empty());
+    CHECK(rea == "unclosed reasoning, no close tag");
+
+    f = ReasoningFilter();
+    f.begin_in_think();
+    sv.clear();
+    sr.clear();
+    f.feed("thinking", &sv, &sr);
+    f.feed("</th", &sv, &sr);
+    f.feed("ink>the answer", &sv, &sr);
+    f.flush(&sv, &sr);
+    CHECK(sv == "the answer");
+    CHECK(sr == "thinking");
+
+    // Leading whitespace before the close stays in reasoning.
+    f = ReasoningFilter();
+    f.begin_in_think();
+    sv.clear();
+    sr.clear();
+    f.feed("\n\n</think>\nanswer", &sv, &sr);
+    f.flush(&sv, &sr);
+    CHECK(sv == "\nanswer");
+    CHECK(sr == "\n\n");
+
+    // Output that literally opens with the close tag (no explicit state):
+    // the implicit-close heuristic strips the leading tag.
+    ReasoningFilter::strip("</think>direct answer", &vis, &rea);
+    CHECK(vis == "direct answer");
+    CHECK(rea.empty());
+
+    // Normal content is untouched by the implicit probe: bytes are only held
+    // until the first mismatching one, then everything passes through.
+    f = ReasoningFilter();
+    sv.clear();
+    sr.clear();
+    f.feed("plain </think>-looking prose? no: plain text", &sv, &sr);
+    f.flush(&sv, &sr);
+    CHECK(sv == "plain </think>-looking prose? no: plain text");
+    CHECK(sr.empty());
 }
 
 // ---------------------------------------------------------------------------

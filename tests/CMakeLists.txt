@@ -528,6 +528,14 @@ if(CUDAToolkit_FOUND)
   forge_link_native(forge-q3k-gemv-bench)
   add_test(NAME q3k-gemv-bench COMMAND forge-q3k-gemv-bench)
 
+  # IQ1_S decode/batch GEMV vs CPU-dequant golden. Pins the 50-byte/256-element
+  # block layout (8 x 32-element sub-blocks, qh[iqs] scale/delta) that the fused
+  # MoE kernels previously mis-addressed as 8 x 50-byte blocks, which faulted the
+  # GPU on the first IQ1_S expert layer. Skips without an Ada+ GPU.
+  add_executable(forge-iq1s-gemv-test test_iq1s_gemv_cuda.cu)
+  forge_link_native(forge-iq1s-gemv-test)
+  add_test(NAME iq1s-gemv COMMAND forge-iq1s-gemv-test)
+
   # KVBlockSwapper device round-trip. offload() used to std::memcpy unconditionally
   # while its only callers hand it *device* pointers, so eviction faulted (or read
   # garbage). tests/test_kv_offload.cpp is host-only, so nothing covered the CUDA

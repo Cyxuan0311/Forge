@@ -289,6 +289,7 @@ add_library(
   src/inference/dflash_draft_provider.cpp
   src/inference/engines/qwen35_engine.cpp
   src/inference/engines/lfm2_engine.cpp
+  src/inference/engines/lfm3_engine.cpp
   src/inference/engines/gemma4_engine.cpp
   src/inference/engines/mellum_engine.cpp
   src/inference/engines/gemma_embedding2_engine.cpp
@@ -296,6 +297,7 @@ add_library(
   src/inference/engines/phimoe_engine.cpp
   src/inference/engines/bailingmoe3_engine.cpp
   src/inference/engines/xing4_engine.cpp
+  src/inference/engines/flint_engine.cpp
   src/inference/engines/generic_engine.cpp
   src/inference/layers/norm_executor.cpp
   src/inference/layers/rope_executor.cpp
@@ -307,6 +309,7 @@ add_library(
   src/inference/layers/deepseek_layer_executor.cpp
   src/inference/layers/gemma4_embedding.cpp
   src/inference/layers/gemma4_attention.cpp
+  src/inference/layers/paged_decode_batch.cpp
   src/inference/layers/gemma4_moe.cpp
   src/inference/layers/mellum_moe.cpp
   src/inference/layers/qwen35_recurrent_memory.cpp
@@ -316,6 +319,8 @@ add_library(
   src/inference/layers/qwen35_linear_attention.cpp
   src/inference/layers/qwen3vl_full_attention.cpp
   src/inference/layers/xing4_mhc.cpp
+  src/inference/graph/batch_graph_runner.cpp
+  src/inference/graph/batch_graph_hooks.cpp
   src/inference/graph/graph_key.cpp
   src/inference/graph/layer_graph_builder.cpp
   src/inference/graph/llama_graph_builder.cpp
@@ -323,6 +328,9 @@ add_library(
   src/inference/graph/deepseek_graph_builder.cpp
   src/inference/graph/qwen35_graph_builder.cpp
   src/inference/graph/qwen3vl_graph_builder.cpp
+  src/inference/graph/lfm_graph_builder.cpp
+  src/inference/graph/phimoe_graph_builder.cpp
+  src/inference/graph/gemma4_graph_builder.cpp
   src/inference/graph/graph_runtime.cpp
   src/inference/graph/graph_cuda_runner.cpp
   src/inference/context.cpp
