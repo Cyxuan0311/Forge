@@ -295,6 +295,16 @@ public:
                                   TensorPtr* /*v_out*/) {
         return false;
     }
+    // CUDA-backed pool window read: gathers rows [0, logical_len) of
+    // (layer, seq_id) through the page table into fresh contiguous FP32
+    // tensors (FP32 pages copy D2D; F16/Q8_0 pages dequantize on device). Serves
+    // materialized attention paths (attention sinks / FP32 softmax) that a
+    // CUDA paged storage otherwise cannot answer — read_key* return null by
+    // design. Other dtype pools return false and the caller fails loud.
+    virtual bool read_window_device(int /*layer*/, int /*seq_id*/, TensorPtr* /*k_out*/,
+                                    TensorPtr* /*v_out*/) {
+        return false;
+    }
     // Host-side row mirror read (Phase 4-D): the CPU twin of read_window_cuda.
     // Returns persistent FP32 host views covering rows [0, logical_len) of
     // (layer, seq_id) for a CPU-backed pool that feeds CPU attention, so the
@@ -626,16 +636,32 @@ public:
     void* const* d_value_page_ptrs(int layer) const override;
     const int32_t* upload_seq_page_table(int layer, int seq_id) override;
     bool read_window_cuda(int layer, int seq_id, TensorPtr* k_out, TensorPtr* v_out) override;
+    bool read_window_device(int layer, int seq_id, TensorPtr* k_out, TensorPtr* v_out) override;
     bool read_window_host(int layer, int seq_id, TensorPtr* k_out, TensorPtr* v_out) override;
     bool enqueue_device_row_write(int layer, int seq_id, int64_t pos, const TensorPtr& k,
                                   const TensorPtr& v) override;
     void flush_pending_writes() override;
     void set_defer_device_writes(bool on) override { defer_device_writes_ = on; }
 
+    // ---- CUDA Graph decode path: write_kv_seq split into bookkeeping phases.
+    // A captured graph replays only the device scatter; the host bookkeeping
+    // write_kv_seq normally runs alongside it must then be driven around
+    // cudaGraphLaunch by the caller:
+    //   prepare_decode_write: capacity, mirror invalidation, archived-page
+    //       restore, page-table mirror upload. Call BEFORE the replay.
+    //   commit_decode_write:  per-page filled cursor + logical_len advance.
+    //       Call AFTER the replay (rows land when the graph executes).
+    // Both are idempotent and together reproduce write_kv_seq's host effects.
+    bool prepare_decode_write(int layer, int seq_id, int64_t pos, int n_tokens = 1);
+    void commit_decode_write(int layer, int seq_id, int64_t pos, int n_tokens = 1);
+
 private:
     int alloc_page(int layer);
     void free_page(int layer, int page_id);
     bool ensure_seq_capacity(int seq_id, int layer, int needed_slots);
+    // Lock-free split of write_kv_seq's host bookkeeping (mutex_ held).
+    bool prepare_decode_write_unlocked(int layer, int seq_id, int64_t pos, int n_tokens);
+    void commit_decode_write_unlocked(int layer, int seq_id, int64_t pos, int n_tokens);
     void init_seq(int seq_id);
     // Lock-free inner implementation of upload_seq_page_table.
     // Caller must hold mutex_.

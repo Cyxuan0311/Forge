@@ -707,47 +707,12 @@ bool PagedKVStorage::write_kv_seq(int layer, int seq_id, int64_t pos, int seq_le
 
     int kv_dim = (layer < (int)kv_dims_.size()) ? kv_dims_[layer] : kv_dims_[0];
 
-    // Ensure capacity for pos + seq_len
-    int needed_slots = (int)(pos + seq_len);
-    if (!ensure_seq_capacity(seq_id, layer, needed_slots)) {
+    // Host bookkeeping shared with the CUDA Graph decode path: capacity, mirror
+    // invalidation, archived-page restore (see prepare_decode_write).
+    if (!prepare_decode_write_unlocked(layer, seq_id, pos, seq_len))
         return false;
-    }
 
     auto& table = seq_tables_[seq_id][layer];
-
-    // Phase 4-B/4-D: rows at/above pos may be rewritten by this call, so both
-    // row mirrors must re-upload them before their next read. Rows below pos
-    // are untouched; in particular an appending write (pos == logical_len)
-    // leaves an up-to-date mirror alone, so decode only ever uploads its one
-    // new row (on the device) or dequantizes it (on the host).
-    if (table.cuda_mirror_synced > pos)
-        table.cuda_mirror_synced = pos;
-    if (table.host_mirror_synced > pos)
-        table.host_mirror_synced = pos;
-
-    // seq_window_archive_page releases a page's buffers and keeps the
-    // slot->page mapping intact, so a write that lands on an archived slot (a
-    // KVMem clip re-forwards the sink and tail over exactly those slots) must
-    // bring the page's storage back first -- writing through the mapping would
-    // otherwise dereference released memory. The restored bytes are immediately
-    // overwritten; this only re-arms the allocation the row writes go through.
-    {
-        const int64_t first_page = pos / page_size_;
-        const int64_t last_page = (pos + seq_len - 1) / page_size_;
-        for (int64_t p = first_page; p <= last_page; ++p) {
-            if (p >= static_cast<int64_t>(table.page_ids.size()))
-                break;
-            const int page_id = table.page_ids[p];
-            if (page_id >= 0 && layer_pages_[layer][page_id].evicted &&
-                !bring_back_unlocked(layer, page_id)) {
-                LOG_ERROR("PagedKVStorage::write_kv_seq: failed to bring back "
-                          "archived page " + std::to_string(page_id) +
-                          " for seq=" + std::to_string(seq_id) +
-                          " layer=" + std::to_string(layer));
-                return false;
-            }
-        }
-    }
 
     // ---- CUDA scatter path (Phase 4) ----
     // k_data/v_data are device FP32 pointers; the kernel writes directly into
@@ -765,23 +730,9 @@ bool PagedKVStorage::write_kv_seq(int layer, int seq_id, int64_t pos, int seq_le
                                 d_page_ids, seq_len, pos, page_size_, kv_dim, k_row_bytes,
                                 v_row_bytes, kv_config_.type_k, kv_config_.type_v, 0);
 
-        // Update host-side page metadata (filled cursor). The kernel wrote the
-        // device data; we only track how full each touched page is.
-        for (int i = 0; i < seq_len; ++i) {
-            int64_t abs_pos = pos + i;
-            int page_idx = (int)(abs_pos / page_size_);
-            int offset = (int)(abs_pos % page_size_);
-            int page_id = table.page_ids[page_idx];
-            uint32_t new_filled = (uint32_t)(offset + 1);
-            if (new_filled > layer_pages_[layer][page_id].filled)
-                layer_pages_[layer][page_id].filled = new_filled;
-        }
-
-        table.logical_len = std::max(table.logical_len, pos + seq_len);
-        int last_page_idx = (int)((table.logical_len - 1) / page_size_);
-        if (last_page_idx < (int)table.page_ids.size()) {
-            table.filled_in_last = (int)(table.logical_len - (int64_t)last_page_idx * page_size_);
-        }
+        // Per-page filled cursor + logical_len advance (shared with the CUDA
+        // Graph decode path, see commit_decode_write).
+        commit_decode_write_unlocked(layer, seq_id, pos, seq_len);
         return true;
     }
 #endif
@@ -834,6 +785,85 @@ bool PagedKVStorage::write_kv_seq(int layer, int seq_id, int64_t pos, int seq_le
     }
 
     return true;
+}
+
+// ---- CUDA Graph decode path: write_kv_seq split into bookkeeping phases ----
+
+bool PagedKVStorage::prepare_decode_write_unlocked(int layer, int seq_id, int64_t pos,
+                                                   int n_tokens) {
+    if (layer < 0 || layer >= num_layers_ || seq_id < 0)
+        return false;
+    if (!ensure_seq_capacity(seq_id, layer, (int)(pos + n_tokens)))
+        return false;
+    auto& table = seq_tables_[seq_id][layer];
+
+    // Phase 4-B/4-D: rows at/above pos may be rewritten by this call, so both
+    // row mirrors must re-upload them before their next read. Rows below pos
+    // are untouched; in particular an appending write (pos == logical_len)
+    // leaves an up-to-date mirror alone, so decode only ever uploads its one
+    // new row (on the device) or dequantizes it (on the host).
+    if (table.cuda_mirror_synced > pos)
+        table.cuda_mirror_synced = pos;
+    if (table.host_mirror_synced > pos)
+        table.host_mirror_synced = pos;
+
+    // seq_window_archive_page releases a page's buffers and keeps the
+    // slot->page mapping intact, so a write that lands on an archived slot (a
+    // KVMem clip re-forwards the sink and tail over exactly those slots) must
+    // bring the page's storage back first -- writing through the mapping would
+    // otherwise dereference released memory. The restored bytes are immediately
+    // overwritten; this only re-arms the allocation the row writes go through.
+    const int64_t first_page = pos / page_size_;
+    const int64_t last_page = (pos + n_tokens - 1) / page_size_;
+    for (int64_t p = first_page; p <= last_page; ++p) {
+        if (p >= static_cast<int64_t>(table.page_ids.size()))
+            break;
+        const int page_id = table.page_ids[p];
+        if (page_id >= 0 && layer_pages_[layer][page_id].evicted &&
+            !bring_back_unlocked(layer, page_id)) {
+            LOG_ERROR("PagedKVStorage::prepare_decode_write: failed to bring back "
+                      "archived page " + std::to_string(page_id) +
+                      " for seq=" + std::to_string(seq_id) +
+                      " layer=" + std::to_string(layer));
+            return false;
+        }
+    }
+    return true;
+}
+
+void PagedKVStorage::commit_decode_write_unlocked(int layer, int seq_id, int64_t pos,
+                                                  int n_tokens) {
+    auto& table = seq_tables_[seq_id][layer];
+
+    // Update host-side page metadata (filled cursor). The device data lands
+    // asynchronously; we only track how full each touched page is.
+    for (int i = 0; i < n_tokens; ++i) {
+        int64_t abs_pos = pos + i;
+        int page_idx = (int)(abs_pos / page_size_);
+        int offset = (int)(abs_pos % page_size_);
+        if (page_idx >= (int)table.page_ids.size())
+            break;
+        int page_id = table.page_ids[page_idx];
+        uint32_t new_filled = (uint32_t)(offset + 1);
+        if (new_filled > layer_pages_[layer][page_id].filled)
+            layer_pages_[layer][page_id].filled = new_filled;
+    }
+
+    table.logical_len = std::max(table.logical_len, pos + n_tokens);
+    int last_page_idx = (int)((table.logical_len - 1) / page_size_);
+    if (last_page_idx >= 0 && last_page_idx < (int)table.page_ids.size()) {
+        table.filled_in_last = (int)(table.logical_len - (int64_t)last_page_idx * page_size_);
+    }
+}
+
+bool PagedKVStorage::prepare_decode_write(int layer, int seq_id, int64_t pos, int n_tokens) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return prepare_decode_write_unlocked(layer, seq_id, pos, n_tokens);
+}
+
+void PagedKVStorage::commit_decode_write(int layer, int seq_id, int64_t pos, int n_tokens) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    commit_decode_write_unlocked(layer, seq_id, pos, n_tokens);
 }
 
 TensorPtr PagedKVStorage::read_key(int layer) const {
@@ -2189,6 +2219,127 @@ bool PagedKVStorage::read_window_cuda(int layer, int seq_id, TensorPtr* k_out,
     // next read re-uploads only rows appended after this call.
     *k_out = std::make_shared<Tensor>(table.cuda_key_mirror->slice(0, 0, n));
     *v_out = std::make_shared<Tensor>(table.cuda_value_mirror->slice(0, 0, n));
+    return true;
+#else
+    (void)layer;
+    (void)seq_id;
+    (void)k_out;
+    (void)v_out;
+    return false;
+#endif
+}
+
+// =========================================================================
+// CUDA-backed pool window read: page-table gather for materialized
+// attention paths (attention sinks / FP32 softmax, flint prefill). A CUDA
+// paged pool answers read_key* with null by design — its rows are only
+// reachable through the page table — so paths that need contiguous FP32
+// K/V had no way to run at all. FP32 pages copy D2D; F16 pages dequantize
+// straight into the destination on device. Quantized formats beyond F16
+// return false (their paged prefill kernels cover them without
+// materialization; a whole-window host round-trip would be a silent
+// regression).
+// =========================================================================
+bool PagedKVStorage::read_window_device(int layer, int seq_id, TensorPtr* k_out,
+                                        TensorPtr* v_out) {
+#ifdef USE_CUDA
+    static const bool dbg = getenv("FORGE_DEBUG_RWD");
+    const auto miss = [&](const char* why) {
+        if (dbg)
+            std::fprintf(stderr, "[RWD-miss] layer=%d seq=%d %s (dev=%d tk=%d tv=%d)\n", layer,
+                         seq_id, why, (int)device_, (int)kv_config_.type_k,
+                         (int)kv_config_.type_v);
+        return false;
+    };
+    if (device_ != DeviceType::CUDA)
+        return miss("device not CUDA");
+    const bool k_fp32 = kv_config_.type_k == KVCacheDType::FP32;
+    const bool v_fp32 = kv_config_.type_v == KVCacheDType::FP32;
+    const bool k_f16 = kv_config_.type_k == KVCacheDType::F16;
+    const bool v_f16 = kv_config_.type_v == KVCacheDType::F16;
+    const bool k_q80 = kv_config_.type_k == KVCacheDType::Q8_0;
+    const bool v_q80 = kv_config_.type_v == KVCacheDType::Q8_0;
+    if (!((k_fp32 || k_f16 || k_q80) && (v_fp32 || v_f16 || v_q80)))
+        return miss("dtype not fp32/f16/q8_0");
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = seq_tables_.find(seq_id);
+    if (it == seq_tables_.end() || layer < 0 || layer >= (int)it->second.size())
+        return miss("no seq table");
+    SequencePageTable& table = it->second[layer];
+    const int64_t n = table.logical_len;
+    if (n <= 0)
+        return miss("logical_len<=0");
+
+    const int kv_dim = (layer < (int)kv_dims_.size()) ? kv_dims_[layer] : kv_dims_[0];
+    const size_t row_bytes = (size_t)kv_dim * sizeof(float);
+
+    auto k = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{n, kv_dim},
+                                      DeviceType::CUDA);
+    auto v = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{n, kv_dim},
+                                      DeviceType::CUDA);
+
+    // Device base of a page's storage. Slab-adopted pages (the common CUDA
+    // pool layout) hold only d_data; per-page allocs hold a Tensor.
+    const auto page_dev = [](const KVCacheStorage& s) -> const void* {
+        return s.tensor ? static_cast<const void*>(s.tensor->data()) : s.d_data;
+    };
+
+    // Same page walk as read_window_cuda: pages fill sequentially, the last
+    // is bounded by logical_len, and a deferred (pending) decode row is still
+    // visible via logical_len but must come from its device tensors.
+    const int64_t page_cap =
+        (table.pending_pos >= 0 && table.pending_pos < n) ? table.pending_pos : n;
+    int64_t row_base = 0;
+    for (int p = 0; p < (int)table.page_ids.size() && row_base < n; ++p) {
+        const int64_t rows_in_page = std::min<int64_t>(page_size_, n - row_base);
+        const int64_t span_hi = std::min(row_base + rows_in_page, page_cap);  // exclusive
+        if (row_base < span_hi) {
+            const int page_id = table.page_ids[p];
+            if (page_id < 0 || page_id >= (int)layer_pages_[layer].size())
+                return miss("bad page_id");
+            const KVPage& page = layer_pages_[layer][page_id];
+            // Evicted pages live in the host swap pool; bring_back() must run
+            // before any device read. Fail the gather (caller throws loudly)
+            // instead of copying garbage.
+            if (page.evicted)
+                return miss("page evicted");
+            const int cnt = static_cast<int>(span_hi - row_base);
+            const size_t span_bytes = static_cast<size_t>(cnt) * row_bytes;
+            float* k_dst = static_cast<float*>(k->data()) + static_cast<size_t>(row_base) * kv_dim;
+            float* v_dst = static_cast<float*>(v->data()) + static_cast<size_t>(row_base) * kv_dim;
+            // FP32 pages are contiguous device rows (D2D); F16/Q8_0 pages
+            // dequantize straight into the FP32 destination on the same
+            // stream the consuming attention kernel launches on.
+            if (k_fp32)
+                cudaMemcpyAsync(k_dst, page_dev(page.key), span_bytes, cudaMemcpyDeviceToDevice);
+            else if (k_f16)
+                cuda::launch_dequant_f16_matrix(page_dev(page.key), k_dst, cnt, kv_dim, 0);
+            else
+                cuda::launch_dequant_q8_0_matrix(page_dev(page.key), k_dst, cnt, kv_dim, 0);
+            if (v_fp32)
+                cudaMemcpyAsync(v_dst, page_dev(page.value), span_bytes, cudaMemcpyDeviceToDevice);
+            else if (v_f16)
+                cuda::launch_dequant_f16_matrix(page_dev(page.value), v_dst, cnt, kv_dim, 0);
+            else
+                cuda::launch_dequant_q8_0_matrix(page_dev(page.value), v_dst, cnt, kv_dim, 0);
+        }
+        row_base += rows_in_page;
+    }
+
+    if (table.pending_pos >= 0 && table.pending_pos < n && table.pending_k_dev &&
+        table.pending_v_dev) {
+        // Pending rows are always FP32 device tensors (write-side staging).
+        float* k_dst =
+            static_cast<float*>(k->data()) + static_cast<size_t>(table.pending_pos) * kv_dim;
+        float* v_dst =
+            static_cast<float*>(v->data()) + static_cast<size_t>(table.pending_pos) * kv_dim;
+        cudaMemcpyAsync(k_dst, table.pending_k_dev->data(), row_bytes, cudaMemcpyDeviceToDevice);
+        cudaMemcpyAsync(v_dst, table.pending_v_dev->data(), row_bytes, cudaMemcpyDeviceToDevice);
+    }
+
+    *k_out = k;
+    *v_out = v;
     return true;
 #else
     (void)layer;

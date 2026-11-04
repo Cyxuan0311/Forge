@@ -1378,14 +1378,30 @@ int KVCache::update(int layer, int seq_id, int64_t pos, const TensorPtr& new_key
     int64_t write_pos = pos;
     auto& kv = layers_[layer];
 
-    if (layer_uses_ring) {
-        write_pos = static_cast<int64_t>(ring_cursor_[layer]);
+    if (layer_uses_ring && window_size_ > 0) {
+        // Position-addressed ring: the physical row is derived from the LOGICAL
+        // position, never from a separately maintained cursor.
+        //
+        // The old code used `write_pos = ring_cursor_[layer]`, which silently
+        // desynchronized from `pos` whenever the two disagreed. The CLI's CUDA
+        // warmup issues its own forwards (writing a few rows and advancing the
+        // cursor), then the real prefill calls update() with pos=0: rows landed
+        // at cursor..cursor+seq_len while get_key_filled() -- which sizes by
+        // logical_filled -- handed attention rows 0..pos+seq_len. That mixed
+        // stale warmup rows into the window and dropped the newest tokens,
+        // producing ~1% logit garbage that varied run to run (LFM3's 5 SWA ring
+        // layers were non-deterministic; LFM2.5, which has no ring, was not).
+        //
+        // Deriving the row from pos makes writes idempotent and order-independent,
+        // which is also what lets a captured CUDA graph compute `pos % window`
+        // on the device (see the graph ring-write path).
+        write_pos = static_cast<int64_t>(pos % window_size_);
 
         // Ring buffer: clear old cell owners before overwriting.
         // Without this, sequences that owned the overwritten cells would
         // retain stale seq_id_mask entries, incorrectly claiming ownership.
         for (int s = 0; s < seq_len; ++s) {
-            int slot = (ring_cursor_[layer] + s) % window_size_;
+            int slot = static_cast<int>((write_pos + s) % window_size_);
             auto& cell = kv.cells[slot];
             cell.pos = -1;
             cell.seq_id_mask = 0;
@@ -1478,8 +1494,10 @@ int KVCache::update(int layer, int seq_id, int64_t pos, const TensorPtr& new_key
         kv.filled = new_end;
     }
 
-    if (layer_uses_ring) {
-        ring_cursor_[layer] = (ring_cursor_[layer] + seq_len) % window_size_;
+    if (layer_uses_ring && window_size_ > 0) {
+        // Keep the cursor in sync with the logical position (get_key_filled's
+        // two-segment reorder reads it). It is now derived, not authoritative.
+        ring_cursor_[layer] = static_cast<int>((pos + seq_len) % window_size_);
     }
 
     if (layer_uses_ring) {

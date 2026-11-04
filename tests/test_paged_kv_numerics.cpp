@@ -189,6 +189,51 @@ static PagedPool make_pool(int page_size, int n_pages, size_t row_bytes) {
     return pool;
 }
 
+// Band prefill reference: query i sits at absolute position kv_len - q_len + i
+// and sees the last `window` rows ending at itself, [max(0, pos - window + 1),
+// pos]. window <= 0 is plain causality. This is the set Gemma4's additive SWA
+// mask encodes (and it REPLACES the kernel's causal rule).
+static std::vector<float> ref_attend_band(const std::vector<float>& q,
+                                          const std::vector<std::vector<float>>& k_rows,
+                                          const std::vector<std::vector<float>>& v_rows,
+                                          int num_kv_heads, int head_dim, int q_len, int window) {
+    const int kv_len = static_cast<int>(k_rows.size());
+    const int num_heads = static_cast<int>(q.size()) / head_dim / q_len;
+    const int groups = num_heads / num_kv_heads;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    std::vector<float> out(q.size());
+    for (int h = 0; h < num_heads; ++h) {
+        const int kv_h = h / groups;
+        for (int i = 0; i < q_len; ++i) {
+            const int pos = kv_len - q_len + i;
+            const int lo = (window > 0) ? std::max(0, pos - window + 1) : 0;
+            std::vector<float> logits(pos - lo + 1);
+            float mx = -1e30f;
+            for (int j = lo; j <= pos; ++j) {
+                double dot = 0;
+                for (int d = 0; d < head_dim; ++d)
+                    dot += static_cast<double>(q[(static_cast<size_t>(i) * num_heads + h) * head_dim + d]) *
+                           k_rows[j][static_cast<size_t>(kv_h) * head_dim + d];
+                logits[j - lo] = static_cast<float>(dot * scale);
+                mx = std::max(mx, logits[j - lo]);
+            }
+            double z = 0;
+            for (auto& l : logits) {
+                l = std::exp(l - mx);
+                z += l;
+            }
+            for (int d = 0; d < head_dim; ++d) {
+                float acc = 0;
+                for (int j = lo; j <= pos; ++j)
+                    acc += static_cast<float>(logits[j - lo] / z) *
+                           v_rows[j][static_cast<size_t>(kv_h) * head_dim + d];
+                out[(static_cast<size_t>(i) * num_heads + h) * head_dim + d] = acc;
+            }
+        }
+    }
+    return out;
+}
+
 static void run_dtype(KVCacheDType dt, const char* name, int head_dim, int num_kv_heads,
                       int num_heads, int kv_len, int page_size, KVCacheDType dt_v = KVCacheDType::FP32,
                       bool paged = false) {
@@ -469,6 +514,284 @@ static void run_dtype(KVCacheDType dt, const char* name, int head_dim, int num_k
     cudaFree(d_o);
 }
 
+// Gemma4 paged-prefill geometry: head_dim 256/512 with q_len < kv_len, plus the
+// SWA band mask. run_dtype above tops out at head_dim 128, q_len == kv_len and
+// causal-only, i.e. none of what the Gemma4 fused prefill path actually looks
+// like: its image-spanning layers run head_dim 512 (full attention) and 256
+// (sliding window), and once the sequence passes n_swa the window can only be
+// expressed through an additive band mask.
+static void run_prefill_geometry(const char* name, int head_dim, int num_heads, int num_kv_heads,
+                                 int q_len, int kv_len, int page_size, int window) {
+    char buf[240];
+    const int kv_dim = num_kv_heads * head_dim;
+    const size_t row_bytes = KVCache::block_nbytes(KVCacheDType::F16, kv_dim);
+    const int n_pages = (kv_len + page_size - 1) / page_size;
+
+    Rng rng(0x51E5u ^ static_cast<uint32_t>(head_dim * 131 + window * 7 + kv_len));
+    std::vector<float> kf(static_cast<size_t>(kv_len) * kv_dim), vf(kf.size());
+    std::vector<float> qp(static_cast<size_t>(q_len) * num_heads * head_dim);
+    for (auto& x : kf) x = rng.next();
+    for (auto& x : vf) x = rng.next();
+    for (auto& x : qp) x = rng.next();
+
+    PagedPool pool = make_pool(page_size, n_pages, row_bytes);
+    float* d_k = nullptr;
+    float* d_v = nullptr;
+    cudaMalloc(&d_k, kf.size() * sizeof(float));
+    cudaMalloc(&d_v, vf.size() * sizeof(float));
+    cudaMemcpy(d_k, kf.data(), kf.size() * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_v, vf.data(), vf.size() * sizeof(float), cudaMemcpyHostToDevice);
+    cuda::launch_kv_scatter(d_k, d_v, pool.d_k_ptrs, pool.d_v_ptrs, pool.d_page_ids, kv_len, 0,
+                            page_size, kv_dim, row_bytes, row_bytes, KVCacheDType::F16,
+                            KVCacheDType::F16, 0);
+    cudaDeviceSynchronize();
+    cudaFree(d_k);
+    cudaFree(d_v);
+
+    std::vector<std::vector<float>> k_rows(kv_len), v_rows(kv_len);
+    for (int j = 0; j < kv_len; ++j) {
+        const int page_id = j / page_size, off = j % page_size;
+        std::vector<uint8_t> row(row_bytes);
+        cudaMemcpy(row.data(),
+                   static_cast<const uint8_t*>(pool.k_pages[static_cast<size_t>(page_id)]) +
+                       static_cast<size_t>(off) * row_bytes,
+                   row_bytes, cudaMemcpyDeviceToHost);
+        k_rows[j].resize(kv_dim);
+        KVCache::dequantize_row(KVCacheDType::F16, row.data(), k_rows[j].data(), kv_dim);
+        cudaMemcpy(row.data(),
+                   static_cast<const uint8_t*>(pool.v_pages[static_cast<size_t>(page_id)]) +
+                       static_cast<size_t>(off) * row_bytes,
+                   row_bytes, cudaMemcpyDeviceToHost);
+        v_rows[j].resize(kv_dim);
+        KVCache::dequantize_row(KVCacheDType::F16, row.data(), v_rows[j].data(), kv_dim);
+    }
+
+    // Additive [q_len, kv_len] band: 0 inside [max(0, pos - window + 1), pos].
+    float* d_mask = nullptr;
+    if (window > 0) {
+        std::vector<float> m(static_cast<size_t>(q_len) * kv_len, 0.0f);
+        for (int i = 0; i < q_len; ++i) {
+            const int pos = kv_len - q_len + i;
+            const int lo = std::max(0, pos - window + 1);
+            for (int j = 0; j < kv_len; ++j) {
+                if (j < lo || j > pos) m[static_cast<size_t>(i) * kv_len + j] = -1e30f;
+            }
+        }
+        cudaMalloc(&d_mask, m.size() * sizeof(float));
+        cudaMemcpy(d_mask, m.data(), m.size() * sizeof(float), cudaMemcpyHostToDevice);
+    }
+
+    float* d_qp = nullptr;
+    float* d_op = nullptr;
+    cudaMalloc(&d_qp, qp.size() * sizeof(float));
+    cudaMalloc(&d_op, qp.size() * sizeof(float));
+    cudaMemcpy(d_qp, qp.data(), qp.size() * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemset(d_op, 0, qp.size() * sizeof(float));
+
+    cuda::launch_paged_flash_attention_gqa_prefill_f16(
+        d_qp, pool.d_k_ptrs, pool.d_v_ptrs, pool.d_page_ids, d_op, q_len, kv_len, num_heads,
+        num_kv_heads, head_dim, page_size, row_bytes, d_mask, /*causal=*/window == 0, nullptr,
+        nullptr, 0);
+    cudaDeviceSynchronize();
+    cudaError_t err = cudaGetLastError();
+    std::snprintf(buf, sizeof(buf), "%s: launched cleanly (%s)", name, cudaGetErrorString(err));
+    check(err == cudaSuccess, buf);
+
+    if (err == cudaSuccess) {
+        std::vector<float> got(qp.size());
+        cudaMemcpy(got.data(), d_op, got.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        const std::vector<float> ref =
+            ref_attend_band(qp, k_rows, v_rows, num_kv_heads, head_dim, q_len, window);
+        double me = 0, ms = 0;
+        for (size_t i = 0; i < got.size(); ++i) {
+            me = std::max<double>(me, std::fabs(got[i] - ref[i]));
+            ms = std::max<double>(ms, std::fabs(ref[i]));
+        }
+        std::snprintf(buf, sizeof(buf),
+                      "%s: matches CPU reference (max err %.2e, |out| %.3f)", name, me, ms);
+        check(me < 2e-2 * std::max(1e-3, ms), buf);
+    }
+    if (d_mask) cudaFree(d_mask);
+    cudaFree(d_qp);
+    cudaFree(d_op);
+}
+
+// Row-batched decode: several sequences with DIFFERENT kv lengths, each with its
+// own page table, served by ONE launch (grid = rows * num_heads). Two things must
+// hold:
+//   (a) the batched launch must produce what the per-sequence launch produces
+//       (same math, only the row addressing differs), and
+//   (b) both must match the CPU band reference -- with q_len == 1 the visible set
+//       is [max(0, kv_len - window), kv_len), exactly what kv_start encodes.
+static void run_decode_rows_geometry(const char* name, int head_dim, int num_heads,
+                                     int num_kv_heads, const std::vector<int>& kv_lens,
+                                     int page_size, int window) {
+    char buf[260];
+    const int rows = static_cast<int>(kv_lens.size());
+    const int kv_dim = num_kv_heads * head_dim;
+    const size_t row_bytes = KVCache::block_nbytes(KVCacheDType::F16, kv_dim);
+
+    int pages_per_row = 0;
+    for (int n : kv_lens)
+        pages_per_row = std::max(pages_per_row, (n + page_size - 1) / page_size);
+    PagedPool pool = make_pool(page_size, pages_per_row * rows, row_bytes);
+
+    Rng rng(0xD00Du ^ static_cast<uint32_t>(head_dim * 31 + window * 5 + rows * 7));
+    std::vector<std::vector<float>> k_rows(rows), v_rows(rows);
+    std::vector<float> qp(static_cast<size_t>(rows) * num_heads * head_dim);
+    for (auto& x : qp) x = rng.next();
+
+    // Per-row page tables carved out of the shared pool.
+    std::vector<int32_t> ids(static_cast<size_t>(rows) * pages_per_row);
+    for (int r = 0; r < rows; ++r)
+        for (int p = 0; p < pages_per_row; ++p)
+            ids[static_cast<size_t>(r) * pages_per_row + p] = r * pages_per_row + p;
+    int32_t* d_ids = nullptr;
+    cudaMalloc(&d_ids, ids.size() * sizeof(int32_t));
+    cudaMemcpy(d_ids, ids.data(), ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+
+    // Fill each row's pages with its own K/V through the real device writer, then
+    // mirror them on the host (dequantized) for the reference.
+    for (int r = 0; r < rows; ++r) {
+        const int n = kv_lens[r];
+        std::vector<float> kf(static_cast<size_t>(n) * kv_dim), vf(kf.size());
+        for (auto& x : kf) x = rng.next();
+        for (auto& x : vf) x = rng.next();
+        float* d_k = nullptr;
+        float* d_v = nullptr;
+        cudaMalloc(&d_k, kf.size() * sizeof(float));
+        cudaMalloc(&d_v, vf.size() * sizeof(float));
+        cudaMemcpy(d_k, kf.data(), kf.size() * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_v, vf.data(), vf.size() * sizeof(float), cudaMemcpyHostToDevice);
+        cuda::launch_kv_scatter(d_k, d_v, pool.d_k_ptrs, pool.d_v_ptrs,
+                                d_ids + static_cast<size_t>(r) * pages_per_row, n, 0, page_size,
+                                kv_dim, row_bytes, row_bytes, KVCacheDType::F16,
+                                KVCacheDType::F16, 0);
+        cudaDeviceSynchronize();
+        cudaFree(d_k);
+        cudaFree(d_v);
+
+        k_rows[r].resize(static_cast<size_t>(n) * kv_dim);
+        v_rows[r].resize(static_cast<size_t>(n) * kv_dim);
+        for (int j = 0; j < n; ++j) {
+            const int page_id = r * pages_per_row + j / page_size;
+            const int off = j % page_size;
+            std::vector<uint8_t> row(row_bytes);
+            cudaMemcpy(row.data(),
+                       static_cast<const uint8_t*>(pool.k_pages[static_cast<size_t>(page_id)]) +
+                           static_cast<size_t>(off) * row_bytes,
+                       row_bytes, cudaMemcpyDeviceToHost);
+            KVCache::dequantize_row(KVCacheDType::F16, row.data(),
+                                    k_rows[r].data() + static_cast<size_t>(j) * kv_dim, kv_dim);
+            cudaMemcpy(row.data(),
+                       static_cast<const uint8_t*>(pool.v_pages[static_cast<size_t>(page_id)]) +
+                           static_cast<size_t>(off) * row_bytes,
+                       row_bytes, cudaMemcpyDeviceToHost);
+            KVCache::dequantize_row(KVCacheDType::F16, row.data(),
+                                    v_rows[r].data() + static_cast<size_t>(j) * kv_dim, kv_dim);
+        }
+    }
+
+    const int q_row = num_heads * head_dim;
+    const int max_len = *std::max_element(kv_lens.begin(), kv_lens.end());
+    int* d_len = nullptr;
+    int* d_start = nullptr;
+    const int32_t** d_tables = nullptr;
+    float* d_q = nullptr;
+    float* d_out = nullptr;
+    float* d_out_ref = nullptr;
+    cudaMalloc(&d_len, rows * sizeof(int));
+    cudaMalloc(&d_start, rows * sizeof(int));
+    cudaMalloc(&d_tables, rows * sizeof(const int32_t*));
+    cudaMalloc(&d_q, qp.size() * sizeof(float));
+    cudaMalloc(&d_out, qp.size() * sizeof(float));
+    cudaMalloc(&d_out_ref, qp.size() * sizeof(float));
+    std::vector<int> starts(rows), lens(kv_lens.begin(), kv_lens.end());
+    std::vector<const int32_t*> tables(rows);
+    for (int r = 0; r < rows; ++r) {
+        starts[r] = (window > 0 && lens[r] > window) ? lens[r] - window : 0;
+        tables[r] = d_ids + static_cast<size_t>(r) * pages_per_row;
+    }
+    cudaMemcpy(d_len, lens.data(), rows * sizeof(int), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_start, starts.data(), rows * sizeof(int), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_tables, tables.data(), rows * sizeof(const int32_t*), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_q, qp.data(), qp.size() * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemset(d_out, 0, qp.size() * sizeof(float));
+    cudaMemset(d_out_ref, 0, qp.size() * sizeof(float));
+
+    // One launch for the whole batch.
+    cuda::launch_paged_flash_attention_gqa_decode_rows_f16(
+        d_q, pool.d_k_ptrs, pool.d_v_ptrs, d_tables, d_out, rows, d_len, d_start, num_heads,
+        num_kv_heads, head_dim, page_size, row_bytes, max_len, 0);
+    cudaDeviceSynchronize();
+    cudaError_t err = cudaGetLastError();
+    std::snprintf(buf, sizeof(buf), "%s: batched launch clean (%s)", name,
+                  cudaGetErrorString(err));
+    check(err == cudaSuccess, buf);
+
+    // Reference implementation: the per-sequence launches, same data.
+    if (err == cudaSuccess) {
+        for (int r = 0; r < rows; ++r) {
+            cuda::launch_paged_flash_attention_gqa_decode_f16(
+                d_q + static_cast<size_t>(r) * q_row, pool.d_k_ptrs, pool.d_v_ptrs,
+                tables[static_cast<size_t>(r)], d_out_ref + static_cast<size_t>(r) * q_row,
+                lens[r], num_heads, num_kv_heads, head_dim, page_size, row_bytes, nullptr,
+                starts[static_cast<size_t>(r)], 0);
+        }
+        cudaDeviceSynchronize();
+        std::vector<float> got(qp.size()), ref_rows(qp.size());
+        cudaMemcpy(got.data(), d_out, got.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        cudaMemcpy(ref_rows.data(), d_out_ref, ref_rows.size() * sizeof(float),
+                   cudaMemcpyDeviceToHost);
+        double me = 0;
+        for (size_t i = 0; i < got.size(); ++i)
+            me = std::max<double>(me, std::fabs(got[i] - ref_rows[i]));
+        std::snprintf(buf, sizeof(buf), "%s: batched == per-sequence (max err %.2e)", name, me);
+        check(me < 1e-4, buf);
+
+        // CPU band reference, one row at a time (q_len == 1).
+        const std::vector<float> ref_cpu = [&] {
+            std::vector<float> all(qp.size());
+            for (int r = 0; r < rows; ++r) {
+                const int n = lens[r];
+                std::vector<float> qr(static_cast<size_t>(q_row));
+                std::memcpy(qr.data(), qp.data() + static_cast<size_t>(r) * q_row,
+                            q_row * sizeof(float));
+                // ref_attend_band wants one vector per KV row; our per-row
+                // buffers are flat [n, kv_dim].
+                std::vector<std::vector<float>> rk(static_cast<size_t>(n), std::vector<float>(kv_dim));
+                std::vector<std::vector<float>> rv(static_cast<size_t>(n), std::vector<float>(kv_dim));
+                for (int j = 0; j < n; ++j) {
+                    std::memcpy(rk[j].data(), k_rows[r].data() + static_cast<size_t>(j) * kv_dim,
+                                kv_dim * sizeof(float));
+                    std::memcpy(rv[j].data(), v_rows[r].data() + static_cast<size_t>(j) * kv_dim,
+                                kv_dim * sizeof(float));
+                }
+                auto one = ref_attend_band(qr, rk, rv, num_kv_heads, head_dim, 1, window);
+                std::memcpy(all.data() + static_cast<size_t>(r) * q_row, one.data(),
+                            q_row * sizeof(float));
+            }
+            return all;
+        }();
+        double mse = 0, mscale = 0;
+        for (size_t i = 0; i < got.size(); ++i) {
+            mse = std::max<double>(mse, std::fabs(got[i] - ref_cpu[i]));
+            mscale = std::max<double>(mscale, std::fabs(ref_cpu[i]));
+        }
+        std::snprintf(buf, sizeof(buf), "%s: matches CPU reference (max err %.2e, |out| %.3f)",
+                      name, mse, mscale);
+        check(mse < 2e-2 * std::max(1e-3, mscale), buf);
+    }
+
+    cudaFree(d_len);
+    cudaFree(d_start);
+    cudaFree(d_tables);
+    cudaFree(d_q);
+    cudaFree(d_out);
+    cudaFree(d_out_ref);
+    cudaFree(d_ids);
+}
+
 int main() {
     std::printf("== paged KV: device write/read agreement ==\n");
 #ifdef USE_CUDA
@@ -502,6 +825,27 @@ int main() {
             }
         }
     }
+
+    // Gemma4 geometry: head_dim 512 (full attention) / 256 (sliding window), with
+    // a prefix already in the cache (q_len < kv_len) and, for the SWA cases, the
+    // band mask that replaces causality once the sequence passes n_swa. window=0
+    // means causal-only (sequence still inside the window).
+    run_prefill_geometry("gemma4 full hd=512 prefix", 512, 2, 1, 4, 36, 16, 0);
+    run_prefill_geometry("gemma4 swa hd=256 prefix", 256, 2, 1, 4, 36, 16, 0);
+    run_prefill_geometry("gemma4 swa hd=256 window", 256, 2, 1, 8, 36, 16, 16);
+    run_prefill_geometry("gemma4 full hd=512 window", 512, 2, 1, 8, 36, 16, 16);
+    // Chunk longer than the window: the early queries must keep their own (shorter)
+    // visible sets instead of being cut to empty (that was an all-NaN softmax).
+    run_prefill_geometry("gemma4 swa hd=256 chunk>window", 256, 2, 1, 24, 36, 16, 16);
+
+    // Real batched decode: one launch for several sequences, each with its own
+    // page table and its own kv_len (including a row shorter and a row longer
+    // than the SWA window, which is where per-row kv_start must not be shared).
+    run_decode_rows_geometry("gemma4 decode rows hd=512 mixed len", 512, 2, 1, {20, 36, 52}, 16,
+                             0);
+    run_decode_rows_geometry("gemma4 decode rows hd=256 window", 256, 2, 1, {12, 20, 40}, 16, 16);
+    run_decode_rows_geometry("gemma4 decode rows hd=256 long", 256, 2, 1, {33, 64, 97}, 16, 16);
+    run_decode_rows_geometry("gemma4 decode rows hd=512 single", 512, 2, 1, {9}, 16, 0);
 #else
     std::printf("built without CUDA; skipping\n");
 #endif
