@@ -266,7 +266,11 @@ KernelVariant select_gemv(const KernelProblem& p) {
         return fp8_gemm_supported() ? KernelVariant::MATMUL_FP8_E4M3_GEMV
                                     : KernelVariant::UNSUPPORTED;
     }
-    if (p.N <= kSmallOutWidth && lookup_dequant_matrix(p.dtype))
+    // M == 1 的 GEMV_Q8_1 是 warp-per-row + shuffle 归约（无原子操作），本身
+    // 是确定性的；"小 N 非确定性"只可能来自 M > 1 的批量路径（原子/任务顺序），
+    // 所以该门控仅对 M > 1 保留。M == 1 即使 N <= 64 也走专用 GEMV，省掉
+    // dequant + 二次 GEMV 的额外 kernel 与带宽。
+    if (p.M > 1 && p.N <= kSmallOutWidth && lookup_dequant_matrix(p.dtype))
         return KernelVariant::GEMV_DEQUANT_TRANSB;
     if (lookup_gemv(p.dtype))
         return KernelVariant::GEMV_Q8_1;
