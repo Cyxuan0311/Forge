@@ -24,6 +24,8 @@ enum class OpType : uint32_t {
     SILU,
     GELU,
     GELU_TANH,
+    GELU_MUL,     // out[i] = gelu(gate[i]) * up[i] (exact-erf); contiguous up
+    GELU_MUL_PER_LAYER,  // out[s][d] = gelu(gate[s][d]) * ple[(ro+s)*n_per*n_layer + layer*d + d]; Gemma4 per-layer emb gate (strided ple, device row-offset)
     RELU,
     NEG,
     SQR,
@@ -37,6 +39,12 @@ enum class OpType : uint32_t {
     MUL,
     DIV,
     SCALE,
+
+    // ADD_BIAS: broadcast a 1-D bias [N] over the rows of [M, N]. Graph-safe
+    // (no sync, no alloc) so norm/output biases keep decode graphs
+    // capture-eligible. Plain ADD treats a [N] bias as a flat [M*N] add and is
+    // wrong for [M,N] + [N], hence the dedicated op.
+    ADD_BIAS,
 
     // Normalization
     RMS_NORM,
@@ -57,6 +65,13 @@ enum class OpType : uint32_t {
 
     // Position encoding
     ROPE,
+    ROPE_MROPE,  // multi-segment MRoPE (Qwen3-VL): head_dim split into t/h/w sections
+    ROPE_LFM3,   // LFM3 proportional RoPE: Gemma4 kernel math (q_scale 1.0) with an
+                 // optional per-dim freq-factor divisor (rope_freqs); nullptr => full
+                 // rotation (used by SWA layers with rope_theta_swa).
+    ROPE_GEMMA4, // Gemma4 proportional RoPE: same kernel math as ROPE_LFM3 but the
+                 // Q side gets the sqrt(head_dim) prescale (K side 1.0), which LFM3
+                 // deliberately does not apply. Single-sided (is_q in params[0]).
 
     // Embedding
     EMBEDDING,
@@ -74,6 +89,7 @@ enum class OpType : uint32_t {
     CPY_V,
     GET_K,
     GET_V,
+    RING_GATHER,   // ring-buffer store -> logical order [window, kv_dim] (SWA)
 
     // Shared-x GEMV quantization (effect-only node: fills the SharedXSlot the
     // following q/k/v GEMVs consume via gemv_take_x_q8; dst is unused)
@@ -89,7 +105,37 @@ enum class OpType : uint32_t {
     SPLIT_Q,       // inputs{q_full [M, 2*q_dim]} -> q [M, q_dim] (per-head first half)
     SPLIT_Q_GATE,  // inputs{q_full [M, 2*q_dim]} -> gate [M, q_dim] (per-head second half)
     QK_NORM,       // inputs{x [M*heads, head_dim], w} -> per-head RMS norm, shape preserved
-    SIGMOID_MUL,   // inputs{gate, x} -> x * sigmoid(gate), shape of x
+    SIGMOID_MUL,   // inputs{gate, x} -> x * sigmoid(gate), shape of x (element-wise)
+    SIGMOID_MUL_HEAD,  // LFM3 per-head gate: inputs{gate [M,n_head], x [M,n_head*head_dim]}
+                       // -> x[s,h*head_dim+d] *= sigmoid(gate[s,h]); shape of x.
+
+    // Qwen3.5 linear-attention (Gated Delta Net) primitives — typed alternative
+    // to the monolithic linear_attn closure. CUDA-only dst kernels; the builder
+    // keeps the closure on CPU. Persistent conv/ssm state pointers are baked
+    // into params (stable per seq_id; the graph is invalidated on seq change).
+    SSM_PREPROCESS,       // inputs{alpha, beta} + dt_bias/ssm_a -> gate|beta, part param
+    SSM_CONV1D,           // inputs{x} + conv_w/conv_state -> y [M, conv_channels]
+    SSM_SILU_SPLIT,       // inputs{conv_out} -> q|k|v slice, part param
+    SSM_L2NORM,           // inputs{x} -> per-head L2 norm, shape preserved
+    SSM_GATED_DELTA_NET,  // inputs{q,k,v,gate,beta} + ssm_state -> [M, value_dim]
+    SSM_GATED_NORM,       // inputs{delta, z} + norm_w -> gated RMS norm, shape preserved
+
+    // LFM2/LFM3 shortconv: in_proj emits "b|c|x" packed rows [M, 3H]; this op
+    // yields one [M, H] part. params[0]: 0 -> bx = b ⊙ x, 1 -> gate = c.
+    LFM_BCX_SPLIT,
+
+    // Phimoe typed MoE (all-device grouped path, capture-safe). All four share
+    // the param layout: [0]=seq_len [1]=n_expert_used [2]=n_expert [3]=K [4]=N.
+    //   MOE_ROUTER  {logits [M, n_expert]} -> INT32 [2*M*k + M*e]:
+    //               [0, M*k) expert indices, [M*k, 2*M*k) weights (float bits),
+    //               tail = softmax scratch (transient).
+    //   MOE_GATEUP  {x, gate3d, up3d, router} -> FP32 [2*M*k*N]: gate | up.
+    //   MOE_SILU_MUL{gateup}                -> FP32 [M*k*N]: silu(gate) ⊙ up.
+    //   MOE_DOWN    {gated, down3d, router} -> FP32 [M, N] (slot-order weighted sum).
+    MOE_ROUTER,
+    MOE_GATEUP,
+    MOE_SILU_MUL,
+    MOE_DOWN,
 
     // Custom / user-defined
     CUSTOM,
@@ -127,6 +173,10 @@ inline std::string op_type_name(OpType op) {
         return "gelu";
     case OpType::GELU_TANH:
         return "gelu_tanh";
+    case OpType::GELU_MUL:
+        return "gelu_mul";
+    case OpType::GELU_MUL_PER_LAYER:
+        return "gelu_mul_per_layer";
     case OpType::RELU:
         return "relu";
     case OpType::NEG:
@@ -149,6 +199,8 @@ inline std::string op_type_name(OpType op) {
         return "div";
     case OpType::SCALE:
         return "scale";
+    case OpType::ADD_BIAS:
+        return "add_bias";
     case OpType::RMS_NORM:
         return "rms_norm";
     case OpType::LAYER_NORM:
@@ -173,6 +225,12 @@ inline std::string op_type_name(OpType op) {
         return "flash_attn_gqa";
     case OpType::ROPE:
         return "rope";
+    case OpType::ROPE_MROPE:
+        return "rope_mrope";
+    case OpType::ROPE_LFM3:
+        return "rope_lfm3";
+    case OpType::ROPE_GEMMA4:
+        return "rope_gemma4";
     case OpType::EMBEDDING:
         return "embedding";
     case OpType::SUM:
@@ -191,6 +249,8 @@ inline std::string op_type_name(OpType op) {
         return "get_k";
     case OpType::GET_V:
         return "get_v";
+    case OpType::RING_GATHER:
+        return "ring_gather";
     case OpType::SHARED_X_QUANT:
         return "shared_x_quant";
     case OpType::FFN_UP_FUSED:
@@ -207,6 +267,30 @@ inline std::string op_type_name(OpType op) {
         return "qk_norm";
     case OpType::SIGMOID_MUL:
         return "sigmoid_mul";
+    case OpType::SIGMOID_MUL_HEAD:
+        return "sigmoid_mul_head";
+    case OpType::SSM_PREPROCESS:
+        return "ssm_preprocess";
+    case OpType::SSM_CONV1D:
+        return "ssm_conv1d";
+    case OpType::SSM_SILU_SPLIT:
+        return "ssm_silu_split";
+    case OpType::SSM_L2NORM:
+        return "ssm_l2norm";
+    case OpType::SSM_GATED_DELTA_NET:
+        return "ssm_gated_delta_net";
+    case OpType::SSM_GATED_NORM:
+        return "ssm_gated_norm";
+    case OpType::LFM_BCX_SPLIT:
+        return "lfm_bcx_split";
+    case OpType::MOE_ROUTER:
+        return "moe_router";
+    case OpType::MOE_GATEUP:
+        return "moe_gateup";
+    case OpType::MOE_SILU_MUL:
+        return "moe_silu_mul";
+    case OpType::MOE_DOWN:
+        return "moe_down";
     case OpType::CUSTOM:
         return "custom";
     case OpType::COUNT:

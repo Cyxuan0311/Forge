@@ -6,6 +6,7 @@
 
 #include "forge/backend.h"
 #include "forge/cuda_mem_pool.h"
+#include "forge/cuda_stream_route.h"
 #include "forge/host_mem_pool.h"
 #include "memory_counters.h"
 
@@ -250,7 +251,10 @@ void Tensor::zero_() {
         std::memset(data_, 0, nbytes_);
     } else {
 #ifdef USE_CUDA
-        cudaMemset(data_, 0, nbytes_);
+        // 异步置零(默认流, 捕获时经 route() 指向捕获流): 同步 cudaMemset 在
+        // CUDA Graph 捕获区间内是非法隐式同步(flint fused MoE 的
+        // moe_.expert_out->zero_() 在捕获区中触发)。
+        cudaMemsetAsync(data_, 0, nbytes_, ::forge::cuda::route(0));
 #endif
     }
 }

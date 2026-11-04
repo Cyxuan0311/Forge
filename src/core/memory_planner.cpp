@@ -43,6 +43,7 @@ size_t MemoryPlanner::estimate_output_size(const GraphNode& node,
     case OpType::SILU:
     case OpType::RMS_NORM:
     case OpType::ROPE:
+    case OpType::ROPE_LFM3:
         return input_size;
 
     case OpType::MUL_MAT_TRANSB: {
@@ -328,18 +329,64 @@ void MemoryPlanner::plan(const ComputeGraph& graph, bool release_intermediates) 
                 out_shape = {out_shape[0], out_shape[1] / 2};
         }
         // SIGMOID_MUL {gate, x}: output follows x (input #1), not the gate.
-        if (node.op_type == OpType::SIGMOID_MUL && node.input_indices.size() >= 2) {
+        if ((node.op_type == OpType::SIGMOID_MUL || node.op_type == OpType::SIGMOID_MUL_HEAD) &&
+            node.input_indices.size() >= 2) {
             const std::vector<int64_t>* xs = nullptr;
             DataType xdt = DataType::FP32;
             resolve(node.input_indices[1], xs, xdt);
             if (xs)
                 out_shape = *xs;
         }
-        // QK_NORM: shape preserved (per-head norm, width = head_dim from params).
+        // Qwen3.5 SSM primitives: dims come from op_params (the planner has no
+        // weight-shape shortcuts here). op_params is a fixed array, zero-filled
+        // for nodes without params.
+        //   SSM_PREPROCESS {alpha,beta,...} part -> [M, num_v_heads] (params[1])
+        //   SSM_CONV1D {x, w}                    -> [M, conv_channels] (params[2])
+        //   SSM_SILU_SPLIT {conv_out} part       -> [M, key_dim|value_dim]
+        //   SSM_GATED_DELTA_NET {q,k,v,gate,beta}-> [M, head_v_dim*num_v_heads]
+        if (node.op_type == OpType::SSM_PREPROCESS) {
+            out_shape = {out_shape[0], static_cast<int64_t>(node.op_params[1])};
+        } else if (node.op_type == OpType::SSM_CONV1D) {
+            out_shape = {out_shape[0], static_cast<int64_t>(node.op_params[2])};
+        } else if (node.op_type == OpType::SSM_SILU_SPLIT) {
+            const int64_t width = (node.op_params[0] == 2)
+                                      ? static_cast<int64_t>(node.op_params[2])
+                                      : static_cast<int64_t>(node.op_params[1]);
+            out_shape = {out_shape[0], width};
+        } else if (node.op_type == OpType::SSM_GATED_DELTA_NET) {
+            out_shape = {out_shape[0], static_cast<int64_t>(node.op_params[3]) *
+                                           static_cast<int64_t>(node.op_params[5])};
+        }
+        // LFM_BCX_SPLIT {bcx [M, 3H]} -> one [M, H] part (0 = b⊙x, 1 = c).
+        if (node.op_type == OpType::LFM_BCX_SPLIT) {
+            if (out_shape.size() == 2 && out_shape[1] % 3 == 0)
+                out_shape = {out_shape[0], out_shape[1] / 3};
+        }
+        // Phimoe typed MoE: dims come from op_params {seq_len, n_expert_used,
+        // n_expert, K, N} (the planner has no weight-shape shortcuts here).
+        if (node.op_type == OpType::MOE_ROUTER) {
+            const int64_t n_ids =
+                (int64_t)node.op_params[0] * (int64_t)node.op_params[1];
+            const int64_t n_sm = (int64_t)node.op_params[0] * (int64_t)node.op_params[2];
+            out_shape = {2 * n_ids + n_sm};
+        } else if (node.op_type == OpType::MOE_GATEUP) {
+            const int64_t n_gated =
+                (int64_t)node.op_params[0] * (int64_t)node.op_params[1] *
+                (int64_t)node.op_params[4];
+            out_shape = {2 * n_gated};
+        } else if (node.op_type == OpType::MOE_SILU_MUL) {
+            out_shape = {(int64_t)node.op_params[0] * (int64_t)node.op_params[1] *
+                         (int64_t)node.op_params[4]};
+        } else if (node.op_type == OpType::MOE_DOWN) {
+            out_shape = {(int64_t)node.op_params[0], (int64_t)node.op_params[4]};
+        }
+        // SSM_L2NORM / SSM_GATED_NORM: shape preserved (per-head norm).
         // Closure (CUSTOM) nodes self-allocate their output; the planner gives
         // them no dst buffer, so the "first input" fallback is intentionally used.
         node_shapes[i] = std::move(out_shape);
-        node_dtypes[i] = dt0;
+        // MOE_ROUTER packs int indices (+ float weight bits) — its output buffer
+        // is INT32 regardless of the first input's dtype.
+        node_dtypes[i] = (node.op_type == OpType::MOE_ROUTER) ? DataType::INT32 : dt0;
     }
     // Phase 11: publish the propagated shapes so execute() can build a dst view
     // with the operator's real output shape. COPY (not move): the loops below
