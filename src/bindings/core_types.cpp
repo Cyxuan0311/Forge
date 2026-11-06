@@ -367,6 +367,7 @@ void register_core_types(py::module_& m) {
         .def_readwrite("n_swa", &ModelConfig::n_swa)
         .def_readwrite("n_layer_kv_from_start", &ModelConfig::n_layer_kv_from_start)
         .def_readwrite("use_qk_norm", &ModelConfig::use_qk_norm)
+        .def_readwrite("qk_norm_after_rope", &ModelConfig::qk_norm_after_rope)
         .def_readwrite("head_dim_swa", &ModelConfig::head_dim_swa)
         .def_readwrite("num_heads_swa", &ModelConfig::num_heads_swa)
         .def_readwrite("num_kv_heads_swa", &ModelConfig::num_kv_heads_swa)

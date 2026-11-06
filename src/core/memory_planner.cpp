@@ -41,10 +41,19 @@ size_t MemoryPlanner::estimate_output_size(const GraphNode& node,
     case OpType::ADD:
     case OpType::MUL:
     case OpType::SILU:
+    case OpType::SILU_MUL:
     case OpType::RMS_NORM:
     case OpType::ROPE:
     case OpType::ROPE_LFM3:
         return input_size;
+
+    // BailingMoE3 typed stages bake their output geometry into op_params
+    // ([8]=rows [9]=cols); the shape cannot be derived from the inputs.
+    case OpType::BM3_MLA_ATTN:
+    case OpType::BM3_GDN_CONV:
+    case OpType::BM3_MOE:
+        return static_cast<size_t>(node.op_params[8]) *
+               static_cast<size_t>(node.op_params[9]) * sizeof(float);
 
     case OpType::MUL_MAT_TRANSB: {
         if (node.input_indices.size() < 2)
@@ -379,6 +388,13 @@ void MemoryPlanner::plan(const ComputeGraph& graph, bool release_intermediates) 
                          (int64_t)node.op_params[4]};
         } else if (node.op_type == OpType::MOE_DOWN) {
             out_shape = {(int64_t)node.op_params[0], (int64_t)node.op_params[4]};
+        }
+        // BailingMoE3 typed stages: the builder bakes the exact output shape
+        // ([8]=rows [9]=cols) because none of them preserve input[0]'s width.
+        if (node.op_type == OpType::BM3_MLA_ATTN ||
+            node.op_type == OpType::BM3_GDN_CONV ||
+            node.op_type == OpType::BM3_MOE) {
+            out_shape = {(int64_t)node.op_params[8], (int64_t)node.op_params[9]};
         }
         // SSM_L2NORM / SSM_GATED_NORM: shape preserved (per-head norm).
         // Closure (CUSTOM) nodes self-allocate their output; the planner gives

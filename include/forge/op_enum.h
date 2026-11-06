@@ -137,6 +137,21 @@ enum class OpType : uint32_t {
     MOE_SILU_MUL,
     MOE_DOWN,
 
+    // Fused SiLU gate: {gate, up} -> silu(gate) * up. Unlike SILU + MUL this
+    // calls the single fused launcher ops::silu_multiply uses, so a typed graph
+    // stays bit-identical to the imperative FFN path.
+    SILU_MUL,
+
+    // BailingMoE3 (Ling 3.0) stateful kernel groups, lifted out of the
+    // whole-layer closure. Each dst kernel calls an engine stage method that
+    // is ALSO used by the imperative path, so both run the same code.
+    // CUDA only. Deliberately NOT in CudaGraphRunner's safe-op whitelist:
+    // the underlying launchers target the legacy stream and use host-side
+    // scratch/history, so these graphs stay in eager (non-captured) mode.
+    BM3_MLA_ATTN,  // {q_flat, c_cur, gate}             -> [seq, hidden]
+    BM3_GDN_CONV,  // {q,k,v,decay,beta,out_gate}       -> [seq, hidden]
+    BM3_MOE,       // {ffn_normed, router_logits, shared, x} -> [seq, hidden]
+
     // Custom / user-defined
     CUSTOM,
 
@@ -291,6 +306,14 @@ inline std::string op_type_name(OpType op) {
         return "moe_silu_mul";
     case OpType::MOE_DOWN:
         return "moe_down";
+    case OpType::SILU_MUL:
+        return "silu_mul";
+    case OpType::BM3_MLA_ATTN:
+        return "bm3_mla_attn";
+    case OpType::BM3_GDN_CONV:
+        return "bm3_gdn_conv";
+    case OpType::BM3_MOE:
+        return "bm3_moe";
     case OpType::CUSTOM:
         return "custom";
     case OpType::COUNT:

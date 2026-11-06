@@ -180,6 +180,15 @@ void print_model_info(const Model& model, const Tokenizer& tokenizer) {
     case RopeType::NTK_Scaled:
         std::cout << "NTK scaled";
         break;
+    case RopeType::NeoX:
+        std::cout << "NeoX (half-split)";
+        break;
+    case RopeType::MRoPE:
+        std::cout << "MRoPE";
+        break;
+    case RopeType::Proportional:
+        std::cout << "Proportional";
+        break;
     }
     std::cout << "\n";
     if (cfg.use_mrope) {

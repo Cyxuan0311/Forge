@@ -1955,6 +1955,35 @@ TensorPtr ffn_down_fused_kernel(const std::vector<TensorPtr>& in, const int32_t*
     return ops::add(in[2], ops::matmul_transB(in[0], in[1]));
 }
 
+// ---- Fused SiLU gate {gate, up} -> silu(gate) * up ----
+// Calls the same launcher as ops::silu_multiply, so a typed FFN chain stays
+// bit-identical to the imperative path (SILU + MUL would be two passes).
+void silu_mul_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst, const int32_t*,
+                         cudaStream_t stream) {
+    if (inputs.size() < 2 || !inputs[0] || !inputs[1] || !dst)
+        throw std::runtime_error("silu_mul_kernel_dst: needs gate, up and dst");
+    auto gate = inputs[0];
+    auto up = inputs[1];
+    if (gate->numel() != up->numel() || gate->numel() != dst->numel())
+        throw std::runtime_error("silu_mul_kernel_dst: shape mismatch");
+    const int64_t n = gate->numel();
+    if (gate->device() == DeviceType::CUDA) {
+#ifdef USE_CUDA
+        if (gate->dtype() != DataType::FP32)
+            throw std::runtime_error("silu_mul_kernel_dst: CUDA path is FP32 only");
+        cuda::launch_silu_multiply(static_cast<const float*>(gate->data()),
+                                   static_cast<const float*>(up->data()),
+                                   static_cast<float*>(dst->data()),
+                                   static_cast<int>(n), stream);
+#endif
+        return;
+    }
+    const float* g = static_cast<const float*>(gate->data());
+    const float* u = static_cast<const float*>(up->data());
+    float* o = static_cast<float*>(dst->data());
+    for (int64_t i = 0; i < n; ++i) o[i] = (g[i] / (1.0f + std::exp(-g[i]))) * u[i];
+}
+
 // ---- Phimoe typed MoE (all-device grouped path; CUDA only) ----
 // Shared param layout: [0]=seq_len [1]=n_expert_used [2]=n_expert [3]=K [4]=N
 #ifdef USE_CUDA
@@ -2120,6 +2149,8 @@ static bool register_all_kernels() {
     d.register_kernel_dst(OpType::MOE_GATEUP, DeviceType::CUDA, moe_gateup_kernel_dst);
     d.register_kernel_dst(OpType::MOE_SILU_MUL, DeviceType::CUDA, moe_silu_mul_kernel_dst);
     d.register_kernel_dst(OpType::MOE_DOWN, DeviceType::CUDA, moe_down_kernel_dst);
+    d.register_kernel_dst(OpType::SILU_MUL, DeviceType::CUDA, silu_mul_kernel_dst);
+    d.register_kernel_dst(OpType::SILU_MUL, DeviceType::CPU, silu_mul_kernel_dst);
 #endif
     d.register_kernel(OpType::SPLIT_Q, DeviceType::CPU, split_q_kernel);
     d.register_kernel(OpType::SPLIT_Q, DeviceType::CUDA, split_q_kernel);

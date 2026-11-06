@@ -10,6 +10,9 @@ TensorPtr multiply(const TensorPtr& a, const TensorPtr& b);
 TensorPtr subtract(const TensorPtr& a, const TensorPtr& b);
 TensorPtr scale(const TensorPtr& x, float s);
 TensorPtr silu_multiply(const TensorPtr& gate, const TensorPtr& up);
+// SiTU-GLU: beta*tanh(g/beta)*sigmoid(g) * (lb>0 ? lb*tanh(u/lb) : u). FP32 only.
+TensorPtr situ_multiply(const TensorPtr& gate, const TensorPtr& up, float situ_beta,
+                        float situ_linear_beta);
 TensorPtr gelu_multiply(const TensorPtr& gate, const TensorPtr& up);
 TensorPtr softmax(const TensorPtr& x, float temperature = 1.0f);
 

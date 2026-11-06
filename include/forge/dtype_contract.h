@@ -54,6 +54,7 @@ inline bool is_native_execution_dtype(DataType dt) {
         case DataType::IQ3_S:
         case DataType::IQ4_NL:
         case DataType::IQ4_XS:
+        case DataType::PTQ1_0:
             return true;
         case DataType::FP16:
         case DataType::BF16:

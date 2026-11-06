@@ -1289,8 +1289,23 @@ ChatCompletionResult ServerState::chat_completion(
             "<|"
             "eot_id"
             "|>"};
+        // Model-specific turn terminators derived from the tokenizer itself
+        // (e.g. Hy-MT2 ends assistant turns with <|eos|>, which the fixed list
+        // above does not know about).
+        std::string eos_lit, bos_lit;
+        if (tokenizer_->eos_token_id() >= 0)
+            eos_lit = tokenizer_->id_to_token(tokenizer_->eos_token_id());
+        if (tokenizer_->bos_token_id() >= 0)
+            bos_lit = tokenizer_->id_to_token(tokenizer_->bos_token_id());
+        std::vector<std::string> turn_ends(std::begin(kTurnEnds), std::end(kTurnEnds));
+        if (!eos_lit.empty() && eos_lit.size() >= 2)
+            turn_ends.push_back(eos_lit);
+        if (!bos_lit.empty() && bos_lit.size() >= 2)
+            turn_ends.push_back(bos_lit);
         size_t cut = std::string::npos;
-        for (const char* s : kTurnEnds) {
+        for (const auto& s : turn_ends) {
+            if (s.empty())
+                continue;
             const size_t p = out.text.find(s);
             if (p != std::string::npos && p < cut)
                 cut = p;

@@ -245,7 +245,7 @@ endif()
 target_link_libraries(forge_model PUBLIC forge_core)
 
 # ---- Tokenizer library (static) ----
-add_library(forge_tokenizer STATIC src/tokenizer/tokenizer.cpp)
+add_library(forge_tokenizer STATIC src/tokenizer/tokenizer.cpp src/tokenizer/unicode_nfc.cpp)
 target_include_directories(forge_tokenizer
                            PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(forge_tokenizer PUBLIC forge_core)
@@ -331,6 +331,7 @@ add_library(
   src/inference/graph/lfm_graph_builder.cpp
   src/inference/graph/phimoe_graph_builder.cpp
   src/inference/graph/gemma4_graph_builder.cpp
+  src/inference/graph/bailingmoe3_graph_builder.cpp
   src/inference/graph/graph_runtime.cpp
   src/inference/graph/graph_cuda_runner.cpp
   src/inference/context.cpp
