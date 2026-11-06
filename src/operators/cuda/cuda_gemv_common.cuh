@@ -405,6 +405,70 @@ static __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(
     return d * d_q8 * ((float)sum_l01 * db0 + (float)sum_l23 * db1);
 }
 
+// ============================================================================
+// PTQ1_0 (Prism ternary) × Q8_1 dot product.
+//
+// Block layout: 26 bytes of balanced-ternary digits + fp16 scale (d) at byte 26,
+// 28 bytes total for 128 elements. Each digit byte encodes 5 (or 4) trits of a
+// balanced-ternary number; the trit is extracted with the EXACT CPU formula
+// (verified bit-exact against dequantize_ptq1_0_row / ptq1_0_row_dot). The 128
+// elements map to 4 Q8_1 sub-blocks (Q8S = 4). The weight d is shared across the
+// block; each Q8_1 sub-block has its own d8 scale, so the dot is
+//   d * Σ_{sb=0..3} d8[sb] * dp4a(trits, x_q8[sb]).
+// This is the dp4a counterpart of the FP32 ternary-dot path; the only difference
+// is the activation is quantized to int8 (Q8_1) so the dot uses integer MACs.
+// ============================================================================
+static __device__ __forceinline__ int ptq1_0_trit_at(const uint8_t* db, int e) {
+    int byte, level;
+    if (e < 80) {
+        byte = e % 16;
+        level = e / 16;
+    } else if (e < 120) {
+        const int r = e - 80;
+        byte = 16 + (r % 8);
+        level = r / 8;
+    } else {
+        const int r = e - 120;
+        byte = 24 + (r % 2);
+        level = r / 2;
+    }
+    // Mirror CPU: q = (uint8_t)(b * 3^level); trit = ((uint16_t)q * 3 >> 8) - 1.
+    static const int kPow3[5] = {1, 3, 9, 27, 81};
+    const uint8_t q =
+        static_cast<uint8_t>(static_cast<int>(db[byte]) * kPow3[level]);
+    return static_cast<int>((static_cast<uint16_t>(q) * 3u) >> 8) - 1;
+}
+
+static __device__ __forceinline__ float vec_dot_ptq1_0_q8_1(
+    const uint8_t* __restrict__ block_ptr,
+    const block_q8_1_gemv* __restrict__ bq8_1)
+{
+    uint16_t d_bits;
+    memcpy(&d_bits, block_ptr + 26, sizeof(uint16_t));
+    const float d = __half2float(reinterpret_cast<const __half&>(d_bits));
+
+    int sumi[4] = {0, 0, 0, 0};
+#pragma unroll
+    for (int e = 0; e < 128; e += 4) {
+        const int sb = e / 32;
+        const int t0 = ptq1_0_trit_at(block_ptr, e + 0);
+        const int t1 = ptq1_0_trit_at(block_ptr, e + 1);
+        const int t2 = ptq1_0_trit_at(block_ptr, e + 2);
+        const int t3 = ptq1_0_trit_at(block_ptr, e + 3);
+        // Pack 4 trits as 4 int8 lanes; mask each to its byte so a -1 (0xFF) in
+        // one lane cannot contaminate the others when shifted/OR-ed.
+        const int32_t packed =
+            (static_cast<int32_t>(static_cast<uint8_t>(static_cast<int8_t>(t0)))) |
+            (static_cast<int32_t>(static_cast<uint8_t>(static_cast<int8_t>(t1))) << 8) |
+            (static_cast<int32_t>(static_cast<uint8_t>(static_cast<int8_t>(t2))) << 16) |
+            (static_cast<int32_t>(static_cast<uint8_t>(static_cast<int8_t>(t3))) << 24);
+        const int q8 = get_int_b4(bq8_1[sb].qs, (e % 32) / 4);
+        sumi[sb] += forge::cuda::forge_dp4a(packed, q8, 0);
+    }
+    return d * (bq8_1[0].ds.x * sumi[0] + bq8_1[1].ds.x * sumi[1] +
+                bq8_1[2].ds.x * sumi[2] + bq8_1[3].ds.x * sumi[3]);
+}
+
 // Upload the IQ2_XS / IQ4_NL dequant tables for the CURRENT TU. Each TU that
 // uses the vec_dot above (cuda_gemv.cu via ensure_gemv_iq_tables, cuda_moe.cu
 // via this helper) must call it from a host context at least once before

@@ -49,6 +49,29 @@ __global__ void silu_multiply_kernel(const float* gate, const float* up, float* 
     }
 }
 
+// SiTU-GLU: beta*tanh(g/beta)*sigmoid(g) * (lb>0 ? lb*tanh(u/lb) : u), computed in fp32.
+__global__ void situ_multiply_kernel(const float* gate, const float* up, float* out,
+                                     float situ_beta, float situ_linear_beta, int n) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) {
+        float g = gate[idx];
+        float silu_part = situ_beta * tanhf(g / situ_beta) / (1.0f + expf(-g));
+        float u = up[idx];
+        float up_part = situ_linear_beta > 0.0f ? situ_linear_beta * tanhf(u / situ_linear_beta) : u;
+        out[idx] = silu_part * up_part;
+    }
+}
+
+void launch_situ_multiply(const float* gate, const float* up, float* out,
+                          float situ_beta, float situ_linear_beta, int n,
+                          cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
+    int threads = 256;
+    int blocks = (n + threads - 1) / threads;
+    situ_multiply_kernel<<<blocks, threads, 0, stream>>>(gate, up, out, situ_beta,
+                                                         situ_linear_beta, n);
+}
+
 void launch_silu_multiply(const float* gate, const float* up, float* out, int n,
                           cudaStream_t stream) {
     stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing

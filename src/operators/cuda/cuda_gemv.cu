@@ -53,6 +53,14 @@ static void ensure_gemv_iq_tables() {
 namespace forge {
 namespace cuda {
 
+namespace {
+// FORGE_FFN_OLD_MAP=1 保留旧的 block-per-lane 任务映射, 用于全 dtype A/B。
+inline bool ffn_old_task_map() {
+    static const bool v = (std::getenv("FORGE_FFN_OLD_MAP") != nullptr);
+    return v;
+}
+}  // namespace
+
 // ---- FP32 GEMV (M=1, decode) ----
 
 __global__ void gemv_transB_kernel(const float* __restrict__ x, const float* __restrict__ W,
@@ -2691,6 +2699,7 @@ void launch_moe_expert_iq_gateup_dt(
     int K, int N, int n_expert, int n_expert_used, int n_tokens,
     cudaStream_t stream)
 {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     switch (dt) {
         case DataType::IQ2_XXS:
             launch_moe_expert_iq_gateup_impl<DataType::IQ2_XXS>(
@@ -2734,6 +2743,7 @@ void launch_moe_expert_iq_down_dt(
     int K, int N, int n_expert, int n_expert_used, int n_tokens,
     cudaStream_t stream)
 {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     switch (dt) {
         case DataType::IQ2_XXS:
             launch_moe_expert_iq_down_impl<DataType::IQ2_XXS>(
@@ -3420,6 +3430,7 @@ void launch_gemv_iq1_s_q8_1_batch(const float* x, const void* q_weight, float* o
 // Key optimization: quantize x to Q8_1 only once, shared between gate and up.
 // Gate weights are Q3_K, up weights are Q4_K (Q3_K_M mixed quantization).
 
+template <bool BALANCED>
 __global__ void ffn_up_fused_q3k_q4k_kernel(
     const block_q8_1_gemv* __restrict__ x_q8,
     const uint8_t* __restrict__ q_gate,   // Q3_K weights [N, K]
@@ -3446,25 +3457,33 @@ __global__ void ffn_up_fused_q3k_q4k_kernel(
 
     float gate_sum = 0.0f;
     float up_sum = 0.0f;
-    int blocks_per_thread = (num_blocks_row + 31) / 32;
 
-    for (int b = 0; b < blocks_per_thread; ++b) {
-        int bi = b * 32 + lane;
-        if (bi >= num_blocks_row) break;
-
-        const block_q8_1_gemv* row_q8 = x_q8 + (size_t)bi * q8_stride_q3k;
-
-        // Gate: Q3_K × Q8_1
-#pragma unroll
-        for (int iqs = 0; iqs < GEMV_QI3_K; ++iqs) {
-            gate_sum += vec_dot_q3_K_q8_1(gate_row, row_q8, bi, iqs);
+    if (BALANCED) {
+        // (super-block, iqs) 二维任务铺满 32 lanes。Q3_K 的 QI=16 (step 1)
+        // 与 Q4_K 的 QI=32 (step 2) 任务数同为 16, 可共用同一 t 索引。
+        constexpr int TPB = GEMV_QI3_K;
+        const int total_tasks = num_blocks_row * TPB;
+        for (int t = lane; t < total_tasks; t += 32) {
+            const int bi = t / TPB;
+            const int i = t % TPB;
+            const block_q8_1_gemv* row_q8 = x_q8 + (size_t)bi * q8_stride_q3k;
+            const block_q8_1_gemv* up_q8 = x_q8 + (size_t)bi * q8_stride_q4k;
+            gate_sum += vec_dot_q3_K_q8_1(gate_row, row_q8, bi, i);
+            up_sum += vec_dot_q4_K_q8_1(up_row, up_q8, bi, i * 2);
         }
-
-        // Up: Q4_K × Q8_1 (same Q8_1 data, different stride since Q4_K block is 144 bytes)
-        const block_q8_1_gemv* up_q8 = x_q8 + (size_t)bi * q8_stride_q4k;
+    } else {
+        int blocks_per_thread = (num_blocks_row + 31) / 32;
+        for (int b = 0; b < blocks_per_thread; ++b) {
+            int bi = b * 32 + lane;
+            if (bi >= num_blocks_row) break;
+            const block_q8_1_gemv* row_q8 = x_q8 + (size_t)bi * q8_stride_q3k;
 #pragma unroll
-        for (int iqs = 0; iqs < GEMV_QI4_K; iqs += 2) {
-            up_sum += vec_dot_q4_K_q8_1(up_row, up_q8, bi, iqs);
+            for (int iqs = 0; iqs < GEMV_QI3_K; ++iqs)
+                gate_sum += vec_dot_q3_K_q8_1(gate_row, row_q8, bi, iqs);
+            const block_q8_1_gemv* up_q8 = x_q8 + (size_t)bi * q8_stride_q4k;
+#pragma unroll
+            for (int iqs = 0; iqs < GEMV_QI4_K; iqs += 2)
+                up_sum += vec_dot_q4_K_q8_1(up_row, up_q8, bi, iqs);
         }
     }
 
@@ -3497,9 +3516,14 @@ void launch_ffn_up_fused_q3k_q4k(const float* x, const void* q_gate, const void*
     int warps_per_block = 8;
     int threads = warps_per_block * 32;
     int grid_blocks = (intermediate_dim + warps_per_block - 1) / warps_per_block;
-    ffn_up_fused_q3k_q4k_kernel<<<grid_blocks, threads, 0, stream>>>(
-        x_q8, static_cast<const uint8_t*>(q_gate), static_cast<const uint8_t*>(q_up),
-        out, K, intermediate_dim);
+    if (ffn_old_task_map())
+        ffn_up_fused_q3k_q4k_kernel<false><<<grid_blocks, threads, 0, stream>>>(
+            x_q8, static_cast<const uint8_t*>(q_gate), static_cast<const uint8_t*>(q_up),
+            out, K, intermediate_dim);
+    else
+        ffn_up_fused_q3k_q4k_kernel<true><<<grid_blocks, threads, 0, stream>>>(
+            x_q8, static_cast<const uint8_t*>(q_gate), static_cast<const uint8_t*>(q_up),
+            out, K, intermediate_dim);
 }
 
 // ============================================================================
@@ -3509,6 +3533,7 @@ void launch_ffn_up_fused_q3k_q4k(const float* x, const void* q_gate, const void*
 // Key optimization: quantize x to Q8_1 only once, shared between gate and up.
 // Both gate and up weights are Q3_K.
 
+template <bool BALANCED>
 __global__ void ffn_up_fused_q3k_q3k_kernel(
     const block_q8_1_gemv* __restrict__ x_q8,
     const uint8_t* __restrict__ q_gate,   // Q3_K weights [N, K]
@@ -3532,24 +3557,29 @@ __global__ void ffn_up_fused_q3k_q3k_kernel(
 
     float gate_sum = 0.0f;
     float up_sum = 0.0f;
-    int blocks_per_thread = (num_blocks_row + 31) / 32;
 
-    for (int b = 0; b < blocks_per_thread; ++b) {
-        int bi = b * 32 + lane;
-        if (bi >= num_blocks_row) break;
-
-        const block_q8_1_gemv* row_q8 = x_q8 + (size_t)bi * q8_stride;
-
-        // Gate: Q3_K × Q8_1
-#pragma unroll
-        for (int iqs = 0; iqs < GEMV_QI3_K; ++iqs) {
+    if (BALANCED) {
+        constexpr int TPB = GEMV_QI3_K;
+        const int total_tasks = num_blocks_row * TPB;
+        for (int t = lane; t < total_tasks; t += 32) {
+            const int bi = t / TPB;
+            const int iqs = t % TPB;
+            const block_q8_1_gemv* row_q8 = x_q8 + (size_t)bi * q8_stride;
             gate_sum += vec_dot_q3_K_q8_1(gate_row, row_q8, bi, iqs);
-        }
-
-        // Up: Q3_K × Q8_1 (same Q8_1 data, same stride)
-#pragma unroll
-        for (int iqs = 0; iqs < GEMV_QI3_K; ++iqs) {
             up_sum += vec_dot_q3_K_q8_1(up_row, row_q8, bi, iqs);
+        }
+    } else {
+        int blocks_per_thread = (num_blocks_row + 31) / 32;
+        for (int b = 0; b < blocks_per_thread; ++b) {
+            int bi = b * 32 + lane;
+            if (bi >= num_blocks_row) break;
+            const block_q8_1_gemv* row_q8 = x_q8 + (size_t)bi * q8_stride;
+#pragma unroll
+            for (int iqs = 0; iqs < GEMV_QI3_K; ++iqs)
+                gate_sum += vec_dot_q3_K_q8_1(gate_row, row_q8, bi, iqs);
+#pragma unroll
+            for (int iqs = 0; iqs < GEMV_QI3_K; ++iqs)
+                up_sum += vec_dot_q3_K_q8_1(up_row, row_q8, bi, iqs);
         }
     }
 
@@ -3582,9 +3612,14 @@ void launch_ffn_up_fused_q3k_q3k(const float* x, const void* q_gate, const void*
     int warps_per_block = 8;
     int threads = warps_per_block * 32;
     int grid_blocks = (intermediate_dim + warps_per_block - 1) / warps_per_block;
-    ffn_up_fused_q3k_q3k_kernel<<<grid_blocks, threads, 0, stream>>>(
-        x_q8, static_cast<const uint8_t*>(q_gate), static_cast<const uint8_t*>(q_up),
-        out, K, intermediate_dim);
+    if (ffn_old_task_map())
+        ffn_up_fused_q3k_q3k_kernel<false><<<grid_blocks, threads, 0, stream>>>(
+            x_q8, static_cast<const uint8_t*>(q_gate), static_cast<const uint8_t*>(q_up),
+            out, K, intermediate_dim);
+    else
+        ffn_up_fused_q3k_q3k_kernel<true><<<grid_blocks, threads, 0, stream>>>(
+            x_q8, static_cast<const uint8_t*>(q_gate), static_cast<const uint8_t*>(q_up),
+            out, K, intermediate_dim);
 }
 
 // ============================================================================
@@ -3593,6 +3628,7 @@ void launch_ffn_up_fused_q3k_q3k(const float* x, const void* q_gate, const void*
 // Computes: out[i] = SiLU(x @ gate_row_i) * (x @ up_row_i)
 // Key optimization: quantize x to Q8_1 only once, shared between gate and up.
 
+template <bool BALANCED>
 __global__ void ffn_up_fused_q2k_q2k_kernel(
     const block_q8_1_gemv* __restrict__ x_q8,
     const uint8_t* __restrict__ q_gate,   // Q2_K weights [N, K]
@@ -3615,24 +3651,29 @@ __global__ void ffn_up_fused_q2k_q2k_kernel(
 
     float gate_sum = 0.0f;
     float up_sum = 0.0f;
-    int blocks_per_thread = (num_blocks_row + 31) / 32;
 
-    for (int b = 0; b < blocks_per_thread; ++b) {
-        int bi = b * 32 + lane;
-        if (bi >= num_blocks_row) break;
-
-        const block_q8_1_gemv* row_q8 = x_q8 + (size_t)bi * q8_stride;
-
-        // Gate: Q2_K × Q8_1
-#pragma unroll
-        for (int iqs = 0; iqs < GEMV_QI2_K; ++iqs) {
+    if (BALANCED) {
+        constexpr int TPB = GEMV_QI2_K;
+        const int total_tasks = num_blocks_row * TPB;
+        for (int t = lane; t < total_tasks; t += 32) {
+            const int bi = t / TPB;
+            const int iqs = t % TPB;
+            const block_q8_1_gemv* row_q8 = x_q8 + (size_t)bi * q8_stride;
             gate_sum += vec_dot_q2_K_q8_1(gate_row, row_q8, bi, iqs);
-        }
-
-        // Up: Q2_K × Q8_1 (same Q8_1 data, same stride)
-#pragma unroll
-        for (int iqs = 0; iqs < GEMV_QI2_K; ++iqs) {
             up_sum += vec_dot_q2_K_q8_1(up_row, row_q8, bi, iqs);
+        }
+    } else {
+        int blocks_per_thread = (num_blocks_row + 31) / 32;
+        for (int b = 0; b < blocks_per_thread; ++b) {
+            int bi = b * 32 + lane;
+            if (bi >= num_blocks_row) break;
+            const block_q8_1_gemv* row_q8 = x_q8 + (size_t)bi * q8_stride;
+#pragma unroll
+            for (int iqs = 0; iqs < GEMV_QI2_K; ++iqs)
+                gate_sum += vec_dot_q2_K_q8_1(gate_row, row_q8, bi, iqs);
+#pragma unroll
+            for (int iqs = 0; iqs < GEMV_QI2_K; ++iqs)
+                up_sum += vec_dot_q2_K_q8_1(up_row, row_q8, bi, iqs);
         }
     }
 
@@ -3665,9 +3706,14 @@ void launch_ffn_up_fused_q2k_q2k(const float* x, const void* q_gate, const void*
     int warps_per_block = 8;
     int threads = warps_per_block * 32;
     int grid_blocks = (intermediate_dim + warps_per_block - 1) / warps_per_block;
-    ffn_up_fused_q2k_q2k_kernel<<<grid_blocks, threads, 0, stream>>>(
-        x_q8, static_cast<const uint8_t*>(q_gate), static_cast<const uint8_t*>(q_up),
-        out, K, intermediate_dim);
+    if (ffn_old_task_map())
+        ffn_up_fused_q2k_q2k_kernel<false><<<grid_blocks, threads, 0, stream>>>(
+            x_q8, static_cast<const uint8_t*>(q_gate), static_cast<const uint8_t*>(q_up),
+            out, K, intermediate_dim);
+    else
+        ffn_up_fused_q2k_q2k_kernel<true><<<grid_blocks, threads, 0, stream>>>(
+            x_q8, static_cast<const uint8_t*>(q_gate), static_cast<const uint8_t*>(q_up),
+            out, K, intermediate_dim);
 }
 
 // ============================================================================

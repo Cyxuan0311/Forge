@@ -3,7 +3,9 @@
 //
 // Stateful ops (conv1d_depthwise_silu, gdn_recurrence) are launched one kernel
 // per token so the per-seq conv / S state is updated strictly in order on the
-// default stream. For decode seq_len == 1, that is a single launch each.
+// SAME stream. Every launch honours `stream` via forge::cuda::route(), which
+// maps stream 0 to the active capture stream during CUDA Graph capture; a
+// legacy-stream launch inside cudaStreamCaptureModeGlobal would abort capture.
 
 #include "cuda_gdn.h"
 #include "cuda_common.h"
@@ -29,14 +31,15 @@ __global__ void k_sigmoid(float* d, int64_t n) {
     int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n) d[i] = dev_sigmoid(d[i]);
 }
-void sigmoid_launch(const TensorPtr& t) {
+void sigmoid_launch(const TensorPtr& t, cudaStream_t stream) {
     PERF_SCOPE("gdn/sigmoid");
+    stream = ::forge::cuda::route(stream);
     float* p = static_cast<float*>(t->data());
     int64_t n = t->numel();
     if (n == 0) return;
     int block = 256;
     int grid = static_cast<int>((n + block - 1) / block);
-    k_sigmoid<<<grid, block>>>(p, n);
+    k_sigmoid<<<grid, block, 0, stream>>>(p, n);
 }
 
 // ---------------------------------------------------------------------------
@@ -48,11 +51,13 @@ __global__ void k_axpy(float* acc, const float* src, float w, int n) {
     int i = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n) acc[i] += w * src[i];
 }
-void moe_accumulate_launch(float* acc_dev, const float* src_dev, float w, int n) {
+void moe_accumulate_launch(float* acc_dev, const float* src_dev, float w, int n,
+                           cudaStream_t stream) {
     if (n <= 0) return;
+    stream = ::forge::cuda::route(stream);
     int block = 256;
     int grid = static_cast<int>((n + block - 1) / block);
-    k_axpy<<<grid, block>>>(acc_dev, src_dev, w, n);
+    k_axpy<<<grid, block, 0, stream>>>(acc_dev, src_dev, w, n);
 }
 
 // ---------------------------------------------------------------------------
@@ -86,14 +91,15 @@ __global__ void k_conv_token(float* x, const float* w, float* state, int dim,
 }
 void conv1d_depthwise_silu_launch(const TensorPtr& x, const TensorPtr& w,
                                  float* conv_state_dev, int seq_len, int dim,
-                                 int k_size) {
+                                 int k_size, cudaStream_t stream) {
     PERF_SCOPE("gdn/conv");
+    stream = ::forge::cuda::route(stream);
     float* xd = static_cast<float*>(x->data());
     const float* wd = static_cast<const float*>(w->data());
     int block = 256;
     int grid = static_cast<int>((dim + block - 1) / block);
     for (int s = 0; s < seq_len; ++s)
-        k_conv_token<<<grid, block>>>(xd, wd, conv_state_dev, dim, k_size, s);
+        k_conv_token<<<grid, block, 0, stream>>>(xd, wd, conv_state_dev, dim, k_size, s);
 }
 
 // ---------------------------------------------------------------------------
@@ -138,8 +144,9 @@ void conv3_depthwise_silu_launch(const TensorPtr& x0, const TensorPtr& w0,
                                  const TensorPtr& w1, float* conv_state_dev1,
                                  const TensorPtr& x2, const TensorPtr& w2,
                                  float* conv_state_dev2, int seq_len, int dim,
-                                 int k_size) {
+                                 int k_size, cudaStream_t stream) {
     PERF_SCOPE("gdn/conv");
+    stream = ::forge::cuda::route(stream);
     float* x0d = static_cast<float*>(x0->data());
     const float* w0d = static_cast<const float*>(w0->data());
     float* x1d = static_cast<float*>(x1->data());
@@ -149,9 +156,9 @@ void conv3_depthwise_silu_launch(const TensorPtr& x0, const TensorPtr& w0,
     int block = 256;
     int grid = static_cast<int>((3 * dim + block - 1) / block);
     for (int s = 0; s < seq_len; ++s)
-        k_conv3_token<<<grid, block>>>(x0d, w0d, conv_state_dev0, x1d, w1d,
-                                       conv_state_dev1, x2d, w2d, conv_state_dev2,
-                                       dim, k_size, s);
+        k_conv3_token<<<grid, block, 0, stream>>>(x0d, w0d, conv_state_dev0, x1d, w1d,
+                                                  conv_state_dev1, x2d, w2d, conv_state_dev2,
+                                                  dim, k_size, s);
 }
 
 // ---------------------------------------------------------------------------
@@ -171,8 +178,9 @@ __global__ void k_decay(const float* in, float* out, const float* bias,
 }
 void build_decay_gate_launch(const TensorPtr& logits, const float* bias, const float* a,
                             int seq_len, int num_heads, int head_dim,
-                            float gate_lower_bound) {
+                            float gate_lower_bound, cudaStream_t stream) {
     PERF_SCOPE("gdn/decay");
+    stream = ::forge::cuda::route(stream);
     const int64_t d_inner = static_cast<int64_t>(num_heads) * head_dim;
     const float* in = static_cast<const float*>(logits->data());
     float* out = static_cast<float*>(logits->data());  // write in place
@@ -185,8 +193,8 @@ void build_decay_gate_launch(const TensorPtr& logits, const float* bias, const f
     for (int t = 0; t < seq_len; ++t) {
         const float* tin = in + static_cast<int64_t>(t) * d_inner;
         float* tout = out + static_cast<int64_t>(t) * d_inner;
-        k_decay<<<grid, block>>>(tin, tout, dbias, da, d_inner, num_heads, head_dim,
-                                gate_lower_bound);
+        k_decay<<<grid, block, 0, stream>>>(tin, tout, dbias, da, d_inner, num_heads,
+                                            head_dim, gate_lower_bound);
     }
 }
 
@@ -266,8 +274,10 @@ __global__ void k_recur_token(const float* q, const float* k, const float* v,
 void gdn_recurrence_launch(const TensorPtr& q, const TensorPtr& k, const TensorPtr& v,
                           const TensorPtr& decay, const TensorPtr& beta,
                           float* state_dev, int seq_len, int num_heads,
-                          int head_dim, float eps, TensorPtr& out) {
+                          int head_dim, float eps, TensorPtr& out,
+                          cudaStream_t stream) {
     PERF_SCOPE("gdn/recur");
+    stream = ::forge::cuda::route(stream);
     const int64_t d_inner = static_cast<int64_t>(num_heads) * head_dim;
     const float* qd = static_cast<const float*>(q->data());
     const float* kd = static_cast<const float*>(k->data());
@@ -283,8 +293,8 @@ void gdn_recurrence_launch(const TensorPtr& q, const TensorPtr& k, const TensorP
     // 每 head 一个 block, head_dim 个线程 (一行 j 一个线程)。
     int block = head_dim;
     int grid = num_heads;
-    k_recur_token<<<grid, block>>>(qd, kd, vd, dd, bd, state_dev, od, d_inner,
-                                   num_heads, head_dim, eps, scale, seq_len);
+    k_recur_token<<<grid, block, 0, stream>>>(qd, kd, vd, dd, bd, state_dev, od, d_inner,
+                                              num_heads, head_dim, eps, scale, seq_len);
 }
 
 // ---------------------------------------------------------------------------
@@ -312,8 +322,10 @@ __global__ void k_ogate(const float* c, const float* g, float* o, const float* n
 void gdn_output_gate_launch(const TensorPtr& core_out,
                            const TensorPtr& out_gate_logits,
                            const float* nw, int seq_len, int num_heads,
-                           int head_dim, float eps, TensorPtr& out) {
+                           int head_dim, float eps, TensorPtr& out,
+                           cudaStream_t stream) {
     PERF_SCOPE("gdn/ogate");
+    stream = ::forge::cuda::route(stream);
     const int64_t d_inner = static_cast<int64_t>(num_heads) * head_dim;
     const float* cd = static_cast<const float*>(core_out->data());
     const float* gd = static_cast<const float*>(out_gate_logits->data());
@@ -327,7 +339,7 @@ void gdn_output_gate_launch(const TensorPtr& core_out,
     int block = 256;
     int64_t total = static_cast<int64_t>(seq_len) * d_inner;
     int grid = static_cast<int>((total + block - 1) / block);
-    k_ogate<<<grid, block>>>(cd, gd, od, dnw, total, d_inner, num_heads, head_dim, eps);
+    k_ogate<<<grid, block, 0, stream>>>(cd, gd, od, dnw, total, d_inner, num_heads, head_dim, eps);
 }
 
 }  // namespace cuda

@@ -93,6 +93,8 @@ DequantMatrixFn lookup_dequant_matrix(DataType dt) {
         return cuda::launch_dequant_q6_k_matrix;
     case DataType::Q8_0:
         return cuda::launch_dequant_q8_0_matrix;
+    case DataType::PTQ1_0:
+        return cuda::launch_dequant_ptq1_0_matrix;
     case DataType::IQ2_S:
         return cuda::launch_dequant_iq2_s_matrix;
     case DataType::IQ2_XS:

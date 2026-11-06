@@ -315,8 +315,8 @@ void launch_gemv(const float* x, const float* W, float* out, int K, int N, cudaS
 using GemvFn = void (*)(const float*, const void*, float*, int, int, cudaStream_t);
 using GemvBatchFn = void (*)(const float*, const void*, float*, int, int, int, cudaStream_t);
 
-extern const GemvFn gemv_dispatch[25];
-extern const GemvBatchFn gemv_batch_dispatch[25];
+extern const GemvFn gemv_dispatch[26];
+extern const GemvBatchFn gemv_batch_dispatch[26];
 
 // ---- Phase 6: MMQ (Matrix-Matrix Quantized) ----
 // For large M (>32), replaces dequantize-to-FP32 + cuBLAS with dp4a.
@@ -559,6 +559,10 @@ void launch_gelu_tanh_multiply(float* x, const float* y, int n_per, int n_layer,
                                int seq_len, cudaStream_t stream = 0);
 
 void launch_silu_multiply(const float* gate, const float* up, float* out, int n,
+                          cudaStream_t stream = 0);
+
+void launch_situ_multiply(const float* gate, const float* up, float* out,
+                          float situ_beta, float situ_linear_beta, int n,
                           cudaStream_t stream = 0);
 
 void launch_split_q_gate(const float* q_full, float* q, float* gate, int seq_len, int num_heads,
@@ -812,6 +816,11 @@ void launch_quantize_q8_0_matrix(const float* data, void* q_data, int num_rows, 
                                  cudaStream_t stream = 0);
 void launch_dequant_q8_0_matrix(const void* q_data, float* out, int num_rows, int row_len,
                                 cudaStream_t stream = 0);
+
+// PTQ1_0 (Prism ternary): whole-matrix dequant with the folded Hadamard
+// rotation undone per 1024-wide row block.
+void launch_dequant_ptq1_0_matrix(const void* q_data, float* out, int num_rows, int row_len,
+                                  cudaStream_t stream = 0);
 
 void launch_quantize_q4_k_matrix(const float* data, void* q_data, int num_rows, int row_len,
                                  cudaStream_t stream = 0);

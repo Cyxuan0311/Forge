@@ -197,6 +197,14 @@ void launch_ffn_up_fused_q3k_q4k(const float* x, const void* q_gate, const void*
 void launch_ffn_up_fused_q2k_q2k(const float* x, const void* q_gate, const void* q_up,
                                    float* out, int K, int intermediate_dim, cudaStream_t stream);
 
+// ---- PTQ1_0 fused GEMV (Prism ternary, GGUF type 143) ----
+// Fused WHT + sign + GDN perm with the dot product: no FP32 weight
+// materialization, which is what previously capped -ngl at a few layers.
+void launch_gemv_ptq1_0(const float* x, const void* q_weight, float* out, int K, int N,
+                        cudaStream_t stream = 0);
+void launch_gemv_ptq1_0_batch(const float* x, const void* q_weight, float* out, int M,
+                              int K, int N, cudaStream_t stream = 0);
+
 // ---- Typed GEMV dispatch tables ----
 // Indexed by DataType enum value. nullptr for unsupported types.
 // Defined in cuda_gemv_instances.cu alongside explicit template instantiations.
@@ -204,8 +212,8 @@ void launch_ffn_up_fused_q2k_q2k(const float* x, const void* q_gate, const void*
 using GemvFn = void (*)(const float*, const void*, float*, int, int, cudaStream_t);
 using GemvBatchFn = void (*)(const float*, const void*, float*, int, int, int, cudaStream_t);
 
-extern const GemvFn gemv_dispatch[25];
-extern const GemvBatchFn gemv_batch_dispatch[25];
+extern const GemvFn gemv_dispatch[26];
+extern const GemvBatchFn gemv_batch_dispatch[26];
 
 }  // namespace cuda
 }  // namespace forge

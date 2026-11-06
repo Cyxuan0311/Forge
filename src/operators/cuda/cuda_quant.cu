@@ -7,7 +7,9 @@
 #include "cuda_common.h"
 #include "forge/cuda_kernels.h"
 #include "forge/fp8_utils.h"
+#include "forge/quant_traits.h"
 #include "forge/cuda_stream_route.h"  // CUDA Graph capture stream routing
+#include "cuda_gemv_common.cuh"      // Q8_1 block layout + vec_dot infra (dp4a)
 
 namespace forge {
 
@@ -19,6 +21,11 @@ extern const uint32_t iq3s_grid[512];
 }  // namespace ops
 
 namespace cuda {
+
+// Quantize a float activation (here: the WHT-transformed PTQ1_0 activation rx)
+// to the shared Q8_1 scratch layout used by every Q8_1 + dp4a GEMV kernel.
+// Defined in cuda_gemv.cu.
+extern block_q8_1_gemv* gemv_take_x_q8(const float* x, int K, int M, cudaStream_t stream);
 
 // ---- Q4_0 Vector Dequantization ----
 
@@ -2838,6 +2845,421 @@ void launch_ring_gather(const float* src, float* dst, int kv_dim, int window,
     int blocks = static_cast<int>((total + threads - 1) / threads);
     ring_gather_kernel<<<blocks, threads, 0, stream>>>(src, dst, kv_dim, window, dev_pos,
                                                       host_row);
+}
+
+// ---- PTQ1_0 (Prism private ternary, GGUF type 143) ----
+// One CUDA block handles one 1024-wide Hadamard block of one row: decode the
+// eight 128-trit sub-blocks into shared memory, run an in-place FWHT, then
+// apply the explicit sign vector and the 1/sqrt(1024) normalization. This
+// undoes the rotation Prism folded into the stored weights, so every caller
+// can treat the result as a plain FP32 weight matrix.
+__global__ void dequant_ptq1_0_matrix_kernel(const uint8_t* __restrict__ q,
+                                             float* __restrict__ out,
+                                             const int32_t* __restrict__ signs,
+                                             int N, int K) {
+    constexpr int H = 1024;
+    constexpr int B_BYTES = 28;
+    constexpr int BLK = 128;
+    const int row = blockIdx.x;
+    const int hb = blockIdx.y;
+    const int tid = threadIdx.x;
+    __shared__ float s[H];
+    const int qblocks_per_row = K / BLK;
+    const uint8_t* row_q = q + static_cast<size_t>(row) * qblocks_per_row * B_BYTES;
+
+    for (int e = tid; e < H; e += blockDim.x) {
+        const int bi = hb * (H / BLK) + e / BLK;
+        const int le = e % BLK;
+        const uint8_t* b = row_q + bi * B_BYTES;
+        const float d = __half2float(*reinterpret_cast<const __half*>(b + 26));
+        int byte, level;
+        if (le < 80) {
+            byte = le % 16;
+            level = le / 16;
+        } else if (le < 120) {
+            const int r = le - 80;
+            byte = 16 + r % 8;
+            level = r / 8;
+        } else {
+            const int r = le - 120;
+            byte = 24 + r % 2;
+            level = r / 2;
+        }
+        int p3 = 1;
+        for (int l = 0; l < level; ++l)
+            p3 *= 3;
+        // Prism scales the base-3 code into [0,256); see
+        // dequantize_row_ptq1_0 in ggml-quants.c and the CPU path above.
+        const uint8_t q = static_cast<uint8_t>(b[byte] * p3);
+        const int trit = ((static_cast<uint16_t>(q) * 3) >> 8) - 1;
+        s[e] = d * static_cast<float>(trit);
+    }
+    __syncthreads();
+
+    for (int h = 1; h < H; h <<= 1) {
+        for (int i = tid; i < H / 2; i += blockDim.x) {
+            const int grp = i / h, j = i % h;
+            const int a = grp * 2 * h + j;
+            const float u = s[a], v = s[a + h];
+            s[a] = u + v;
+            s[a + h] = u - v;
+        }
+        __syncthreads();
+    }
+    for (int j = tid; j < H; j += blockDim.x) {
+        const int src = hb * H + j;
+        const float sg = signs ? static_cast<float>(signs[src]) : 1.0f;
+        int dst = src;
+        // GDN v-grouped (prism.hadamard.gdn_v_grouped=1): only ssm_out
+        // (K=6144) reads its value heads in tiled order. The CPU row-dequant
+        // applies the inverse permutation after WHT+sign; mirror it here so
+        // the CUDA whole-matrix dequant produces the identical row layout.
+        if (K == 6144) {
+            const int i0 = src % 128;
+            const int t = src / 128;
+            const int i2 = t % 3;
+            const int i1 = t / 3;
+            dst = i0 + i1 * 128 + i2 * 2048;
+        }
+        out[static_cast<size_t>(row) * K + dst] = s[j] * sg * (1.0f / 32.0f);
+    }
+}
+
+// Upload the full Prism Hadamard sign table exactly once (device side) and
+// return the device pointer. Safe to call from any launch; the allocation is
+// cached in a file-scope static. Used by both the whole-matrix dequant and the
+// fused PTQ1_0 GEMV kernels.
+static int32_t* ptq1_device_signs() {
+    static int32_t* d_signs = nullptr;
+    if (!d_signs) {
+        int n_all = 0;
+        const int32_t* h_all = forge::ops::ptq1_0_hadamard_all(&n_all);
+        if (h_all && n_all > 0) {
+            if (cudaMalloc(&d_signs, static_cast<size_t>(n_all) * sizeof(int32_t)) ==
+                cudaSuccess) {
+                cudaMemcpy(d_signs, h_all,
+                           static_cast<size_t>(n_all) * sizeof(int32_t),
+                           cudaMemcpyHostToDevice);
+            } else {
+                d_signs = nullptr;
+            }
+        }
+    }
+    return d_signs;
+}
+
+void launch_dequant_ptq1_0_matrix(const void* q_data, float* out, int N, int K,
+                                  cudaStream_t stream) {
+    const int32_t* d_signs = ptq1_device_signs();
+    const int off = forge::ops::ptq1_0_hadamard_offset(K);
+    const int32_t* signs_dev = (d_signs && off >= 0) ? d_signs + off : nullptr;
+    if (K % 1024 != 0)
+        return;
+    dim3 grid(N, K / 1024);
+    dequant_ptq1_0_matrix_kernel<<<grid, 256, 0, stream>>>(
+        static_cast<const uint8_t*>(q_data), out, signs_dev, N, K);
+}
+
+// ---- Fused PTQ1_0 GEMV with ACTIVATION-SIDE WHT ----
+// Mirrors the verified CPU path (ptq1_0_prepare_activation + ptq1_0_row_dot):
+// the Walsh-Hadamard transform (per 1024-block) plus sign + GDN perm live on the
+// ACTIVATION, computed ONCE per matmul and shared across all N output rows. Each
+// row is then a plain ternary dot with the transformed activation. This removes
+// the per-row WHT that dominated the earlier weight-side fused kernel (N rows x
+// K.logK ops) and, combined with no FP32 weight materialization, is what lets the
+// whole model fit on the 6GB GPU.
+static float* ptq1_device_rx(size_t need_bytes, size_t* have_bytes) {
+    static float* d_rx = nullptr;
+    static size_t cap = 0;
+    if (need_bytes > cap) {
+        if (d_rx)
+            cudaFree(d_rx);
+        if (cudaMalloc(&d_rx, need_bytes) == cudaSuccess)
+            cap = need_bytes;
+        else {
+            d_rx = nullptr;
+            cap = 0;
+        }
+    }
+    *have_bytes = cap;
+    return d_rx;
+}
+
+// rx = (GDN perm inverse of x) . sign   (no WHT / no scaling yet)
+__global__ void ptq1_0_perm_sign_kernel(const float* __restrict__ x,
+                                        const int32_t* __restrict__ signs,
+                                        float* __restrict__ rx, int K,
+                                        int no_gdn_perm) {
+    const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    const int m = blockIdx.y;
+    if (k >= K)
+        return;
+    const float* xr = x + static_cast<size_t>(m) * K;
+    float* rxr = rx + static_cast<size_t>(m) * K;
+    float v = xr[k];
+    if (K == 6144 && !no_gdn_perm) {
+        const int i0 = k % 128;
+        const int t = k / 128;
+        const int i2 = t % 3;
+        const int i1 = t / 3;
+        const int q_idx = i0 + i1 * 128 + i2 * 2048;
+        v = xr[q_idx];
+    }
+    const float s = signs ? static_cast<float>(signs[k]) : 1.0f;
+    rxr[k] = v * s;
+}
+
+// In-place Walsh-Hadamard (per 1024-block) + 1/32 scaling.
+__global__ void ptq1_0_wht_kernel(float* __restrict__ rx, int K) {
+    constexpr int H = 1024;
+    const int m = blockIdx.y;
+    const int hb = blockIdx.x;
+    const size_t off =
+        static_cast<size_t>(m) * K + static_cast<size_t>(hb) * H;
+    __shared__ float s[H];
+    const int tid = threadIdx.x;
+    for (int e = tid; e < H; e += blockDim.x)
+        s[e] = rx[off + e];
+    __syncthreads();
+    for (int h = 1; h < H; h <<= 1) {
+        for (int i = 0; i < H; i += 2 * h) {
+            for (int j = tid; j < h; j += blockDim.x) {
+                const float a = s[i + j], c = s[i + j + h];
+                s[i + j] = a + c;
+                s[i + j + h] = a - c;
+            }
+        }
+        __syncthreads();
+    }
+    const float inv = 1.0f / 32.0f;
+    for (int e = tid; e < H; e += blockDim.x)
+        rx[off + e] = s[e] * inv;
+}
+
+// M == 1 ternary dot: y[row] = sum d * trit * rx[natural index]
+__global__ void ptq1_0_gemv_act_kernel(const uint8_t* __restrict__ q,
+                                       const float* __restrict__ rx,
+                                       float* __restrict__ y, int N, int K) {
+    constexpr int BLK = 128, B_BYTES = 28;
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    __shared__ float red[256];
+    const int qblocks_per_row = K / BLK;
+    const uint8_t* row_q = q + static_cast<size_t>(row) * qblocks_per_row * B_BYTES;
+    float acc = 0.0f;
+    for (int bi = 0; bi < qblocks_per_row; ++bi) {
+        const uint8_t* b = row_q + bi * B_BYTES;
+        const float d = __half2float(*reinterpret_cast<const __half*>(b + 26));
+        const int base = bi * BLK;
+        for (int e = tid; e < BLK; e += blockDim.x) {
+            int byte, level;
+            if (e < 80) {
+                byte = e % 16;
+                level = e / 16;
+            } else if (e < 120) {
+                const int r = e - 80;
+                byte = 16 + r % 8;
+                level = r / 8;
+            } else {
+                const int r = e - 120;
+                byte = 24 + r % 2;
+                level = r / 2;
+            }
+            int p3 = 1;
+            for (int l = 0; l < level; ++l)
+                p3 *= 3;
+            const uint8_t qv = static_cast<uint8_t>(b[byte] * p3);
+            const int trit = ((static_cast<uint16_t>(qv) * 3) >> 8) - 1;
+            acc += d * static_cast<float>(trit) * rx[base + e];
+        }
+    }
+    red[tid] = acc;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (tid < stride)
+            red[tid] += red[tid + stride];
+        __syncthreads();
+    }
+    if (tid == 0)
+        y[row] = red[0];
+}
+
+// M > 1 ternary dot (prefill): one block per (output row, batch row).
+__global__ void ptq1_0_gemv_act_batch_kernel(const uint8_t* __restrict__ q,
+                                             const float* __restrict__ rx,
+                                             float* __restrict__ y, int M, int K,
+                                             int N) {
+    constexpr int BLK = 128, B_BYTES = 28;
+    const int row = blockIdx.x;
+    const int m = blockIdx.y;
+    const int tid = threadIdx.x;
+    __shared__ float red[256];
+    const int qblocks_per_row = K / BLK;
+    const uint8_t* row_q = q + static_cast<size_t>(row) * qblocks_per_row * B_BYTES;
+    const float* rxr = rx + static_cast<size_t>(m) * K;
+    float acc = 0.0f;
+    for (int bi = 0; bi < qblocks_per_row; ++bi) {
+        const uint8_t* b = row_q + bi * B_BYTES;
+        const float d = __half2float(*reinterpret_cast<const __half*>(b + 26));
+        const int base = bi * BLK;
+        for (int e = tid; e < BLK; e += blockDim.x) {
+            int byte, level;
+            if (e < 80) {
+                byte = e % 16;
+                level = e / 16;
+            } else if (e < 120) {
+                const int r = e - 80;
+                byte = 16 + r % 8;
+                level = r / 8;
+            } else {
+                const int r = e - 120;
+                byte = 24 + r % 2;
+                level = r / 2;
+            }
+            int p3 = 1;
+            for (int l = 0; l < level; ++l)
+                p3 *= 3;
+            const uint8_t qv = static_cast<uint8_t>(b[byte] * p3);
+            const int trit = ((static_cast<uint16_t>(qv) * 3) >> 8) - 1;
+            acc += d * static_cast<float>(trit) * rxr[base + e];
+        }
+    }
+    red[tid] = acc;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (tid < stride)
+            red[tid] += red[tid + stride];
+        __syncthreads();
+    }
+    if (tid == 0)
+        y[static_cast<size_t>(m) * N + row] = red[0];
+}
+
+// M == 1 dp4a GEMV: one warp per output row, dp4a dot of ternary weights with the
+// Q8_1-quantized (WHT-transformed) activation. Numerics match the FP32 ternary-dot
+// path to within Q8_1 quantization precision.
+__global__ void gemv_ptq1_0_q8_1_kernel(const block_q8_1_gemv* __restrict__ x_q8,
+                                        const uint8_t* __restrict__ q_weight,
+                                        float* __restrict__ out, int K, int N) {
+    constexpr int BLK_E = 128, BLK_B = 28, Q8S = 4;
+    const int num_wblocks = K / BLK_E;
+    const int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    const int lane = threadIdx.x % 32;
+    if (warp_id >= N)
+        return;
+    const uint8_t* row_ptr =
+        q_weight + static_cast<size_t>(warp_id) * num_wblocks * BLK_B;
+    float sum = 0.0f;
+    const int blocks_per_thread = (num_wblocks + 31) / 32;
+    for (int b = 0; b < blocks_per_thread; ++b) {
+        const int bi = b * 32 + lane;
+        if (bi >= num_wblocks)
+            break;
+        sum += vec_dot_ptq1_0_q8_1(row_ptr + bi * BLK_B, x_q8 + bi * Q8S);
+    }
+    sum += __shfl_down_sync(0xFFFFFFFF, sum, 16);
+    sum += __shfl_down_sync(0xFFFFFFFF, sum, 8);
+    sum += __shfl_down_sync(0xFFFFFFFF, sum, 4);
+    sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
+    sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
+    if (lane == 0)
+        out[warp_id] = sum;
+}
+
+// M > 1 dp4a GEMV (prefill): one warp per (output row, batch row).
+__global__ void gemv_ptq1_0_q8_1_batch_kernel(
+    const block_q8_1_gemv* __restrict__ x_q8, const uint8_t* __restrict__ q_weight,
+    float* __restrict__ out, int M, int K, int N) {
+    constexpr int BLK_E = 128, BLK_B = 28, Q8S = 4;
+    const int num_wblocks = K / BLK_E;
+    const int num_q8_row = K / 32;
+    const int total = M * N;
+    const int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    const int lane = threadIdx.x % 32;
+    if (warp_id >= total)
+        return;
+    const int m = warp_id / N;
+    const int n = warp_id % N;
+    const block_q8_1_gemv* x_row = x_q8 + static_cast<size_t>(m) * num_q8_row;
+    const uint8_t* w_row =
+        q_weight + static_cast<size_t>(n) * num_wblocks * BLK_B;
+    float sum = 0.0f;
+    const int blocks_per_thread = (num_wblocks + 31) / 32;
+    for (int b = 0; b < blocks_per_thread; ++b) {
+        const int bi = b * 32 + lane;
+        if (bi >= num_wblocks)
+            break;
+        sum += vec_dot_ptq1_0_q8_1(w_row + bi * BLK_B, x_row + bi * Q8S);
+    }
+    sum += __shfl_down_sync(0xFFFFFFFF, sum, 16);
+    sum += __shfl_down_sync(0xFFFFFFFF, sum, 8);
+    sum += __shfl_down_sync(0xFFFFFFFF, sum, 4);
+    sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
+    sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
+    if (lane == 0)
+        out[static_cast<size_t>(m) * N + n] = sum;
+}
+
+// Shared launch: transform activation once (perm + sign + WHT — the
+// "activation-side WHT" path), then either the exact FP32 ternary-dot
+// (FORGE_PTQ1_FP32) or the Q8_1 + dp4a dot. The Q8_1 quantization of rx is what
+// lets the ternary dot use integer (dp4a) throughput instead of scalar FP32 MACs.
+static void ptq1_launch_gemv(const float* x, const void* q_weight, float* out,
+                             int M, int K, int N, cudaStream_t stream) {
+    const int32_t* d_signs = ptq1_device_signs();
+    const int off = forge::ops::ptq1_0_hadamard_offset(K);
+    const int32_t* signs_dev = (d_signs && off >= 0) ? d_signs + off : nullptr;
+    if (K % 1024 != 0)
+        return;
+    const int no_gdn = std::getenv("FORGE_PTQ1_NO_GDN_PERM") ? 1 : 0;
+    const int no_wht = std::getenv("FORGE_PTQ1_NO_HADAMARD") ? 1 : 0;
+    const size_t need = static_cast<size_t>(M) * K * sizeof(float);
+    size_t have = 0;
+    float* rx = ptq1_device_rx(need, &have);
+    if (!rx)
+        return;
+    const int num_hb = K / 1024;
+    ptq1_0_perm_sign_kernel<<<dim3((K + 255) / 256, M), 256, 0, stream>>>(
+        x, signs_dev, rx, K, no_gdn);
+    if (!no_wht)
+        ptq1_0_wht_kernel<<<dim3(num_hb, M), 256, 0, stream>>>(rx, K);
+
+    if (std::getenv("FORGE_PTQ1_FP32")) {
+        if (M == 1)
+            ptq1_0_gemv_act_kernel<<<dim3(N), 256, 0, stream>>>(
+                static_cast<const uint8_t*>(q_weight), rx, out, N, K);
+        else
+            ptq1_0_gemv_act_batch_kernel<<<dim3(N, M), 256, 0, stream>>>(
+                static_cast<const uint8_t*>(q_weight), rx, out, M, K, N);
+        return;
+    }
+
+    // Q8_1 + dp4a path: quantize the transformed activation, then ternary-dot.
+    block_q8_1_gemv* x_q8 = gemv_take_x_q8(rx, K, M, stream);
+    if (!x_q8)
+        return;
+    const int warps_per_block = 8;
+    const int threads = warps_per_block * 32;
+    if (M == 1) {
+        const int grid_blocks = (N + warps_per_block - 1) / warps_per_block;
+        gemv_ptq1_0_q8_1_kernel<<<grid_blocks, threads, 0, stream>>>(
+            x_q8, static_cast<const uint8_t*>(q_weight), out, K, N);
+    } else {
+        const int total_warps = M * N;
+        const int grid_blocks = (total_warps + warps_per_block - 1) / warps_per_block;
+        gemv_ptq1_0_q8_1_batch_kernel<<<grid_blocks, threads, 0, stream>>>(
+            x_q8, static_cast<const uint8_t*>(q_weight), out, M, K, N);
+    }
+}
+
+void launch_gemv_ptq1_0(const float* x, const void* q_weight, float* out, int K,
+                        int N, cudaStream_t stream) {
+    ptq1_launch_gemv(x, q_weight, out, 1, K, N, stream);
+}
+
+void launch_gemv_ptq1_0_batch(const float* x, const void* q_weight, float* out,
+                              int M, int K, int N, cudaStream_t stream) {
+    ptq1_launch_gemv(x, q_weight, out, M, K, N, stream);
 }
 
 }  // namespace cuda
