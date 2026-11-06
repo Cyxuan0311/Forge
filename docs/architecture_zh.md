@@ -129,7 +129,7 @@ Forge 是一个基于 C++17 和 CUDA 构建的模块化 LLM 推理引擎，采�
 ```
 InferenceEngine (虚基类)
   └── TransformerEngine
-        ├── LlamaEngine        (LLaMA、Mistral、Qwen、Yi、Phi-3、Qwen3-VL)
+        ├── LlamaEngine        (LLaMA、Mistral、Qwen、Yi、Phi-3、Qwen3-VL、Hunyuan-dense)
         ├── DeepSeekEngine     (DeepSeek V2/V3/R1)
         ├── Qwen35Engine       (Qwen3.5 混合 SSM+Attention)
         ├── FalconEngine       (Falcon)

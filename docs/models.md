@@ -11,6 +11,7 @@
 | Qwen / Qwen2 / Qwen2.5 / Qwen3-VL | LlamaEngine | GQA | RoPE theta=1e6, tied embeddings, MRoPE (Qwen3-VL), QK-Norm |
 | Yi / Yi 1.5 | LlamaEngine | GQA | NeoX RoPE |
 | Phi-3 | LlamaEngine | GQA | NeoX RoPE |
+| Hunyuan-dense (Hy-MT2) | LlamaEngine | GQA | RoPE theta≈1.1e7 (NTK-scaled, baked in at conversion), tied embeddings, QK-Norm applied **after** RoPE |
 | DeepSeek (V2) | DeepSeekEngine | MLA + GQA | KV LoRA, Q LoRA |
 | DeepSeek (V3, R1) | DeepSeekEngine | MLA + GQA | KV LoRA, Q LoRA, MoE |
 | Qwen3.5 (MoE) | Qwen35Engine | Hybrid (Full Attn + SSM + Gated Delta Net) | MRoPE, Gated Delta Net, MoE |
@@ -37,6 +38,7 @@
 | Gemma 1/2 | 2B – 27B |
 | Gemma4 | 2B – 9B |
 | Falcon | 7B – 180B |
+| Hy-MT2 | 7B |
 
 ## Engine Architecture Matrix
 
@@ -51,7 +53,7 @@
 | MRoPE | ✅\(*\) | ❌ | ✅ | ❌ | ❌ | ❌ | ❌ |
 | Multimodal | ✅\(*\) | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ |
 
-> \(*\) Qwen3-VL only (via LlamaEngine)
+> \(*\) Qwen3-VL and Hunyuan-dense only (via LlamaEngine; Hunyuan-dense applies QK-Norm after RoPE)
 
 ## Quantization Types
 
@@ -61,9 +63,11 @@
 | FP16 | 16 | — | Half precision |
 | Q8_0 | 8.5 | 32 | 8-bit quantization |
 | Q6_K | 6.5 | 256 | 6-bit K-quant |
+| Q5_K | 5.5 | 256 | 5-bit K-quant |
 | Q4_K | 4.5 | 256 | 4-bit K-quant (higher quality) |
 | Q4_1 | 4.5 | 32 | 4-bit quantization (with FP16 scale) |
 | Q4_0 | 4.5 | 32 | 4-bit quantization |
+| Q3_K | 3.5 | 256 | 3-bit K-quant |
 
 ## Model Formats
 

@@ -129,7 +129,7 @@ Architecture-specific engines are registered via `FORGE_REGISTER_ENGINE` / `FORG
 ```
 InferenceEngine (virtual base)
   └── TransformerEngine
-        ├── LlamaEngine        (LLaMA, Mistral, Qwen, Yi, Phi-3, Qwen3-VL)
+        ├── LlamaEngine        (LLaMA, Mistral, Qwen, Yi, Phi-3, Qwen3-VL, Hunyuan-dense)
         ├── DeepSeekEngine     (DeepSeek V2/V3/R1)
         ├── Qwen35Engine       (Qwen3.5 Hybrid SSM+Attention)
         ├── FalconEngine       (Falcon)

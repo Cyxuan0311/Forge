@@ -89,6 +89,7 @@ Hardware
 | LLaMA | llama, mistral, yi, phi-3, falcon | GQA | ❌ |
 | Qwen | qwen, qwen2 | GQA | ❌ |
 | Qwen3-VL | qwen3vl | GQA + MRoPE + QK-Norm | ✅ |
+| Hunyuan | hunyuan-dense | GQA + QK-Norm（RoPE 之后应用）+ 共享嵌入 | ❌ |
 | Qwen3.5 | qwen35 | 混合 SSM + Gated Delta Net + Attention | ❌ |
 | DeepSeek | deepseek_v2/v3 | MLA（+ MoE） | ❌ |
 | Gemma | gemma, gemma2, gemma4 | GQA / SWA（+ MoE） | ❌ |

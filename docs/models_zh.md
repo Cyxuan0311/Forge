@@ -11,6 +11,7 @@
 | Qwen / Qwen2 / Qwen2.5 / Qwen3-VL | LlamaEngine | GQA | RoPE theta=1e6, 共享嵌入, MRoPE (Qwen3-VL), QK-Norm |
 | Yi / Yi 1.5 | LlamaEngine | GQA | NeoX RoPE |
 | Phi-3 | LlamaEngine | GQA | NeoX RoPE |
+| Hunyuan-dense (Hy-MT2) | LlamaEngine | GQA | RoPE theta≈1.1e7（NTK 缩放已在转换时内置）, 共享嵌入, QK-Norm 在 RoPE **之后**应用 |
 | DeepSeek (V2) | DeepSeekEngine | MLA + GQA | KV LoRA, Q LoRA |
 | DeepSeek (V3, R1) | DeepSeekEngine | MLA + GQA | KV LoRA, Q LoRA, MoE |
 | Qwen3.5 (MoE) | Qwen35Engine | 混合（Full Attn + SSM + Gated Delta Net） | MRoPE, Gated Delta Net, MoE |
@@ -37,6 +38,7 @@
 | Gemma 1/2 | 2B – 27B |
 | Gemma4 | 2B – 9B |
 | Falcon | 7B – 180B |
+| Hy-MT2 | 7B |
 
 ## 引擎能力矩阵
 
@@ -51,7 +53,7 @@
 | MRoPE | ✅\(*\) | ❌ | ✅ | ❌ | ❌ | ❌ | ❌ |
 | 多模态 | ✅\(*\) | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ |
 
-> \(*\) 仅 Qwen3-VL（通过 LlamaEngine）
+> \(*\) 仅 Qwen3-VL 和 Hunyuan-dense（通过 LlamaEngine；Hunyuan-dense 在 RoPE 之后应用 QK-Norm）
 
 ## 量化类型
 
@@ -61,9 +63,11 @@
 | FP16 | 16 | — | 半精度 |
 | Q8_0 | 8.5 | 32 | 8-bit 量化 |
 | Q6_K | 6.5 | 256 | 6-bit K-quant |
+| Q5_K | 5.5 | 256 | 5-bit K-quant |
 | Q4_K | 4.5 | 256 | 4-bit K-quant（更高质量） |
 | Q4_1 | 4.5 | 32 | 4-bit 量化（带 FP16 scale） |
 | Q4_0 | 4.5 | 32 | 4-bit 量化 |
+| Q3_K | 3.5 | 256 | 3-bit K-quant |
 
 ## 模型格式
 
