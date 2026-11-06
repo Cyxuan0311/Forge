@@ -377,8 +377,12 @@ TensorPtr GraphRuntime::run(const TensorPtr& hidden, const ForwardRequest& req, 
     // runs graph->execute() host dispatch. Diagnostic A/B to separate "the built
     // graph's kernels are slower" from "capture/replay overhead".
     static const bool no_capture = (std::getenv("FORGE_NO_CAPTURE") != nullptr);
+    // Graphs with legacy-stream-only stage nodes must stay on stream 0: running
+    // them on the capture stream would force an implicit sync at every stage.
+    const bool legacy_stream_only = active_graph && active_graph->force_legacy_stream();
     const bool try_cuda_graph =
-        is_decode && !no_capture && cuda_graph_runner_ && cuda_graph_runner_->enabled();
+        is_decode && !no_capture && !legacy_stream_only && cuda_graph_runner_ &&
+        cuda_graph_runner_->enabled();
     if (try_cuda_graph) {
         // 6-A-6.4: capture/replay on the owned capture stream; the execute_fn
         // forwards the same stream so every kernel + D2D copy is capturable.

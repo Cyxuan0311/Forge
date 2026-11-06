@@ -95,6 +95,14 @@ public:
     void set_release_intermediates(bool enable) { release_intermediates_ = enable; }
     bool release_intermediates() const { return release_intermediates_; }
 
+    // Some graphs contain typed nodes whose kernels launch on the legacy
+    // default stream (e.g. BailingMoE3's stateful stages, which wrap engine
+    // code using <<<>>>). Executing such a graph on the capture stream would
+    // serialize every stage against the typed GEMMs via implicit legacy-stream
+    // syncs, so GraphRuntime must keep them on stream 0 and never try capture.
+    void set_force_legacy_stream(bool v) { force_legacy_stream_ = v; }
+    bool force_legacy_stream() const { return force_legacy_stream_; }
+
     const std::vector<TensorPtr>& inputs() const { return inputs_; }
     void set_input(int idx, const TensorPtr& tensor) { inputs_[idx] = tensor; }
 
@@ -144,6 +152,7 @@ private:
     size_t peak_memory_ = 0;
     bool auto_transfer_ = false;
     bool release_intermediates_ = false;
+    bool force_legacy_stream_ = false;
 
     // Memory planner (works on full graph; offsets remapped per-backend in allocate_graph)
     std::unique_ptr<MemoryPlanner> planner_;

@@ -302,12 +302,19 @@ void maybe_emit_shared_x_quant_ws(const GraphBuildContext& bctx, int normed_idx,
     if (ws.empty() || uses <= 0) return;
     for (const auto& w : ws)
         if (!w) return;
-    const DataType dt = ws.front()->dtype();
+    // 641cb9c 起单行 K-quant GEMV launcher 均接入 gemv_take_x_q8()
+    // (Q5_K/Q6_K: cuda_gemv.cu launch_gemv_q5_k_q8_1 / launch_gemv_q6_k_q8_1)。
+    // 槽位只按 (x, K, M) 匹配, 与权重 dtype 无关, 因此混合 dtype 的投影组
+    // 也能共享一份 Q8_1 —— 例如 GDN 层 attn_qkv=Q6_K +
+    // attn_gate/ssm_alpha/ssm_beta=Q4_K, full-attn 层 q/k=Q4_K + v=Q6_K。
+    // 早期"所有权重 dtype 必须相同"的检查会让这些层全部跳过量化共享。
+    // 只保留已验证会消费槽位的 dtype, 避免 uses 与实际消费数不匹配。
+    auto consumes_slot = [](DataType t) {
+        return t == DataType::Q4_0 || t == DataType::Q4_K || t == DataType::Q5_K ||
+               t == DataType::Q6_K || t == DataType::Q8_0;
+    };
     for (const auto& w : ws)
-        if (w->dtype() != dt) return;
-    // 只有这些 launcher 接入了 gemv_take_x_q8(); 其它 dtype 的 GEMV 不会消费
-    // 槽位, 留在原地反而可能污染后续 matmul。
-    if (dt != DataType::Q4_0 && dt != DataType::Q4_K && dt != DataType::Q8_0) return;
+        if (!consumes_slot(w->dtype())) return;
     // 分发被 env 改写时 kernel 变体不可预期, 不启用。
     if (std::getenv("FORGE_MATMUL_PATH") || std::getenv("FORGE_FORCE_TC") ||
         std::getenv("FORGE_FORCE_MMQ"))

@@ -1,5 +1,6 @@
 #include "forge/inference/graph/layer_graph_builder.h"
 
+#include "forge/inference/graph/bailingmoe3_graph_builder.h"
 #include "forge/inference/graph/deepseek_graph_builder.h"
 #include "forge/inference/graph/gemma4_graph_builder.h"
 #include "forge/inference/graph/llama_graph_builder.h"
@@ -50,6 +51,15 @@ std::shared_ptr<LayerGraphBuilder> create_graph_builder(const std::string& arch)
     // same per-expert GEMV ops as the imperative path.
     if (arch == "phimoe") {
         return std::make_shared<PhimoeGraphBuilder>();
+    }
+
+    // BailingMoE3 (Ling 3.0): hybrid absorbed-MLA + GDN/KDA recurrent layers with
+    // a MoE FFN. The builder emits a whole-layer closure calling
+    // engine->graph_forward_layer() (the exact imperative forward_layer), so the
+    // graph path is bit-identical to the command path. No CUDA Graph capture yet
+    // (the closure advances host-side engine state), matching gemma4's baseline.
+    if (arch == "bailingmoe3") {
+        return std::make_shared<Bailingmoe3GraphBuilder>();
     }
 
     // LiquidAI LFM2: hybrid full-attention / shortconv decoder. Both layer kinds

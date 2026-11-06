@@ -47,12 +47,16 @@ int build_ffn_tail(const GraphBuildContext& bctx, int after_attn_idx) {
                                     {ref(after_attn_idx), post_norm_w_idx}, eps_params, dev);
     }
 
-    // FFN 融合节点默认关闭（FORGE_FFN_FUSED=1 opt-in）。实测（RTX 4050,
-    // Q4_K_M, M=1 decode 图）: 即使内核 launcher 与命令式路径完全相同
-    // （ops::ffn_up_fused / launch_ffn_down_fused_*）, 图内 dst 注入下融合
-    // 内核仍显著慢于拆分 GEMV 链 —— qwen35_4b 21.8 vs 25.2 t/s,
-    // minicpmv46 66.9 vs 73.4 t/s。疑似 planner dst 缓冲对齐/布局差异,
-    // 待查; 命令式路径维持融合内核不动。
+    // FFN 融合节点默认关闭（FORGE_FFN_FUSED=1 opt-in）。此前图内 fused 比
+    // 拆分 GEMV 链慢 ~18%, 一度怀疑 planner dst 缓冲对齐; 三轮 A/B 已排除:
+    // 图 fused(dst 注入) 与命令式 fused(独立分配 Tensor) 同为 ~40 ms/tok,
+    // FORGE_NO_DST 的 legacy 分配路径反而更慢, 而拆分 GEMV 是 ~33.5 ms/tok。
+    // 真因是 fused 内核的 block-per-lane 任务映射: K=hidden=2560 时只有
+    // 10/32 lanes 有活。up/down 及 Q3_K/Q2_K/IQ4_XS 的 fused 内核已统一改为
+    // (super-block, iqs/sub-block) 二维铺开（FORGE_FFN_OLD_MAP=1 回退全部旧
+    // 映射, FORGE_FFN_OLD_DOWN_MAP=1 只回退 down）。修复后命令式
+    // 25.6→36.2 t/s、图 fused 24.6→34.0 t/s, 已明显快于拆分链 30.5 t/s。
+    // 默认仍保留拆分链以控制风险; 要吃这 ~11% 收益可把门控改为默认启用。
     const bool ffn_fused_enabled = (std::getenv("FORGE_FFN_FUSED") != nullptr);
     bool use_ffn_up_fused =
         (ffn_fused_enabled && dev == DeviceType::CUDA && seq_len == 1 && lw.w1() && lw.w3() &&

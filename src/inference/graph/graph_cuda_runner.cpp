@@ -5,6 +5,7 @@
 #include <sstream>
 
 #include "forge/compute_graph.h"
+#include "forge/cuda_stream_route.h"
 #include "forge/logger.h"
 #include "forge/op_enum.h"
 
@@ -113,6 +114,16 @@ static bool is_graph_safe_op(OpType op) {
     case OpType::MOE_GATEUP:
     case OpType::MOE_SILU_MUL:
     case OpType::MOE_DOWN:
+    // Fused SiLU gate: one elementwise kernel, no sync/alloc, honours stream.
+    case OpType::SILU_MUL:
+    // BailingMoE3 stateful stages. Capture-safe since the launchers take an
+    // explicit stream + route(), the MLA history is a fixed-capacity device
+    // store written at dev_dyn[0], and all lazy caches are prewarmed at graph
+    // build time. The builder vetoes capture (force_legacy_stream) when any
+    // MoE layer would fall back to the per-expert host path.
+    case OpType::BM3_MLA_ATTN:
+    case OpType::BM3_GDN_CONV:
+    case OpType::BM3_MOE:
         return true;
 
     // Reduction — may involve synchronization; conservatively unsafe
@@ -327,14 +338,27 @@ bool CudaGraphRunner::try_replay_or_capture(ComputeGraph& graph,
     // NOTE: the captured kernels do NOT really run during capture; the graph
     // is launched once right after instantiation below, so this step still
     // produces this step's real result (output buffer + KV writes).
+    //
+    // Launchers that still receive stream 0 are routed onto the capture stream
+    // through route_target (same contract as BatchGraphRunner). Without this,
+    // cudaStreamCaptureModeGlobal treats a legacy-stream launch as an error
+    // and EndCapture fails with a sticky "previous error during capture".
+    forge::cuda::route_target = stream;
     execute_fn();
+    forge::cuda::route_target = nullptr;
 
     // Step 3: End stream capture
     cudaGraph_t captured_graph = nullptr;
     err = cudaStreamEndCapture(stream, &captured_graph);
     if (err != cudaSuccess) {
+        // EndCapture often reports only "operation failed due to a previous
+        // error during capture". Pop and report the ORIGINAL sticky error so
+        // the offending API is visible, then clear it so the next attempt is
+        // not poisoned by it.
+        const cudaError_t root = cudaGetLastError();
         LOG_WARN("CudaGraphRunner: cudaStreamEndCapture failed: " +
-                 std::string(cudaGetErrorString(err)));
+                 std::string(cudaGetErrorString(err)) +
+                 " (root cause: " + std::string(cudaGetErrorString(root)) + ")");
         fallback_count_++;
         return false;
     }
