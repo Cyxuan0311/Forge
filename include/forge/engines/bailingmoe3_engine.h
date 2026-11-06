@@ -6,6 +6,13 @@
 #include "forge/engines/transformer_engine.h"
 #include "forge/inference/layers/bailingmoe3_recurrent_memory.h"
 
+#ifdef USE_CUDA
+#    include <cuda_runtime.h>
+#else
+struct CUstream_st;
+typedef CUstream_st* cudaStream_t;
+#endif
+
 namespace forge {
 
 // BailingMoE3 (Ling 3.0) 推理引擎。
@@ -44,6 +51,42 @@ public:
     Bailingmoe3RecurrentMemory* bailingmoe3_recurrent() { return &recurrent_memory_; }
     const Bailingmoe3RecurrentMemory* bailingmoe3_recurrent() const { return &recurrent_memory_; }
 
+    // ---- CUDA Graph typed-stage entry point ----
+    // The builder emits typed MUL_MAT_TRANSB / RMS_NORM nodes for the cheap
+    // projections and one typed BM3_* node for each stateful kernel group.
+    // `proj` holds those precomputed tensors; `dst` is the planner buffer the
+    // stage must write into. This dispatches to the SAME apply_mla_cuda /
+    // apply_gdn_cuda / apply_moe_ffn the imperative path uses, so there is one
+    // implementation of each kernel sequence rather than a graph-path copy.
+    //
+    // kind 0 = absorbed MLA attention, proj = {q_flat, c_cur, gate}
+    // kind 1 = GDN conv + recurrence,  proj = {q, k, v, decay, beta, out_gate}
+    // kind 2 = MoE router + experts,   proj = {ffn_normed, router_logits, shared, x}
+    //
+    // `stream` is the graph's execution stream (the capture stream during
+    // cudaStreamBeginCapture). `pos_dev` points at dev_dyn[0] = start_pos; a
+    // replayed graph re-reads it on the GPU instead of trusting the host value
+    // that was baked into the kernel arguments at capture time.
+    TensorPtr graph_stage(int kind, const std::vector<TensorPtr>& proj,
+                          const TensorPtr& dst, int layer_idx, int seq_len,
+                          int64_t start_pos, int seq_id, DeviceType dev,
+                          cudaStream_t stream = 0, const int64_t* pos_dev = nullptr);
+
+    // ---- Capture preparation (called by the builder at graph-build time) ----
+    // Eagerly allocate every device buffer / cache the typed stages will touch:
+    // fixed-capacity MLA history stores, per-step MLA scratch, GDN cache,
+    // per-seq recurrent state, grouped-MoE scratch, the CPU router bias and
+    // the MLA q_abs scratch pool. Nothing may cudaMalloc during capture.
+    void graph_prewarm(int seq_id, int seq_len);
+
+    // True when every MoE layer takes the fully-device grouped path. The
+    // per-expert fallback does a D2H sync each step and cannot be captured;
+    // the builder keeps such graphs on the legacy stream instead.
+    bool graph_capture_ready() const;
+
+    // Rows in the fixed MLA history store (derived from the requested context).
+    int mla_history_capacity() const;
+
 protected:
     TensorPtr forward_layer(const TensorPtr& hidden, const LayerExecutionContext& lctx) override;
     bool init_weights() override;
@@ -61,14 +104,32 @@ private:
     // 构建走 apply_mla/apply_gdn, 故此处声明一并守卫, 避免链接器为
     // 未编译的 cuda::* 符号报 undefined reference。
 #ifdef USE_CUDA
-    TensorPtr apply_mla_cuda(const TensorPtr& normed, const LayerExecutionContext& lctx);
-    TensorPtr apply_gdn_cuda(const TensorPtr& normed, const LayerExecutionContext& lctx);
+    // `proj` / `out` non-null only on the typed-graph stage path. `stream` and
+    // `pos_dev` are capture plumbing; defaults keep imperative callers intact.
+    TensorPtr apply_mla_cuda(const TensorPtr& normed, const LayerExecutionContext& lctx,
+                             const std::vector<TensorPtr>* proj = nullptr,
+                             const TensorPtr& out = nullptr,
+                             cudaStream_t stream = 0,
+                             const int64_t* pos_dev = nullptr);
+    TensorPtr apply_gdn_cuda(const TensorPtr& normed, const LayerExecutionContext& lctx,
+                             const std::vector<TensorPtr>* proj = nullptr,
+                             const TensorPtr& out = nullptr,
+                             cudaStream_t stream = 0);
 #endif
 
     // FFN 分支
     TensorPtr apply_ffn(const TensorPtr& attn_residual, const LayerExecutionContext& lctx);
     TensorPtr apply_dense_ffn(const TensorPtr& x, const LayerExecutionContext& lctx);
-    TensorPtr apply_moe_ffn(const TensorPtr& x, const LayerExecutionContext& lctx);
+    TensorPtr apply_moe_ffn(const TensorPtr& x, const LayerExecutionContext& lctx,
+                            const std::vector<TensorPtr>* proj = nullptr,
+                            const TensorPtr& out = nullptr,
+                            cudaStream_t stream = 0);
+
+    // Idempotent per-layer GDN cache init. Called from graph_prewarm (build
+    // time, never inside capture) and defensively from apply_gdn_cuda.
+    void ensure_gdn_cache(int layer_idx);
+    // Idempotent MLA weight-cache init (FP32 dequant + device upload).
+    void ensure_mla_cache(int layer_idx);
 
     Bailingmoe3RecurrentMemory& recurrent_memory_;
     int n_layers_ = 0;
@@ -108,18 +169,46 @@ private:
         TensorPtr idx_d, w_d;                   // device [seq*k]
         TensorPtr gate_out, up_out, gated_out;  // device [seq*k, n_ff]
         TensorPtr expert_out;                   // device [seq, hidden]
+        TensorPtr ffn_sum;                      // device [max_seq, hidden] add scratch
+        TensorPtr bias_host;                    // cached CPU copy of ffn_exp_probs_b
     };
     MoeCudaScratch moe_;
 
-    // MLA 派生状态历史 (按层、按 seq 缓存): c_nope_norm / k_pe_rot / v_all 在绝对
-    // 位置入库后即固定, 后续 token 仅计算 cur_n 个新行并追加, 实现增量 O(1) ——
-    // 消除逐 token 全量重算 RoPE 与收缩值 (见 bailingmoe3_mla_attention)。
+    // CPU-only path: per-(layer, seq) growing derived history. Still used by
+    // apply_mla() on the CPU; the CUDA path uses the fixed device store below.
     struct MlaDerived {
         TensorPtr c_nope_norm;  // [total, kv_lora]
-        TensorPtr k_pe_rot;     // [total, rope_dim]  (已按绝对位置 j 旋转)
+        TensorPtr k_pe_rot;     // [total, rope_dim]
         TensorPtr v_all;        // [total, n_head*v_dim]
     };
     std::vector<std::unordered_map<int, MlaDerived>> mla_derived_hist_;
+
+    // ---- Capture-safe fixed-capacity MLA history (CUDA typed graph only) ----
+    // One store per (layer, seq_id). Pointers are stable for the engine's
+    // lifetime, so they can be baked into a captured graph. New rows are
+    // scattered into row `start_pos` by a device kernel reading dev_dyn[0];
+    // attention reads rows [0, start_pos+seq_len). No append_rows, no
+    // per-step cudaMalloc and no synchronous D2D copies.
+    struct MlaDevStore {
+        TensorPtr c_nope_norm;  // [cap, kv_lora]
+        TensorPtr k_pe_rot;     // [cap, rope_dim]
+        TensorPtr v_all;        // [cap, n_head*v_dim]
+        int cap = 0;
+    };
+    std::vector<std::unordered_map<int, MlaDevStore>> mla_dev_store_;
+
+    // Per-step derived-row scratch, shared across layers (stages run strictly
+    // in order on one stream). Sized for the largest chunk a graph can see.
+    struct MlaDevScratch {
+        TensorPtr c_nope_raw;     // [rows, kv_lora]
+        TensorPtr c_rope_raw;     // [rows, rope_dim]
+        TensorPtr c_nope_norm;    // [rows, kv_lora]
+        TensorPtr k_pe_rot;       // [rows, rope_dim]
+        TensorPtr v_all;          // [rows, n_head*v_dim]
+        TensorPtr gdn_attn;       // [rows, d_inner] recurrence output
+        int rows = 0;
+    };
+    MlaDevScratch mla_scratch_;
 };
 
 }  // namespace forge

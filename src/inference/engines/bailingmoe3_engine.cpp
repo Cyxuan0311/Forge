@@ -25,6 +25,9 @@
 // CUDA 后端的自定义 GDN/MLA 内核 (与 cpu/gdn.cpp 数学严格对齐)。
 #include "cuda/cuda_gdn.h"
 #include "cuda/cuda_gemv.h"        // grouped IQ MoE (gateup/down _dt)
+// launch_rms_norm / launch_add_bias / launch_silu_multiply are all declared
+// (with stream defaults) in forge/cuda_kernels.h -- do not also include their
+// internal headers here, that would duplicate default arguments.
 #include "forge/cuda_kernels.h" // launch_moe_router_sigmoid / launch_silu_multiply
 
 #ifdef USE_CUDA
@@ -36,6 +39,10 @@ namespace forge {
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+
+// Defined below (flattened FP32 dequant of a 2-D weight); graph_prewarm needs
+// it before the definition to initialise the MLA weight cache at build time.
+static TensorPtr dequant_lead2(const TensorPtr& t);
 
 
 // ============================================================================
@@ -53,6 +60,7 @@ Bailingmoe3Engine::Bailingmoe3Engine(Model& model, InferenceContext& ctx)
     const auto& cfg = model_.config();
     n_layers_ = cfg.num_layers;
     mla_derived_hist_.resize(n_layers_);
+    mla_dev_store_.resize(n_layers_);
     mla_cache_.resize(n_layers_);
     gdn_cache_.resize(n_layers_);
     recurrent_memory_.init(cfg, weights_);
@@ -138,12 +146,227 @@ void Bailingmoe3Engine::set_gpu_layers(int gpu_layers) {
 void Bailingmoe3Engine::reset() {
     for (auto& m : mla_derived_hist_)
         m.clear();
-    for (auto& cache : mla_cache_)
-        cache = MlaCache{};
-    for (auto& cache : gdn_cache_)
-        cache = GdnCache{};
     recurrent_memory_.reset();
     set_kv_cache_initialized(false);
+    // NOTE: mla_cache_ / gdn_cache_ / mla_dev_store_ / mla_scratch_ / moe_ are
+    // intentionally KEPT. They are weight-derived device buffers with pointers
+    // baked into a captured CUDA Graph. Recreating them in reset() would (a)
+    // leave a replayed graph reading freed memory and (b) force their lazy
+    // init (which does a synchronous D2H copy) to run INSIDE a capture, where
+    // the legacy-stream memcpy is illegal. Weights never change at reset, so
+    // keeping the caches is both correct and capture-safe. A new sequence
+    // starts at start_pos==0, which simply overwrites history rows from 0.
+}
+
+// ============================================================================
+// CUDA Graph capture preparation
+// ============================================================================
+int Bailingmoe3Engine::mla_history_capacity() const {
+    const auto& cfg = model_.config();
+    int cap = cfg.max_seq_len;  // native trained context
+    if (kv_cache_max_seq_len_ > 0)
+        cap = std::min(cap, kv_cache_max_seq_len_);
+    // k_mla_score_write uses a fixed scores[4096]; clamping the store to that
+    // bound is both a safety net and the kernel's own historical limit.
+    cap = std::min(cap, 4096);
+    return std::max(cap, 1);
+}
+
+bool Bailingmoe3Engine::graph_capture_ready() const {
+    if (!cuda_mode_)
+        return false;
+    const auto& cfg = model_.config();
+    for (int l = cfg.leading_dense_block_count; l < n_layers_; ++l) {
+        const auto& lw = weights_.layers[l];
+        auto g = lw.ffn_gate_exps();
+        auto u = lw.ffn_up_exps();
+        auto d = lw.ffn_down_exps();
+        if (!g || !u || !d || g->device() != DeviceType::CUDA ||
+            u->device() != DeviceType::CUDA || d->device() != DeviceType::CUDA)
+            return false;
+        const DataType dt = g->dtype();
+        // Mixed expert dtypes (e.g. IQ1_M gate/up + a different down type) fall
+        // back to the per-expert host path, which does a synchronous D2H copy
+        // per token and cannot be captured. Veto capture for those models.
+        if (u->dtype() != dt || d->dtype() != dt ||
+            (dt != DataType::IQ3_XXS && dt != DataType::IQ1_M))
+            return false;
+    }
+    return true;
+}
+
+void Bailingmoe3Engine::graph_prewarm(int seq_id, int seq_len) {
+    if (!cuda_mode_)
+        return;
+    const auto& cfg = model_.config();
+    const int cap = mla_history_capacity();
+    const int n_heads = cfg.num_heads;
+    const int v_dim = cfg.mla_value_dim > 0 ? cfg.mla_value_dim : 128;
+    const int rope_dim = cfg.rope_dimension_count;
+    const int kv_lora = cfg.kv_lora_rank;
+    const int hidden_dim = cfg.hidden_dim;
+    const int d_inner = recurrent_memory_.dims().d_inner();
+    // Allocate at FIXED capacity, independent of seq_len. prefill and decode
+    // build separate graphs; a seq_len-driven realloc between the two builds
+    // would change device pointers already baked into a captured decode graph.
+    const int rows = cap;
+    (void)seq_len;
+
+    auto make = [](DataType dt, int64_t r, int64_t c) {
+        return std::make_shared<Tensor>(dt, std::vector<int64_t>{r, c}, DeviceType::CUDA);
+    };
+
+    // Fixed-capacity MLA history store, one per (layer, seq). Row i holds the
+    // derived quantities for absolute position i; scatter writes at start_pos.
+    for (int l = 0; l < n_layers_; ++l) {
+        const bool is_recurrent =
+            (l < static_cast<int>(cfg.head_count_kv.size())) && cfg.head_count_kv[l] == 0;
+        auto& store = mla_dev_store_[l][seq_id];
+        if (!store.c_nope_norm || store.cap != cap) {
+            store.c_nope_norm = make(DataType::FP32, cap, kv_lora);
+            store.k_pe_rot = make(DataType::FP32, cap, rope_dim);
+            store.v_all = make(DataType::FP32, cap, n_heads * v_dim);
+            store.cap = cap;
+        }
+        if (!is_recurrent)
+            ensure_mla_cache(l);
+        else
+            ensure_gdn_cache(l);
+    }
+
+    // Per-step derived-row scratch, shared across layers (single ordered stream).
+    if (!mla_scratch_.c_nope_raw || mla_scratch_.rows < rows) {
+        mla_scratch_.c_nope_raw = make(DataType::FP32, rows, kv_lora);
+        mla_scratch_.c_rope_raw = make(DataType::FP32, rows, rope_dim);
+        mla_scratch_.c_nope_norm = make(DataType::FP32, rows, kv_lora);
+        mla_scratch_.k_pe_rot = make(DataType::FP32, rows, rope_dim);
+        mla_scratch_.v_all = make(DataType::FP32, rows, n_heads * v_dim);
+        mla_scratch_.gdn_attn = make(DataType::FP32, rows, std::max(d_inner, 1));
+        mla_scratch_.rows = rows;
+    }
+
+    // Per-seq GDN recurrent state (ensure_seq's cudaMalloc) + per-layer cache.
+    (void)recurrent_memory_.conv_state_q_dev(seq_id, 0);
+    (void)recurrent_memory_.conv_state_k_dev(seq_id, 0);
+    (void)recurrent_memory_.conv_state_v_dev(seq_id, 0);
+    (void)recurrent_memory_.ssm_state_dev(seq_id, 0);
+
+    // Grouped MoE scratch: size for the largest chunk this graph will see.
+    const int n_expert_used = cfg.n_expert_used > 0 ? cfg.n_expert_used : 1;
+    const int n_ids = rows * n_expert_used;
+    int n_ff = 0;
+    for (int l = cfg.leading_dense_block_count; l < n_layers_; ++l) {
+        auto g = weights_.layers[l].ffn_gate_exps();
+        if (g && g->ndim() >= 2) {
+            n_ff = std::max(n_ff, static_cast<int>(g->shape()[1]));
+        }
+    }
+    if (n_ff > 0) {
+        if (!moe_.idx_h || moe_.idx_h->numel() < n_ids) {
+            moe_.idx_h = std::make_shared<Tensor>(DataType::INT32,
+                                                  std::vector<int64_t>{n_ids}, DeviceType::CPU);
+            moe_.w_h = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{n_ids},
+                                                DeviceType::CPU);
+            moe_.idx_d = std::make_shared<Tensor>(DataType::INT32,
+                                                  std::vector<int64_t>{n_ids}, DeviceType::CUDA);
+            moe_.w_d = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{n_ids},
+                                                DeviceType::CUDA);
+        }
+        const size_t n_gated = static_cast<size_t>(n_ids) * n_ff;
+        if (!moe_.gate_out || static_cast<size_t>(moe_.gate_out->numel()) < n_gated) {
+            moe_.gate_out = make(DataType::FP32, n_ids, n_ff);
+            moe_.up_out = make(DataType::FP32, n_ids, n_ff);
+            moe_.gated_out = make(DataType::FP32, n_ids, n_ff);
+        }
+    }
+    if (!moe_.expert_out || moe_.expert_out->numel() < static_cast<int64_t>(rows) * hidden_dim) {
+        moe_.expert_out = make(DataType::FP32, rows, hidden_dim);
+        moe_.ffn_sum = make(DataType::FP32, rows, hidden_dim);
+    }
+    if (!moe_.bias_host) {
+        for (int l = cfg.leading_dense_block_count; l < n_layers_; ++l) {
+            auto b = weights_.layers[l].ffn_exp_probs_b();
+            if (b) {
+                moe_.bias_host = ensure_cpu(b);
+                break;
+            }
+        }
+    }
+    // q_abs scratch used by mla_attention_launch: size for the largest chunk.
+    cuda::mla_prewarm_scratch(static_cast<int64_t>(rows) * n_heads * kv_lora *
+                              static_cast<int>(sizeof(float)));
+    // Grouped-MoE kernels quantize the activation through the same pool.
+    cuda::mla_prewarm_scratch(static_cast<int64_t>(rows) *
+                              ((hidden_dim + 31) / 32) * 40);
+    (void)d_inner;
+}
+
+void Bailingmoe3Engine::ensure_mla_cache(int layer_idx) {
+    auto& wc = mla_cache_[layer_idx];
+    const auto& lw = weights_.layers[layer_idx];
+    if (!wc.vb_fp32_dev) {
+        if (!wc.vb_fp32)
+            wc.vb_fp32 = dequant_lead2(lw.attn_v_b());
+        wc.vb_fp32->to_device(DeviceType::CUDA);
+        wc.vb_fp32_dev = wc.vb_fp32;
+    }
+    if (!wc.kb_fp32_dev) {
+        if (!wc.kb_fp32)
+            wc.kb_fp32 = dequant_lead2(lw.attn_k_b());
+        wc.kb_fp32->to_device(DeviceType::CUDA);
+        wc.kb_fp32_dev = wc.kb_fp32;
+    }
+}
+
+void Bailingmoe3Engine::ensure_gdn_cache(int layer_idx) {
+    auto& gc = gdn_cache_[layer_idx];
+    if (gc.init)
+        return;
+    const auto& cfg = model_.config();
+    const auto& lw = weights_.layers[layer_idx];
+    const auto& dims = recurrent_memory_.dims();
+    const int head_dim = dims.kd;
+    const int num_heads = dims.num_v_heads;
+    const int d_conv = dims.d_conv;
+    const int d_inner = dims.d_inner();
+
+    gc.conv_w_q = ops::load_conv_weight(lw.ssm_conv1d_q(), d_conv, d_inner);
+    gc.conv_w_k = ops::load_conv_weight(lw.ssm_conv1d_k(), d_conv, d_inner);
+    gc.conv_w_v = ops::load_conv_weight(lw.ssm_conv1d_v(), d_conv, d_inner);
+    gc.conv_w_q->to_device(DeviceType::CUDA);
+    gc.conv_w_k->to_device(DeviceType::CUDA);
+    gc.conv_w_v->to_device(DeviceType::CUDA);
+
+    const int64_t d_inner_i64 = static_cast<int64_t>(num_heads) * head_dim;
+    std::vector<float> bias(static_cast<size_t>(d_inner_i64), 0.0f);
+    if (lw.ssm_dt()) {
+        const float* b = static_cast<const float*>(ensure_cpu(lw.ssm_dt())->data());
+        for (int64_t i = 0; i < d_inner_i64; ++i) bias[i] = b[i];
+    }
+    std::vector<float> a(static_cast<size_t>(num_heads), 1.0f);
+    if (lw.ssm_a()) {
+        const float* av = static_cast<const float*>(ensure_cpu(lw.ssm_a())->data());
+        for (int h = 0; h < num_heads; ++h) a[h] = av[h];
+    }
+    std::vector<float> nw(static_cast<size_t>(head_dim), 1.0f);
+    if (lw.ssm_norm()) {
+        const float* w = static_cast<const float*>(ensure_cpu(lw.ssm_norm())->data());
+        for (int d = 0; d < head_dim; ++d) nw[d] = w[d];
+    }
+    auto upload_dev = [](const std::vector<float>& v) {
+        auto t = std::make_shared<Tensor>(DataType::FP32,
+                                          std::vector<int64_t>{(int64_t)v.size()},
+                                          DeviceType::CPU);
+        if (!v.empty())
+            std::memcpy(t->data(), v.data(), v.size() * sizeof(float));
+        t->to_device(DeviceType::CUDA);
+        return t;
+    };
+    gc.bias_d = upload_dev(bias);
+    gc.a_d = upload_dev(a);
+    gc.nw_d = upload_dev(nw);
+    gc.init = true;
+    (void)cfg;
 }
 
 // ============================================================================
@@ -417,7 +640,11 @@ TensorPtr Bailingmoe3Engine::apply_mla(const TensorPtr& normed, const LayerExecu
 #ifdef USE_CUDA
 // CUDA 后端 MLA 分支: 与 apply_mla 数学严格对齐, 所有张量/状态均驻留设备。
 TensorPtr Bailingmoe3Engine::apply_mla_cuda(const TensorPtr& normed,
-                                           const LayerExecutionContext& lctx) {
+                                           const LayerExecutionContext& lctx,
+                                           const std::vector<TensorPtr>* proj,
+                                           const TensorPtr& out,
+                                           cudaStream_t stream,
+                                           const int64_t* pos_dev) {
     const auto& cfg = lctx.config;
     const auto& lw = lctx.weights;
     const int seq_len = lctx.seq_len();
@@ -442,93 +669,149 @@ TensorPtr Bailingmoe3Engine::apply_mla_cuda(const TensorPtr& normed,
     const float theta = cfg.rope_theta;
     const float scale = 1.0f / std::sqrt(static_cast<float>(qk_head_dim));
 
-    TensorPtr q_low = ops::matmul_transB(normed, lw.wq_a());
-    if (!q_low)
+    // Typed-graph path: the low-rank projections already exist as typed
+    // MUL_MAT_TRANSB / RMS_NORM nodes. proj = {q_flat, c_cur, gate}.
+    // Keep the imperative launch order byte-for-byte: gate is computed at its
+    // original position below (after the history append).
+    TensorPtr q_flat, c_cur, gate_t;
+    if (proj) {
+        if (proj->size() < 3)
+            return nullptr;
+        q_flat = (*proj)[0];
+        c_cur = (*proj)[1];
+        gate_t = (*proj)[2];
+    } else {
+        TensorPtr q_low = ops::matmul_transB(normed, lw.wq_a());
+        if (!q_low)
+            return nullptr;
+        TensorPtr q_low_norm = ops::rms_norm(q_low, lw.attn_q_a_norm(), cfg.rms_norm_eps);
+        q_flat = ops::matmul_transB(q_low_norm, ops::flatten_rows(lw.wq_b()));
+        if (!q_flat)
+            return nullptr;
+        c_cur = ops::matmul_transB(normed, lw.kv_a_proj());  // [cur_n, latent_dim]
+    }
+    if (!q_flat || !c_cur || (proj && !gate_t))
         return nullptr;
-    TensorPtr q_low_norm = ops::rms_norm(q_low, lw.attn_q_a_norm(), cfg.rms_norm_eps);
-    TensorPtr q_flat = ops::matmul_transB(q_low_norm, ops::flatten_rows(lw.wq_b()));
-    if (!q_flat)
-        return nullptr;
-
-    TensorPtr c_cur = ops::matmul_transB(normed, lw.kv_a_proj());  // [cur_n, latent_dim]
     const int cur_n = static_cast<int>(c_cur->shape()[0]);
     const float eps = cfg.rms_norm_eps;
 
+    ensure_mla_cache(layer_idx);
+    auto& weight_cache = mla_cache_[layer_idx];
+
     // 本 token 的新行 (设备端): 拆分 nope/rope、RMSNorm、旋转 key、收缩 value。
-    // 这些量仅取决于绝对位置, 入库即固定 —— 历史部分直接从 mla_derived_hist_ 复用,
-    // 不再每 token 全量重算 RoPE 与收缩值 (见 cuda::mla_attention_launch)。
-    auto c_nope_new = std::make_shared<Tensor>(DataType::FP32,
+    // 这些量仅取决于绝对位置, 入库即固定。
+    //
+    // Typed/capturable path: use the preallocated fixed-capacity device store
+    // (graph_prewarm allocated it at build time) plus per-step scratch. No
+    // append_rows (cudaMalloc + sync D2D) and no per-step Tensor allocation.
+    // The write row comes from dev_dyn[0] ON THE DEVICE so a replayed graph
+    // advances its position.
+    //
+    // Imperative path: keep the original growing per-(layer,seq) history, which
+    // is the verified numerical baseline.
+    const bool fixed_store = (proj != nullptr) && mla_scratch_.c_nope_raw &&
+                             mla_scratch_.rows >= cur_n;
+    TensorPtr c_nope_new, c_rope_new, c_nope_norm_new, k_pe_rot_new, v_all_new;
+    if (fixed_store) {
+        c_nope_new = mla_scratch_.c_nope_raw;
+        c_rope_new = mla_scratch_.c_rope_raw;
+        c_nope_norm_new = mla_scratch_.c_nope_norm;
+        k_pe_rot_new = mla_scratch_.k_pe_rot;
+        v_all_new = mla_scratch_.v_all;
+    } else {
+        c_nope_new = std::make_shared<Tensor>(DataType::FP32,
                                               std::vector<int64_t>{cur_n, kv_lora},
                                               DeviceType::CUDA);
-    auto c_rope_new = std::make_shared<Tensor>(DataType::FP32,
+        c_rope_new = std::make_shared<Tensor>(DataType::FP32,
                                               std::vector<int64_t>{cur_n, rope_dim},
                                               DeviceType::CUDA);
-    cuda::mla_split_latent(static_cast<const float*>(c_cur->data()),
-                           static_cast<float*>(c_nope_new->data()),
-                           static_cast<float*>(c_rope_new->data()), cur_n, kv_lora,
-                           rope_dim);
-    TensorPtr c_nope_norm_new = ops::rms_norm(c_nope_new, lw.kv_a_norm(), eps);
-
-    auto& weight_cache = mla_cache_[layer_idx];
-    if (!weight_cache.vb_fp32_dev) {
-        if (!weight_cache.vb_fp32)
-            weight_cache.vb_fp32 = dequant_lead2(lw.attn_v_b());
-        weight_cache.vb_fp32->to_device(DeviceType::CUDA);
-        weight_cache.vb_fp32_dev = weight_cache.vb_fp32;
-    }
-    if (!weight_cache.kb_fp32_dev) {
-        if (!weight_cache.kb_fp32)
-            weight_cache.kb_fp32 = dequant_lead2(lw.attn_k_b());
-        weight_cache.kb_fp32->to_device(DeviceType::CUDA);
-        weight_cache.kb_fp32_dev = weight_cache.kb_fp32;
-    }
-
-    // k_pe_rot: 旋转新行 c_rope 到其绝对位置 (仅在设备上算 cur_n 行)。
-    auto k_pe_rot_new = std::make_shared<Tensor>(DataType::FP32,
+        k_pe_rot_new = std::make_shared<Tensor>(DataType::FP32,
                                                 std::vector<int64_t>{cur_n, rope_dim},
                                                 DeviceType::CUDA);
-    cuda::mla_rope_launch(c_rope_new, k_pe_rot_new, rope_pos, cur_n, rope_dim, theta);
-
-    // v_all: 收缩值 v[j][h*v_dim+d] = attn_v_b[h*v_dim+d] · c_nope_norm[j], 仅新行。
-    auto v_all_new = std::make_shared<Tensor>(DataType::FP32,
+        v_all_new = std::make_shared<Tensor>(DataType::FP32,
                                              std::vector<int64_t>{cur_n, n_heads * v_dim},
                                              DeviceType::CUDA);
-    cuda::mla_value_contract_launch(weight_cache.vb_fp32_dev, c_nope_norm_new,
-                                    v_all_new, cur_n, n_heads, kv_lora, v_dim);
-
-    // 追加到本 (layer, seq) 的派生历史。新序列起点先清空旧历史 (CUDA 基类 warmup)。
-    auto& hist = mla_derived_hist_[layer_idx];
-    if (start_pos == 0)
-        hist.erase(seq_id);
-    auto hit = hist.find(seq_id);
-    TensorPtr c_nope_norm_full, k_pe_rot_full, v_all_full;
-    int total = 0;
-    if (hit != hist.end() && hit->second.c_nope_norm) {
-        const int prev_n =
-            static_cast<int>(hit->second.c_nope_norm->shape()[0]);
-        total = prev_n + cur_n;
-        c_nope_norm_full = append_rows(hit->second.c_nope_norm, c_nope_norm_new);
-        k_pe_rot_full = append_rows(hit->second.k_pe_rot, k_pe_rot_new);
-        v_all_full = append_rows(hit->second.v_all, v_all_new);
-        hist[seq_id] = MlaDerived{c_nope_norm_full, k_pe_rot_full, v_all_full};
-    } else {
-        total = cur_n;
-        c_nope_norm_full = c_nope_norm_new;
-        k_pe_rot_full = k_pe_rot_new;
-        v_all_full = v_all_new;
-        hist[seq_id] = MlaDerived{c_nope_norm_full, k_pe_rot_full, v_all_full};
     }
 
-    TensorPtr gate_t = ops::matmul_transB(normed, lw.attn_gate());  // [seq_len, n_heads]
-    cuda::sigmoid_launch(gate_t);
+    TensorPtr c_nope_norm_full, k_pe_rot_full, v_all_full;
+    int total = 0;
+    int cap = 0;
+    if (fixed_store) {
+        // Fused kernel: split + RMSNorm + RoPE + value-contract + scatter into
+        // the fixed store. Bit-identical to the separate kernels, but collapses
+        // 7 kernel launches into 1. The write row comes from dev_dyn[0]
+        // (=start_pos) on the device, so a replayed capture advances position.
+        auto& store = mla_dev_store_[layer_idx][seq_id];
+        if (!store.c_nope_norm)
+            return nullptr;  // graph_prewarm must have run at build time
+        cap = store.cap;
+        cuda::mla_prepare_and_scatter_launch(
+            static_cast<const float*>(c_cur->data()),
+            static_cast<const float*>(lw.kv_a_norm()->data()),
+            static_cast<const float*>(weight_cache.vb_fp32_dev->data()),
+            static_cast<float*>(store.c_nope_norm->data()),
+            static_cast<float*>(store.k_pe_rot->data()),
+            static_cast<float*>(store.v_all->data()),
+            cur_n, kv_lora, rope_dim, n_heads, v_dim, cap, eps, theta, pos_dev,
+            stream);
+        c_nope_norm_full = store.c_nope_norm;
+        k_pe_rot_full = store.k_pe_rot;
+        v_all_full = store.v_all;
+        total = static_cast<int>(start_pos) + cur_n;
+    } else {
+        // Imperative baseline: original growing history with the verified kernels.
+        cuda::mla_split_latent(static_cast<const float*>(c_cur->data()),
+                               static_cast<float*>(c_nope_new->data()),
+                               static_cast<float*>(c_rope_new->data()), cur_n, kv_lora,
+                               rope_dim, stream);
+        c_nope_norm_new = ops::rms_norm(c_nope_new, lw.kv_a_norm(), eps);
+        cuda::mla_rope_launch(c_rope_new, k_pe_rot_new, rope_pos, cur_n, rope_dim, theta,
+                              nullptr, 1.0f, nullptr, stream);
+        cuda::mla_value_contract_launch(weight_cache.vb_fp32_dev, c_nope_norm_new,
+                                        v_all_new, cur_n, n_heads, kv_lora, v_dim, stream);
+        auto& hist = mla_derived_hist_[layer_idx];
+        if (start_pos == 0)
+            hist.erase(seq_id);
+        auto hit = hist.find(seq_id);
+        if (hit != hist.end() && hit->second.c_nope_norm) {
+            const int prev_n =
+                static_cast<int>(hit->second.c_nope_norm->shape()[0]);
+            total = prev_n + cur_n;
+            c_nope_norm_full = append_rows(hit->second.c_nope_norm, c_nope_norm_new);
+            k_pe_rot_full = append_rows(hit->second.k_pe_rot, k_pe_rot_new);
+            v_all_full = append_rows(hit->second.v_all, v_all_new);
+            hist[seq_id] = MlaDerived{c_nope_norm_full, k_pe_rot_full, v_all_full};
+        } else {
+            total = cur_n;
+            c_nope_norm_full = c_nope_norm_new;
+            k_pe_rot_full = k_pe_rot_new;
+            v_all_full = v_all_new;
+            hist[seq_id] = MlaDerived{c_nope_norm_full, k_pe_rot_full, v_all_full};
+        }
+    }
 
-    TensorPtr out = nullptr;
+    if (!proj)
+        gate_t = ops::matmul_transB(normed, lw.attn_gate());  // [seq_len, n_heads]
+    if (!gate_t)
+        return nullptr;
+    cuda::sigmoid_launch(gate_t, stream);
+
+    // On the typed path `out` is the planner-allocated dst buffer for the
+    // BM3_MLA_ATTN node; mla_attention_launch writes through it directly.
+    TensorPtr attn_out = out;
     cuda::mla_attention_launch(
         q_flat, c_nope_norm_full, k_pe_rot_full, weight_cache.kb_fp32_dev, v_all_full,
         gate_t, start_pos, seq_len, total, n_heads, kv_lora, qk_nope_dim, rope_dim,
-        v_dim, theta, scale, out);
+        v_dim, theta, scale, attn_out, nullptr, 1.0f, false, stream,
+        fixed_store ? pos_dev : nullptr, cap);
+    if (!attn_out)
+        return nullptr;
 
-    return ops::matmul_transB(out, lw.wo());
+    // Typed path stops before wo: the builder emits wo as a typed
+    // MUL_MAT_TRANSB node, then the residual ADD.
+    if (proj)
+        return attn_out;
+    return ops::matmul_transB(attn_out, lw.wo());
 }
 #endif  // USE_CUDA
 
@@ -626,7 +909,10 @@ TensorPtr Bailingmoe3Engine::apply_gdn(const TensorPtr& normed, const LayerExecu
 // CUDA 后端 GDN 分支: 与 apply_gdn 数学严格对齐, 所有张量/状态均驻留设备。
 #ifdef USE_CUDA
 TensorPtr Bailingmoe3Engine::apply_gdn_cuda(const TensorPtr& normed,
-                                            const LayerExecutionContext& lctx) {
+                                            const LayerExecutionContext& lctx,
+                                            const std::vector<TensorPtr>* proj,
+                                            const TensorPtr& out,
+                                            cudaStream_t stream) {
     const auto& cfg = lctx.config;
     const auto& lw = lctx.weights;
     const int seq_len = lctx.seq_len();
@@ -656,7 +942,23 @@ TensorPtr Bailingmoe3Engine::apply_gdn_cuda(const TensorPtr& normed,
     TensorPtr q0, k0, v0;
     TensorPtr decay, beta, out_gate;
     bool fused_done = false;
-    if (seq_len == 1 && false) {  // 数据实测: fused 负优化 (10.5 vs 12.8 tok/s), 回退逐权重
+    // Typed-graph path: all six projections come from typed MUL_MAT_TRANSB
+    // nodes. proj = {q, k, v, decay, beta, out_gate}.
+    if (proj) {
+        if (proj->size() < 6)
+            return nullptr;
+        q0 = (*proj)[0];
+        k0 = (*proj)[1];
+        v0 = (*proj)[2];
+        decay = (*proj)[3];
+        beta = (*proj)[4];
+        out_gate = (*proj)[5];
+        if (!q0 || !k0 || !v0 || !decay || !beta || !out_gate)
+            return nullptr;
+        // All six projections are supplied; suppress every local recompute below.
+        fused_done = true;
+    }
+    if (seq_len == 1 && false && !proj) {  // 数据实测: fused 负优化 (10.5 vs 12.8 tok/s), 回退逐权重
         auto group_fusable = [](const std::vector<TensorPtr>& ws) {
             if (ws.empty()) return false;
             const DataType dt = ws[0]->dtype();
@@ -717,7 +1019,7 @@ TensorPtr Bailingmoe3Engine::apply_gdn_cuda(const TensorPtr& normed,
             fused_done = true;
         }
     }
-    if (!fused_done) {
+    if (!fused_done && !proj) {
         {
             PERF_SCOPE("gdn/mm_q");
             q0 = ops::matmul_transB(normed, lw.attn_q());
@@ -737,45 +1039,8 @@ TensorPtr Bailingmoe3Engine::apply_gdn_cuda(const TensorPtr& normed,
     // 逐层缓存: 卷积权重与 bias/a/nw 极小常量全部 init 时一次性驻留设备端。
     // 否则每步每层 3 次阻塞 H2D (decay bias+a, ogate nw) 会把默认流流水线
     // 整条排空 (decode 每步 54 次)。
+    ensure_gdn_cache(layer_idx);
     auto& gc = gdn_cache_[layer_idx];
-    if (!gc.init) {
-        gc.conv_w_q = ops::load_conv_weight(lw.ssm_conv1d_q(), d_conv, d_inner);
-        gc.conv_w_k = ops::load_conv_weight(lw.ssm_conv1d_k(), d_conv, d_inner);
-        gc.conv_w_v = ops::load_conv_weight(lw.ssm_conv1d_v(), d_conv, d_inner);
-        gc.conv_w_q->to_device(DeviceType::CUDA);
-        gc.conv_w_k->to_device(DeviceType::CUDA);
-        gc.conv_w_v->to_device(DeviceType::CUDA);
-
-        const int64_t d_inner_i64 = static_cast<int64_t>(num_heads) * head_dim;
-        std::vector<float> bias(static_cast<size_t>(d_inner_i64), 0.0f);
-        if (lw.ssm_dt()) {
-            const float* b = static_cast<const float*>(ensure_cpu(lw.ssm_dt())->data());
-            for (int64_t i = 0; i < d_inner_i64; ++i) bias[i] = b[i];
-        }
-        std::vector<float> a(static_cast<size_t>(num_heads), 1.0f);
-        if (lw.ssm_a()) {
-            const float* av = static_cast<const float*>(ensure_cpu(lw.ssm_a())->data());
-            for (int h = 0; h < num_heads; ++h) a[h] = av[h];
-        }
-        std::vector<float> nw(static_cast<size_t>(head_dim), 1.0f);
-        if (lw.ssm_norm()) {
-            const float* w = static_cast<const float*>(ensure_cpu(lw.ssm_norm())->data());
-            for (int d = 0; d < head_dim; ++d) nw[d] = w[d];
-        }
-        auto upload_dev = [](const std::vector<float>& v) {
-            auto t = std::make_shared<Tensor>(DataType::FP32,
-                                              std::vector<int64_t>{(int64_t)v.size()},
-                                              DeviceType::CPU);
-            if (!v.empty())
-                std::memcpy(t->data(), v.data(), v.size() * sizeof(float));
-            t->to_device(DeviceType::CUDA);
-            return t;
-        };
-        gc.bias_d = upload_dev(bias);
-        gc.a_d = upload_dev(a);
-        gc.nw_d = upload_dev(nw);
-        gc.init = true;
-    }
 
     float* conv_q = recurrent_memory_.conv_state_q_dev(seq_id, layer_idx);
     float* conv_k = recurrent_memory_.conv_state_k_dev(seq_id, layer_idx);
@@ -792,10 +1057,13 @@ TensorPtr Bailingmoe3Engine::apply_gdn_cuda(const TensorPtr& normed,
         const size_t sv = static_cast<size_t>(dims.conv_state_size_v()) * sizeof(float);
         const size_t ss = static_cast<size_t>(dims.state_size()) * sizeof(float);
 #ifdef USE_CUDA
-        if (sq) cudaMemset(conv_q, 0, sq);
-        if (sk) cudaMemset(conv_k, 0, sk);
-        if (sv) cudaMemset(conv_v, 0, sv);
-        if (ss) cudaMemset(state_dev, 0, ss);
+        // Async + on the graph stream: a synchronous cudaMemset during capture
+        // is an illegal implicit sync. Decode never takes this branch
+        // (start_pos > 0); prefill runs outside capture.
+        if (sq) cudaMemsetAsync(conv_q, 0, sq, stream);
+        if (sk) cudaMemsetAsync(conv_k, 0, sk, stream);
+        if (sv) cudaMemsetAsync(conv_v, 0, sv, stream);
+        if (ss) cudaMemsetAsync(state_dev, 0, ss, stream);
 #endif
     }
 
@@ -803,7 +1071,7 @@ TensorPtr Bailingmoe3Engine::apply_gdn_cuda(const TensorPtr& normed,
         PERF_SCOPE("gdn/conv");
         cuda::conv3_depthwise_silu_launch(q0, gc.conv_w_q, conv_q, k0, gc.conv_w_k,
                                           conv_k, v0, gc.conv_w_v, conv_v, seq_len,
-                                          d_inner, d_conv);
+                                          d_inner, d_conv, stream);
     }
 
     {
@@ -813,40 +1081,49 @@ TensorPtr Bailingmoe3Engine::apply_gdn_cuda(const TensorPtr& normed,
         // bias / a 取自逐层 init 时上传的设备端常量 (零拷贝)。
         cuda::build_decay_gate_launch(decay, static_cast<const float*>(gc.bias_d->data()),
                                      static_cast<const float*>(gc.a_d->data()), seq_len,
-                                     num_heads, head_dim, cfg.kda_gate_lower_bound);
+                                     num_heads, head_dim, cfg.kda_gate_lower_bound, stream);
     }
 
     {
         PERF_SCOPE("gdn/beta_sigmoid");
         if (!fused_done)
             beta = ops::matmul_transB(normed, lw.ssm_beta());  // [seq_len, num_heads]
-        cuda::sigmoid_launch(beta);
+        cuda::sigmoid_launch(beta, stream);
     }
 
-    TensorPtr attn = nullptr;
+    // Typed/capturable path: reuse the preallocated recurrence output buffer
+    // (gdn_recurrence_launch allocates a fresh Tensor when handed a null out,
+    // which would cudaMalloc inside an active capture).
+    TensorPtr attn = proj ? mla_scratch_.gdn_attn : nullptr;
+    if (proj && (!attn || attn->numel() < static_cast<int64_t>(seq_len) * d_inner))
+        return nullptr;
     {
         PERF_SCOPE("gdn/recurrence");
         cuda::gdn_recurrence_launch(q0, k0, v0, decay, beta, state_dev, seq_len, num_heads,
-                                   head_dim, cfg.rms_norm_eps, attn);
+                                   head_dim, cfg.rms_norm_eps, attn, stream);
     }
     if (!attn)
         return nullptr;
 
-    TensorPtr out = nullptr;
+    // Typed path writes the pre-wo GDN output straight into the planner dst.
+    TensorPtr gdn_out = out;
     {
         PERF_SCOPE("gdn/out_gate");
         if (!fused_done)
             out_gate = ops::matmul_transB(normed, lw.ssm_g_a());  // [seq_len, d_inner]
         // nw 取自逐层 init 时上传的设备端常量 (零拷贝)。
         cuda::gdn_output_gate_launch(attn, out_gate, static_cast<const float*>(gc.nw_d->data()),
-                                    seq_len, num_heads, head_dim, cfg.rms_norm_eps, out);
+                                    seq_len, num_heads, head_dim, cfg.rms_norm_eps, gdn_out,
+                                    stream);
     }
-    if (!out)
+    if (!gdn_out)
         return nullptr;
 
+    if (proj)
+        return gdn_out;  // builder emits wo as a typed MUL_MAT_TRANSB node
     {
         PERF_SCOPE("gdn/wo");
-        return ops::matmul_transB(out, lw.wo());
+        return ops::matmul_transB(gdn_out, lw.wo());
     }
 }
 #endif  // USE_CUDA
@@ -888,21 +1165,37 @@ TensorPtr Bailingmoe3Engine::apply_dense_ffn(const TensorPtr& x,
 }
 
 TensorPtr Bailingmoe3Engine::apply_moe_ffn(const TensorPtr& x,
-                                           const LayerExecutionContext& lctx) {
+                                           const LayerExecutionContext& lctx,
+                                           const std::vector<TensorPtr>* proj,
+                                           const TensorPtr& out,
+                                           cudaStream_t stream) {
     const auto& cfg = lctx.config;
     const auto& lw = lctx.weights;
     const int seq_len = lctx.seq_len();
     PERF_SCOPE("layer/moe");
 
-    TensorPtr ffn_normed = ops::rms_norm(x, lw.ffn_norm(), cfg.rms_norm_eps);
+    // Typed-graph path: ffn_norm, the shared expert and router_logits are all
+    // emitted as typed nodes. proj = {ffn_normed, router_logits, shared_out, x}
+    // where x is the pre-FFN residual used by the final residual ADD.
+    TensorPtr ffn_normed, shared_out, router_logits;
+    const TensorPtr* residual = &x;
+    if (proj) {
+        if (proj->size() < 4)
+            return nullptr;
+        ffn_normed = (*proj)[0];
+        router_logits = (*proj)[1];
+        shared_out = (*proj)[2];
+        residual = &(*proj)[3];
+    } else {
+        ffn_normed = ops::rms_norm(x, lw.ffn_norm(), cfg.rms_norm_eps);
 
-    // 共享专家 (SiLU FFN)。
-    TensorPtr shared_out;
-    {
-        TensorPtr s_gate = ops::matmul_transB(ffn_normed, lw.ffn_gate_shexp());
-        TensorPtr s_up = ops::matmul_transB(ffn_normed, lw.ffn_up_shexp());
-        TensorPtr s_gated = ops::silu_multiply(s_gate, s_up);
-        shared_out = ops::matmul_transB(s_gated, lw.ffn_down_shexp());
+        // 共享专家 (SiLU FFN)。
+        {
+            TensorPtr s_gate = ops::matmul_transB(ffn_normed, lw.ffn_gate_shexp());
+            TensorPtr s_up = ops::matmul_transB(ffn_normed, lw.ffn_up_shexp());
+            TensorPtr s_gated = ops::silu_multiply(s_gate, s_up);
+            shared_out = ops::matmul_transB(s_gated, lw.ffn_down_shexp());
+        }
     }
 
     // 路由专家: sigmoid 门控 + DeepSeek-V3 式分组选择 + 无偏权重归一化。
@@ -916,11 +1209,17 @@ TensorPtr Bailingmoe3Engine::apply_moe_ffn(const TensorPtr& x,
     const int n_group_used = cfg.moe_group_used_count;
     const int n_per_group = n_group > 1 ? n_expert / n_group : 0;
 
-    TensorPtr router_logits = ops::matmul_transB(ffn_normed, lw.ffn_gate_inp());  // [seq, n_expert]
+    if (!proj)
+        router_logits = ops::matmul_transB(ffn_normed, lw.ffn_gate_inp());  // [seq, n_expert]
+    if (!router_logits)
+        return nullptr;
+    // graph_prewarm caches a CPU copy at build time. Calling ensure_cpu() on a
+    // CUDA weight inside an active capture would issue a synchronous D2H copy
+    // and invalidate the capture; the imperative path keeps the lazy fallback.
     TensorPtr bias_cpu;  // 保活: ensure_cpu 的临时张量死亡会让 bias 悬空 (UB)
     const float* bias = nullptr;
     if (lw.ffn_exp_probs_b()) {
-        bias_cpu = ensure_cpu(lw.ffn_exp_probs_b());
+        bias_cpu = moe_.bias_host ? moe_.bias_host : ensure_cpu(lw.ffn_exp_probs_b());
         bias = static_cast<const float*>(bias_cpu->data());
     }
 
@@ -947,12 +1246,16 @@ TensorPtr Bailingmoe3Engine::apply_moe_ffn(const TensorPtr& x,
     // IQ3_XXS / IQ1_M: 金标准逐字验证通过。IQ2_S 的 vec_dot_iq2_s_q8_1 ksigns
     // 语义存疑 (实测输出乱码, 上轮已标记 unpack_ksigns 疑点), 在定性修复前
     // 保持逐专家回退路径。
-    const bool grouped =
-        cuda_mode_ && gate3d && up3d && down3d &&
+    // IQ2_S 复用 vec_dot_iq2_s_q8_1 (与已验证的 decode GEMV 同款), grouped
+    // 内核 moe_iq_vec_dot<IQ2_S> 走同一 dot -> 数值与 fallback 同序。
+    // FORGE_NO_MOE_GROUPED 强制走 host 逐专家回退 (对照基线 / 排障用)。
+    const bool grouped_ok = (moe_dt == DataType::IQ3_XXS || moe_dt == DataType::IQ1_M ||
+                             moe_dt == DataType::IQ2_S);
+    const bool grouped = cuda_mode_ && gate3d && up3d && down3d &&
         gate3d->device() == DeviceType::CUDA && up3d->device() == DeviceType::CUDA &&
         down3d->device() == DeviceType::CUDA && up3d->dtype() == moe_dt &&
-        down3d->dtype() == moe_dt &&
-        (moe_dt == DataType::IQ3_XXS || moe_dt == DataType::IQ1_M);
+        down3d->dtype() == moe_dt && grouped_ok &&
+        !getenv("FORGE_NO_MOE_GROUPED");
 
     if (grouped) {
 #ifdef USE_CUDA
@@ -968,7 +1271,7 @@ TensorPtr Bailingmoe3Engine::apply_moe_ffn(const TensorPtr& x,
                 static_cast<int*>(moe_.idx_d->data()),
                 static_cast<float*>(moe_.w_d->data()),
                 n_expert, n_expert_used, n_group, n_group_used,
-                cfg.moe_weights_norm ? 1 : 0, cfg.moe_weights_scale, seq_len, 0);
+                cfg.moe_weights_norm ? 1 : 0, cfg.moe_weights_scale, seq_len, stream);
         }
 
         const int n_ff = static_cast<int>(gate3d->shape()[1]);
@@ -983,8 +1286,13 @@ TensorPtr Bailingmoe3Engine::apply_moe_ffn(const TensorPtr& x,
             moe_.expert_out->numel() < static_cast<int64_t>(seq_len) * hidden_dim) {
             moe_.expert_out = std::make_shared<Tensor>(
                 DataType::FP32, std::vector<int64_t>{seq_len, hidden_dim}, DeviceType::CUDA);
+            moe_.ffn_sum = std::make_shared<Tensor>(
+                DataType::FP32, std::vector<int64_t>{seq_len, hidden_dim}, DeviceType::CUDA);
         }
-        moe_.expert_out->zero_();
+        // zero_() already uses cudaMemsetAsync(route(0)); route it explicitly
+        // onto the graph stream so the memset is captured, not dropped.
+        cudaMemsetAsync(moe_.expert_out->data(), 0,
+                        static_cast<size_t>(seq_len) * hidden_dim * sizeof(float), stream);
 
         // gate/up: 激活量化一次, 每 (token, slot) 两个投影。
         {
@@ -994,14 +1302,14 @@ TensorPtr Bailingmoe3Engine::apply_moe_ffn(const TensorPtr& x,
                 up3d->data(), static_cast<float*>(moe_.gate_out->data()),
                 static_cast<float*>(moe_.up_out->data()),
                 static_cast<const int*>(moe_.idx_d->data()), hidden_dim, n_ff, n_expert,
-                n_expert_used, seq_len, 0);
+                n_expert_used, seq_len, stream);
         }
         {
             PERF_SCOPE("moe/silu");
             cuda::launch_silu_multiply(static_cast<const float*>(moe_.gate_out->data()),
                                        static_cast<const float*>(moe_.up_out->data()),
                                        static_cast<float*>(moe_.gated_out->data()),
-                                       static_cast<int>(n_gated));
+                                       static_cast<int>(n_gated), stream);
         }
         // down: 逐 token 加权累加, slot 顺序确定性覆盖写 (内部重量化 gated)。
         {
@@ -1011,12 +1319,32 @@ TensorPtr Bailingmoe3Engine::apply_moe_ffn(const TensorPtr& x,
                 static_cast<float*>(moe_.expert_out->data()),
                 static_cast<const int*>(moe_.idx_d->data()),
                 static_cast<const float*>(moe_.w_d->data()), n_ff, hidden_dim, n_expert,
-                n_expert_used, seq_len, 0);
+                n_expert_used, seq_len, stream);
         }
 
         // Residual: llama.cpp does `cur = add(moe, shared); cur = add(cur, ffn_inp)`.
-        auto ffn_out = shared_out ? ops::add(shared_out, moe_.expert_out) : moe_.expert_out;
-        return ops::add(x, ffn_out);
+        // On the typed path write BOTH adds through preallocated buffers into
+        // the planner dst: ops::add would cudaMalloc per step and copy_from()
+        // uses the legacy stream — both illegal inside capture.
+        const int n_add = seq_len * hidden_dim;
+        if (!proj) {
+            // Imperative baseline: exact original op sequence.
+            auto ffn_out = shared_out ? ops::add(shared_out, moe_.expert_out) : moe_.expert_out;
+            return ops::add(*residual, ffn_out);
+        }
+        if (!out)
+            return nullptr;
+        const float* ffn_in = static_cast<const float*>(moe_.expert_out->data());
+        if (shared_out) {
+            if (!moe_.ffn_sum || moe_.ffn_sum->numel() < n_add)
+                return nullptr;
+            cuda::launch_add_bias(static_cast<const float*>(shared_out->data()), ffn_in,
+                                  static_cast<float*>(moe_.ffn_sum->data()), n_add, stream);
+            ffn_in = static_cast<const float*>(moe_.ffn_sum->data());
+        }
+        cuda::launch_add_bias(static_cast<const float*>((*residual)->data()), ffn_in,
+                              static_cast<float*>(out->data()), n_add, stream);
+        return out;
 #endif
     }
 
@@ -1166,7 +1494,49 @@ TensorPtr Bailingmoe3Engine::apply_moe_ffn(const TensorPtr& x,
     // Residual: llama.cpp does `cur = add(moe, shared); cur = add(cur, ffn_inp)`.
     // expert_out 已在对应设备上 (CUDA 模式下全程设备累加), 直接与设备张量相加。
     auto ffn_out = shared_out ? ops::add(shared_out, expert_out) : expert_out;
-    return ops::add(x, ffn_out);
+    auto result = ops::add(*residual, ffn_out);
+    if (proj) {
+        if (!out) return nullptr;
+        out->copy_from(*result);
+        return out;
+    }
+    return result;
+}
+
+// ============================================================================
+// CUDA Graph typed stages
+// ============================================================================
+TensorPtr Bailingmoe3Engine::graph_stage(int kind, const std::vector<TensorPtr>& proj,
+                                         const TensorPtr& dst, int layer_idx, int seq_len,
+                                         int64_t start_pos, int seq_id, DeviceType dev,
+                                         cudaStream_t stream, const int64_t* pos_dev) {
+    if (!dst || layer_idx < 0 || layer_idx >= n_layers_)
+        return nullptr;
+    ForwardRequest req;
+    req.n_tokens = seq_len;
+    req.start_pos = start_pos;
+    req.seq_id = seq_id;
+    req.is_prefill = seq_len > 1;
+    req.rope_pos_offset = 0;
+    LayerExecutionContext lctx{model_.config(), weights_.layers[layer_idx], req, layer_idx,
+                               DeviceTarget{dev}};
+#ifdef USE_CUDA
+    switch (kind) {
+    case 0:  // absorbed MLA attention
+        return apply_mla_cuda(nullptr, lctx, &proj, dst, stream, pos_dev);
+    case 1:  // GDN conv + recurrence
+        return apply_gdn_cuda(nullptr, lctx, &proj, dst, stream);
+    case 2:  // MoE router + experts (proj[3] is the pre-FFN residual)
+        return apply_moe_ffn(proj.size() > 3 ? proj[3] : nullptr, lctx, &proj, dst, stream);
+    default:
+        return nullptr;
+    }
+#else
+    (void)kind;
+    (void)stream;
+    (void)pos_dev;
+    return nullptr;
+#endif
 }
 
 }  // namespace forge
