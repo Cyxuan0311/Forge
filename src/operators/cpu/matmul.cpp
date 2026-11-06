@@ -685,6 +685,24 @@ TensorPtr matmul_transB(const TensorPtr& a, const TensorPtr& b, const TensorPtr&
         float* o_data = static_cast<float*>(out->data());
 
         if (is_quantized_type(b->dtype())) {
+            if (b->dtype() == DataType::PTQ1_0) {
+                PERF_SCOPE("matmul_transB/ptq1_0_fused_gemv");
+                const uint8_t* q_data = static_cast<const uint8_t*>(b->data());
+                constexpr int block_el = 128, block_bytes = 28;
+                int blocks_per_row = (K + block_el - 1) / block_el;
+                size_t row_bytes = (size_t)blocks_per_row * block_bytes;
+                std::vector<float> rx(K);
+                for (int m = 0; m < M; ++m) {
+                    const float* a_row = a_data + m * K;
+                    ops::ptq1_0_prepare_activation(a_row, rx.data(), K);
+                    cpu::parallel_for_chunks_dynamic(N, 64, [&](int n0, int n1) {
+                        for (int n = n0; n < n1; ++n)
+                            o_data[m * N + n] = ops::ptq1_0_row_dot(
+                                q_data + n * row_bytes, rx.data(), K);
+                    });
+                }
+                return out;
+            }
 #ifdef USE_AVX2
             if (b->dtype() == DataType::Q4_0) {
                 if (M == 1) {

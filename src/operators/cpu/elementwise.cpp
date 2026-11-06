@@ -186,6 +186,49 @@ TensorPtr silu_multiply(const TensorPtr& gate, const TensorPtr& up) {
     return out;
 }
 
+TensorPtr situ_multiply(const TensorPtr& gate, const TensorPtr& up, float situ_beta,
+                        float situ_linear_beta) {
+    // SiTU-GLU: bias*tanh(g/bias)*sigmoid(g) * (lb>0 ? lb*tanh(u/lb) : u).
+    // FP32-only (matches the reference's fp32 SiTU nonlinearity).
+    DataType dt = gate->dtype();
+    auto out = std::make_shared<Tensor>(dt, gate->shape(), gate->device());
+    int n = static_cast<int>(gate->numel());
+
+    if (gate->device() == DeviceType::CUDA) {
+#ifdef USE_CUDA
+        if (dt != DataType::FP32 || up->dtype() != DataType::FP32) {
+            throw std::runtime_error(
+                std::string("ops::situ_multiply (CUDA): FP32 only; got '") + dtype_name(dt) +
+                "' and '" + dtype_name(up->dtype()) + "'.");
+        }
+        cuda::launch_situ_multiply(static_cast<const float*>(gate->data()),
+                                   static_cast<const float*>(up->data()),
+                                   static_cast<float*>(out->data()), situ_beta, situ_linear_beta,
+                                   n, 0);
+#endif
+    } else {
+        if (dt != DataType::FP32 || up->dtype() != DataType::FP32) {
+            throw std::runtime_error(
+                std::string("ops::situ_multiply (CPU): FP32 only; got '") + dtype_name(dt) +
+                "' and '" + dtype_name(up->dtype()) + "'.");
+        }
+        PERF_SCOPE("situ_multiply/cpu");
+        const float* g_data = static_cast<const float*>(gate->data());
+        const float* u_data = static_cast<const float*>(up->data());
+        float* o_data = static_cast<float*>(out->data());
+        for (int i = 0; i < n; ++i) {
+            const float g = g_data[i];
+            const float silu_part =
+                situ_beta * std::tanh(g / situ_beta) / (1.0f + std::exp(-g));
+            const float u = u_data[i];
+            const float up_part =
+                situ_linear_beta > 0.0f ? situ_linear_beta * std::tanh(u / situ_linear_beta) : u;
+            o_data[i] = silu_part * up_part;
+        }
+    }
+    return out;
+}
+
 TensorPtr gelu_multiply(const TensorPtr& gate, const TensorPtr& up) {
     // Gated activation: GELU(gate) * up (GeGLU). Output dtype follows gate.
     // GELU is whitelisted in the dtype contract (6-A-4); BF16 retired from

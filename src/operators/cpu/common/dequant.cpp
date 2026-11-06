@@ -3,7 +3,11 @@
 // Referenced by forge::data_type_traits[].dequant_row via quant_traits.cpp.
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <utility>
+#include <vector>
 
 #include "dequant.h"
 #include "quant_helpers.h"
@@ -701,6 +705,243 @@ void dequantize_iq1_m_row(const uint8_t* q_data, float* out, int K, int row) {
             qh += 2;
         }
     }
+}
+
+// ---- PTQ1_0: Prism private ternary GGUF format (type 143) ----
+// Block (28 bytes / 128 trits): qs[0..23], qh[24..25], fp16 d[26..27].
+// Trits are base-3 packed, 5 per byte, in three level-major runs.
+namespace {
+std::vector<int32_t> g_ptq1_sign_values;
+std::vector<std::pair<int, int>> g_ptq1_sign_ranges;  // (width, offset)
+
+const int32_t* ptq1_signs_for_width(int K) {
+    for (const auto& r : g_ptq1_sign_ranges)
+        if (r.first == K)
+            return g_ptq1_sign_values.data() + r.second;
+    return nullptr;
+}
+}  // namespace
+
+void set_ptq1_0_hadamard(const int32_t* sign_values, int n_values,
+                         const int32_t* sign_widths, int n_widths) {
+    g_ptq1_sign_values.assign(sign_values, sign_values + n_values);
+    g_ptq1_sign_ranges.clear();
+    int off = 0;
+    for (int i = 0; i < n_widths; ++i) {
+        g_ptq1_sign_ranges.emplace_back(sign_widths[i], off);
+        off += sign_widths[i];
+    }
+}
+
+const int32_t* ptq1_0_hadamard_signs(int K) { return ptq1_signs_for_width(K); }
+
+const int32_t* ptq1_0_hadamard_all(int* count) {
+    if (count)
+        *count = static_cast<int>(g_ptq1_sign_values.size());
+    return g_ptq1_sign_values.empty() ? nullptr : g_ptq1_sign_values.data();
+}
+
+int ptq1_0_hadamard_offset(int K) {
+    for (const auto& r : g_ptq1_sign_ranges)
+        if (r.first == K)
+            return r.second;
+    return -1;
+}
+
+void dequantize_ptq1_0_row(const uint8_t* q_data, float* out, int K, int row) {
+    constexpr int BLK = 128;
+    constexpr int B_BYTES = 28;
+    constexpr int H = 1024;
+    static const int kPow3[5] = {1, 3, 9, 27, 81};
+    const int blocks_per_row = (K + BLK - 1) / BLK;
+    const uint8_t* row_ptr = q_data + static_cast<size_t>(row) * blocks_per_row * B_BYTES;
+
+    for (int bi = 0; bi < blocks_per_row; ++bi) {
+        const uint8_t* b = row_ptr + bi * B_BYTES;
+        uint16_t d_bits;
+        std::memcpy(&d_bits, b + 26, sizeof(d_bits));
+        const float d = fp16_to_fp32(d_bits);
+        const int base = bi * BLK;
+        for (int e = 0; e < BLK && base + e < K; ++e) {
+            int byte, level;
+            if (e < 80) {
+                byte = e % 16;
+                level = e / 16;
+            } else if (e < 120) {
+                const int r = e - 80;
+                byte = 16 + r % 8;
+                level = r / 8;
+            } else {
+                const int r = e - 120;
+                byte = 24 + r % 2;
+                level = r / 2;
+            }
+            // Prism scales the 5-digit base-3 code into [0,256):
+            //   q = (code*256 + 242)/243
+            // Recover trit n with the reference trick (ggml-quants.c
+            // dequantize_row_ptq1_0): xi = ((uint8_t)(q * 3^n) * 3) >> 8.
+            // A plain (q / 3^n) % 3 decodes a different packing: values still
+            // land in {-d,0,d} and the distribution looks sane, but every
+            // individual trit is wrong (that was the residual garbling).
+            const uint8_t q = static_cast<uint8_t>(b[byte] * kPow3[level]);
+            const int trit = ((static_cast<uint16_t>(q) * 3) >> 8) - 1;
+            out[base + e] = d * static_cast<float>(trit);
+        }
+    }
+
+    // Undo the rotation Prism folded into the stored weights.
+    // rot = H/sqrt(H), H[i][j] = (-1)^popcount(i&j) (symmetric, orthogonal).
+    // Runtime forward: x' = H D x / sqrt(H), hence y = W_s x' = (W_s H D / sqrt(H)) x.
+    // For a row vector w_s: w_s H D / sqrt(H) = (WHT(w_s) * sign) / 32.
+    // The identical expression restores the primal basis for token_embd rows
+    // (h = D (H z) / sqrt(H)), so all PTQ1_0 tensors share this path and no
+    // engine / matmul / graph change is needed.
+    // A/B: skip the undone Hadamard rotation entirely (raw ternary weights).
+    // FORGE_PTQ1_NO_HADAMARD=1 isolates whether the residual garbling comes
+    // from the rotation layer or from the engine/matmul path.
+    if (std::getenv("FORGE_PTQ1_NO_HADAMARD")) {
+        if (std::getenv("FORGE_PTQ1_DEBUG")) {
+            static int no_h_dbg = 0;
+            if (no_h_dbg++ < 2)
+                std::fprintf(stderr, "[ptq1] Hadamard DISABLED (K=%d row=%d)\n", K, row);
+        }
+        return;
+    }
+
+    const int32_t* signs = ptq1_signs_for_width(K);
+    constexpr float kInvSqrt = 1.0f / 32.0f;
+    for (int off = 0; off + H <= K; off += H) {
+        float* v = out + off;
+        for (int h = 1; h < H; h <<= 1) {
+            for (int i = 0; i < H; i += 2 * h) {
+                for (int j = 0; j < h; ++j) {
+                    const float a = v[i + j], c = v[i + j + h];
+                    v[i + j] = a + c;
+                    v[i + j + h] = a - c;
+                }
+            }
+        }
+        for (int j = 0; j < H; ++j) {
+            const float s = signs ? static_cast<float>(signs[off + j]) : 1.0f;
+            v[j] *= s * kInvSqrt;
+        }
+    }
+
+    // GDN v-grouped (prism.hadamard.gdn_v_grouped=1): only the ssm_out
+    // projection (K=6144) reads its value heads in tiled order. The reference
+    // runtime permutes the activation [hd, nk, rep] -> [hd, rep, nk] before
+    // the rotation; undoing that on the weight row is the inverse permutation
+    // applied after WHT+sign. FORGE_PTQ1_NO_GDN_PERM=1 disables it for A/B.
+    if (K == 6144 && !std::getenv("FORGE_PTQ1_NO_GDN_PERM")) {
+        constexpr int HD = 128, NK = 16, REP = 3;  // 6144 = HD*NK*REP
+        float tmp[6144];
+        for (int i2 = 0; i2 < REP; ++i2)
+            for (int i1 = 0; i1 < NK; ++i1)
+                for (int i0 = 0; i0 < HD; ++i0) {
+                    const int q = i0 + i1 * HD + i2 * HD * NK;
+                    const int p = i0 + i2 * HD + i1 * HD * REP;
+                    tmp[q] = out[p];
+                }
+        std::memcpy(out, tmp, K * sizeof(float));
+    }
+
+    if (std::getenv("FORGE_PTQ1_DEBUG")) {
+        static int printed = 0;
+        if (printed < 4) {
+            ++printed;
+            std::fprintf(stderr,
+                         "[ptq1] K=%d row=%d signs=%d ranges=%zu out=%.5f %.5f %.5f %.5f\n",
+                         K, row, signs ? 1 : 0, g_ptq1_sign_ranges.size(), out[0], out[1],
+                         out[2], out[3]);
+        }
+    }
+}
+
+// ---- Fused PTQ1_0 GEMV (activation-side WHT) ----
+// The ordinary dequant path runs the Walsh-Hadamard transform once PER ROW
+// (N rows x K.logK ops), which dominates CPU decode. Because WHT is symmetric
+// and orthogonal, y = W_real.x with W_real = (WHT(T)*sign/32) equals
+// y = T.(WHT(sign*xp)/32) where xp = x with the GDN permutation undone. So we
+// transform the activation ONCE (O(K.logK)) and share it across all N rows;
+// each row is then just a ternary dot product with rx. No FP32 weight
+// materialization, no per-row WHT.
+void ptq1_0_prepare_activation(const float* x, float* rx, int K) {
+    constexpr int H = 1024;
+    constexpr float kInvSqrt = 1.0f / 32.0f;
+
+    // GDN v-grouped perm inverse (only ssm_out, K=6144). xp[p] = x[q(p)].
+    if (K == 6144 && !std::getenv("FORGE_PTQ1_NO_GDN_PERM")) {
+        constexpr int HD = 128, NK = 16, REP = 3;  // 6144 = HD*NK*REP
+        for (int i2 = 0; i2 < REP; ++i2)
+            for (int i1 = 0; i1 < NK; ++i1)
+                for (int i0 = 0; i0 < HD; ++i0) {
+                    const int p_idx = i0 + i2 * HD + i1 * HD * REP;
+                    const int q_idx = i0 + i1 * HD + i2 * HD * NK;
+                    rx[p_idx] = x[q_idx];
+                }
+    } else {
+        for (int k = 0; k < K; ++k)
+            rx[k] = x[k];
+    }
+
+    const int32_t* signs = ptq1_signs_for_width(K);
+
+    if (std::getenv("FORGE_PTQ1_NO_HADAMARD")) {
+        return;  // raw ternary path: rx = x (or permuted x)
+    }
+
+    for (int off = 0; off + H <= K; off += H) {
+        for (int j = 0; j < H; ++j)
+            rx[off + j] *= signs ? static_cast<float>(signs[off + j]) : 1.0f;
+    }
+    for (int off = 0; off + H <= K; off += H) {
+        float* v = rx + off;
+        for (int h = 1; h < H; h <<= 1)
+            for (int i = 0; i < H; i += 2 * h)
+                for (int j = 0; j < h; ++j) {
+                    const float a = v[i + j], c = v[i + j + h];
+                    v[i + j] = a + c;
+                    v[i + j + h] = a - c;
+                }
+    }
+    for (int k = 0; k < K; ++k)
+        rx[k] *= kInvSqrt;
+}
+
+// Ternary dot product of one PTQ1_0 weight row against the transformed
+// activation rx. Returns the d-scaled sum (no WHT/sign/perm: those live in rx).
+float ptq1_0_row_dot(const uint8_t* q_row, const float* rx, int K) {
+    constexpr int BLK = 128;
+    constexpr int B_BYTES = 28;
+    static const int kPow3[5] = {1, 3, 9, 27, 81};
+    const int blocks = (K + BLK - 1) / BLK;
+    float acc = 0.0f;
+    for (int bi = 0; bi < blocks; ++bi) {
+        const uint8_t* b = q_row + bi * B_BYTES;
+        uint16_t d_bits;
+        std::memcpy(&d_bits, b + 26, sizeof(d_bits));
+        const float d = fp16_to_fp32(d_bits);
+        const int base = bi * BLK;
+        for (int e = 0; e < BLK && base + e < K; ++e) {
+            int byte, level;
+            if (e < 80) {
+                byte = e % 16;
+                level = e / 16;
+            } else if (e < 120) {
+                const int r = e - 80;
+                byte = 16 + r % 8;
+                level = r / 8;
+            } else {
+                const int r = e - 120;
+                byte = 24 + r % 2;
+                level = r / 2;
+            }
+            const uint8_t q = static_cast<uint8_t>(b[byte] * kPow3[level]);
+            const int trit = ((static_cast<uint16_t>(q) * 3) >> 8) - 1;
+            acc += d * static_cast<float>(trit) * rx[base + e];
+        }
+    }
+    return acc;
 }
 
 }  // namespace ops
