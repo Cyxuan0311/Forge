@@ -10,6 +10,7 @@
 #include <sstream>
 
 #include "forge/logger.h"
+#include "forge/unicode_nfc.h"
 
 namespace forge {
 
@@ -978,6 +979,20 @@ std::vector<std::string> Tokenizer::bpe_pre_tokenize(const std::string& text) co
         return bpe_pre_tokenize_spark25(text);
     }
 
+    // hunyuan (Hy-MT2): llama.cpp LLAMA_VOCAB_PRE_TYPE_HUNYUAN — the qwen2 /
+    // stablelm2 rule set, deliberately NOT the spark2_5 one (single digits,
+    // no {1,3} grouping).
+    if (pre_type_ == "hunyuan") {
+        return bpe_pre_tokenize_hunyuan(text);
+    }
+
+    // raon (Raon-1 mini): llama.cpp LLAMA_VOCAB_PRE_TYPE_RAON — NFC-normalized
+    // CJK runs, letters+marks with single-space separators, and right-aligned
+    // groups of up to 3 digits.
+    if (pre_type_ == "raon") {
+        return bpe_pre_tokenize_raon(text);
+    }
+
     // gemma4 (SPM-style BPE): the normalizer already replaced spaces with ▁;
     // llama.cpp only splits on newline runs so that BPE merge lookup never
     // sees a newline inside a token ("[^\n]+|[\n]+").
@@ -1119,6 +1134,319 @@ std::vector<std::string> Tokenizer::bpe_pre_tokenize_spark25(const std::string& 
     return chunks;
 }
 
+// Mirrors llama.cpp's LLAMA_VOCAB_PRE_TYPE_HUNYUAN regex (grouped with
+// QWEN2 / STABLELM2 / SOLAR_OPEN):
+//   (?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])
+//   | [^\r\n\p{L}\p{N}]?\p{L}+
+//   | \p{N}
+//   |  ?[^\s\p{L}\p{N}]+[\r\n]*
+//   | \s*[\r\n]+
+//   | \s+(?!\S)
+//   | \s+
+// CJK, Hangul, Hiragana and Katakana all classify as letters (\p{L}) here, so
+// alt2 covers CJK runs exactly as the regex engine does. \p{N} is a single
+// digit, NOT a \p{N}{1,3} group (that is spark2_5 / hunyuan-dense).
+std::vector<std::string> Tokenizer::bpe_pre_tokenize_hunyuan(const std::string& text) const {
+    std::vector<std::string> chunks;
+
+    // Decode to codepoints with their byte offsets.
+    std::vector<uint32_t> cpts;
+    std::vector<size_t> boff;
+    size_t off = 0;
+    while (off < text.size()) {
+        size_t s = off;
+        uint32_t cp = utf8_to_unicode(text, off);
+        cpts.push_back(cp);
+        boff.push_back(s);
+    }
+    boff.push_back(text.size());
+    const size_t n = cpts.size();
+
+    auto emit = [&](size_t i, size_t len) {
+        size_t a = boff[i], b = boff[i + len];
+        chunks.push_back(text.substr(a, b - a));
+    };
+
+    auto letterish = [](UC c) { return c == UC::LETTER || c == UC::ACCENT || c == UC::CJK; };
+    auto punctish = [&letterish](uint32_t cp, UC c) {
+        // [^\s\p{L}\p{N}]: not whitespace, not a letter, not a digit.
+        if (c == UC::WS) return false;
+        if (cp == '\r' || cp == '\n') return false;
+        return !letterish(c) && !u_is_digit(cp);
+    };
+
+    size_t i = 0;
+    while (i < n) {
+        uint32_t cp = cpts[i];
+        UC cl = u_class(cp);
+        size_t consume = 1;
+        bool matched = false;
+
+        // alt1: (?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])
+        if (!matched && cp == '\'' && i + 1 < n) {
+            uint32_t p1 = cpts[i + 1];
+            auto ci = [](uint32_t c, char a) { return c == (uint32_t)a || c == (uint32_t)(a - 32); };
+            if (ci(p1, 's') || ci(p1, 't') || ci(p1, 'm') || ci(p1, 'd')) {
+                consume = 2;
+                matched = true;
+            } else if (i + 2 < n) {
+                uint32_t p2 = cpts[i + 2];
+                if ((ci(p1, 'r') && ci(p2, 'e')) || (ci(p1, 'v') && ci(p2, 'e')) ||
+                    (ci(p1, 'l') && ci(p2, 'l'))) {
+                    consume = 3;
+                    matched = true;
+                }
+            }
+        }
+        // alt2: [^\r\n\p{L}\p{N}]?\p{L}+  (prefix may be anything except
+        // \r \n letter digit — notably space, punctuation and symbols)
+        if (!matched) {
+            if (letterish(cl)) {
+                size_t j = i;
+                while (j < n && letterish(u_class(cpts[j]))) ++j;
+                consume = j - i;
+                matched = true;
+            } else {
+                bool prefix_ok = cp != '\r' && cp != '\n' && !letterish(cl) && !u_is_digit(cp);
+                if (prefix_ok && i + 1 < n && letterish(u_class(cpts[i + 1]))) {
+                    size_t j = i + 1;
+                    while (j < n && letterish(u_class(cpts[j]))) ++j;
+                    consume = j - i;
+                    matched = true;
+                }
+            }
+        }
+        // alt3: \p{N}  — a single digit
+        if (!matched && u_is_digit(cp)) {
+            consume = 1;
+            matched = true;
+        }
+        // alt4:  ?[^\s\p{L}\p{N}]+[\r\n]*  (optional literal space, then a run
+        // of punct/symbol/other, with trailing newlines attached)
+        if (!matched) {
+            size_t j = i;
+            size_t start = i;
+            if (cpts[j] == ' ' && j + 1 < n && punctish(cpts[j + 1], u_class(cpts[j + 1]))) {
+                ++j;  // include the optional literal space
+            }
+            bool any = false;
+            while (j < n && punctish(cpts[j], u_class(cpts[j]))) {
+                ++j;
+                any = true;
+            }
+            if (any) {
+                while (j < n && (cpts[j] == '\r' || cpts[j] == '\n')) ++j;  // [\r\n]*
+                consume = j - start;
+                matched = true;
+            }
+        }
+        // alt5: \s*[\r\n]+  — a whitespace run whose tail is newlines. Match
+        // ends right after the LAST newline of the run (greedy \s* backtracked
+        // to the last \r/\n).
+        if (!matched && cl == UC::WS) {
+            size_t j = i;
+            while (j < n && u_class(cpts[j]) == UC::WS) ++j;
+            size_t m = 0;  // largest m in (i, j] with cpts[m-1] in {\r, \n}
+            for (size_t t = i; t < j; ++t) {
+                if (cpts[t] == '\r' || cpts[t] == '\n') m = t + 1;
+            }
+            if (m > i) {
+                consume = m - i;
+                matched = true;
+            }
+        }
+        // alt6: \s+(?!\S)  — whitespace run not followed by a non-space:
+        // whole run at EOF, else all but the last whitespace char.
+        if (!matched && cl == UC::WS) {
+            size_t j = i;
+            while (j < n && u_class(cpts[j]) == UC::WS) ++j;
+            if (j == n) {
+                consume = j - i;
+                matched = true;
+            } else if ((j - i) >= 2) {
+                consume = (j - i) - 1;
+                matched = true;
+            }
+        }
+        // alt7: \s+
+        if (!matched && cl == UC::WS) {
+            size_t j = i;
+            while (j < n && u_class(cpts[j]) == UC::WS) ++j;
+            consume = j - i;
+            matched = true;
+        }
+        // fallback: a single codepoint
+        if (!matched) consume = 1;
+        emit(i, consume);
+        i += consume;
+    }
+    return chunks;
+}
+
+// Mirrors llama.cpp's LLAMA_VOCAB_PRE_TYPE_RAON (used by Raon-1 mini):
+//   ' ?[一-龥぀-ゟ゠-ヿ]+'                              (optional space + CJK run)
+//   | ' ?(?:(?:(?!CJK-excl)\p{L})\p{M}*)+(?: (?:(?:(?!CJK-excl)\p{L})\p{M}*)+)*'
+//   | '\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))'          (right-aligned ≤3-digit groups)
+//   | ' ?[^\s\p{L}\p{N}]+[\r\n/]*'
+//   | '\s*[\r\n]+' | '\s+(?!\S)' | '\s+'
+// Here CJK-excl is the regex's exclusion class: U+4E00-U+9FA5 (Han),
+// U+3040-U+309F (Hiragana) and U+30A0-U+30FF (Katakana) only — every other
+// letter (incl. Han Ext A/B, Hangul, Cyrillic, …) matches \p{L}. Text is
+// NFC-normalized before pre-tokenization (see encode_bpe).
+std::vector<std::string> Tokenizer::bpe_pre_tokenize_raon(const std::string& text) const {
+    std::vector<std::string> chunks;
+
+    std::vector<uint32_t> cpts;
+    std::vector<size_t> boff;
+    size_t off = 0;
+    while (off < text.size()) {
+        size_t s = off;
+        uint32_t cp = utf8_to_unicode(text, off);
+        cpts.push_back(cp);
+        boff.push_back(s);
+    }
+    boff.push_back(text.size());
+    const size_t n = cpts.size();
+
+    auto emit = [&](size_t i, size_t len) {
+        size_t a = boff[i], b = boff[i + len];
+        chunks.push_back(text.substr(a, b - a));
+    };
+
+    // The regex's CJK exclusion class (matched by alt1 instead of \p{L}).
+    auto excl = [](uint32_t c) {
+        return (c >= 0x4E00 && c <= 0x9FA5) || (c >= 0x3040 && c <= 0x309F) ||
+               (c >= 0x30A0 && c <= 0x30FF);
+    };
+    auto letterish = [&excl](uint32_t c) {
+        UC cl = u_class(c);
+        return (cl == UC::LETTER || cl == UC::CJK) && !excl(c);
+    };
+    auto markish = [](uint32_t c) { return u_class(c) == UC::ACCENT; };
+    auto punctish = [&](uint32_t cp, UC c) {
+        // [^\s\p{L}\p{N}]: not whitespace, not a letter, not a digit.
+        if (c == UC::WS) return false;
+        if (cp == '\r' || cp == '\n') return false;
+        return !letterish(cp) && !u_is_digit(cp);
+    };
+
+    size_t i = 0;
+    while (i < n) {
+        uint32_t cp = cpts[i];
+        UC cl = u_class(cp);
+        size_t consume = 1;
+        bool matched = false;
+
+        // alt1: ' ?[一-龥぀-ゟ゠-ヿ]+'
+        if (!matched) {
+            size_t j = i;
+            if (cpts[j] == ' ') ++j;
+            size_t start = j;
+            while (j < n && excl(cpts[j])) ++j;
+            if (j > start) {
+                consume = j - i;
+                matched = true;
+            }
+        }
+        // alt2: ' ?(?:(?:(?!CJK)\p{L})\p{M}*)+(?: (?:(?:(?!CJK)\p{L})\p{M}*)+)*'
+        if (!matched) {
+            size_t j = i;
+            if (cpts[j] == ' ' && j + 1 < n && letterish(cpts[j + 1])) ++j;
+            size_t start = j;
+            size_t groups = 0;
+            auto scan_group = [&](size_t& p) {
+                size_t cnt = 0;
+                while (p < n && letterish(cpts[p])) {
+                    ++p;
+                    while (p < n && markish(cpts[p])) ++p;  // \p{M}* after the letter
+                    ++cnt;
+                }
+                return cnt;
+            };
+            groups += scan_group(j);
+            // (?: SP (?:letter marks*)+)* — exactly one space before each group set
+            while (j < n && cpts[j] == ' ') {
+                size_t p = j + 1;
+                if (p < n && letterish(cpts[p])) {
+                    ++j;  // consume the single separating space
+                    groups += scan_group(p);
+                    j = p;
+                } else {
+                    break;
+                }
+            }
+            if (groups > 0) {
+                consume = j - i;
+                matched = true;
+            }
+        }
+        // alt3: \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))
+        if (!matched && u_is_digit(cp)) {
+            size_t j = i;
+            while (j < n && u_is_digit(cpts[j])) ++j;
+            const size_t len = j - i;
+            consume = ((len - 1) % 3) + 1;  // right-aligned groups of 3
+            matched = true;
+        }
+        // alt4:  ?[^\s\p{L}\p{N}]+[\r\n/]*  (optional literal space, then a run
+        // of punct/symbol/other, with trailing newlines or slashes attached)
+        if (!matched) {
+            size_t j = i;
+            size_t start = i;
+            if (cpts[j] == ' ' && j + 1 < n && punctish(cpts[j + 1], u_class(cpts[j + 1]))) {
+                ++j;  // include the optional literal space
+            }
+            bool any = false;
+            while (j < n && punctish(cpts[j], u_class(cpts[j]))) {
+                ++j;
+                any = true;
+            }
+            if (any) {
+                while (j < n && (cpts[j] == '\r' || cpts[j] == '\n' || cpts[j] == '/')) ++j;  // [\r\n/]*
+                consume = j - start;
+                matched = true;
+            }
+        }
+        // alt5: \s*[\r\n]+  — whitespace run ending at the last newline of the run
+        if (!matched && cl == UC::WS) {
+            size_t j = i;
+            while (j < n && u_class(cpts[j]) == UC::WS) ++j;
+            size_t m = 0;
+            for (size_t t = i; t < j; ++t) {
+                if (cpts[t] == '\r' || cpts[t] == '\n') m = t + 1;
+            }
+            if (m > i) {
+                consume = m - i;
+                matched = true;
+            }
+        }
+        // alt6: \s+(?!\S)  — whole run at EOF, else all but the last whitespace char
+        if (!matched && cl == UC::WS) {
+            size_t j = i;
+            while (j < n && u_class(cpts[j]) == UC::WS) ++j;
+            if (j == n) {
+                consume = j - i;
+                matched = true;
+            } else if ((j - i) >= 2) {
+                consume = (j - i) - 1;
+                matched = true;
+            }
+        }
+        // alt7: \s+
+        if (!matched && cl == UC::WS) {
+            size_t j = i;
+            while (j < n && u_class(cpts[j]) == UC::WS) ++j;
+            consume = j - i;
+            matched = true;
+        }
+        // fallback: a single codepoint
+        if (!matched) consume = 1;
+        emit(i, consume);
+        i += consume;
+    }
+    return chunks;
+}
+
 std::vector<std::string> Tokenizer::bpe_apply(const std::vector<std::string>& word) const {
     if (word.size() <= 1)
         return word;
@@ -1224,8 +1552,11 @@ std::vector<int32_t> Tokenizer::encode_bpe(const std::string& text, bool add_bos
         return result;
     }
 
-    // Pre-tokenize
-    auto chunks = bpe_pre_tokenize(text);
+    // Pre-tokenize (the raon pre-tokenizer is fed NFC-normalized text, as in
+    // llama.cpp and the HF tokenizer)
+    std::string norm_text;
+    const std::string& pre_text = (pre_type_ == "raon") ? (norm_text = nfc_normalize(text)) : text;
+    auto chunks = bpe_pre_tokenize(pre_text);
 
     for (const auto& chunk : chunks) {
         // Convert to byte-level representation

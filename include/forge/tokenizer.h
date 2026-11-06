@@ -99,6 +99,23 @@ private:
     // Used when tokenizer.ggml.pre == "spark2_5".
     std::vector<std::string> bpe_pre_tokenize_spark25(const std::string& text) const;
 
+    // hunyuan pre-tokenization (llama.cpp LLAMA_VOCAB_PRE_TYPE_HUNYUAN, same
+    // rule set as qwen2/stablelm2): case-insensitive English contractions,
+    // optional single non-letter/digit prefix on letters, single digits,
+    // punctuation+newline runs, newline-terminated whitespace runs, and the
+    // trailing-whitespace backtrack rule. Used when tokenizer.ggml.pre ==
+    // "hunyuan". The GGUF for Hy-MT2-7B carries pre="hunyuan".
+    std::vector<std::string> bpe_pre_tokenize_hunyuan(const std::string& text) const;
+
+    // raon pre-tokenization (llama.cpp LLAMA_VOCAB_PRE_TYPE_RAON, used by
+    // Raon-1 mini): optional leading space, CJK runs in the three CJK ranges
+    // only (U+4E00-9FA5 / U+3040-309F / U+30A0-30FF), non-CJK letters with
+    // combining marks joined by single spaces, right-aligned groups of up to 3
+    // digits, punctuation runs with optional newlines or slashes, newline runs,
+    // and the trailing-whitespace backtrack rule. The text is NFC-normalized
+    // first (see encode_bpe). Used when tokenizer.ggml.pre == "raon".
+    std::vector<std::string> bpe_pre_tokenize_raon(const std::string& text) const;
+
     // Apply BPE merges to a word
     std::vector<std::string> bpe_apply(const std::vector<std::string>& word) const;
 
