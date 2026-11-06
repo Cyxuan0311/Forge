@@ -91,6 +91,9 @@ const PATHS: Record<string, string> = {
   trash:
     '<path d="M4 7h16"/><path d="M9 7V5h6v2"/>' +
     '<path d="M6 7l1 13h10l1-13"/>',
+
+  // Activity pulse — per-turn token usage / performance.
+  gauge: '<path d="M3 12h4l3-8 4 16 3-8h4"/>',
 }
 
 export const ICON_NAMES = Object.keys(PATHS)

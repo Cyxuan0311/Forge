@@ -654,6 +654,76 @@ body {
   opacity: 0.45;
   cursor: default;
 }
+/* Token-usage trigger while its popover is open. */
+.act.on {
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+}
+
+/* ---- per-turn token usage popover ---- */
+/* Anchored to the gauge button, right-aligned so it never runs off the
+   message column; opens above the actions row where there is always room. */
+.tokwrap {
+  position: relative;
+  display: inline-flex;
+}
+.tokpop {
+  position: absolute;
+  bottom: calc(100% + 10px);
+  right: 0;
+  z-index: 40;
+  min-width: 240px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-elev);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.18);
+  font-size: 12.5px;
+  animation: tokpop-in 0.14s ease;
+}
+@keyframes tokpop-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+.tokpop-title {
+  font-size: 13px;
+  font-weight: 650;
+  margin-bottom: 4px;
+}
+.tokpop-group + .tokpop-group {
+  margin-top: 10px;
+  padding-top: 9px;
+  border-top: 1px solid var(--border);
+}
+.tokpop-group-title {
+  color: var(--text-dim);
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  margin-bottom: 3px;
+}
+.tokpop-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 18px;
+  padding: 2px 0;
+  font-variant-numeric: tabular-nums;
+}
+.tokpop-label {
+  color: var(--text-dim);
+}
+.tokpop-value {
+  font-weight: 600;
+  white-space: nowrap;
+}
 @media (hover: none) {
   .actions {
     opacity: 1;

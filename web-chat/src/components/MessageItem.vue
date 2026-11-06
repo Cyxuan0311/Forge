@@ -23,6 +23,98 @@ const copied = ref(false)
 const canRegenerate = computed(() => props.message.role !== 'user')
 const body = computed(() => renderMd(props.message.text || ''))
 
+// ---- token usage popover ----
+/** Popover visibility; hover keeps it open, touch taps it. */
+const showTok = ref(false)
+let tokTimer = 0
+
+function tokEnter(): void {
+  window.clearTimeout(tokTimer)
+  showTok.value = true
+}
+
+function tokLeave(): void {
+  window.clearTimeout(tokTimer)
+  tokTimer = window.setTimeout(() => (showTok.value = false), 120)
+}
+
+/** One labelled row of the popover. */
+interface TokRow {
+  label: string
+  value: string
+}
+
+interface TokGroup {
+  title: string
+  rows: TokRow[]
+}
+
+/**
+ * Token + performance breakdown for this turn, grouped for the popover.
+ *
+ * Token counts and prefill/decode timings come from the server's `usage`;
+ * TTFT and the round trip are client-measured. The reasoning/answer split is
+ * NOT reported by the server, so it is estimated from each part's share of the
+ * output characters and explicitly labelled as such.
+ */
+const tokenGroups = computed<TokGroup[]>(() => {
+  const s: MessageStats | undefined = props.message.stats
+  if (!s) return []
+  const fmt = (v: number) => (v >= 1000 ? v.toLocaleString('en-US') : String(v))
+  const ms = (v: number) =>
+    v >= 1000 ? (v / 1000).toFixed(2) + ' s' : Math.round(v) + ' ms'
+  const groups: TokGroup[] = []
+
+  if (s.prompt_tokens !== undefined || s.completion_tokens !== undefined) {
+    const rows: TokRow[] = []
+    if (s.prompt_tokens !== undefined) rows.push({ label: 'Input', value: fmt(s.prompt_tokens) })
+    if (s.completion_tokens !== undefined)
+      rows.push({ label: 'Output', value: fmt(s.completion_tokens) })
+    if (s.prompt_tokens !== undefined && s.completion_tokens !== undefined)
+      rows.push({ label: 'Total', value: fmt(s.prompt_tokens + s.completion_tokens) })
+    const reasoning = props.message.reasoning ?? ''
+    const text = props.message.text ?? ''
+    if (s.completion_tokens !== undefined && reasoning) {
+      const chars = reasoning.length + text.length
+      if (chars > 0) {
+        const rTok = Math.round((s.completion_tokens * reasoning.length) / chars)
+        rows.push({ label: 'Reasoning (est.)', value: fmt(rTok) })
+        rows.push({ label: 'Answer (est.)', value: fmt(s.completion_tokens - rTok) })
+      }
+    }
+    if (rows.length) groups.push({ title: 'Tokens', rows })
+  }
+
+  const perf: TokRow[] = []
+  if (s.prefill_ms !== undefined && s.prefill_ms > 0) {
+    perf.push({ label: 'Prefill', value: ms(s.prefill_ms) })
+    if (s.prompt_tokens !== undefined && s.prompt_tokens > 0)
+      perf.push({
+        label: 'Prefill speed',
+        value: ((s.prompt_tokens / s.prefill_ms) * 1000).toFixed(1) + ' tok/s',
+      })
+  }
+  if (s.decode_ms !== undefined && s.decode_ms > 0)
+    perf.push({ label: 'Decode', value: ms(s.decode_ms) })
+  if (s.ttft_ms !== undefined)
+    perf.push({ label: 'Time to first token', value: ms(s.ttft_ms) })
+  if (s.tokens_per_sec !== undefined && s.tokens_per_sec > 0)
+    perf.push({ label: 'Generation speed', value: s.tokens_per_sec.toFixed(1) + ' tok/s' })
+  if (
+    s.decode_ms !== undefined &&
+    s.decode_ms > 0 &&
+    s.completion_tokens !== undefined &&
+    s.completion_tokens > 0
+  )
+    perf.push({
+      label: 'Latency per token',
+      value: (s.decode_ms / s.completion_tokens).toFixed(1) + ' ms',
+    })
+  if (s.wall_ms !== undefined) perf.push({ label: 'Round trip', value: ms(s.wall_ms) })
+  if (perf.length) groups.push({ title: 'Performance', rows: perf })
+  return groups
+})
+
 /** True only for the message currently being written into. */
 const isStreaming = computed(
   () => store.streaming && store.activeId !== '' && props.message.role !== 'user',
@@ -144,6 +236,38 @@ async function onBodyClick(e: MouseEvent): Promise<void> {
         >
           <Icon :name="copied ? 'check' : 'copy'" :size="16" />
         </button>
+        <div
+          v-if="tokenGroups.length"
+          class="tokwrap"
+          @mouseenter="tokEnter"
+          @mouseleave="tokLeave"
+        >
+          <button
+            class="act"
+            :class="{ on: showTok }"
+            title="Token usage"
+            :aria-expanded="showTok"
+            @click="showTok = !showTok"
+          >
+            <Icon name="gauge" :size="16" />
+          </button>
+          <div
+            v-if="showTok"
+            class="tokpop"
+            role="tooltip"
+            @mouseenter="tokEnter"
+            @mouseleave="tokLeave"
+          >
+            <div class="tokpop-title">Token usage</div>
+            <div v-for="g in tokenGroups" :key="g.title" class="tokpop-group">
+              <div class="tokpop-group-title">{{ g.title }}</div>
+              <div v-for="r in g.rows" :key="r.label" class="tokpop-row">
+                <span class="tokpop-label">{{ r.label }}</span>
+                <span class="tokpop-value">{{ r.value }}</span>
+              </div>
+            </div>
+          </div>
+        </div>
         <button
           v-if="canRegenerate"
           class="act"
