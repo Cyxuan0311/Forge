@@ -1006,6 +1006,38 @@ TensorPtr TransformerEngine::forward_batch_fallback(const InferenceBatch& batch)
             output_weight = weights_.token_embedding;
         }
 
+        // FORGE_HEAD_DUMP=1: this is the head path that actually runs for
+        // prefill/decode forward_batch (project_output_decode is NOT used here).
+        // Dump the lm_head weight identity and the post-RMSNorm hidden row so
+        // it can be compared with llama-debug's "result_norm".
+        if (std::getenv("FORGE_HEAD_DUMP")) {
+            auto te = model_.weights().get("token_embedding");
+            fprintf(stderr,
+                    "[head] ow=%p dt=%d shape=%lldx%lld te=%p dt=%d same=%d tie=%d norm=%p\n",
+                    output_weight ? (void*)output_weight->data() : nullptr,
+                    output_weight ? (int)output_weight->dtype() : -1,
+                    output_weight && output_weight->shape().size() > 1 ? output_weight->shape()[0] : 0,
+                    output_weight && output_weight->shape().size() > 1 ? output_weight->shape()[1] : 0,
+                    te ? (void*)te->data() : nullptr, te ? (int)te->dtype() : -1,
+                    (output_weight && te && output_weight->data() == te->data()) ? 1 : 0,
+                    (int)cfg.tie_embeddings,
+                    weights_.output_norm ? (void*)weights_.output_norm->data() : nullptr);
+            TensorPtr hc = hidden;
+            if (hc->device() == DeviceType::CUDA) {
+                auto cpu = std::make_shared<Tensor>(DataType::FP32, hc->shape(), DeviceType::CPU);
+                cpu->copy_from(*hc);
+                hc = cpu;
+            }
+            const int64_t rows = hc->shape()[0];
+            const int64_t cols = hc->shape().back();
+            const float* hp = static_cast<const float*>(hc->data()) + (rows - 1) * cols;
+            double s = 0.0;
+            for (int64_t i = 0; i < cols; ++i)
+                s += hp[i];
+            fprintf(stderr, "[head-norm] rows=%lld cols=%lld sum=%.6f first= %.6f %.6f %.6f\n",
+                    (long long)rows, (long long)cols, s, hp[0], hp[1], hp[2]);
+        }
+
         // Sparse logits: split_batch marks only each sequence's final chunk with
         // logits=true, so normally exactly one row per sequence needs the lm_head
         // projection. Projecting the whole [total_tokens, vocab] GEMM (plus the
@@ -1755,6 +1787,36 @@ TensorPtr TransformerEngine::forward_layers(const TensorPtr& hidden, const Forwa
     auto output_weight = weights_.output_weight;
     if (!output_weight && cfg.tie_embeddings) {
         output_weight = weights_.token_embedding;
+    }
+    // FORGE_HEAD_DUMP=1: forward_layers is the head path actually taken by
+    // forward_request (project_output_decode / forward_batch are not used for
+    // single-sequence prefill). Compare with llama-debug's "result_norm".
+    if (std::getenv("FORGE_HEAD_DUMP")) {
+        auto te = model_.weights().get("token_embedding");
+        fprintf(stderr,
+                "[head] ow=%p dt=%d shape=%lldx%lld te=%p dt=%d same=%d tie=%d norm=%p\n",
+                output_weight ? (void*)output_weight->data() : nullptr,
+                output_weight ? (int)output_weight->dtype() : -1,
+                output_weight && output_weight->shape().size() > 1 ? output_weight->shape()[0] : 0,
+                output_weight && output_weight->shape().size() > 1 ? output_weight->shape()[1] : 0,
+                te ? (void*)te->data() : nullptr, te ? (int)te->dtype() : -1,
+                (output_weight && te && output_weight->data() == te->data()) ? 1 : 0,
+                (int)cfg.tie_embeddings,
+                weights_.output_norm ? (void*)weights_.output_norm->data() : nullptr);
+        TensorPtr hc = cur_hidden;
+        if (hc->device() == DeviceType::CUDA) {
+            auto cpu = std::make_shared<Tensor>(DataType::FP32, hc->shape(), DeviceType::CPU);
+            cpu->copy_from(*hc);
+            hc = cpu;
+        }
+        const int64_t rows = hc->shape()[0];
+        const int64_t cols = hc->shape().back();
+        const float* hp = static_cast<const float*>(hc->data()) + (rows - 1) * cols;
+        double s = 0.0;
+        for (int64_t i = 0; i < cols; ++i)
+            s += hp[i];
+        fprintf(stderr, "[head-norm] rows=%lld cols=%lld sum=%.6f first= %.6f %.6f %.6f\n",
+                (long long)rows, (long long)cols, s, hp[0], hp[1], hp[2]);
     }
     // CPU: output_weight keeps its native quantized format in ModelWeights::init()
     // (Q4_0/Q8_0/Q4_1/Q4_K/Q6_K supported), dispatched to fused GEMV kernels by matmul_transB.

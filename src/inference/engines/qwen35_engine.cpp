@@ -1,5 +1,6 @@
 #include "forge/engines/qwen35_engine.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -53,6 +54,30 @@ TensorPtr Qwen35Engine::forward_layer(const TensorPtr& hidden,
     const auto& cfg = lctx.config;
     const auto& lw = lctx.weights;
 
+    // FORGE_EMBED_DUMP=1: layer 0's input IS the embedding output. Dump it
+    // element-wise to compare against llama-debug's "model.input_embed".
+    if (lctx.layer_idx == 0 && std::getenv("FORGE_EMBED_DUMP")) {
+        TensorPtr c = hidden;
+        if (c->device() == DeviceType::CUDA) {
+            auto cpu = std::make_shared<Tensor>(DataType::FP32, c->shape(), DeviceType::CPU);
+            cpu->copy_from(*c);
+            c = cpu;
+        }
+        const float* p = static_cast<const float*>(c->data());
+        const size_t n = static_cast<size_t>(c->numel());
+        double sum = 0.0, sq = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            sum += p[i];
+            sq += double(p[i]) * p[i];
+        }
+        const double mean = sum / std::max<size_t>(n, 1);
+        const double stdv = std::sqrt(std::max(0.0, sq / std::max<size_t>(n, 1) - mean * mean));
+        fprintf(stderr, "[embed] n=%zu sum=%.6f mean=%.6f std=%.6f first=", n, sum, mean, stdv);
+        for (int i = 0; i < 8 && i < (int)n; ++i)
+            fprintf(stderr, " %.6f", p[i]);
+        fprintf(stderr, "\n");
+    }
+
     if (!lw.attn_norm()) {
         LOG_ERROR("Qwen35Engine: layer " + std::to_string(lctx.layer_idx) + " missing attn_norm");
         return hidden;
@@ -72,6 +97,23 @@ TensorPtr Qwen35Engine::forward_layer(const TensorPtr& hidden,
 
     auto hidden_after_attn = ops::add(hidden, attn_out);
     auto out = apply_ffn(hidden_after_attn, lctx);
+    if (std::getenv("FORGE_LAYER_DUMP")) {
+        TensorPtr c = out;
+        if (c && c->device() == DeviceType::CUDA) {
+            auto cpu = std::make_shared<Tensor>(DataType::FP32, c->shape(), DeviceType::CPU);
+            cpu->copy_from(*c);
+            c = cpu;
+        }
+        if (c) {
+            const float* p = static_cast<const float*>(c->data());
+            const size_t n = static_cast<size_t>(c->numel());
+            double sum = 0.0;
+            for (size_t i = 0; i < n; ++i)
+                sum += p[i];
+            fprintf(stderr, "[layer] %d n=%zu sum=%.6f first=%.6f %.6f %.6f %.6f\n",
+                    lctx.layer_idx, n, sum, p[0], p[1], p[2], p[3]);
+        }
+    }
     return out;
 }
 

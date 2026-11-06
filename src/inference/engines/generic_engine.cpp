@@ -350,19 +350,6 @@ TensorPtr GenericEngine::forward_layer(const TensorPtr& hidden,
         v = qkv_result.v;
     }
 
-    // ---- 3. QK-Norm (per-head RMSNorm) ----
-    if (cfg.use_qk_norm) {
-        PERF_SCOPE("layer/qk_norm");
-        if (lw.attn_q_norm()) {
-            q = NormExecutor::apply_qk_norm(q, lw.attn_q_norm(), num_heads, head_dim,
-                                            cfg.rms_norm_eps, dev);
-        }
-        if (lw.attn_k_norm()) {
-            k = NormExecutor::apply_qk_norm(k, lw.attn_k_norm(), num_kv_heads, head_dim,
-                                            cfg.rms_norm_eps, dev);
-        }
-    }
-
     // 批量 decode: flat [rows, dim] 批式路径(行独立算子 + 批式 paged
     // attention), 由 forward_batch_decode(_flat) 携带 batch 指针进入。
     // 仅 CUDA 构建可能为真(forward_batch 门控); 基类路径不携带 batch 指针。
@@ -371,6 +358,31 @@ TensorPtr GenericEngine::forward_layer(const TensorPtr& hidden,
 #else
     const bool batch_decode = false;
 #endif
+
+    // ---- 3. QK-Norm (per-head RMSNorm) ----
+    // Hunyuan-dense applies the norm AFTER RoPE (see step 4a); every other
+    // arch applies it here, before RoPE. The batch decode path always keeps
+    // the pre-RoPE order (batch decode is gated off for QK-norm models, so
+    // this branch never runs with qk_norm_after_rope on the batch path).
+    const bool defer_qk_norm = cfg.use_qk_norm && cfg.qk_norm_after_rope && !batch_decode;
+    auto apply_qk_norm_now = [&](const TensorPtr& qq, const TensorPtr& kk) {
+        auto q2 = qq, k2 = kk;
+        if (lw.attn_q_norm() && q2) {
+            q2 = NormExecutor::apply_qk_norm(q2, lw.attn_q_norm(), num_heads, head_dim,
+                                             cfg.rms_norm_eps, dev);
+        }
+        if (lw.attn_k_norm() && k2) {
+            k2 = NormExecutor::apply_qk_norm(k2, lw.attn_k_norm(), num_kv_heads, head_dim,
+                                             cfg.rms_norm_eps, dev);
+        }
+        return std::pair<TensorPtr, TensorPtr>(q2, k2);
+    };
+    if (cfg.use_qk_norm && !defer_qk_norm) {
+        PERF_SCOPE("layer/qk_norm");
+        auto r = apply_qk_norm_now(q, k);
+        q = r.first;
+        k = r.second;
+    }
 
     // ---- 4. RoPE ----
     TensorPtr q_rope, k_rope;
@@ -422,6 +434,14 @@ TensorPtr GenericEngine::forward_layer(const TensorPtr& hidden,
         auto rope_result = rope_executor_.apply(q, k, cfg, rope_pos, seq_len, dev);
         q_rope = rope_result.q_rope;
         k_rope = rope_result.k_rope;
+    }
+
+    // ---- 4a. Deferred QK-Norm (Hunyuan-dense: norm AFTER RoPE) ----
+    if (defer_qk_norm && !batch_decode) {
+        PERF_SCOPE("layer/qk_norm_post_rope");
+        auto r = apply_qk_norm_now(q_rope, k_rope);
+        q_rope = r.first;
+        k_rope = r.second;
     }
 
     // ---- 4b. Hadamard rotation (only when something is quantized) ----

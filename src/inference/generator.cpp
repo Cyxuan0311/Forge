@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <limits>
 #include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 
@@ -309,6 +312,44 @@ GenerationResult Generator::generate(const std::vector<int32_t>& prompt_tokens,
         const int64_t logits_rows = logits->shape()[0];
         auto last_logits =
             std::make_shared<Tensor>(logits->slice(0, logits_rows - 1, logits_rows));
+
+        if (std::getenv("FORGE_LOGITS_DUMP")) {
+            TensorPtr dbg = last_logits;
+            if (dbg->device() == DeviceType::CUDA) {
+                auto cpu = std::make_shared<Tensor>(DataType::FP32, dbg->shape(), DeviceType::CPU);
+                cpu->copy_from(*dbg);
+                dbg = cpu;
+            }
+            const float* p = static_cast<const float*>(dbg->data());
+            const size_t n = static_cast<size_t>(dbg->numel());
+            double sum = 0.0, sq = 0.0;
+            float lo = 1e30f, hi = -1e30f;
+            std::vector<std::pair<float, int>> top;
+            auto heap_cmp = [](const std::pair<float, int>& a, const std::pair<float, int>& b) {
+                return a.first > b.first;
+            };
+            for (size_t i = 0; i < n; ++i) {
+                float v = p[i];
+                sum += v; sq += double(v) * v;
+                if (v < lo) lo = v;
+                if (v > hi) hi = v;
+                if (top.size() < 10) {
+                    top.emplace_back(v, (int)i);
+                    std::push_heap(top.begin(), top.end(), heap_cmp);
+                } else if (v > top.front().first) {
+                    std::pop_heap(top.begin(), top.end(), heap_cmp);
+                    top.back() = {v, (int)i};
+                    std::push_heap(top.begin(), top.end(), heap_cmp);
+                }
+            }
+            std::sort(top.begin(), top.end(), [](auto& a, auto& b) { return a.first > b.first; });
+            double mean = sum / std::max<size_t>(n, 1);
+            double stdv = std::sqrt(std::max(0.0, sq / std::max<size_t>(n, 1) - mean * mean));
+            fprintf(stderr, "[logits] n=%zu min=%.4f max=%.4f mean=%.4f std=%.4f\n", n, lo, hi,
+                    mean, stdv);
+            for (auto& [v, id] : top)
+                fprintf(stderr, "[logits]   %d : %.6f\n", id, v);
+        }
 
         {
             PERF_SCOPE("generator/prefill_sampler");
