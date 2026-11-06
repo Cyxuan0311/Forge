@@ -8,6 +8,7 @@ extern void dequantize_q4_0_row(const uint8_t*, float*, int, int);
 extern void dequantize_q4_1_row(const uint8_t*, float*, int, int);
 extern void dequantize_q4_k_row(const uint8_t*, float*, int, int);
 extern void dequantize_q8_0_row(const uint8_t*, float*, int, int);
+extern void dequantize_ptq1_0_row(const uint8_t*, float*, int, int);
 extern void dequantize_q5_0_row(const uint8_t*, float*, int, int);
 extern void dequantize_q5_1_row(const uint8_t*, float*, int, int);
 extern void dequantize_q2_k_row(const uint8_t*, float*, int, int);
@@ -65,6 +66,7 @@ const DataTypeTraits data_type_traits[] = {
     /* 22 IQ1_S    */ { "iq1_s",    0, 256, 50,  true,  ops::dequantize_iq1_s_row },
     /* 23 IQ3_XXS  */ { "iq3_xxs",  0, 256, 98,  true,  ops::dequantize_iq3_xxs_row },
     /* 24 IQ1_M    */ { "iq1_m",    0, 256, 56,  true,  ops::dequantize_iq1_m_row },
+    /* 25 PTQ1_0   */ { "ptq1_0",   0, 128, 28,  true,  ops::dequantize_ptq1_0_row },
 };
 
 }  // namespace forge

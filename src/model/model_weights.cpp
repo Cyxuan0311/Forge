@@ -214,8 +214,12 @@ bool ModelWeights::init(const WeightStore& store, const ModelConfig& config) {
     // return_all_logits (M = seq_len > 1) and need the full-precision result,
     // so skip it there -- the Q8_0 prefill path is both lossy and, for this
     // shape, wrong.
-    if (output_weight && output_weight->device() == DeviceType::CPU &&
-        config.n_embd_out == 0) {
+    // FORGE_NO_HEAD_REQUANT=1 keeps a native quantized lm_head (e.g. PTQ1_0)
+    // so matmul_transB's row dequant applies the same Hadamard transform as
+    // every other weight; skips the lossy dequant->Q8_0 round trip.
+    static const bool no_head_requant = std::getenv("FORGE_NO_HEAD_REQUANT") != nullptr;
+    if (!no_head_requant && output_weight &&
+        output_weight->device() == DeviceType::CPU && config.n_embd_out == 0) {
         bool has_fused_kernel =
             (output_weight->dtype() == DataType::Q4_0 || output_weight->dtype() == DataType::Q8_0 ||
              output_weight->dtype() == DataType::Q4_1 || output_weight->dtype() == DataType::Q4_K ||
@@ -285,6 +289,11 @@ bool ModelWeights::init(const WeightStore& store, const ModelConfig& config) {
             lw.layer_type = is_full_attn ? LayerType::FullAttention : LayerType::LinearAttention;
         } else if (config.arch_type == "bailingmoe3") {
             // Ling 3.0: head_count_kv[i]==0 => GDN recurrent, >0 => absorbed MLA
+            bool is_recurrent = (i < (int)config.head_count_kv.size()) &&
+                                config.head_count_kv[i] == 0;
+            lw.layer_type = is_recurrent ? LayerType::LinearAttention : LayerType::MLA;
+        } else if (config.arch_type == "raon1") {
+            // Raon-1 mini: head_count_kv[i]==0 => RDA recurrent, >0 => gated MLA
             bool is_recurrent = (i < (int)config.head_count_kv.size()) &&
                                 config.head_count_kv[i] == 0;
             lw.layer_type = is_recurrent ? LayerType::LinearAttention : LayerType::MLA;

@@ -32,6 +32,8 @@ enum class DataType : uint32_t {
     FP8_E4M3 = 21, // e4m3, 1 byte/element (Forge codec: bias 7, max finite 240,
                    // no NaN). Phase 6-C W8A8 storage dtype. KV cache uses the
                    // separate KVCacheDType::FP8_E4M3 -- two independent systems.
+    PTQ1_0 = 25,   // Prism ternary: 128 trits {-1,0,+1} + fp16 scale / 28 bytes,
+                   // weights stored in a folded Hadamard basis.
 };
 
 enum class DeviceType : uint32_t {

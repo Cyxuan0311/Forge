@@ -130,6 +130,28 @@ template <> struct QuantTraits<DataType::IQ1_M> {
     static constexpr const char* name  = "iq1_m";
 };
 
+template <> struct QuantTraits<DataType::PTQ1_0> {
+    static constexpr int block_elements = 128;
+    static constexpr int block_size    = 28;
+    static constexpr const char* name  = "ptq1_0";
+};
+
+namespace ops {
+// Registered by the GGUF loader from the prism.hadamard.* metadata. The sign
+// vectors are needed to undo the rotation folded into PTQ1_0 weights.
+void set_ptq1_0_hadamard(const int32_t* sign_values, int n_values,
+                         const int32_t* sign_widths, int n_widths);
+// Returns the K-length sign vector for width K, or nullptr when absent.
+const int32_t* ptq1_0_hadamard_signs(int K);
+// Full sign array and the offset of width K's segment (for one-shot CUDA upload).
+const int32_t* ptq1_0_hadamard_all(int* count);
+int ptq1_0_hadamard_offset(int K);
+// Fused GEMV helpers: transform the activation once (WHT + sign + GDN perm),
+// then a per-row ternary dot product. Avoids per-row WHT / FP32 materialization.
+void ptq1_0_prepare_activation(const float* x, float* rx, int K);
+float ptq1_0_row_dot(const uint8_t* q_row, const float* rx, int K);
+}  // namespace ops
+
 // ---- Runtime traits table ----
 
 // Dequantize row function: dequantize one row of a quantized weight matrix.

@@ -14,7 +14,7 @@
 namespace forge {
 
 enum class NormType : int { RMSNorm, LayerNorm };
-enum class ActivationType : int { SiLU_GELU, GELU, ReLU, GeGLU };
+enum class ActivationType : int { SiLU_GELU, GELU, ReLU, GeGLU, SiTU };
 enum class RopeType : int { None, Standard, LinearScaling, NTK_Scaled, NeoX, MRoPE, Proportional };
 enum class FFNType : int { SiLUGated, GeGLU, SimpleGELU, MoE };
 
@@ -102,7 +102,11 @@ struct ModelConfig {
     int n_swa = 0;                  // sliding window attention size
     std::vector<int> swa_layers;    // which layers use SWA (1=SWA, 0=full attention)
     int n_layer_kv_from_start = 0;  // layers with own KV cache (from start)
-    bool use_qk_norm = false;       // whether to apply QK-norm before attention
+    bool use_qk_norm = false;       // whether to apply QK-norm in attention
+    // Hunyuan-dense (and Tencent HunYuanDenseV1) apply the per-head Q/K RMSNorm
+    // AFTER RoPE instead of before it (unlike Qwen3). When true, GenericEngine
+    // runs RoPE first and applies the Q/K norms to the rotated tensors.
+    bool qk_norm_after_rope = false;
     int head_dim_swa = 0;           // head dimension for SWA layers (0 = same as head_dim)
     int num_heads_swa = 0;     // number of attention heads for SWA layers (0 = same as num_heads)
     int num_kv_heads_swa = 0;  // number of KV heads for SWA layers (0 = same as num_kv_heads)
@@ -206,6 +210,10 @@ struct ModelConfig {
     int hc_count = 0;                   // residual stream count (4); 0 = no mHC
     int hc_sinkhorn_iters = 20;         // hyper_connection.sinkhorn_iterations
     float hc_epsilon = 1e-6f;           // hyper_connection.epsilon (denominators only)
+    float hc_magnitude = 2.0f;          // hyper_connection.magnitude (post gate factor)
+    float situ_beta = 4.0f;             // activation.situ_beta (gate tanh scale)
+    float situ_linear_beta = 25.0f;     // activation.situ_linear_beta (up tanh scale)
+    float latent_rms_norm_eps = -1.0f;  // attention.latent_norm_rms_epsilon; <0 -> use rms_norm_eps
 };
 
 class WeightStore {

@@ -14,6 +14,7 @@
 #include "../core/platform.h"
 #include "forge/fp16_compat.h"
 #include "forge/logger.h"
+#include "forge/quant_traits.h"
 
 #ifdef USE_CUDA
 #    include <cuda_runtime.h>
@@ -47,6 +48,7 @@ static const char* ggml_dtype_name(GgmlDType dt) {
     case GgmlDType::IQ4_XS:  return "IQ4_XS";
     case GgmlDType::IQ1_M:   return "IQ1_M";
     case GgmlDType::BF16:    return "BF16";
+    case GgmlDType::PTQ1_0:  return "PTQ1_0";
     case GgmlDType::I8:      return "I8";
     case GgmlDType::I16:     return "I16";
     case GgmlDType::I32:     return "I32";
@@ -105,6 +107,8 @@ static DataType ggml_dtype_to_dtype(GgmlDType dt) {
         return DataType::IQ1_M;
     case GgmlDType::BF16:
         return DataType::BF16;
+    case GgmlDType::PTQ1_0:
+        return DataType::PTQ1_0;
     default:
         throw std::runtime_error(
             std::string("Unsupported GGUF tensor type '") + ggml_dtype_name(dt) +
@@ -442,6 +446,21 @@ bool GgufModel::load(const std::string& path) {
         total_tensor_bytes += t.data_size;
     LOG_INFO("GgufModel total tensor data: " + std::to_string(total_tensor_bytes / (1024 * 1024)) +
              " MB, file size: " + std::to_string(mapped_size_ / (1024 * 1024)) + " MB");
+
+    // Prism/PTQ1_0: publish the explicit Hadamard sign vectors. Dequantization
+    // needs them to undo the rotation folded into the stored ternary weights.
+    {
+        auto sv = metadata_int_arrays_.find("prism.hadamard.sign_values");
+        auto sw = metadata_int_arrays_.find("prism.hadamard.sign_widths");
+        if (sv != metadata_int_arrays_.end() && sw != metadata_int_arrays_.end() &&
+            !sv->second.empty() && !sw->second.empty()) {
+            ops::set_ptq1_0_hadamard(sv->second.data(), static_cast<int>(sv->second.size()),
+                                     sw->second.data(), static_cast<int>(sw->second.size()));
+            LOG_INFO("PTQ1_0 Hadamard signs registered: " +
+                     std::to_string(sv->second.size()) + " values / " +
+                     std::to_string(sw->second.size()) + " widths");
+        }
+    }
 
     return true;
 }

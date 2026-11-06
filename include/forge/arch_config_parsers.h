@@ -32,5 +32,7 @@ ModelConfig parse_dflash_config(ModelLoader& loader, const std::string& arch);
 ModelConfig parse_bailingmoe3_config(ModelLoader& loader, const std::string& arch);
 ModelConfig parse_xing4_0_config(ModelLoader& loader, const std::string& arch);
 ModelConfig parse_flint_config(ModelLoader& loader, const std::string& arch);
+ModelConfig parse_hunyuan_dense_config(ModelLoader& loader, const std::string& arch);
+ModelConfig parse_raon1_config(ModelLoader& loader, const std::string& arch);
 
 }  // namespace forge

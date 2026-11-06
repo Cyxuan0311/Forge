@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 
@@ -1048,6 +1049,138 @@ ModelConfig parse_spark25_config(ModelLoader& loader, const std::string& arch) {
     cfg.num_heads_swa = cfg.num_heads;
     cfg.num_kv_heads_swa = cfg.num_kv_heads;
 
+    return cfg;
+}
+
+// ============================================================================
+// Raon-1 mini (KRAFTON, Raon1MiniForCausalLM): hybrid RDA (linear, KDA-like
+// with decoupled erase/write gates) + gated NoPE MLA, MoE (sigmoid routing),
+// SiTU-GLU everywhere, 4-stream Raon-mHC residuals, untied lm_head.
+// Layer topology comes from the per-layer attention.head_count_kv array
+// (0 => RDA recurrent layer, 1 => MLA layer).
+// The MLA "rope" tail (rope.dimension_count) is never rotated (NoPE).
+// ============================================================================
+ModelConfig parse_raon1_config(ModelLoader& loader, const std::string& arch) {
+    auto cfg = parse_common_gguf_config(loader, arch);
+    cfg.tie_embeddings = false;  // untied lm_head
+    cfg.num_kv_heads = 1;        // MLA layers carry a single compressed KV chain
+    cfg.ffn_type = FFNType::MoE;
+    cfg.ffn_activation = ActivationType::SiTU;
+    cfg.use_mla = true;
+    cfg.use_ssm = true;
+    cfg.rope_type = RopeType::None;  // NoPE: positional encoding is absent
+    cfg.use_neox_rope = false;
+
+    // Per-layer hybrid topology from attention.head_count_kv.
+    auto kv_heads = loader.get_metadata_int_array(arch + ".attention.head_count_kv", {});
+    cfg.head_count_kv.assign(kv_heads.begin(), kv_heads.end());
+    if (cfg.head_count_kv.empty())
+        cfg.head_count_kv.assign(cfg.num_layers, 1);  // scalar fallback: all MLA
+    for (int h : cfg.head_count_kv) {
+        if (h != 0 && h != 1) {
+            LOG_WARN("raon1: unexpected attention.head_count_kv entry " + std::to_string(h) +
+                     " (expected 0=RDA or 1=MLA)");
+        }
+    }
+
+    // MLA low-rank dims
+    cfg.kv_lora_rank = static_cast<int>(loader.get_metadata_int(arch + ".attention.kv_lora_rank", 0));
+    cfg.q_lora_rank = static_cast<int>(loader.get_metadata_int(arch + ".attention.q_lora_rank", 0));
+    cfg.mla_key_dim =
+        static_cast<int>(loader.get_metadata_int(arch + ".attention.key_length_mla", 0));
+    cfg.mla_value_dim =
+        static_cast<int>(loader.get_metadata_int(arch + ".attention.value_length_mla", 0));
+    // qk_rope_head_dim (NoPE: never rotated, but carried in the latent)
+    cfg.rope_dimension_count =
+        static_cast<int>(loader.get_metadata_int(arch + ".rope.dimension_count", 0));
+    cfg.latent_rms_norm_eps = static_cast<float>(
+        loader.get_metadata_float(arch + ".attention.latent_norm_rms_epsilon", 1e-6));
+
+    // SSM / RDA recurrent branch
+    cfg.ssm_conv_kernel = static_cast<int>(loader.get_metadata_int(arch + ".ssm.conv_kernel", 4));
+    cfg.ssm_time_step_rank =
+        static_cast<int>(loader.get_metadata_int(arch + ".ssm.time_step_rank", 128));
+    cfg.kda_head_dim = static_cast<int>(loader.get_metadata_int(arch + ".kda.head_dim", 128));
+    cfg.kda_value_dim = cfg.kda_head_dim;
+    cfg.kda_gate_lower_bound = static_cast<float>(
+        loader.get_metadata_float(arch + ".kda.gate_lower_bound", -5.0f));
+
+    // MoE routing / expert dims
+    cfg.n_expert = static_cast<int>(loader.get_metadata_int(arch + ".expert_count", 0));
+    cfg.n_expert_used = static_cast<int>(loader.get_metadata_int(arch + ".expert_used_count", 0));
+    cfg.moe_gating_func =
+        static_cast<int>(loader.get_metadata_int(arch + ".expert_gating_func", 2));  // 2 = sigmoid
+    cfg.moe_weights_scale =
+        static_cast<float>(loader.get_metadata_float(arch + ".expert_weights_scale", 1.0f));
+    cfg.moe_weights_norm = loader.get_metadata_int(arch + ".expert_weights_norm", 0) != 0;
+    cfg.expert_feed_forward_length =
+        static_cast<int>(loader.get_metadata_int(arch + ".expert_feed_forward_length", 0));
+    if (cfg.expert_feed_forward_length == 0) {
+        auto arr = loader.get_metadata_int_array(arch + ".expert_feed_forward_length", {});
+        if (!arr.empty())
+            cfg.expert_feed_forward_length = static_cast<int>(arr[0]);
+    }
+    cfg.expert_shared_feed_forward_length = static_cast<int>(
+        loader.get_metadata_int(arch + ".expert_shared_feed_forward_length", 0));
+    if (cfg.expert_shared_feed_forward_length == 0) {
+        cfg.expert_shared_count =
+            static_cast<int>(loader.get_metadata_int(arch + ".expert_shared_count", 1));
+        cfg.expert_shared_feed_forward_length =
+            cfg.expert_feed_forward_length * std::max(1, cfg.expert_shared_count);
+    } else {
+        cfg.expert_shared_count =
+            static_cast<int>(loader.get_metadata_int(arch + ".expert_shared_count", 1));
+    }
+    cfg.expert_shared_count =
+        static_cast<int>(loader.get_metadata_int(arch + ".expert_shared_count", 1));
+    cfg.leading_dense_block_count =
+        static_cast<int>(loader.get_metadata_int(arch + ".leading_dense_block_count", 0));
+
+    // Raon-mHC: 4 streams, eps denominator, post gate magnitude, no sinkhorn.
+    cfg.hc_count =
+        static_cast<int>(loader.get_metadata_int(arch + ".hyper_connection.count", 4));
+    cfg.hc_epsilon = static_cast<float>(
+        loader.get_metadata_float(arch + ".hyper_connection.epsilon", 1e-5f));
+    cfg.hc_magnitude = static_cast<float>(
+        loader.get_metadata_float(arch + ".hyper_connection.magnitude", 2.0f));
+
+    // SiTU-GLU activation
+    cfg.situ_beta =
+        static_cast<float>(loader.get_metadata_float(arch + ".activation.situ_beta", 4.0f));
+    cfg.situ_linear_beta = static_cast<float>(
+        loader.get_metadata_float(arch + ".activation.situ_linear_beta", 25.0f));
+
+    LOG_INFO("raon1: layers=" + std::to_string(cfg.num_layers) +
+             " rda=" + std::to_string(std::count(cfg.head_count_kv.begin(),
+                                                  cfg.head_count_kv.end(), 0)) +
+             " mla=" + std::to_string(std::count(cfg.head_count_kv.begin(),
+                                                  cfg.head_count_kv.end(), 1)) +
+             " experts=" + std::to_string(cfg.n_expert) + "/" +
+             std::to_string(cfg.n_expert_used) +
+             " hc=" + std::to_string(cfg.hc_count) +
+             " situ=(" + std::to_string(cfg.situ_beta) + ", " +
+             std::to_string(cfg.situ_linear_beta) + ")");
+    return cfg;
+}
+
+// ============================================================================
+// Hunyuan-dense (Tencent HunYuanDenseV1, e.g. Hy-MT2-7B): plain GQA decoder
+// with per-head Q/K RMSNorm (QK-norm) applied AFTER RoPE — the reverse of the
+// Qwen3 order — and tied embeddings. Mirrors llama.cpp arch "hunyuan-dense"
+// (LLM_ARCH_HUNYUAN_DENSE → NEOX rope, no weight permute: the GGUF stores Q/K
+// in the HF rotate-half layout, like phimoe/lfm2). The NTK-aware alpha scaling
+// is already baked into rope.freq_base at conversion time (e.g. 11158840.0 for
+// 7B) and scaling.type is "none", so rope_theta is used as-is.
+// ============================================================================
+ModelConfig parse_hunyuan_dense_config(ModelLoader& loader, const std::string& arch) {
+    auto cfg = parse_common_gguf_config(loader, arch);
+    cfg.tie_embeddings = true;
+    cfg.use_neox_rope = false;  // GGUF Q/K already in half-split (rotate-half) layout
+    cfg.rope_type = RopeType::NeoX;
+    cfg.use_qk_norm = true;
+    cfg.qk_norm_after_rope = true;  // Tencent: RoPE first, then Q/K RMSNorm
+    cfg.ffn_type = FFNType::SiLUGated;
+    cfg.ffn_activation = ActivationType::SiLU_GELU;
     return cfg;
 }
 

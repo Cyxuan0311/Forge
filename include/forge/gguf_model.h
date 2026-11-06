@@ -37,6 +37,7 @@ enum class GgmlDType : uint32_t {
     F64     = 28,
     IQ1_M   = 29,
     BF16    = 30,
+    PTQ1_0  = 143,  // Prism private GGUF dialect (ternary, Hadamard-folded)
 };
 
 struct GgufTensorInfo {

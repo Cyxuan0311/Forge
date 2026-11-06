@@ -104,6 +104,14 @@ static ArchCapabilityAutoRegister _cap_qwen3vl("qwen3vl", ArchCapability{.use_gq
                                                                          .use_mrope = true,
                                                                          .use_qk_norm = true});
 
+// --- Hunyuan-dense (Tencent HunYuanDenseV1, e.g. Hy-MT2-7B: GQA + per-head
+// QK-Norm applied AFTER RoPE + tied embeddings) ---
+static EngineAutoRegister _eng_hunyuan_dense("hunyuan-dense", make_generic);
+static ConfigParserAutoRegister _cfg_hunyuan_dense("hunyuan-dense", parse_hunyuan_dense_config);
+static WeightInitAutoRegister _winit_hunyuan_dense("hunyuan-dense", init_gqa_layer_weights);
+static ArchCapabilityAutoRegister _cap_hunyuan_dense("hunyuan-dense", ArchCapability{.use_gqa = true,
+                                                                                     .use_qk_norm = true});
+
 // --- Phi-3 (no dedicated engine — falls back to capability-based lookup) ---
 // No EngineAutoRegister for phi3
 static ConfigParserAutoRegister _cfg_phi3("phi3", parse_phi3_config);
