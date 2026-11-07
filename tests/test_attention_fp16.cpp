@@ -371,7 +371,7 @@ void check_graph_node(int kv_len, int nh, int nkv, int hd, std::mt19937& g) {
     graph->add_node("attn", forge::OpType::FLASH_ATTN_GQA, {qi, ki, vi}, params,
                     DeviceType::CUDA);
 
-    CHECK(forge::CudaGraphRunner::is_compatible(*graph));
+    CHECK(forge::CudaGraphRunner::is_compatible(*graph).ok);
 
     // A: implicit stream. Output dtype must be FP16 (contract, not just values).
     auto outA = graph->execute();
@@ -732,7 +732,7 @@ void check_graph_node_prefill(int q_len, int kv_len, int nh, int nkv, int hd, st
     params[4] = 1;
     graph->add_node("attn", forge::OpType::FLASH_ATTN_GQA, {qi, ki, vi}, params,
                     DeviceType::CUDA);
-    CHECK(forge::CudaGraphRunner::is_compatible(*graph));
+    CHECK(forge::CudaGraphRunner::is_compatible(*graph).ok);
 
     auto outA = graph->execute();
     CHECK(outA != nullptr);

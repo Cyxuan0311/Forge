@@ -132,13 +132,30 @@ jobs:
           cmake -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CUDA_ARCHITECTURES="86;89" \
-            -DFORGE_BUILD_DASHBOARD=ON
+            -DFORGE_BUILD_DASHBOARD=ON \
+            -DFORGE_BUILD_TESTS=ON
 
       - name: Build
         run: cmake --build build -j "$(nproc)"
 
       - name: Test CLI
         run: ./build/forge-cli --help
+
+      # GitHub-hosted runners install the CUDA toolkit but have no driver:
+      # CUDAToolkit_FOUND is still true, so every CUDA test is registered even
+      # though it cannot run. Several of them (q8-roundtrip, mixed-attn,
+      # paged-kv-numerics, ...) fail outright instead of skipping, so a `-E`
+      # exclusion list would rot every time a GPU test is added. Use a positive
+      # whitelist of the host-only, model-free targets instead: a new GPU test
+      # is then excluded by default rather than breaking PR builds.
+      # GPU / cross-arch targets belong on the self-hosted GPU runner or a
+      # nightly job (see docs/optimization-roadmap_zh.md, WP0).
+      - name: Run host-only CTest suite
+        run: |
+          ctest --test-dir build -N
+          ctest --test-dir build \
+            -R '^(args|scheduler-context|batch-graph-tiers|server-session|metrics|f16-gemv|kvmem-working-set|kv-sizing|kv-offload|kv-defrag|qwen35-recurrent|gdn-reference|conv1d-reference|dequant-reference|generic-kernels|dtype-contract|tool-dialects|tool-registry)$' \
+            --output-on-failure --no-tests=error
 
       # The dashboard is embedded at build time, so a broken embed script or an
       # unbuildable bundle would otherwise only show up as a 404 in a browser.
@@ -423,3 +440,34 @@ jobs:
             --ignore=tests/test_gpu.py `
             --ignore=tests/test_gguf_gpu.py `
             -x --timeout=120
+
+  # M3b: nightly acceptance for the batch-decode CUDA Graph path.
+  # Disabled by default: hosted runners have no GPU / no model. Enable on a
+  # self-hosted GPU runner by labelling it (e.g. `self-hosted-gpu`) and
+  # flipping `if: false` -> `if: github.event_name == 'schedule'`. The job
+  # mirrors the local A/B: build with CUDA, then run test_batch_graph_gpu.py
+  # (FORGE_M3_MODEL must point at a RopeType::NeoX / Proportional GGUF on the
+  # runner; qwen2 is deliberately excluded -- see docs M3 / R15). See
+  # docs/optimization-roadmap_zh.md section 10 (M3 / M3b).
+  nightly-gpu-batch-graph:
+    name: Nightly GPU batch-decode graph
+    if: false  # enable on a self-hosted GPU runner (see comment above)
+    runs-on: [self-hosted, gpu]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install Python dependencies
+        run: pip install pytest psutil numpy
+      - name: Configure CMake (CUDA)
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DFORGE_BUILD_DASHBOARD=OFF
+      - name: Build
+        run: cmake --build build -j
+      - name: GPU batch-decode A/B
+        env:
+          FORGE_M3_MODEL: ${{ secrets.FORGE_M3_MODEL_PATH }}
+          FORGE_LOG_LEVEL: info
+        run: python -m pytest tests/test_batch_graph_gpu.py -v

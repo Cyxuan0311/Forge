@@ -457,7 +457,7 @@ void check_e2e(const GraphSpec& s, const ModelValues& mv, const GraphSpec& pre,
     CHECK(par.topk_agree <= kTopK - kTopKMinAgree);
 
     // ---- acceptance 3: CUDA Graph on the WHOLE BF16 graph ----
-    CHECK(forge::CudaGraphRunner::is_compatible(*gbf));
+    CHECK(forge::CudaGraphRunner::is_compatible(*gbf).ok);
 
     // B: explicit legacy stream -- bitwise equal to A.
     gbf->execute(0);

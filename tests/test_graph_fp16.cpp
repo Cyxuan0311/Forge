@@ -225,7 +225,7 @@ void check_cuda_graph_fp16_capture(int M, int K, int N, std::mt19937& g) {
     auto w = make_dev_fp16(w_code, 1, K);
 
     auto graph = build_chain_graph(x, w, b);
-    CHECK(forge::CudaGraphRunner::is_compatible(*graph));
+    CHECK(forge::CudaGraphRunner::is_compatible(*graph).ok);
 
     // A: implicit legacy stream.
     auto outA = graph->execute();
