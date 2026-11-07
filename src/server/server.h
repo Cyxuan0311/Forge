@@ -14,11 +14,15 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -32,6 +36,7 @@
 #include "forge/metrics.h"
 #include "forge/model.h"
 #include "forge/prefix_cache.h"
+#include "forge/request_scheduler.h"
 #include "forge/tokenizer.h"
 
 namespace httplib {
@@ -184,6 +189,25 @@ struct ContextLengthExceededError : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
+// WP1 phase 2 (M2): one in-flight batched request. The single background
+// scheduler thread pushes sampled tokens here; the HTTP worker that owns the
+// SSE DataSink drains the queue and is the ONLY thread that writes to the sink.
+// httplib's DataSink captures worker-stack state, so writing from the scheduler
+// thread would be a use-after-free (see server_routes.cpp provider lambda).
+struct BatchRequest {
+    int request_id = -1;
+    // Owned here (not on the worker's stack) because the scheduler may read it
+    // after the submit call returns; lives until the worker finishes draining.
+    std::atomic<bool> abort_flag{false};
+    std::mutex mtx;
+    std::condition_variable cv;
+    std::deque<int32_t> tokens;
+    std::vector<int32_t> output_tokens;
+    bool finished = false;
+    std::string finish_reason;
+    std::chrono::steady_clock::time_point start;
+};
+
 // Owns tokenizer / model / inference context. One instance per process.
 class ServerState {
 public:
@@ -304,6 +328,10 @@ public:
     static const char* default_session_id() { return ""; }
     void release_slot();
 
+    /// True when the shared continuous-batching driver is active. Off by
+    /// default (`FORGE_SERVER_BATCH=1`); see docs/optimization-roadmap_zh.md M2.
+    bool batch_enabled() const { return batch_enabled_; }
+
 private:
     ServerOptions opt_;
     std::unique_ptr<Model> model_;
@@ -332,6 +360,29 @@ private:
     // paged KV storage (see InferenceEngine::prefix_cache_supported()); gates
     // the server's radix lookup/register paths below.
     bool prefix_cache_enabled_ = true;
+
+    // ---- WP1 phase 2 (M2): shared continuous-batching driver ----
+    // One RequestScheduler attached to ctx_ (no second engine/KV pool), one
+    // background thread driving step(), and a per-request token queue. The
+    // legacy serial path is kept verbatim and used whenever a request falls
+    // outside the minimal-closure feature set.
+    bool batch_enabled_ = false;
+    std::unique_ptr<RequestScheduler> batch_scheduler_;
+    std::thread batch_thread_;
+    std::atomic<bool> batch_running_{false};
+    std::mutex batch_mutex_;                 // protects batch_requests_
+    std::condition_variable batch_cv_;       // wakes the scheduler thread
+    std::unordered_map<int, std::shared_ptr<BatchRequest>> batch_requests_;
+
+    void start_batch_driver();
+    void stop_batch_driver();
+    void batch_driver_loop();
+    bool batch_request_supported(const ChatCompletionRequest& req) const;
+    ChatCompletionResult chat_completion_batched(
+        const ChatCompletionRequest& req,
+        const std::function<bool(const std::string& delta)>& on_token,
+        const std::function<bool(const std::string& reasoning_delta)>& on_reasoning,
+        MetricsRegistry::RequestScope* scope);
 };
 
 // CORS + OPTIONS preflight + optional Bearer api-key auth (server_routes.cpp).

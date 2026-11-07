@@ -63,6 +63,7 @@ bool decode_image_rgb(const std::vector<uint8_t>& bytes, int& w, int& h,
 }  // namespace
 
 ServerState::~ServerState() {
+    stop_batch_driver();
     delete vision_;
 }
 
@@ -408,13 +409,368 @@ bool ServerState::load(const ServerOptions& opt, std::string& error) {
                                                     : opt.common.model_path.substr(slash + 1);
     auto dot = name.find_last_of('.');
     model_id_ = (dot == std::string::npos) ? name : name.substr(0, dot);
+
+    // ---- WP1 phase 2 (M2): opt-in continuous batching ----
+    // Requires paged KV (contiguous storage has a single sequence slot) and an
+    // engine whose per-sequence state lives in the paged pool. The legacy
+    // serial path stays the default and is used for any request outside the
+    // minimal-closure feature set.
+    if (const char* env = std::getenv("FORGE_SERVER_BATCH");
+        env && std::string(env) == "1" && ctx_ && ctx_->engine()) {
+        if (ctx_->params().kv_storage_mode == KVStorageMode::Paged &&
+            ctx_->engine()->prefix_cache_supported() && !tiered_kv_active()) {
+            start_batch_driver();
+        } else {
+            LOG_WARN("[batch] FORGE_SERVER_BATCH=1 ignored: paged KV without KVMem "
+                     "and a prefix-cache-capable engine is required");
+        }
+    }
     return true;
+}
+
+// ============================================================================
+// WP1 phase 2 (M2): shared continuous-batching driver.
+//
+// FORGE_SERVER_BATCH=1 opts into one RequestScheduler attached to ctx_ and a
+// single background thread calling step(). HTTP workers never write to another
+// request's DataSink: each owns a BatchRequest token queue that the scheduler
+// thread fills, and drains it on its own thread. All scheduler/KV access is
+// serialized by inference_mutex_, so the legacy serial path and the driver can
+// coexist safely when a request falls outside the minimal-closure feature set.
+// ============================================================================
+
+void ServerState::start_batch_driver() {
+    if (batch_enabled_)
+        return;
+    const int max_seqs = opt_.max_inflight > 0 ? opt_.max_inflight : 4;
+    batch_scheduler_ = std::make_unique<RequestScheduler>(*model_, *ctx_, max_seqs);
+    batch_enabled_ = true;
+    batch_running_.store(true, std::memory_order_relaxed);
+    batch_thread_ = std::thread([this] { batch_driver_loop(); });
+    std::cout << "[batch] continuous batching enabled (max_num_seqs=" << max_seqs
+              << ", paged KV)\n";
+}
+
+void ServerState::stop_batch_driver() {
+    if (!batch_enabled_)
+        return;
+    batch_running_.store(false, std::memory_order_relaxed);
+    batch_cv_.notify_all();
+    if (batch_thread_.joinable())
+        batch_thread_.join();
+    {
+        std::lock_guard<std::mutex> lk(batch_mutex_);
+        for (auto& [rid, br] : batch_requests_) {
+            {
+                std::lock_guard<std::mutex> rlk(br->mtx);
+                br->finished = true;
+            }
+            br->cv.notify_all();
+        }
+    }
+    batch_scheduler_.reset();
+    batch_enabled_ = false;
+}
+
+void ServerState::batch_driver_loop() {
+    while (batch_running_.load(std::memory_order_relaxed)) {
+        bool did_work = false;
+        {
+            std::lock_guard<std::mutex> engine_lock(inference_mutex_);
+            if (batch_scheduler_ && batch_scheduler_->has_pending()) {
+                did_work = batch_scheduler_->step();
+                for (auto& done : batch_scheduler_->get_finished()) {
+                    std::shared_ptr<BatchRequest> br;
+                    {
+                        std::lock_guard<std::mutex> lk(batch_mutex_);
+                        auto it = batch_requests_.find(done.request_id);
+                        if (it != batch_requests_.end())
+                            br = it->second;
+                    }
+                    if (!br)
+                        continue;
+                    {
+                        std::lock_guard<std::mutex> rlk(br->mtx);
+                        br->output_tokens = std::move(done.output_tokens);
+                        br->finish_reason = done.finish_reason;
+                        br->finished = true;
+                    }
+                    br->cv.notify_all();
+                }
+            }
+        }
+        if (!did_work) {
+            // has_pending() transiently true but step() produced nothing (e.g.
+            // an empty micro-batch): avoid a busy spin, but stay responsive to
+            // a newly submitted request via the 1ms bound.
+            std::unique_lock<std::mutex> lk(batch_mutex_);
+            batch_cv_.wait_for(lk, std::chrono::milliseconds(1));
+        }
+    }
+}
+
+bool ServerState::batch_request_supported(const ChatCompletionRequest& req) const {
+    if (!batch_scheduler_ || !ctx_ || !ctx_->engine())
+        return false;
+    // Contiguous KV has a single sequence slot: two concurrent requests would
+    // overwrite each other's rows (documented as R10).
+    if (ctx_->params().kv_storage_mode != KVStorageMode::Paged)
+        return false;
+    if (tiered_kv_active())
+        return false;  // KVMem working set is one-conversation-only
+    if (has_vision())
+        return false;  // multimodal embedding injection is not wired yet
+    if (!req.tools.empty() || req.tool_choice != "auto")
+        return false;
+    if (!req.session_id.empty() || !req.delta_messages.empty() || req.reset_session)
+        return false;  // session/radix paths are still serial
+    if (opt_.perf_detail || opt_.dashboard.capture_operators)
+        return false;  // PerfProfiler is a process-wide singleton
+    return true;
+}
+
+ChatCompletionResult ServerState::chat_completion_batched(
+    const ChatCompletionRequest& req,
+    const std::function<bool(const std::string& delta)>& on_token,
+    const std::function<bool(const std::string& reasoning_delta)>& on_reasoning,
+    MetricsRegistry::RequestScope* scope) {
+    using Clock = std::chrono::steady_clock;
+    const auto t_start = Clock::now();
+
+    // ---- Prompt rendering and per-request sampler config (short shared lock) ----
+    std::vector<int32_t> prompt_ids;
+    SamplerConfig sampler_cfg;
+    std::vector<int32_t> stop_ids;
+    int max_new_tokens = 0;
+    int eos_id = -1;
+    {
+        std::lock_guard<std::mutex> lock(inference_mutex_);
+        ChatTemplateInput input;
+        input.messages = req.messages;
+        input.add_generation_prompt = true;
+        prompt_ids = chat_template_->apply(input);
+        eos_id = tokenizer_->eos_token_id();
+        if (int32_t turn_end = tokenizer_->token_to_id("<|im_end|>");
+            turn_end >= 0 && turn_end != tokenizer_->unk_token_id() && turn_end != eos_id) {
+            stop_ids.push_back(turn_end);
+        }
+        max_new_tokens = req.max_tokens > 0 ? req.max_tokens : 512;
+        sampler_cfg.temperature = req.temperature;
+        sampler_cfg.top_k = req.top_k;
+        sampler_cfg.top_p = req.top_p;
+        sampler_cfg.repeat_penalty = req.repeat_penalty;
+        sampler_cfg.repeat_last_n = req.repeat_last_n;
+        sampler_cfg.do_sample = req.temperature > 0.0f;
+        sampler_cfg.seed = req.seed;
+        sampler_cfg.logit_softcapping = model_->config().f_final_logit_softcapping;
+        if (scope && scope->recording()) {
+            scope->on_lock_acquired();
+            scope->set_prompt_tokens(static_cast<int>(prompt_ids.size()));
+        }
+    }
+
+    // ---- Submit to the shared scheduler ----
+    auto br = std::make_shared<BatchRequest>();
+    br->start = t_start;
+    SubmitOptions options;
+    options.max_new_tokens = max_new_tokens;
+    options.eos_token_id = eos_id;
+    options.stop_token_ids = stop_ids;
+    options.sampler_config = sampler_cfg;
+    options.abort_flag = &br->abort_flag;
+    options.callback = [br](int /*rid*/, int32_t tok, int /*step*/,
+                            SchedulerRequestStatus /*status*/) {
+        {
+            std::lock_guard<std::mutex> lk(br->mtx);
+            br->tokens.push_back(tok);
+        }
+        br->cv.notify_all();
+    };
+
+    int rid = -1;
+    {
+        std::lock_guard<std::mutex> engine_lock(inference_mutex_);
+        rid = batch_scheduler_->submit(prompt_ids, options);
+        std::lock_guard<std::mutex> lk(batch_mutex_);
+        batch_requests_[rid] = br;
+    }
+    br->request_id = rid;
+    batch_cv_.notify_all();
+
+    // ---- Drain tokens on THIS worker thread ----
+    // on_token/on_reasoning ultimately call httplib's DataSink::write(), whose
+    // provider lambda captures worker-stack state. It must never run on the
+    // scheduler thread.
+    AgentPipeline pipeline(agent_cfg_);
+    size_t max_stop = 0;
+    for (const auto& s : req.stop)
+        max_stop = std::max(max_stop, s.size());
+    const size_t hold = max_stop > 0 ? max_stop - 1 : 0;
+    const size_t tail_keep = max_stop * 2 + 128;
+    std::string pending;
+    std::string tail;
+    bool stop_hit = false;
+    bool disconnected = false;
+
+    while (true) {
+        std::deque<int32_t> chunk;
+        bool finished = false;
+        {
+            std::unique_lock<std::mutex> lk(br->mtx);
+            br->cv.wait(lk, [&] { return !br->tokens.empty() || br->finished; });
+            chunk.swap(br->tokens);
+            finished = br->finished;
+        }
+        for (int32_t tok : chunk) {
+            if (scope && scope->recording())
+                scope->on_token();
+            if (tok == eos_id)
+                continue;
+            bool is_stop_tok = false;
+            for (int32_t sid : stop_ids) {
+                if (tok == sid) {
+                    is_stop_tok = true;
+                    break;
+                }
+            }
+            if (is_stop_tok)
+                continue;
+            pending += tokenizer_->decode_token(tok);
+            const size_t ok = utf8_complete_len(pending);
+            if (ok == 0)
+                continue;
+            tail += pending.substr(0, ok);
+            if (tail.size() > tail_keep)
+                tail.erase(0, tail.size() - tail_keep);
+            for (const auto& s : req.stop) {
+                if (!s.empty() && tail.find(s) != std::string::npos) {
+                    stop_hit = true;
+                    break;
+                }
+            }
+            const size_t emit = max_stop > 0 ? (ok > hold ? ok - hold : 0) : ok;
+            if (stop_hit) {
+                pending.clear();
+                br->abort_flag.store(true, std::memory_order_relaxed);
+                break;
+            }
+            if (emit > 0 && !disconnected) {
+                std::string delta = pending.substr(0, emit);
+                std::string reasoning_delta;
+                std::string visible =
+                    pipeline.process_delta(delta, on_reasoning ? &reasoning_delta : nullptr);
+                if (on_reasoning && !reasoning_delta.empty() &&
+                    !on_reasoning(reasoning_delta)) {
+                    disconnected = true;
+                    br->abort_flag.store(true, std::memory_order_relaxed);
+                }
+                if (!visible.empty() && on_token && !on_token(visible)) {
+                    disconnected = true;
+                    br->abort_flag.store(true, std::memory_order_relaxed);
+                }
+            }
+            pending.erase(0, emit);
+        }
+        if (finished)
+            break;
+    }
+
+    if (!stop_hit && !pending.empty() && !disconnected) {
+        std::string reasoning_delta;
+        std::string visible =
+            pipeline.process_delta(pending, on_reasoning ? &reasoning_delta : nullptr);
+        if (on_reasoning && !reasoning_delta.empty())
+            (void)on_reasoning(reasoning_delta);
+        if (on_token && !visible.empty())
+            (void)on_token(visible);
+    }
+
+    // ---- Result assembly (mirrors the legacy tail of chat_completion) ----
+    GenerationResult result;
+    result.token_ids = br->output_tokens;
+    result.num_prompt_tokens = static_cast<int>(prompt_ids.size());
+    result.num_generated_tokens = static_cast<int>(br->output_tokens.size());
+    result.finish_reason = br->finish_reason;
+    result.text = tokenizer_->decode(result.token_ids, false, false);
+    result.prefill_ms = 0.0;  // per-stage timing belongs to the legacy path
+    result.decode_ms =
+        std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
+
+    ChatCompletionResult out;
+    out.text = result.text;
+    {
+        const char* const kTurnEnds[] = {"<|im_end|>", "<|im_start|>", "</s>", "<|end|>",
+                                        "<|eot_id|>"};
+        std::vector<std::string> turn_ends(std::begin(kTurnEnds), std::end(kTurnEnds));
+        std::string eos_lit, bos_lit;
+        if (tokenizer_->eos_token_id() >= 0)
+            eos_lit = tokenizer_->id_to_token(tokenizer_->eos_token_id());
+        if (tokenizer_->bos_token_id() >= 0)
+            bos_lit = tokenizer_->id_to_token(tokenizer_->bos_token_id());
+        if (!eos_lit.empty() && eos_lit.size() >= 2)
+            turn_ends.push_back(eos_lit);
+        if (!bos_lit.empty() && bos_lit.size() >= 2)
+            turn_ends.push_back(bos_lit);
+        size_t cut = std::string::npos;
+        for (const auto& s : turn_ends) {
+            if (s.empty())
+                continue;
+            const size_t p = out.text.find(s);
+            if (p != std::string::npos && p < cut)
+                cut = p;
+        }
+        if (cut != std::string::npos)
+            out.text.resize(cut);
+    }
+    if (max_stop > 0) {
+        size_t cut = std::string::npos;
+        for (const auto& s : req.stop) {
+            const size_t p = out.text.find(s);
+            if (p != std::string::npos && p < cut)
+                cut = p;
+        }
+        if (cut != std::string::npos) {
+            out.text.resize(cut);
+            stop_hit = true;
+        }
+    }
+    {
+        auto fin = pipeline.finalize(out.text, nullptr);
+        out.text = std::move(fin.text);
+        out.reasoning = std::move(fin.reasoning);
+    }
+    out.prompt_tokens = result.num_prompt_tokens;
+    out.completion_tokens = result.num_generated_tokens;
+    out.prefill_ms = result.prefill_ms;
+    out.decode_ms = result.decode_ms;
+    if (stop_hit || result.finish_reason != "length")
+        out.finish_reason = "stop";
+    else
+        out.finish_reason = "length";
+
+    {
+        std::lock_guard<std::mutex> engine_lock(inference_mutex_);
+        if (scope && scope->recording()) {
+            scope->finish(result,
+                          disconnected ? RequestStatus::Aborted : RequestStatus::Ok);
+            publish_engine_gauges();
+        }
+        std::lock_guard<std::mutex> lk(batch_mutex_);
+        batch_requests_.erase(rid);
+    }
+    return out;
 }
 
 ChatCompletionResult ServerState::chat_completion(
     const ChatCompletionRequest& req, const std::function<bool(const std::string& delta)>& on_token,
     const std::function<bool(const std::string& reasoning_delta)>& on_reasoning,
     MetricsRegistry::RequestScope* scope) {
+    // WP1 phase 2: opt-in continuous batching. Requests outside the minimal
+    // closure fall through to the legacy serial path (which still holds
+    // inference_mutex_ for its whole duration).
+    if (batch_enabled_ && batch_request_supported(req))
+        return chat_completion_batched(req, on_token, on_reasoning, scope);
+
     // Single model / KV cache instance: serialize inference across HTTP workers.
     std::lock_guard<std::mutex> lock(inference_mutex_);
 
