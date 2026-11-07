@@ -38,7 +38,7 @@ static void print_usage(const char* prog) {
            "  -b,  --batch-size N        Prompt processing batch size (default: 512)\n"
            "  -c,  --ctx-size N          Context window / KV cache size in tokens (default: 0 = model\n"
            "                           native length, clamped to fit memory; use it to cap KV RAM)\n"
-           "       --kv-cache-dtype TYPE KV cache dtype: fp32, f16, q8_0, q4_0 (default: fp32)\n"
+           "       --kv-cache-dtype TYPE KV cache dtype: fp32, f16, q8_0, q4_0 (default: f16)\n"
            "       --cuda-graph          Enable CUDA Graph for decode (default: off)\n"
            "       --paged-kv            Use paged KV cache storage (default: off, contiguous)\n"
            "\n"
