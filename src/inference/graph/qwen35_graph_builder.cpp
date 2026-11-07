@@ -24,80 +24,7 @@ inline int ref(int node_idx) {
     return -(node_idx + 1);
 }
 
-// FFN 尾段（两条层路径共用）: post_attention_norm -> gate/up -> silu*mul ->
-// down + 残差, follows Qwen35Engine::apply_ffn。CUDA M=1 时改发射
-// FFN_UP_FUSED / FFN_DOWN_FUSED —— 与 FfnExecutor 命令式解码路径
-// （ops::ffn_up_fused / launch_ffn_down_fused_*）完全相同的内核, 消除
-// cuda_graph 与命令式路径的内核组成差异（数值也逐位一致）。门控与 kit 的
-// emit_ffn 一致: 融合内核只实现 M==1（prefill 保持拆分节点）, 且要求无
-// post-FFN sandwich norm（qwen35 无此结构, 保守保留判断）。
-int build_ffn_tail(const GraphBuildContext& bctx, int after_attn_idx) {
-    ComputeGraph& graph = bctx.graph;
-    const auto& lw = bctx.weights;
-    const DeviceType dev = bctx.device;
-    const int seq_len = bctx.seq_len;
-
-    // Uses post_attention_norm (not ffn_norm) as the FFN input normalization。
-    int ffn_in_idx = after_attn_idx;
-    if (lw.post_attention_norm()) {
-        int32_t eps_params[OP_PARAMS_MAX_SIZE / sizeof(int32_t)] = {};
-        std::memcpy(eps_params, &bctx.config.rms_norm_eps, sizeof(float));
-        int post_norm_w_idx = graph.add_input(lw.post_attention_norm());
-        ffn_in_idx = graph.add_node("post_attn_norm", OpType::RMS_NORM,
-                                    {ref(after_attn_idx), post_norm_w_idx}, eps_params, dev);
-    }
-
-    // FFN 融合节点默认关闭（FORGE_FFN_FUSED=1 opt-in）。此前图内 fused 比
-    // 拆分 GEMV 链慢 ~18%, 一度怀疑 planner dst 缓冲对齐; 三轮 A/B 已排除:
-    // 图 fused(dst 注入) 与命令式 fused(独立分配 Tensor) 同为 ~40 ms/tok,
-    // FORGE_NO_DST 的 legacy 分配路径反而更慢, 而拆分 GEMV 是 ~33.5 ms/tok。
-    // 真因是 fused 内核的 block-per-lane 任务映射: K=hidden=2560 时只有
-    // 10/32 lanes 有活。up/down 及 Q3_K/Q2_K/IQ4_XS 的 fused 内核已统一改为
-    // (super-block, iqs/sub-block) 二维铺开（FORGE_FFN_OLD_MAP=1 回退全部旧
-    // 映射, FORGE_FFN_OLD_DOWN_MAP=1 只回退 down）。修复后命令式
-    // 25.6→36.2 t/s、图 fused 24.6→34.0 t/s, 已明显快于拆分链 30.5 t/s。
-    // 默认仍保留拆分链以控制风险; 要吃这 ~11% 收益可把门控改为默认启用。
-    const bool ffn_fused_enabled = (std::getenv("FORGE_FFN_FUSED") != nullptr);
-    bool use_ffn_up_fused =
-        (ffn_fused_enabled && dev == DeviceType::CUDA && seq_len == 1 && lw.w1() && lw.w3() &&
-         ((lw.w1()->dtype() == DataType::Q4_0 && lw.w3()->dtype() == DataType::Q4_0) ||
-          (lw.w1()->dtype() == DataType::Q4_K && lw.w3()->dtype() == DataType::Q4_K) ||
-          (lw.w1()->dtype() == DataType::Q5_K && lw.w3()->dtype() == DataType::Q5_K) ||
-          (lw.w1()->dtype() == DataType::Q8_0 && lw.w3()->dtype() == DataType::Q8_0)));
-    int ffn_mid_idx;
-    if (use_ffn_up_fused) {
-        int w1_idx = graph.add_input(lw.w1());
-        int w3_idx = graph.add_input(lw.w3());
-        ffn_mid_idx = graph.add_node("ffn_up_fused", OpType::FFN_UP_FUSED,
-                                     {ref(ffn_in_idx), w1_idx, w3_idx}, nullptr, dev);
-    } else {
-        int w1_idx = graph.add_input(lw.w1());
-        int gate_idx = graph.add_node("gate_proj", OpType::MUL_MAT_TRANSB,
-                                      {ref(ffn_in_idx), w1_idx}, nullptr, dev);
-        int w3_idx = graph.add_input(lw.w3());
-        int up_idx = graph.add_node("up_proj", OpType::MUL_MAT_TRANSB,
-                                    {ref(ffn_in_idx), w3_idx}, nullptr, dev);
-        int silu_idx = graph.add_node("gate_silu", OpType::SILU, {ref(gate_idx)}, nullptr, dev);
-        ffn_mid_idx = graph.add_node("silu_multiply", OpType::MUL,
-                                     {ref(silu_idx), ref(up_idx)}, nullptr, dev);
-    }
-
-    bool use_ffn_down_fused =
-        (ffn_fused_enabled && dev == DeviceType::CUDA && seq_len == 1 && !lw.post_ffn_norm() &&
-         lw.w2() &&
-         (lw.w2()->dtype() == DataType::Q4_0 || lw.w2()->dtype() == DataType::Q4_K ||
-          lw.w2()->dtype() == DataType::Q5_K || lw.w2()->dtype() == DataType::Q6_K ||
-          lw.w2()->dtype() == DataType::Q8_0));
-    int w2_idx = graph.add_input(lw.w2());
-    if (use_ffn_down_fused) {
-        return graph.add_node("ffn_down_fused", OpType::FFN_DOWN_FUSED,
-                              {ref(ffn_mid_idx), w2_idx, ref(after_attn_idx)}, nullptr, dev);
-    }
-    int down_idx = graph.add_node("down_proj", OpType::MUL_MAT_TRANSB,
-                                  {ref(ffn_mid_idx), w2_idx}, nullptr, dev);
-    return graph.add_node("ffn_residual_add", OpType::ADD,
-                          {ref(after_attn_idx), ref(down_idx)}, nullptr, dev);
-}
+// FFN 尾段已上移进 kit（emit_ffn_qwen35_tail），手工路径与 kit 路径共用同一份实现。
 
 }  // namespace
 
@@ -139,6 +66,27 @@ int Qwen35GraphBuilder::build_full_attn_layer(const GraphBuildContext& bctx) {
         (cfg.rope_type != RopeType::Proportional && cfg.rope_type != RopeType::None);
     int after_attn_idx = hidden_idx;
     if (dev == DeviceType::CUDA && contiguous_kv && rope_supported) {
+        // M4: kit 路径为 qwen35 full-attn 默认路径（FORGE_NO_KIT_LAYER=1 回退到
+        // 手工 typed 链）。用 hooks 注入 qwen35 差异: attn_q/k/v 访问器、QK-Norm、
+        // SPLIT_Q_GATE 门控、neox partial rope、qwen35 FFN 尾段。逐位一致。
+        if (std::getenv("FORGE_NO_KIT_LAYER") == nullptr) {
+            DecodeKitConfig kcfg;
+            kcfg.num_heads = cfg.num_heads;
+            kcfg.num_kv_heads = cfg.num_kv_heads;
+            kcfg.head_dim = cfg.head_dim;
+            kcfg.rope_theta = cfg.rope_theta;
+            kcfg.use_neox_rope = true;  // Qwen35Rope::apply_cpu 是 rotate-half 约定
+            kcfg.rope_rot_dim = Qwen35Rope::rot_dim(cfg);  // 部分旋转维度
+            DecodeLayerHooks h;
+            h.use_attn_qkv_accessors = true;  // attn_q/attn_k/attn_v/attn_output
+            h.use_qk_norm = true;
+            h.attn_gate = DecodeLayerHooks::AttnGate::SigmoidMul;
+            h.attn_gate_from_q_split = true;  // gate = SPLIT_Q_GATE(q_full)
+            h.ffn = [](const GraphBuildContext& b, int after_attn) {
+                return emit_ffn_qwen35_tail(b, after_attn);
+            };
+            return emit_decode_layer(bctx, kcfg, h);
+        }
         // 共享 x 量化: q/k/v 三个 GEMV 复用一份 Q8_1（消费走 gemv_take_x_q8,
         // 与命令式路径的逐 GEMV 自量化同内核, 数值逐位一致）。
         maybe_emit_shared_x_quant(bctx, normed_idx);
@@ -226,7 +174,7 @@ int Qwen35GraphBuilder::build_full_attn_layer(const GraphBuildContext& bctx) {
     }
 
     // FFN 尾段（两条层路径共用, 含 CUDA M=1 fused 内核分支）。
-    return build_ffn_tail(bctx, after_attn_idx);
+    return emit_ffn_qwen35_tail(bctx, after_attn_idx);
 }
 
 int Qwen35GraphBuilder::build_linear_attn_layer(const GraphBuildContext& bctx) {
@@ -403,7 +351,7 @@ int Qwen35GraphBuilder::build_linear_attn_layer(const GraphBuildContext& bctx) {
     }
 
     // FFN 尾段（与 full-attn 层共用, 含 CUDA M=1 fused 内核分支）。
-    return build_ffn_tail(bctx, after_attn_idx);
+    return emit_ffn_qwen35_tail(bctx, after_attn_idx);
 }
 
 int Qwen35GraphBuilder::build_output(ComputeGraph& graph, int hidden_idx,

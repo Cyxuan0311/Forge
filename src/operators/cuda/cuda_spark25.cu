@@ -9,11 +9,17 @@ namespace cuda {
 // x[d + n_rot/2]), dims [n_rot, head_dim) 原样拷贝。n_rot == head_dim 时退化为
 // 标准 split-half RoPE。
 __global__ void rope_partial_kernel(const float* x, float* out, int seq_len, int num_heads,
-                                    int head_dim, int n_rot, int64_t pos, float theta) {
+                                    int head_dim, int n_rot, int64_t pos, float theta,
+                                    const int64_t* pos_dev) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     int total = seq_len * num_heads * head_dim;
     if (idx >= total)
         return;
+
+    // Capture-safe position: when a device dynamic-param buffer is supplied, the
+    // true per-step start_pos lives in dev_dyn_[0] (refreshed each replay).
+    if (pos_dev)
+        pos = *pos_dev;
 
     int d = idx % head_dim;
     int half_rot = n_rot / 2;
@@ -40,18 +46,29 @@ __global__ void rope_partial_kernel(const float* x, float* out, int seq_len, int
 
 void launch_rope_partial_gqa(const float* q, const float* k, float* q_out, float* k_out,
                              int num_q_heads, int num_kv_heads, int head_dim, int n_rot,
-                             int seq_len, int64_t pos, float theta, cudaStream_t stream) {
+                             int seq_len, int64_t pos, float theta, cudaStream_t stream,
+                             const int64_t* pos_dev) {
     int threads = 256;
 
     int q_total = seq_len * num_q_heads * head_dim;
     int q_blocks = (q_total + threads - 1) / threads;
     rope_partial_kernel<<<q_blocks, threads, 0, stream>>>(q, q_out, seq_len, num_q_heads, head_dim,
-                                                          n_rot, pos, theta);
+                                                          n_rot, pos, theta, pos_dev);
 
     int k_total = seq_len * num_kv_heads * head_dim;
     int k_blocks = (k_total + threads - 1) / threads;
     rope_partial_kernel<<<k_blocks, threads, 0, stream>>>(k, k_out, seq_len, num_kv_heads,
-                                                          head_dim, n_rot, pos, theta);
+                                                          head_dim, n_rot, pos, theta, pos_dev);
+}
+
+void launch_rope_partial_one(const float* x, float* out, int num_heads, int head_dim, int n_rot,
+                             int seq_len, int64_t pos, float theta, cudaStream_t stream,
+                             const int64_t* pos_dev) {
+    int threads = 256;
+    int total = seq_len * num_heads * head_dim;
+    int blocks = (total + threads - 1) / threads;
+    rope_partial_kernel<<<blocks, threads, 0, stream>>>(x, out, seq_len, num_heads, head_dim, n_rot,
+                                                       pos, theta, pos_dev);
 }
 
 // Per-head sigmoid 门控 (原地): x[s, h*head_dim+d] *= sigmoid(gate[s, h])。

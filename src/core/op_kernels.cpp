@@ -920,6 +920,21 @@ TensorPtr flash_attn_gqa_kernel(const std::vector<TensorPtr>& inputs, const int3
     int seq_len_q = static_cast<int>(q->shape()[0]);
     int total_len = static_cast<int>(k->shape()[0]);
 
+    // graph_decode_kit.h packs the visible KV length into params[5..6] whenever
+    // the builder hands attention the WHOLE KV store (a pointer that stays
+    // stable across steps, which is what makes CUDA Graph capture possible):
+    //   [5..6] kv_len (int64, <=0 => derive from the K tensor shape).
+    // flash_attn_gqa_kernel_dst honors it, but this legacy kernel -- the only
+    // one registered for CPU -- used to ignore it and treat every store row as
+    // valid KV. That reads unwritten rows and corrupts the entire graph forward
+    // (and the incremental decode length). Keep the shape fallback for
+    // slice-view mode, and clamp so a foreign/older params layout can never
+    // make us read past the tensor.
+    int64_t kv_len_param = 0;
+    std::memcpy(&kv_len_param, params + 5, sizeof(int64_t));
+    if (kv_len_param > 0 && kv_len_param <= static_cast<int64_t>(k->shape()[0]))
+        total_len = static_cast<int>(kv_len_param);
+
     // 6-B-6 native BF16-Q decode: Q BF16, K/V FP32 (authoritative KV store),
     // GQA, seq_len_q == 1. 6-B-6.7 extends K/V to BF16 (authoritative BF16 KV):
     // the K/V dtype selects the kernel (FP32 -> bf16q launch, BF16 -> bf16
@@ -1200,6 +1215,31 @@ void flash_attn_gqa_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr d
     const int seq_len_q = static_cast<int>(q->shape()[0]);
     const int total_len =
         (kv_len_param > 0) ? static_cast<int>(kv_len_param) : static_cast<int>(k->shape()[0]);
+
+    // FP16 KV decode (FP32 Q + FP16 store) — mirrors AttentionExecutor::CUDA_FUSED_F16_DECODE
+    // so the graph path is bit-identical to the imperative path for the default (FP16) KV
+    // cache. Contiguous non-ring store only; ring SWA layers keep the FP32-mirror lane below
+    // (their RING_GATHER reads the mirror, and a FP16-capable ring gather is out of scope).
+    bool f16_decode =
+        (dev == DeviceType::CUDA) && q->dtype() == DataType::FP32 &&
+        k->dtype() == DataType::FP16 && v->dtype() == DataType::FP16 &&
+        dst->dtype() == DataType::FP32 && num_kv_heads > 0 && num_kv_heads < num_heads &&
+        seq_len_q == 1 &&
+        (head_dim == 64 || head_dim == 96 || head_dim == 128 || head_dim == 256 ||
+         head_dim == 512);
+    if (f16_decode) {
+#ifdef USE_CUDA
+        // Row stride in bytes for the contiguous FP16 store (F16 has no block padding).
+        const size_t q_row_size = (size_t)num_kv_heads * head_dim * sizeof(uint16_t);
+        const int slot = (params[9] > 0) ? params[9] : 1;
+        const int64_t* dev_kvlen = dev_dyn ? (dev_dyn + slot) : nullptr;
+        cuda::launch_fused_flash_attention_gqa_decode_f16_dyn(
+            static_cast<const float*>(q->data()), k->data(), v->data(),
+            static_cast<float*>(dst->data()), total_len, num_heads, num_kv_heads, head_dim,
+            q_row_size, nullptr, stream, dev_kvlen);
+#endif
+        return;
+    }
 
     // Fast lanes: FP32 GQA on CUDA (decode + prefill). Everything else falls
     // back to the legacy kernel and blits the result into dst, which is exactly
@@ -1701,6 +1741,80 @@ TensorPtr sigmoid_mul_head_kernel(const std::vector<TensorPtr>& in, const int32_
     return out;
 }
 
+// ---- ROPE_PARTIAL (dst + legacy) ----
+// Spark-X2.5 split-half partial RoPE, single-sided (q OR k). params layout:
+//   [0] num_heads  [1] head_dim  [2] seq_len  [3] (unused)
+//   [4..5] start_pos (int64, host-fallback, patched each step via
+//          record_start_pos_slot when no device dynamic-param buffer)
+//   [6] theta (float)  [7] n_rot  [8] use_dev_pos (flag)  [9] is_cuda
+//   [10..11] dev_dyn pointer (const int64_t*); when [8]!=0 and pointer valid,
+//            start_pos = dev_dyn[0] (capture-safe: replays read the per-step
+//            position written by GraphRuntime's leading H2D memcpy node).
+void rope_partial_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst,
+                             const int32_t* params, cudaStream_t stream) {
+    if (inputs.size() < 1 || !inputs[0] || !dst)
+        throw std::runtime_error("rope_partial_kernel_dst: needs x input and dst");
+    if (inputs[0]->dtype() != DataType::FP32 || dst->dtype() != DataType::FP32)
+        throw std::runtime_error("rope_partial_kernel_dst: FP32 only");
+    auto x = inputs[0];
+    const int num_heads = params[0];
+    const int head_dim = params[1];
+    const int seq_len = params[2];
+    float theta;
+    std::memcpy(&theta, params + 6, sizeof(float));
+    const int n_rot = params[7];
+    int64_t pos;
+    std::memcpy(&pos, params + 4, sizeof(int64_t));
+    // Capture-safe position: when the builder packed a device dynamic-param
+    // buffer ([8] flag + [10..11] pointer), the true per-step start_pos lives in
+    // dev_dyn_[0] and is read by the GPU kernel — the baked params[4..5] would
+    // otherwise freeze the build-time position (token-1 correct, token-2+ drift).
+    const int64_t* dev_dyn = nullptr;
+    if (params[8])
+        std::memcpy(&dev_dyn, params + 10, sizeof(void*));
+    const int64_t* pos_dev = (dev_dyn != nullptr) ? dev_dyn : nullptr;
+    if (x->device() == DeviceType::CUDA) {
+#ifdef USE_CUDA
+        cuda::launch_rope_partial_one(static_cast<const float*>(x->data()),
+                                     static_cast<float*>(dst->data()), num_heads, head_dim, n_rot,
+                                     seq_len, pos, theta, stream, pos_dev);
+#else
+        throw std::runtime_error("rope_partial_kernel_dst: CUDA build required");
+#endif
+    } else {
+        const float* xin = static_cast<const float*>(x->data());
+        float* dout = static_cast<float*>(dst->data());
+        const int half_rot = n_rot / 2;
+        const int stride = num_heads * head_dim;
+        for (int s = 0; s < seq_len; ++s) {
+            const int64_t p = pos + s;
+            for (int h = 0; h < num_heads; ++h) {
+                const float* hi = xin + (size_t)s * stride + (size_t)h * head_dim;
+                float* ho = dout + (size_t)s * stride + (size_t)h * head_dim;
+                for (int d = 0; d < head_dim; ++d) {
+                    if (d >= n_rot) {
+                        ho[d] = hi[d];
+                    } else if (d < half_rot) {
+                        float freq = 1.0f / std::pow(theta, 2.0f * d / static_cast<float>(n_rot));
+                        float angle = static_cast<float>(p) * freq;
+                        float c = std::cos(angle), sn = std::sin(angle);
+                        float x0 = hi[d], x1 = hi[d + half_rot];
+                        ho[d] = x0 * c - x1 * sn;
+                        ho[d + half_rot] = x0 * sn + x1 * c;
+                    }
+                }
+            }
+        }
+    }
+}
+
+TensorPtr rope_partial_kernel_legacy(const std::vector<TensorPtr>& in, const int32_t* p,
+                                     cudaStream_t s) {
+    auto out = std::make_shared<Tensor>(DataType::FP32, in[0]->shape(), in[0]->device());
+    rope_partial_kernel_dst(in, out, p, s);
+    return out;
+}
+
 // ---- Qwen3.5 linear-attention (Gated Delta Net) primitives (dst) ----
 // Typed alternative to the monolithic linear_attn closure (CUDA only; the CPU
 // graph path keeps the closure). Persistent conv/ssm state pointers are baked
@@ -2162,6 +2276,14 @@ static bool register_all_kernels() {
     d.register_kernel(OpType::SIGMOID_MUL, DeviceType::CUDA, sigmoid_mul_kernel);
     d.register_kernel(OpType::SIGMOID_MUL_HEAD, DeviceType::CPU, sigmoid_mul_head_kernel);
     d.register_kernel(OpType::SIGMOID_MUL_HEAD, DeviceType::CUDA, sigmoid_mul_head_kernel);
+
+    // ROPE_PARTIAL: single-sided split-half partial RoPE (Spark-X2.5). Registered
+    // as a self-allocating legacy node (NOT dst-injected): the planner's dst
+    // buffer for this op was observed to alias/overwrite across decode steps,
+    // corrupting the attention input. The per-node allocation is negligible; the
+    // QKV/wo/attention/gate nodes remain dst-injected for speed.
+    d.register_kernel(OpType::ROPE_PARTIAL, DeviceType::CUDA, rope_partial_kernel_legacy);
+    d.register_kernel(OpType::ROPE_PARTIAL, DeviceType::CPU, rope_partial_kernel_legacy);
 
     // ---- LFM2/LFM3 shortconv split ----
     d.register_kernel_dst(OpType::LFM_BCX_SPLIT, DeviceType::CUDA, lfm_bcx_split_kernel_dst);

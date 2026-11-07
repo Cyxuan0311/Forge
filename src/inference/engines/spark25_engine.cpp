@@ -143,6 +143,29 @@ void Spark25Engine::init_kv_cache(const ModelConfig& cfg) {
 TensorPtr Spark25Engine::forward_layer(const TensorPtr& hidden, const LayerExecutionContext& lctx) {
     const auto& cfg = lctx.config;
     const auto& lw = lctx.weights;
+    const int seq_len = lctx.seq_len();
+    const DeviceType dev = lctx.device.type;
+
+    // ---- 1. Pre-attention norm (门控输入也用它) ----
+    TensorPtr normed = ops::rms_norm(hidden, lw.attn_norm(), cfg.rms_norm_eps);
+
+    // ---- 2-7. Attention block (shared with the graph path) ----
+    TensorPtr attn_proj = graph_attention_block(normed, lctx);
+
+    // ---- 8. Output projection residual + FFN ----
+    auto ffn_inp = ops::add(hidden, attn_proj);
+    TensorPtr ffn_normed = ops::rms_norm(ffn_inp, lw.ffn_norm(), cfg.rms_norm_eps);
+    TensorPtr ffn_out = FfnExecutor::apply(ffn_normed, ffn_inp, cfg, lw, seq_len, dev);
+    if (FfnExecutor::residual_fused(cfg, lw, seq_len, dev)) {
+        return ffn_out;  // 融合 kernel 已加残差
+    }
+    return ops::add(ffn_inp, ffn_out);
+}
+
+TensorPtr Spark25Engine::graph_attention_block(const TensorPtr& normed,
+                                               const LayerExecutionContext& lctx) {
+    const auto& cfg = lctx.config;
+    const auto& lw = lctx.weights;
     const int layer_idx = lctx.layer_idx;
     const int seq_len = lctx.seq_len();
     const int64_t rope_pos = lctx.rope_pos();
@@ -156,17 +179,9 @@ TensorPtr Spark25Engine::forward_layer(const TensorPtr& hidden, const LayerExecu
                        : (cfg.rope_dim_count > 0 ? cfg.rope_dim_count : cfg.head_dim);
     float theta = is_swa ? cfg.rope_theta_swa : cfg.rope_theta;
 
-    // ---- 1. Pre-attention norm (门控输入也用它) ----
-    TensorPtr normed;
-    {
-        PERF_SCOPE("layer/attn_norm");
-        normed = ops::rms_norm(hidden, lw.attn_norm(), cfg.rms_norm_eps);
-    }
-
     // ---- 2. QKV projection (loader 已把 fused attn_qkv 切分为 wq/wk/wv) ----
     TensorPtr q, k, v;
     {
-        PERF_SCOPE("layer/qkv_proj");
         q = ops::matmul_transB(normed, lw.wq());
         k = ops::matmul_transB(normed, lw.wk());
         v = ops::matmul_transB(normed, lw.wv());
@@ -175,7 +190,6 @@ TensorPtr Spark25Engine::forward_layer(const TensorPtr& hidden, const LayerExecu
     // ---- 3. RoPE (每层 n_rot / theta 不同) ----
     TensorPtr q_rope, k_rope;
     {
-        PERF_SCOPE("layer/rope");
 #ifdef USE_CUDA
         if (dev == DeviceType::CUDA && q->device() == DeviceType::CUDA &&
             k->device() == DeviceType::CUDA) {
@@ -214,7 +228,6 @@ TensorPtr Spark25Engine::forward_layer(const TensorPtr& hidden, const LayerExecu
 
     // ---- 4. KV cache update ----
     {
-        PERF_SCOPE("layer/kv_cache_update");
         if (kv_cache_.update(layer_idx, lctx.seq_id(), lctx.start_pos(), k_rope, v, seq_len) < 0) {
             throw std::runtime_error(
                 "KV cache overflow at layer " + std::to_string(layer_idx) +
@@ -229,7 +242,6 @@ TensorPtr Spark25Engine::forward_layer(const TensorPtr& hidden, const LayerExecu
     // 已只返回最后 window_size 个位置, 这里不再手工切片 (同 Gemma4Engine)。
     TensorPtr attn_out;
     {
-        PERF_SCOPE("layer/attention");
         int total_len = kv_cache_.filled(layer_idx);
         auto k_c = kv_cache_.get_key_filled(layer_idx);
         auto v_c = kv_cache_.get_value_filled(layer_idx);
@@ -250,7 +262,6 @@ TensorPtr Spark25Engine::forward_layer(const TensorPtr& hidden, const LayerExecu
 
     // ---- 6. Per-head sigmoid 输出门控 (门控输入 = 归一化后的输入) ----
     {
-        PERF_SCOPE("layer/attn_gate");
         auto gate = ops::matmul_transB(normed, lw.attn_gate());  // [T, n_head] F32
 #ifdef USE_CUDA
         if (dev == DeviceType::CUDA && attn_out->device() == DeviceType::CUDA &&
@@ -275,30 +286,8 @@ TensorPtr Spark25Engine::forward_layer(const TensorPtr& hidden, const LayerExecu
         }
     }
 
-    // ---- 7. Output projection + 残差 ----
-    TensorPtr attn_proj;
-    {
-        PERF_SCOPE("layer/attn_proj");
-        attn_proj = ops::matmul_transB(attn_out, lw.wo());
-    }
-    auto ffn_inp = ops::add(hidden, attn_proj);
-
-    // ---- 8. FFN (gelu(gate)*up, PAR 结构 → 残差输入是 ffn_inp) ----
-    TensorPtr ffn_normed;
-    {
-        PERF_SCOPE("layer/ffn_norm");
-        ffn_normed = ops::rms_norm(ffn_inp, lw.ffn_norm(), cfg.rms_norm_eps);
-    }
-    TensorPtr ffn_out;
-    {
-        PERF_SCOPE("layer/ffn");
-        ffn_out = FfnExecutor::apply(ffn_normed, ffn_inp, cfg, lw, seq_len, dev);
-    }
-
-    if (FfnExecutor::residual_fused(cfg, lw, seq_len, dev)) {
-        return ffn_out;  // 融合 kernel 已加残差
-    }
-    return ops::add(ffn_inp, ffn_out);
+    // ---- 7. Output projection ----
+    return ops::matmul_transB(attn_out, lw.wo());
 }
 
 }  // namespace forge

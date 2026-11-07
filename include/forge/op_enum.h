@@ -72,6 +72,9 @@ enum class OpType : uint32_t {
     ROPE_GEMMA4, // Gemma4 proportional RoPE: same kernel math as ROPE_LFM3 but the
                  // Q side gets the sqrt(head_dim) prescale (K side 1.0), which LFM3
                  // deliberately does not apply. Single-sided (is_q in params[0]).
+    ROPE_PARTIAL, // Spark-X2.5 split-half partial RoPE: rotate dims [0,n_rot) as
+                  // split-half pairs, pass [n_rot,head_dim); n_rot/theta baked per
+                  // layer; single-sided (num_heads in params[0] selects q or k).
 
     // Embedding
     EMBEDDING,
@@ -246,6 +249,8 @@ inline std::string op_type_name(OpType op) {
         return "rope_lfm3";
     case OpType::ROPE_GEMMA4:
         return "rope_gemma4";
+    case OpType::ROPE_PARTIAL:
+        return "rope_partial";
     case OpType::EMBEDDING:
         return "embedding";
     case OpType::SUM:

@@ -368,7 +368,8 @@ __global__ void fused_attn_f16_decode_kernel(const float* __restrict__ Q,
                                              const uint8_t* __restrict__ q_V, float* __restrict__ O,
                                              int kv_len, int num_heads, int num_kv_heads,
                                              size_t q_row_size,
-                                             const float* __restrict__ mask_row) {
+                                             const float* __restrict__ mask_row,
+                                             const int64_t* __restrict__ dev_kvlen = nullptr) {
     int h = blockIdx.x;
     if (h >= num_heads)
         return;
@@ -380,6 +381,11 @@ __global__ void fused_attn_f16_decode_kernel(const float* __restrict__ Q,
     int warp_id = threadIdx.x >> 5;
     int tid = threadIdx.x;
     int block_size = blockDim.x;
+
+    // CUDA Graph capture: when dev_kvlen is set the true KV length is loaded from
+    // the device-side dynamic param buffer instead of the baked launch arg, so a
+    // replaying graph tracks KV growth per decode step.
+    if (dev_kvlen) kv_len = static_cast<int>(*dev_kvlen);
 
     // 当前 kv_h 在 KV 行中的字节偏移
     const size_t head_byte_offset = (size_t)kv_h * HEAD_DIM * sizeof(__half);
@@ -471,7 +477,8 @@ template <int HEAD_DIM, int NUM_WARPS>
 __global__ void fused_attn_f16_decode_large_online_kernel(
     const float* __restrict__ Q, const uint8_t* __restrict__ q_K, const uint8_t* __restrict__ q_V,
     float* __restrict__ O, int kv_len, int num_heads, int num_kv_heads, size_t q_row_size,
-    const float* __restrict__ mask_row) {
+    const float* __restrict__ mask_row,
+    const int64_t* __restrict__ dev_kvlen = nullptr) {
     int h = blockIdx.x;
     if (h >= num_heads)
         return;
@@ -483,6 +490,9 @@ __global__ void fused_attn_f16_decode_large_online_kernel(
     int warp_id = threadIdx.x >> 5;
     int tid = threadIdx.x;
     int block_size = blockDim.x;
+
+    // CUDA Graph capture: load true KV length from device-side dynamic param buffer.
+    if (dev_kvlen) kv_len = static_cast<int>(*dev_kvlen);
 
     const size_t head_byte_offset = (size_t)kv_h * HEAD_DIM * sizeof(__half);
 
@@ -573,17 +583,29 @@ void launch_fused_flash_attention_gqa_decode_f16(const float* Q, const void* q_K
                                                  float* O, int kv_len, int num_heads,
                                                  int num_kv_heads, int head_dim, size_t q_row_size,
                                                  const float* mask_row, cudaStream_t stream) {
+    // Delegate to the _dyn variant with a null device-kv-len (host kv_len is used).
+    launch_fused_flash_attention_gqa_decode_f16_dyn(Q, q_K, q_V, O, kv_len, num_heads,
+                                                   num_kv_heads, head_dim, q_row_size, mask_row,
+                                                   stream, nullptr);
+}
+
+void launch_fused_flash_attention_gqa_decode_f16_dyn(const float* Q, const void* q_K,
+                                                    const void* q_V, float* O, int kv_len,
+                                                    int num_heads, int num_kv_heads, int head_dim,
+                                                    size_t q_row_size, const float* mask_row,
+                                                    cudaStream_t stream,
+                                                    const int64_t* dev_kvlen) {
     int blocks = num_heads;
 
 #define LAUNCH_FUSED_F16_DECODE(HD, NW)                                                   \
     fused_attn_f16_decode_kernel<HD, NW><<<blocks, 128, 0, stream>>>(                     \
         Q, static_cast<const uint8_t*>(q_K), static_cast<const uint8_t*>(q_V), O, kv_len, \
-        num_heads, num_kv_heads, q_row_size, mask_row)
+        num_heads, num_kv_heads, q_row_size, mask_row, dev_kvlen)
 
 #define LAUNCH_FUSED_F16_DECODE_LARGE(HD)                                                 \
     fused_attn_f16_decode_large_online_kernel<HD, 4><<<blocks, 128, 0, stream>>>(         \
         Q, static_cast<const uint8_t*>(q_K), static_cast<const uint8_t*>(q_V), O, kv_len, \
-        num_heads, num_kv_heads, q_row_size, mask_row)
+        num_heads, num_kv_heads, q_row_size, mask_row, dev_kvlen)
 
     switch (head_dim) {
     case 64:

@@ -30,9 +30,23 @@
 
 #include <cuda_runtime.h>
 
+#include "forge/op_enum.h"
+
 namespace forge {
 
 class ComputeGraph;
+
+// Result of the CUDA Graph compatibility check. Pinpoints the first node that
+// prevents capture so diagnostics can name the offending layer/op instead of
+// only reporting a generic "incompatible" fallback.
+struct GraphCompatResult {
+    bool ok = true;
+    int node_index = -1;
+    // One of: "node not on CUDA" | "closure node" | "op not graph-safe".
+    const char* reason = nullptr;
+    OpType op = OpType::NONE;
+    std::string node_name;
+};
 
 // Per-node tracking for CUDA Graph update detection.
 struct CudaGraphNodeSnapshot {
@@ -62,8 +76,9 @@ public:
     CudaGraphRunner& operator=(const CudaGraphRunner&) = delete;
 
     // Check if CUDA Graph can be used with the given ComputeGraph.
-    // Returns true if all nodes are CUDA, no sync ops, no allocation in path.
-    static bool is_compatible(const ComputeGraph& graph);
+    // Returns ok=true if all nodes are CUDA, no sync ops, no allocation in path;
+    // otherwise ok=false with the first offending node's index/reason/op/name.
+    static GraphCompatResult is_compatible(const ComputeGraph& graph);
 
     // Main entry point: try replay, or capture if no graph exists.
     // Returns true if CUDA Graph was used (replay or newly captured).
@@ -90,6 +105,8 @@ public:
     int replay_count() const { return replay_count_; }
     int capture_count() const { return capture_count_; }
     int fallback_count() const { return fallback_count_; }
+    int reject_count() const { return reject_count_; }
+    const std::string& last_reject_reason() const { return last_reject_reason_; }
 
 private:
     // Compute the graph key from the current ComputeGraph state.
@@ -120,6 +137,8 @@ private:
     int replay_count_ = 0;
     int capture_count_ = 0;
     int fallback_count_ = 0;
+    int reject_count_ = 0;
+    std::string last_reject_reason_;
 };
 
 }  // namespace forge

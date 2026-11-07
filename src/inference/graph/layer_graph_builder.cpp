@@ -8,6 +8,7 @@
 #include "forge/inference/graph/phimoe_graph_builder.h"
 #include "forge/inference/graph/qwen35_graph_builder.h"
 #include "forge/inference/graph/qwen3vl_graph_builder.h"
+#include "forge/inference/graph/spark25_graph_builder.h"
 
 namespace forge {
 
@@ -73,6 +74,14 @@ std::shared_ptr<LayerGraphBuilder> create_graph_builder(const std::string& arch)
     }
     if (arch == "lfm3") {
         return std::make_shared<LfmGraphBuilder>(/*is_lfm3=*/true);
+    }
+
+    // Spark-X2.5 (iFlytek SparkLLM): hybrid SWA/full attention, dual RoPE
+    // (SWA: full 256-dim @ 10k; full: partial 64-dim @ 5M), per-head sigmoid
+    // output gate, GELU-gated dense FFN. Attention runs as a whole-layer
+    // closure (bit-identical to Spark25Engine); FFN is nodeized.
+    if (arch == "spark2_5") {
+        return std::make_shared<Spark25GraphBuilder>();
     }
 
     return nullptr;

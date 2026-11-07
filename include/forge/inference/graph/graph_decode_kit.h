@@ -18,6 +18,7 @@
 // 本 kit 承担同样的角色, 只是参数回填走 GraphRuntime 的 op_params 槽。
 
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 #include "forge/inference/graph/layer_graph_builder.h"
@@ -105,7 +106,9 @@ int emit_flash_attn_node(const GraphBuildContext& bctx, int q_rope_idx, const KV
 
 // FFN 半段: ffn_norm -> (融合 up | gate+up+silu_mul) -> (融合 down+残差 | down+残差)。
 // 输入是 attention 之后的 hidden（残差分支），返回本层最终输出节点。
-int emit_ffn(const GraphBuildContext& bctx, int after_attn_idx);
+// gelu=true 时走 GeGLU 路径（gelu(gate)*up，精确 erf GELU），用于 spark2_5 等
+// ffn_type=GeGLU 的模型；默认 false 走 SiLUGated（silu(gate)*up），其余 builder 不变。
+int emit_ffn(const GraphBuildContext& bctx, int after_attn_idx, bool gelu = false);
 
 // Phase 11-B4: 在 q/k/v 三个投影之前发射一个"共享 x 量化"节点，让三个 GEMV
 // 复用同一份 Q8_1 量化结果（省 2 次量化发射/层）。
@@ -119,5 +122,79 @@ void maybe_emit_shared_x_quant(const GraphBuildContext& bctx, int normed_idx);
 // 耗尽后清空; 不匹配会让槽残留, 可能污染复用同地址缓冲的后续 matmul）。
 void maybe_emit_shared_x_quant_ws(const GraphBuildContext& bctx, int normed_idx,
                                   const std::vector<TensorPtr>& ws, int uses);
+
+// 单层 CUDA Graph 捕获能力。让 builder（或 kit 自身的 dst 回退）能报告
+// 「某一层为何不能捕获」, 例如量化 KV cache dtype 没有 dst 注入支持。这是
+// WP4 方案 B（按层降级）的基础, 也是拒因诊断的核心信号。
+enum class CaptureCapability {
+    Ok = 0,
+    NotCuda,             // 层构建在 CPU 上
+    MultiToken,          // seq_len > 1（prefill）: CPY_K 只支持单行写
+    KvDtypeUnsupported,  // 量化 KV cache dtype 无 dst 注入
+};
+
+std::string capture_capability_reason(CaptureCapability c);
+
+// 给定构建上下文, 返回单层解码层的捕获能力。与 emit_kv_nodes 里的 dst 路径
+// 门控保持一致（CUDA + 单 token + KV dtype ∈ {FP32, F16}）。
+CaptureCapability query_layer_capture_capability(const GraphBuildContext& bctx);
+
+// 全层解码模板: attn_norm -> QKV -> (QK_NORM) -> (gate split) -> RoPE -> KV
+// -> GQA 注意力 -> (attn gate) -> 输出投影+残差 -> FFN+残差。
+//
+// 由上面的 kit 辅助函数顺序组合而成, 但通过 DecodeLayerHooks 暴露"与架构相关"
+// 的那部分（权重访问器、RoPE 变体、QK-Norm、注意力输出门控、post-attn-norm、
+// FFN 形态）, 让标准 GQA transformer 之外、但仍是"一个 RoPE+GQA 注意力 + 残差
+// + FFN"结构的架构（lfm2 / lfm3 / qwen35 full-attn / spark25）也能复用同一套
+// 骨架, 只需填 hooks 注入差异, 不必每人重写一份 build_layer。
+//
+// 默认值即 llama / qwen2 / deepseek 的标准 GQA 行为（wq/wk/wv/wo + 无 QK-Norm
+// + 无门控 + SiLUGated FFN + CPU 融合 out_proj+残差）。其它架构在 builder 里
+// 构造带差异的 hooks 即可。
+struct DecodeLayerHooks {
+    // QKV / 输出投影权重访问器: false = llama 系 wq/wk/wv/wo; true = lfm/qwen35
+    // 系的 attn_q/attn_k/attn_v/attn_output。QKV bias (bq/bk/bv) 仅在 false 时附加。
+    bool use_attn_qkv_accessors = false;
+
+    // 可选 per-head Q/K RMS-Norm（lfm3 / qwen35 full-attn 的 attn_q_norm/k_norm）。
+    bool use_qk_norm = false;
+
+    // 可选 attention 输出门控。None = 无; HeadwiseMulHead = gate 经 SIGMOID_MUL_HEAD
+    // 逐头乘（lfm3 / spark25）; SigmoidMul = gate 经 SIGMOID_MUL 标量乘（qwen35）。
+    enum class AttnGate { None, HeadwiseMulHead, SigmoidMul };
+    AttnGate attn_gate = AttnGate::None;
+
+    // true: gate 张量由 Q 投影经 SPLIT_Q_GATE 切出（qwen35, 与 Q 同一次投影）;
+    //       此时 attn_gate 必须 = SigmoidMul。
+    // false: gate 是独立权重 attn_gate 对 normed 的投影（lfm3 / spark25）。
+    bool attn_gate_from_q_split = false;
+
+    // 可选 post-attention（sandwich）norm: 施加在 out_proj 输出上、残差相加之前
+    // （lfm3）。false = 标准（out_proj 直接 + 残差）。
+    bool post_attn_norm = false;
+
+    // FFN 形态: false = SiLUGated（默认）; true = GeGLU（spark25）。
+    bool ffn_gelu = false;
+
+    // 允许 CPU decode 融合 out_proj+残差闭包（与 llama 手工路径一致）。
+    bool allow_attn_proj_fused = true;
+
+    // 自定义 RoPE: 返回 src 的 rope 节点下标。空 = 用 emit_rope_node（标准 /
+    // MRoPE, 读 kcfg）。lfm3（ROPE_LFM3）/ spark25（ROPE_PARTIAL）覆盖此项。
+    std::function<int(const GraphBuildContext&, int src_idx, int is_q, int num_h)> rope;
+
+    // 自定义 FFN: 接收 attention 之后的 hidden, 返回本层最终输出节点。空 = 用
+    // 内置 emit_ffn（ffn_gelu 控制 GeGLU/SiLUGated）。qwen35 覆盖为它特有的
+    // post_attention_norm 尾段（emit_ffn_qwen35_tail）。
+    std::function<int(const GraphBuildContext&, int after_attn_idx)> ffn;
+};
+
+int emit_decode_layer(const GraphBuildContext& bctx, const DecodeKitConfig& kcfg,
+                      const DecodeLayerHooks& hooks = DecodeLayerHooks{});
+
+// qwen35 专属 FFN 尾段: post_attention_norm -> gate/up -> silu*mul -> down + 残差,
+// 含 CUDA M=1 融合内核分支（FORGE_FFN_FUSED opt-in）。与 qwen35 命令式路径逐位一致。
+// 抽出到 kit 以便 qwen35 builder 的手工路径与 kit 路径共用同一份实现。
+int emit_ffn_qwen35_tail(const GraphBuildContext& bctx, int after_attn_idx);
 
 }  // namespace forge

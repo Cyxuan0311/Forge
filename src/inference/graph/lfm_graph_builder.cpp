@@ -64,6 +64,42 @@ int LfmGraphBuilder::build_layer(const GraphBuildContext& bctx) {
     const auto& lw = bctx.weights;
     const DeviceType dev = bctx.device;
 
+    // M4: kit 路径为 FullAttention 层默认路径（用 hooks 注入 lfm 系差异: attn_q/k/v
+    // 访问器、QK-Norm、ROPE_LFM3、headwise gate、post-attn-norm）。FORGE_NO_KIT_LAYER=1
+    // 回退到手工路径。shortconv 层始终手写。
+    if (lw.layer_type == LayerType::FullAttention &&
+        std::getenv("FORGE_NO_KIT_LAYER") == nullptr) {
+        DecodeKitConfig kcfg;
+        kcfg.num_heads = cfg.num_heads;
+        kcfg.num_kv_heads = cfg.num_kv_heads;
+        kcfg.head_dim = cfg.head_dim;
+        kcfg.rope_theta = cfg.rope_theta;
+        kcfg.use_neox_rope = (cfg.rope_type == RopeType::NeoX);
+        kcfg.rope_rot_dim = cfg.rope_dimension_count;
+        DecodeLayerHooks h;
+        h.use_attn_qkv_accessors = true;  // attn_q/attn_k/attn_v/attn_output
+        // QK-Norm 在 attn_q_norm/attn_k_norm 存在时应用（lfm2/lfm3 都有, 由
+        // emit_decode_layer 内部按权重存在性守卫）。
+        h.use_qk_norm = true;
+        if (is_lfm3_) {
+            h.attn_gate = DecodeLayerHooks::AttnGate::HeadwiseMulHead;
+            h.post_attn_norm = true;
+            h.rope = [](const GraphBuildContext& b, int src, int is_q, int num_h) -> int {
+                const auto& c = b.config;
+                const bool is_swa = b.layer_idx < static_cast<int>(c.swa_layers.size()) &&
+                                    c.swa_layers[b.layer_idx] == 1;
+                const float theta = is_swa ? c.rope_theta_swa : c.rope_theta;
+                const float* freq = nullptr;
+                if (!is_swa && b.lfm3_freq_factors && *b.lfm3_freq_factors) {
+                    const TensorPtr& rf = *b.lfm3_freq_factors;
+                    if (rf->device() == b.device) freq = static_cast<const float*>(rf->data());
+                }
+                return emit_lfm3_rope_node(b, src, num_h, is_q == 1, theta, freq);
+            };
+        }
+        return emit_decode_layer(bctx, kcfg, h);
+    }
+
     // Pre-attention norm (shared by both layer kinds).
     int attn_w_idx = graph.add_input(lw.attn_norm());
     int32_t eps_params[OP_PARAMS_MAX_SIZE / sizeof(int32_t)] = {};

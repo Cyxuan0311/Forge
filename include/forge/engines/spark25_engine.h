@@ -26,6 +26,12 @@ public:
 
     std::string name() const override { return "Spark25Engine"; }
 
+    // Graph path: attention block (QKV proj -> per-layer partial RoPE -> KV
+    // update -> GQA attention -> per-head sigmoid gate -> output proj). Shared
+    // by forward_layer and Spark25GraphBuilder so the two paths stay
+    // bit-identical.
+    TensorPtr graph_attention_block(const TensorPtr& normed, const LayerExecutionContext& lctx);
+
 protected:
     bool init_weights() override;
     void init_kv_cache(const ModelConfig& cfg) override;

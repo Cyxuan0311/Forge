@@ -30,14 +30,22 @@ int LlamaGraphBuilder::build_layer(const GraphBuildContext& bctx) {
     const int hidden_idx = bctx.hidden_idx;
     const DeviceType dev = bctx.device;
 
-    // Phase 11: 解码层构件（RoPE / KV / 注意力 / FFN）全部来自公共 kit,
-    // 与 deepseek / qwen35 / qwen3vl 共用同一份实现。
+    // M4: 全层解码模板（emit_decode_layer）为默认路径, 其默认 DecodeLayerHooks{}
+    // 即 llama/qwen2/deepseek 标准 GQA 行为（wq/wk/wv/wo + QKV bias + 无 QK-Norm
+    // + 无门控 + SiLUGated + CPU 融合 out_proj+残差）。FORGE_NO_KIT_LAYER=1 回退
+    // 到下方手工序列做 A/B 对照（与 lfm2/lfm3/spark25/qwen35 一致的全局开关）。
     DecodeKitConfig kcfg;
     kcfg.num_heads = cfg.num_heads;
     kcfg.num_kv_heads = cfg.num_kv_heads;
     kcfg.head_dim = cfg.head_dim;
     kcfg.rope_theta = cfg.rope_theta;
     kcfg.use_neox_rope = cfg.use_neox_rope;
+    if (std::getenv("FORGE_NO_KIT_LAYER") == nullptr) {
+        return emit_decode_layer(bctx, kcfg);
+    }
+
+    // Phase 11: 解码层构件（RoPE / KV / 注意力 / FFN）全部来自公共 kit,
+    // 与 deepseek / qwen35 / qwen3vl 共用同一份实现。
 
     // === Attention ===
 

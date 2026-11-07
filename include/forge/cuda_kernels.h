@@ -286,7 +286,15 @@ void launch_rope_mrope(const float* x, float* x_out, int num_heads, int head_dim
 // (x[d], x[d + n_rot/2]), pass through dims [n_rot, head_dim).
 void launch_rope_partial_gqa(const float* q, const float* k, float* q_out, float* k_out,
                              int num_q_heads, int num_kv_heads, int head_dim, int n_rot,
-                             int seq_len, int64_t pos, float theta, cudaStream_t stream = 0);
+                             int seq_len, int64_t pos, float theta, cudaStream_t stream = 0,
+                             const int64_t* pos_dev = nullptr);
+
+// Single-sided variant of the above (Spark-X2.5 graph node): same split-half
+// partial RoPE math, but for one tensor (q OR k). num_heads is that side's
+// head count so the kernel strides per-head correctly.
+void launch_rope_partial_one(const float* x, float* out, int num_heads, int head_dim, int n_rot,
+                             int seq_len, int64_t pos, float theta, cudaStream_t stream = 0,
+                             const int64_t* pos_dev = nullptr);
 
 // Per-head sigmoid gate multiply: x[s, h*head_dim+d] *= sigmoid(gate[s, h])
 // (Spark-X2.5 attn output gate).
@@ -865,6 +873,16 @@ void launch_fused_flash_attention_gqa_decode_f16(const float* Q, const void* q_K
                                                  int num_kv_heads, int head_dim, size_t q_row_size,
                                                  const float* mask_row = nullptr,
                                                  cudaStream_t stream = 0);
+
+// Graph-capture variant: kv_len is read from the device-side dynamic param buffer
+// (dev_kvlen) instead of the baked launch arg, so a replaying CUDA Graph tracks KV
+// growth per decode step. Used by the graph attention dst kernel for FP16 KV.
+void launch_fused_flash_attention_gqa_decode_f16_dyn(const float* Q, const void* q_K,
+                                                     const void* q_V, float* O, int kv_len,
+                                                     int num_heads, int num_kv_heads, int head_dim,
+                                                     size_t q_row_size, const float* mask_row,
+                                                     cudaStream_t stream,
+                                                     const int64_t* dev_kvlen);
 
 void launch_fused_flash_attention_gqa_decode_q8_0(const float* Q, const void* q_K, const void* q_V,
                                                   float* O, int kv_len, int num_heads,

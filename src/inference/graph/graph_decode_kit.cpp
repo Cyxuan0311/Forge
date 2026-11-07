@@ -2,9 +2,11 @@
 
 #include <cstring>
 #include <cstdlib>
+#include <functional>
 #include <memory>
 
 #include "forge/cuda_kernels.h"
+#include "forge/logger.h"
 #include "forge/op_enum.h"
 #include "forge/operators.h"
 
@@ -43,6 +45,7 @@ void pack_rope_params(int32_t* p, int is_q, int num_h, int head_dim, int seq_len
 
 int emit_rope_node(const GraphBuildContext& bctx, int src_idx, int is_q, int num_h,
                    const DecodeKitConfig& kcfg) {
+    const std::string L = "L" + std::to_string(bctx.layer_idx) + ":";
     int32_t rope_params[OP_PARAMS_MAX_SIZE / sizeof(int32_t)] = {};
     if (kcfg.use_mrope) {
         // Multi-segment MRoPE: rotate-half over the first rope_rot_dim dims,
@@ -64,7 +67,7 @@ int emit_rope_node(const GraphBuildContext& bctx, int src_idx, int is_q, int num
         std::memcpy(rope_params + 10, &bctx.dev_dyn_params, sizeof(void*));
         void* null_pos3 = nullptr;
         std::memcpy(rope_params + 13, &null_pos3, sizeof(void*));
-        int idx = bctx.graph.add_node(is_q ? "q_rope" : "k_rope", OpType::ROPE_MROPE,
+        int idx = bctx.graph.add_node(is_q ? L + "q_rope" : L + "k_rope", OpType::ROPE_MROPE,
                                       {ref(src_idx)}, rope_params, bctx.device);
         bctx.record_start_pos_slot(idx, kRopeStartPosOffset);
         return idx;
@@ -73,7 +76,7 @@ int emit_rope_node(const GraphBuildContext& bctx, int src_idx, int is_q, int num
     // 复用捕获时的 start_pos（llama/qwen2 架构在 --cuda-graph 下输出退化的根因）。
     pack_rope_params(rope_params, is_q, num_h, kcfg.head_dim, bctx.seq_len, kcfg.rope_theta,
                      kcfg.use_neox_rope, bctx.device, kcfg.rope_rot_dim, bctx.dev_dyn_params);
-    int idx = bctx.graph.add_node(is_q ? "q_rope" : "k_rope", OpType::ROPE, {ref(src_idx)},
+    int idx = bctx.graph.add_node(is_q ? L + "q_rope" : L + "k_rope", OpType::ROPE, {ref(src_idx)},
                                   rope_params, bctx.device);
     bctx.record_start_pos_slot(idx, kRopeStartPosOffset);
     return idx;
@@ -84,6 +87,16 @@ KVNodes emit_kv_nodes(const GraphBuildContext& bctx, int k_rope_idx, int v_idx, 
     ComputeGraph& graph = bctx.graph;
     KVCache& kv_cache = bctx.kv_cache;
     const int layer_idx = bctx.layer_idx;
+    const std::string L = "L" + std::to_string(layer_idx) + ":";
+    // Report why a layer's KV path cannot use the capture-friendly dst injection.
+    // Gated behind FORGE_GRAPH_DEBUG so normal runs stay quiet; this is the
+    // single most useful "why isn't my arch capturing?" signal.
+    auto report_dst_fallback = [&](const char* why) {
+        if (bctx.device == DeviceType::CUDA && std::getenv("FORGE_GRAPH_DEBUG")) {
+            LOG_INFO("graph_decode_kit: " + L + "KV dst path unavailable (" +
+                     std::string(why) + ")");
+        }
+    };
     // 实际读 KV 的层: 默认本层; Gemma4 共享-KV 层传入 read_layer 从源层 store 读。
     const int rlayer = (read_layer >= 0) ? read_layer : layer_idx;
     const int seq_len = bctx.seq_len;
@@ -113,7 +126,7 @@ KVNodes emit_kv_nodes(const GraphBuildContext& bctx, int k_rope_idx, int v_idx, 
         std::memcpy(rg_params + 4, &bctx.dev_dyn_params, sizeof(void*));  // dev_dyn[0]
         // 注意: store_in_idx 是图输入下标（>=0）, 直接引用; 不能套 ref()（ref 会把
         // 正数转成节点下标, 导致 RING_GATHER 读到错误的节点输出而非 store 输入）。
-        int idx = graph.add_node("ring_gather", OpType::RING_GATHER, {store_in_idx},
+        int idx = graph.add_node(L + "ring_gather", OpType::RING_GATHER, {store_in_idx},
                                  rg_params, dev);
         bctx.record_start_pos_slot(idx, 2);
         return idx;
@@ -152,7 +165,7 @@ KVNodes emit_kv_nodes(const GraphBuildContext& bctx, int k_rope_idx, int v_idx, 
                 std::memcpy(cpy_params + 13, &host_row0, sizeof(int64_t));
 
                 if (do_write) {
-                    out.write_idx = graph.add_node("cache_cpy", OpType::CPY_K,
+                    out.write_idx = graph.add_node(L + "cache_cpy", OpType::CPY_K,
                                                    {ref(k_rope_idx), ref(v_idx)}, cpy_params, dev);
                     bctx.record_start_pos_slot(out.write_idx, 13);
                     if (bctx.kv_write_layers) bctx.kv_write_layers->push_back(layer_idx);
@@ -174,6 +187,7 @@ KVNodes emit_kv_nodes(const GraphBuildContext& bctx, int k_rope_idx, int v_idx, 
                 return out;
             }
             can_dst = false;
+            report_dst_fallback("k_store missing or not CUDA/FP32");
         } else if (kdt == KVCacheDType::F16) {
             // F16: 量化数据在 store.bytes（无 Tensor）, 注意力读的是 dequantize_layer
             // 维护的 FP32 mirror（get_key 返回它）。捕获路径必须双写: 内核把行量化成
@@ -208,7 +222,7 @@ KVNodes emit_kv_nodes(const GraphBuildContext& bctx, int k_rope_idx, int v_idx, 
                 std::memcpy(cpy_params + 13, &host_row0, sizeof(int64_t));
 
                 if (do_write) {
-                    out.write_idx = graph.add_node("cache_cpy", OpType::CPY_K,
+                    out.write_idx = graph.add_node(L + "cache_cpy", OpType::CPY_K,
                                                    {ref(k_rope_idx), ref(v_idx)}, cpy_params, dev);
                     bctx.record_start_pos_slot(out.write_idx, 13);
                     if (bctx.kv_write_layers) bctx.kv_write_layers->push_back(layer_idx);
@@ -224,15 +238,27 @@ KVNodes emit_kv_nodes(const GraphBuildContext& bctx, int k_rope_idx, int v_idx, 
                 } else {
                     out.full_view = true;
                     out.stores_as_inputs = true;
-                    // 注意力输入 = FP32 mirror（指针恒定, 与闭包路径读的是同一块缓冲）
-                    out.k_idx = graph.add_input(k_mirror);
-                    out.v_idx = graph.add_input(v_mirror);
+                    // 注意力输入 = FP16 store（与内联 CUDA_FUSED_F16_DECODE 读同一块缓冲,
+                    // 直接读 fp16 而非 fp32 mirror → 数值与命令式一致）。指针恒定, 捕获安全。
+                    // 仅非 ring 层: ring SWA 层仍走 mirror + RING_GATHER（fp16 ring gather 另议）。
+                    const int k_rows = static_cast<int>(k_mirror->shape()[0]);
+                    const int kv_dim = static_cast<int>(k_mirror->shape()[1]);
+                    auto k_fp16 = std::make_shared<Tensor>(Tensor::from_buffer(
+                        k_bytes, DataType::FP16, {k_rows, kv_dim}, DeviceType::CUDA,
+                        /*own=*/false));
+                    auto v_fp16 = std::make_shared<Tensor>(Tensor::from_buffer(
+                        v_bytes, DataType::FP16, {k_rows, kv_dim}, DeviceType::CUDA,
+                        /*own=*/false));
+                    out.k_idx = graph.add_input(k_fp16);
+                    out.v_idx = graph.add_input(v_fp16);
                 }
                 return out;
             }
             can_dst = false;
+            report_dst_fallback("F16 mirror missing");
         } else {
             can_dst = false;  // 量化 KV: 退回闭包
+            report_dst_fallback("quantized KV dtype (not FP32/F16)");
         }
     }
 
@@ -245,7 +271,7 @@ KVNodes emit_kv_nodes(const GraphBuildContext& bctx, int k_rope_idx, int v_idx, 
     // 共享-KV 层 (do_write=false) 跳过写入 —— 它们只读源层的 store。
     if (do_write) {
         out.write_idx = graph.add_node(
-            "cache_cpy", "cpy_k", {ref(k_rope_idx), ref(v_idx)},
+            L + "cache_cpy", "cpy_k", {ref(k_rope_idx), ref(v_idx)},
             [&kv_cache, layer_idx, seq_len, dev, runtime, placeholder](
                 const std::vector<TensorPtr>& inputs) -> TensorPtr {
                 kv_cache.update(layer_idx, runtime->seq_id, runtime->start_pos, inputs[0], inputs[1],
@@ -284,8 +310,8 @@ KVNodes emit_kv_nodes(const GraphBuildContext& bctx, int k_rope_idx, int v_idx, 
     };
 
     out.full_view = full_view;
-    out.k_idx = graph.add_node("get_k", "get_k", {ref(out.write_idx)}, read_k, dev);
-    out.v_idx = graph.add_node("get_v", "get_v", {ref(out.write_idx)}, read_v, dev);
+    out.k_idx = graph.add_node(L + "get_k", L + "get_k", {ref(out.write_idx)}, read_k, dev);
+    out.v_idx = graph.add_node(L + "get_v", L + "get_v", {ref(out.write_idx)}, read_v, dev);
     return out;
 }
 
@@ -350,6 +376,7 @@ void maybe_emit_shared_x_quant(const GraphBuildContext& bctx, int normed_idx) {
 int emit_flash_attn_node(const GraphBuildContext& bctx, int q_rope_idx, const KVNodes& kv,
                          const DecodeKitConfig& kcfg) {
     ComputeGraph& graph = bctx.graph;
+    const std::string L = "L" + std::to_string(bctx.layer_idx) + ":";
     const DeviceType dev = bctx.device;
 
     int32_t fa_params[OP_PARAMS_MAX_SIZE / sizeof(int32_t)] = {};
@@ -377,7 +404,7 @@ int emit_flash_attn_node(const GraphBuildContext& bctx, int q_rope_idx, const KV
     std::vector<int> attn_inputs = {ref(q_rope_idx)};
     attn_inputs.push_back(kv.stores_as_inputs ? kv.k_idx : ref(kv.k_idx));
     attn_inputs.push_back(kv.stores_as_inputs ? kv.v_idx : ref(kv.v_idx));
-    int idx = graph.add_node("attention", OpType::FLASH_ATTN_GQA, attn_inputs, fa_params, dev);
+    int idx = graph.add_node(L + "attention", OpType::FLASH_ATTN_GQA, attn_inputs, fa_params, dev);
     // 只有整块视图模式才需要显式长度; 切片模式的形状已经隐含了正确长度,
     // 但仍然登记（值相同）以便两种模式共用一条代码路径。ring 层用 window 夹紧 kv_len。
     if (kv.full_view || ring)
@@ -385,8 +412,9 @@ int emit_flash_attn_node(const GraphBuildContext& bctx, int q_rope_idx, const KV
     return idx;
 }
 
-int emit_ffn(const GraphBuildContext& bctx, int after_attn_idx) {
+int emit_ffn(const GraphBuildContext& bctx, int after_attn_idx, bool gelu) {
     ComputeGraph& graph = bctx.graph;
+    const std::string L = "L" + std::to_string(bctx.layer_idx) + ":";
     const auto& lw = bctx.weights;
     const DeviceType dev = bctx.device;
     const int seq_len = bctx.seq_len;
@@ -401,45 +429,68 @@ int emit_ffn(const GraphBuildContext& bctx, int after_attn_idx) {
     int32_t eps_params[OP_PARAMS_MAX_SIZE / sizeof(int32_t)] = {};
     float ffn_eps = bctx.config.rms_norm_eps;
     std::memcpy(eps_params, &ffn_eps, sizeof(float));
-    int ffn_normed_idx = graph.add_node("ffn_norm", OpType::RMS_NORM,
+    int ffn_normed_idx = graph.add_node(L + "ffn_norm", OpType::RMS_NORM,
                                         {ref(after_attn_idx), ffn_w_idx}, eps_params, dev);
 
     int ffn_mid_idx;
-    // 融合 up 内核只有 M == 1（decode）会就地写 dst; M > 1 走 separate_path
-    // (分配+返回)。prefill 直接走等价的拆分路径（gate/up GEMV + SILU + MUL,
-    // 全 typed dst）, 避免 compute+blit 的额外拷贝。
-    bool use_ffn_up_fused =
-        (dev == DeviceType::CUDA && seq_len == 1 &&
-         ((lw.w1()->dtype() == DataType::Q4_0 && lw.w3()->dtype() == DataType::Q4_0) ||
-          (lw.w1()->dtype() == DataType::Q4_K && lw.w3()->dtype() == DataType::Q4_K) ||
-          (lw.w1()->dtype() == DataType::Q5_K && lw.w3()->dtype() == DataType::Q5_K) ||
-          (lw.w1()->dtype() == DataType::Q8_0 && lw.w3()->dtype() == DataType::Q8_0)));
-    if (use_ffn_up_fused) {
-        // Phase 11: typed FFN_UP_FUSED 节点（dst 内核 + planner 形状传播已接入）。
+    if (gelu) {
+        // GeGLU: gelu(gate) * up (exact-erf GELU, matches ops::gelu_multiply /
+        // the GEMU_MUL graph node, so GeGLU models stay bit-identical to the
+        // imperative path). NOTE: we deliberately do NOT use a fused up kernel
+        // here. The only existing fused GeGLU up kernel (ffn_up_fused_q4_k_geglu)
+        // uses the tanh-approx GELU (Gemma4-specific) and a q8_1 *fused* dot
+        // product that differs from the Q4_K GEMV dot (vec_dot_q4_K_q8_1) the
+        // imperative FfnExecutor uses — using it would diverge the graph path from
+        // the imperative path. The gate+up+GELU_MUL split below is exactly the
+        // prior spark node-ized FFN (bit-identical) and is what we keep.
         int w1_idx = graph.add_input(lw.w1());
-        int w3_idx = graph.add_input(lw.w3());
-        ffn_mid_idx = graph.add_node("ffn_up_fused", OpType::FFN_UP_FUSED,
-                                     {ref(ffn_normed_idx), w1_idx, w3_idx}, nullptr, dev);
-    } else {
-        int w1_idx = graph.add_input(lw.w1());
-        int gate_idx = graph.add_node("gate_proj", OpType::MUL_MAT_TRANSB,
+        int gate_idx = graph.add_node(L + "gate_proj", OpType::MUL_MAT_TRANSB,
                                       {ref(ffn_normed_idx), w1_idx}, nullptr, dev);
         int w3_idx = graph.add_input(lw.w3());
-        int up_idx = graph.add_node("up_proj", OpType::MUL_MAT_TRANSB,
+        int up_idx = graph.add_node(L + "up_proj", OpType::MUL_MAT_TRANSB,
                                     {ref(ffn_normed_idx), w3_idx}, nullptr, dev);
-        // Phase 11: silu(gate) * up 拆成两个 typed 节点（都有 dst 内核）。
-        // 闭包版每步分配一个 [M, inter] 张量再拷回 planner 缓冲; 拆开后全程
-        // dst 注入, 零分配 —— 数值完全一致（逐元素, 无归约）。
-        int silu_idx =
-            graph.add_node("gate_silu", OpType::SILU, {ref(gate_idx)}, nullptr, dev);
-        ffn_mid_idx = graph.add_node("silu_multiply", OpType::MUL,
-                                     {ref(silu_idx), ref(up_idx)}, nullptr, dev);
+        ffn_mid_idx = graph.add_node(L + "ffn_gelu", OpType::GELU_MUL,
+                                     {ref(gate_idx), ref(up_idx)}, nullptr, dev);
+    } else {
+        // SiLUGated: silu(gate) * up. Fused up for supported dtypes (decode),
+        // else the gate+up+SILU+MUL split (all dst-injected, bit-identical).
+        bool use_ffn_up_fused =
+            (dev == DeviceType::CUDA && seq_len == 1 &&
+             ((lw.w1()->dtype() == DataType::Q4_0 && lw.w3()->dtype() == DataType::Q4_0) ||
+              (lw.w1()->dtype() == DataType::Q4_K && lw.w3()->dtype() == DataType::Q4_K) ||
+              (lw.w1()->dtype() == DataType::Q5_K && lw.w3()->dtype() == DataType::Q5_K) ||
+              (lw.w1()->dtype() == DataType::Q8_0 && lw.w3()->dtype() == DataType::Q8_0)));
+        if (use_ffn_up_fused) {
+            // Phase 11: typed FFN_UP_FUSED 节点（dst 内核 + planner 形状传播已接入）。
+            int w1_idx = graph.add_input(lw.w1());
+            int w3_idx = graph.add_input(lw.w3());
+            ffn_mid_idx = graph.add_node(L + "ffn_up_fused", OpType::FFN_UP_FUSED,
+                                         {ref(ffn_normed_idx), w1_idx, w3_idx}, nullptr, dev);
+        } else {
+            int w1_idx = graph.add_input(lw.w1());
+            int gate_idx = graph.add_node(L + "gate_proj", OpType::MUL_MAT_TRANSB,
+                                          {ref(ffn_normed_idx), w1_idx}, nullptr, dev);
+            int w3_idx = graph.add_input(lw.w3());
+            int up_idx = graph.add_node(L + "up_proj", OpType::MUL_MAT_TRANSB,
+                                        {ref(ffn_normed_idx), w3_idx}, nullptr, dev);
+            // Phase 11: silu(gate) * up 拆成两个 typed 节点（都有 dst 内核）。
+            // 闭包版每步分配一个 [M, inter] 张量再拷回 planner 缓冲; 拆开后全程
+            // dst 注入, 零分配 —— 数值完全一致（逐元素, 无归约）。
+            int silu_idx =
+                graph.add_node(L + "gate_silu", OpType::SILU, {ref(gate_idx)}, nullptr, dev);
+            ffn_mid_idx = graph.add_node(L + "silu_multiply", OpType::MUL,
+                                         {ref(silu_idx), ref(up_idx)}, nullptr, dev);
+        }
     }
 
     // 融合 down 的 CUDA 内核只实现 M == 1（decode）: prefill 必须走
     // down_proj + 残差, 否则整段 prefill 只写第一行 -> 首个 token 起就乱码。
     // post-FFN sandwich norm 必须 norm 再残差, 融合内核原本做不到; 现已扩展 Q6_K
     // 的 down 融合内核支持 post-FFN RMS norm（双内核, 捕获安全）, 故 Q6_K 走融合。
+    // NOTE (GeGLU): FFN_DOWN_FUSED 的 Q4_K 融合 down 内核
+    // (launch_ffn_down_fused_q4_k_q8_1) 使用 q8_1 *融合* 点积, 与命令式 down 走的
+    // Q4_K GEMV 点积 (vec_dot_q4_K_q8_1) 不同, 会导致图路径与命令式分叉。GeGLU 模型
+    // (spark2_5) 的 down 因此强制走分开的 down_proj + ADD, 与命令式逐位一致。
     bool use_ffn_down_fused =
         (!has_post_ffn && dev == DeviceType::CUDA && seq_len == 1 &&
          (lw.w2()->dtype() == DataType::Q4_0 || lw.w2()->dtype() == DataType::Q4_K ||
@@ -452,9 +503,10 @@ int emit_ffn(const GraphBuildContext& bctx, int after_attn_idx) {
           lw.w2()->dtype() == DataType::Q3_K)) ||
         (has_post_ffn && dev == DeviceType::CUDA && seq_len == 1 &&
          lw.w2()->dtype() == DataType::Q6_K);
+    if (gelu) use_ffn_down_fused = false;  // GeGLU: 见上方 NOTE, 强制分开 down+ADD 与命令式逐位一致
     if (!use_ffn_down_fused) {
         int w2_idx = graph.add_input(lw.w2());
-        int down_idx = graph.add_node("down_proj", OpType::MUL_MAT_TRANSB,
+        int down_idx = graph.add_node(L + "down_proj", OpType::MUL_MAT_TRANSB,
                                       {ref(ffn_mid_idx), w2_idx}, nullptr, dev);
         if (has_post_ffn) {
             // Sandwich: rms_norm(ffn_out, post_ffn_norm) before the residual add.
@@ -462,12 +514,12 @@ int emit_ffn(const GraphBuildContext& bctx, int after_attn_idx) {
             int32_t post_eps[OP_PARAMS_MAX_SIZE / sizeof(int32_t)] = {};
             float post_eps_f = bctx.config.rms_norm_eps;
             std::memcpy(post_eps, &post_eps_f, sizeof(float));
-            int normed_idx = graph.add_node("post_ffn_norm", OpType::RMS_NORM,
+            int normed_idx = graph.add_node(L + "post_ffn_norm", OpType::RMS_NORM,
                                             {ref(down_idx), post_w_idx}, post_eps, dev);
-            return graph.add_node("ffn_residual_add", OpType::ADD,
+            return graph.add_node(L + "ffn_residual_add", OpType::ADD,
                                   {ref(after_attn_idx), ref(normed_idx)}, nullptr, dev);
         }
-        return graph.add_node("ffn_residual_add", OpType::ADD,
+        return graph.add_node(L + "ffn_residual_add", OpType::ADD,
                               {ref(after_attn_idx), ref(down_idx)}, nullptr, dev);
     }
 
@@ -480,17 +532,17 @@ int emit_ffn(const GraphBuildContext& bctx, int after_attn_idx) {
             int32_t post_eps[OP_PARAMS_MAX_SIZE / sizeof(int32_t)] = {};
             float post_eps_f = bctx.config.rms_norm_eps;
             std::memcpy(post_eps, &post_eps_f, sizeof(float));
-            return graph.add_node("ffn_down_fused", OpType::FFN_DOWN_FUSED,
+            return graph.add_node(L + "ffn_down_fused", OpType::FFN_DOWN_FUSED,
                                   {ref(ffn_mid_idx), w2_idx, ref(after_attn_idx), gamma_idx},
                                   post_eps, dev);
         }
-        return graph.add_node("ffn_down_fused", OpType::FFN_DOWN_FUSED,
+        return graph.add_node(L + "ffn_down_fused", OpType::FFN_DOWN_FUSED,
                               {ref(ffn_mid_idx), w2_idx, ref(after_attn_idx)}, nullptr, dev);
     }
 
     // CPU fused FFN down + residual
     return graph.add_node(
-        "ffn_down_fused", "ffn_down_fused", {ref(ffn_mid_idx), ref(after_attn_idx)},
+        L + "ffn_down_fused", L + "ffn_down_fused", {ref(ffn_mid_idx), ref(after_attn_idx)},
         [&lw](const std::vector<TensorPtr>& inputs) -> TensorPtr {
             auto w2_dtype = lw.w2()->dtype();
             if (w2_dtype == DataType::Q4_0) {
@@ -518,6 +570,255 @@ int emit_ffn(const GraphBuildContext& bctx, int after_attn_idx) {
             return ops::add(inputs[1], ops::matmul_transB(inputs[0], lw.w2()));
         },
         dev);
+}
+
+std::string capture_capability_reason(CaptureCapability c) {
+    switch (c) {
+    case CaptureCapability::Ok:
+        return "ok";
+    case CaptureCapability::NotCuda:
+        return "layer not on CUDA";
+    case CaptureCapability::MultiToken:
+        return "multi-token (prefill): CPY_K supports single-row write only";
+    case CaptureCapability::KvDtypeUnsupported:
+        return "quantized KV cache dtype without dst injection";
+    }
+    return "unknown";
+}
+
+CaptureCapability query_layer_capture_capability(const GraphBuildContext& bctx) {
+    if (bctx.device != DeviceType::CUDA)
+        return CaptureCapability::NotCuda;
+    if (bctx.seq_len != 1)
+        return CaptureCapability::MultiToken;
+    const KVCacheDType kdt = bctx.kv_cache.kv_dtype();
+    if (kdt != KVCacheDType::FP32 && kdt != KVCacheDType::F16)
+        return CaptureCapability::KvDtypeUnsupported;
+    return CaptureCapability::Ok;
+}
+
+int emit_decode_layer(const GraphBuildContext& bctx, const DecodeKitConfig& kcfg,
+                      const DecodeLayerHooks& h) {
+    ComputeGraph& graph = bctx.graph;
+    const auto& cfg = bctx.config;
+    const auto& lw = bctx.weights;
+    const int hidden_idx = bctx.hidden_idx;
+    const DeviceType dev = bctx.device;
+    const std::string L = "L" + std::to_string(bctx.layer_idx) + ":";
+
+    // === Attention norm ===
+    int attn_w_idx = graph.add_input(lw.attn_norm());
+    int32_t eps_params[OP_PARAMS_MAX_SIZE / sizeof(int32_t)] = {};
+    std::memcpy(eps_params, &cfg.rms_norm_eps, sizeof(float));
+    int normed_idx =
+        graph.add_node(L + "attn_norm", OpType::RMS_NORM, {hidden_idx, attn_w_idx}, eps_params, dev);
+
+    // === QKV projection ===
+    const TensorPtr qw = h.use_attn_qkv_accessors ? lw.attn_q() : lw.wq();
+    const TensorPtr kw = h.use_attn_qkv_accessors ? lw.attn_k() : lw.wk();
+    const TensorPtr vw = h.use_attn_qkv_accessors ? lw.attn_v() : lw.wv();
+    maybe_emit_shared_x_quant(bctx, normed_idx);
+
+    int q_full_idx;
+    {
+        std::vector<int> q_inputs = {ref(normed_idx), graph.add_input(qw)};
+        if (!h.use_attn_qkv_accessors && lw.bq()) q_inputs.push_back(graph.add_input(lw.bq()));
+        q_full_idx =
+            graph.add_node(L + "q_proj", OpType::MUL_MAT_TRANSB, q_inputs, nullptr, dev);
+    }
+    int k_idx;
+    {
+        std::vector<int> k_inputs = {ref(normed_idx), graph.add_input(kw)};
+        if (!h.use_attn_qkv_accessors && lw.bk()) k_inputs.push_back(graph.add_input(lw.bk()));
+        k_idx = graph.add_node(L + "k_proj", OpType::MUL_MAT_TRANSB, k_inputs, nullptr, dev);
+    }
+    int v_idx;
+    {
+        std::vector<int> v_inputs = {ref(normed_idx), graph.add_input(vw)};
+        if (!h.use_attn_qkv_accessors && lw.bv()) v_inputs.push_back(graph.add_input(lw.bv()));
+        v_idx = graph.add_node(L + "v_proj", OpType::MUL_MAT_TRANSB, v_inputs, nullptr, dev);
+    }
+
+    // qwen35: gate 由 Q 投影经 SPLIT_Q_GATE 切出（与 Q 同一次投影）。
+    int gate_idx = -1;
+    int q_idx = q_full_idx;
+    if (h.attn_gate == DecodeLayerHooks::AttnGate::SigmoidMul && h.attn_gate_from_q_split) {
+        int32_t split_params[OP_PARAMS_MAX_SIZE / sizeof(int32_t)] = {};
+        split_params[0] = cfg.num_heads;
+        split_params[1] = cfg.head_dim;
+        q_idx = graph.add_node(L + "split_q", OpType::SPLIT_Q, {ref(q_full_idx)}, split_params, dev);
+        gate_idx = graph.add_node(L + "split_q_gate", OpType::SPLIT_Q_GATE, {ref(q_full_idx)},
+                                  split_params, dev);
+    }
+
+    // 可选 per-head Q/K RMS-Norm（在 rope 之前、split 之后施加到 q/k）。
+    if (h.use_qk_norm) {
+        if (lw.attn_q_norm()) {
+            int32_t qk_params[OP_PARAMS_MAX_SIZE / sizeof(int32_t)] = {};
+            qk_params[0] = cfg.num_heads;
+            qk_params[1] = cfg.head_dim;
+            std::memcpy(qk_params + 2, &cfg.rms_norm_eps, sizeof(float));
+            q_idx = graph.add_node(L + "q_norm", OpType::QK_NORM,
+                                   {ref(q_idx), graph.add_input(lw.attn_q_norm())}, qk_params, dev);
+        }
+        if (lw.attn_k_norm()) {
+            int32_t qk_params[OP_PARAMS_MAX_SIZE / sizeof(int32_t)] = {};
+            qk_params[0] = cfg.num_kv_heads;
+            qk_params[1] = cfg.head_dim;
+            std::memcpy(qk_params + 2, &cfg.rms_norm_eps, sizeof(float));
+            k_idx = graph.add_node(L + "k_norm", OpType::QK_NORM,
+                                   {ref(k_idx), graph.add_input(lw.attn_k_norm())}, qk_params, dev);
+        }
+    }
+
+    // === RoPE ===
+    auto rope_for = [&](int src, int is_q, int num_h) -> int {
+        if (h.rope) return h.rope(bctx, src, is_q, num_h);
+        return emit_rope_node(bctx, src, is_q, num_h, kcfg);
+    };
+    int q_rope_idx = rope_for(q_idx, /*is_q=*/1, cfg.num_heads);
+    int k_rope_idx = rope_for(k_idx, /*is_q=*/0, cfg.num_kv_heads);
+
+    // === KV 写入 + 读取 + GQA 注意力 ===
+    KVNodes kv = emit_kv_nodes(bctx, k_rope_idx, v_idx);
+    int attn_idx = emit_flash_attn_node(bctx, q_rope_idx, kv, kcfg);
+
+    // === Attention 输出门控 ===
+    // 独立权重门（lfm3 / spark25）: gate = matmul(normed, attn_gate)。
+    if (h.attn_gate != DecodeLayerHooks::AttnGate::None && !h.attn_gate_from_q_split) {
+        int gate_w_idx = graph.add_input(lw.attn_gate());
+        gate_idx = graph.add_node(L + "attn_gate_proj", OpType::MUL_MAT_TRANSB,
+                                  {ref(normed_idx), gate_w_idx}, nullptr, dev);
+    }
+    int gated_idx = attn_idx;
+    if (h.attn_gate == DecodeLayerHooks::AttnGate::HeadwiseMulHead) {
+        gated_idx = graph.add_node(L + "attn_gate", OpType::SIGMOID_MUL_HEAD,
+                                   {ref(gate_idx), ref(attn_idx)}, nullptr, dev);
+    } else if (h.attn_gate == DecodeLayerHooks::AttnGate::SigmoidMul) {
+        gated_idx = graph.add_node(L + "attn_gate", OpType::SIGMOID_MUL,
+                                   {ref(gate_idx), ref(attn_idx)}, nullptr, dev);
+    }
+
+    // === 输出投影 + 残差 ===
+    const TensorPtr ow = h.use_attn_qkv_accessors ? lw.attn_output() : lw.wo();
+    int wo_idx = graph.add_input(ow);
+
+    bool use_attn_proj_fused =
+        h.allow_attn_proj_fused && dev == DeviceType::CPU && bctx.seq_len == 1 &&
+        (ow->dtype() == DataType::Q4_0 || ow->dtype() == DataType::Q4_K ||
+         ow->dtype() == DataType::Q5_K || ow->dtype() == DataType::Q6_K ||
+         ow->dtype() == DataType::Q2_K || ow->dtype() == DataType::Q3_K);
+
+    int after_attn_idx;
+    if (use_attn_proj_fused) {
+        after_attn_idx = graph.add_node(
+            L + "attn_proj_fused", "attn_proj_fused", {ref(gated_idx), hidden_idx},
+            [ow](const std::vector<TensorPtr>& inputs) -> TensorPtr {
+                auto wo_dtype = ow->dtype();
+                if (wo_dtype == DataType::Q4_0) {
+                    return ops::matmul_transB_fused_attn_proj_residual_q4_0(inputs[0], ow,
+                                                                             inputs[1]);
+                } else if (wo_dtype == DataType::Q4_K) {
+                    return ops::matmul_transB_fused_attn_proj_residual_q4_k(inputs[0], ow,
+                                                                             inputs[1]);
+                } else if (wo_dtype == DataType::Q5_K) {
+                    return ops::matmul_transB_fused_attn_proj_residual_q5_k(inputs[0], ow,
+                                                                             inputs[1]);
+                } else if (wo_dtype == DataType::Q6_K) {
+                    return ops::matmul_transB_fused_attn_proj_residual_q6_k(inputs[0], ow,
+                                                                             inputs[1]);
+                } else if (wo_dtype == DataType::Q2_K) {
+                    return ops::matmul_transB_fused_attn_proj_residual_q2_k(inputs[0], ow,
+                                                                             inputs[1]);
+                } else if (wo_dtype == DataType::Q3_K) {
+                    return ops::matmul_transB_fused_attn_proj_residual_q3_k(inputs[0], ow,
+                                                                             inputs[1]);
+                }
+                return ops::add(inputs[1], ops::matmul_transB(inputs[0], ow));
+            },
+            dev);
+    } else {
+        int proj_idx = graph.add_node(L + "out_proj", OpType::MUL_MAT_TRANSB,
+                                      {ref(gated_idx), wo_idx}, nullptr, dev);
+        int to_add = proj_idx;
+        // lfm3: post-attention norm 施加在 out_proj 输出上、残差相加之前。
+        if (h.post_attn_norm && lw.post_attention_norm()) {
+            int pan_w_idx = graph.add_input(lw.post_attention_norm());
+            int32_t pan_eps[OP_PARAMS_MAX_SIZE / sizeof(int32_t)] = {};
+            std::memcpy(pan_eps, &cfg.rms_norm_eps, sizeof(float));
+            to_add = graph.add_node(L + "post_attn_norm", OpType::RMS_NORM,
+                                    {ref(proj_idx), pan_w_idx}, pan_eps, dev);
+        }
+        after_attn_idx = graph.add_node(L + "residual_add", OpType::ADD, {hidden_idx, ref(to_add)},
+                                        nullptr, dev);
+    }
+
+    // === FFN ===
+    if (h.ffn) return h.ffn(bctx, after_attn_idx);
+    // Skip FFN weights missing -> identity layer (matches Lfm2Engine::apply_ffn).
+    if (!lw.w1() || !lw.w3() || !lw.w2()) return after_attn_idx;
+    return emit_ffn(bctx, after_attn_idx, h.ffn_gelu);
+}
+
+// qwen35 专属 FFN 尾段（两条层路径共用）: post_attention_norm -> gate/up -> silu*mul
+// -> down + 残差, follows Qwen35Engine::apply_ffn。与 qwen35 命令式路径逐位一致。
+int emit_ffn_qwen35_tail(const GraphBuildContext& bctx, int after_attn_idx) {
+    ComputeGraph& graph = bctx.graph;
+    const auto& lw = bctx.weights;
+    const DeviceType dev = bctx.device;
+    const int seq_len = bctx.seq_len;
+
+    // Uses post_attention_norm (not ffn_norm) as the FFN input normalization。
+    int ffn_in_idx = after_attn_idx;
+    if (lw.post_attention_norm()) {
+        int32_t eps_params[OP_PARAMS_MAX_SIZE / sizeof(int32_t)] = {};
+        std::memcpy(eps_params, &bctx.config.rms_norm_eps, sizeof(float));
+        int post_norm_w_idx = graph.add_input(lw.post_attention_norm());
+        ffn_in_idx = graph.add_node("post_attn_norm", OpType::RMS_NORM,
+                                    {ref(after_attn_idx), post_norm_w_idx}, eps_params, dev);
+    }
+
+    // FFN 融合内核默认关闭（FORGE_FFN_FUSED=1 opt-in）。
+    const bool ffn_fused_enabled = (std::getenv("FORGE_FFN_FUSED") != nullptr);
+    bool use_ffn_up_fused =
+        (ffn_fused_enabled && dev == DeviceType::CUDA && seq_len == 1 && lw.w1() && lw.w3() &&
+         ((lw.w1()->dtype() == DataType::Q4_0 && lw.w3()->dtype() == DataType::Q4_0) ||
+          (lw.w1()->dtype() == DataType::Q4_K && lw.w3()->dtype() == DataType::Q4_K) ||
+          (lw.w1()->dtype() == DataType::Q5_K && lw.w3()->dtype() == DataType::Q5_K) ||
+          (lw.w1()->dtype() == DataType::Q8_0 && lw.w3()->dtype() == DataType::Q8_0)));
+    int ffn_mid_idx;
+    if (use_ffn_up_fused) {
+        int w1_idx = graph.add_input(lw.w1());
+        int w3_idx = graph.add_input(lw.w3());
+        ffn_mid_idx = graph.add_node("ffn_up_fused", OpType::FFN_UP_FUSED,
+                                     {ref(ffn_in_idx), w1_idx, w3_idx}, nullptr, dev);
+    } else {
+        int w1_idx = graph.add_input(lw.w1());
+        int gate_idx = graph.add_node("gate_proj", OpType::MUL_MAT_TRANSB,
+                                      {ref(ffn_in_idx), w1_idx}, nullptr, dev);
+        int w3_idx = graph.add_input(lw.w3());
+        int up_idx = graph.add_node("up_proj", OpType::MUL_MAT_TRANSB,
+                                    {ref(ffn_in_idx), w3_idx}, nullptr, dev);
+        int silu_idx = graph.add_node("gate_silu", OpType::SILU, {ref(gate_idx)}, nullptr, dev);
+        ffn_mid_idx = graph.add_node("silu_multiply", OpType::MUL,
+                                     {ref(silu_idx), ref(up_idx)}, nullptr, dev);
+    }
+
+    bool use_ffn_down_fused =
+        (ffn_fused_enabled && dev == DeviceType::CUDA && seq_len == 1 && !lw.post_ffn_norm() &&
+         lw.w2() &&
+         (lw.w2()->dtype() == DataType::Q4_0 || lw.w2()->dtype() == DataType::Q4_K ||
+          lw.w2()->dtype() == DataType::Q5_K || lw.w2()->dtype() == DataType::Q6_K ||
+          lw.w2()->dtype() == DataType::Q8_0));
+    int w2_idx = graph.add_input(lw.w2());
+    if (use_ffn_down_fused) {
+        return graph.add_node("ffn_down_fused", OpType::FFN_DOWN_FUSED,
+                              {ref(ffn_mid_idx), w2_idx, ref(after_attn_idx)}, nullptr, dev);
+    }
+    int down_idx = graph.add_node("down_proj", OpType::MUL_MAT_TRANSB,
+                                  {ref(ffn_mid_idx), w2_idx}, nullptr, dev);
+    return graph.add_node("ffn_residual_add", OpType::ADD,
+                          {ref(after_attn_idx), ref(down_idx)}, nullptr, dev);
 }
 
 }  // namespace forge

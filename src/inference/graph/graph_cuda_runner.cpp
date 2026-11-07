@@ -72,6 +72,10 @@ static bool is_graph_safe_op(OpType op) {
     // freq-factor pointer is a model weight (stable address) and the position
     // comes from the device dynamic-param buffer.
     case OpType::ROPE_GEMMA4:
+    // Spark-X2.5 split-half partial RoPE — position comes from the device
+    // dynamic-param buffer (dev_dyn[0]) when captured, otherwise from the
+    // record_start_pos_slot host patch, so replay tracks per-step position.
+    case OpType::ROPE_PARTIAL:
     // Embedding — safe
     case OpType::EMBEDDING:
     // GLU — safe
@@ -168,7 +172,8 @@ void CudaGraphRunner::invalidate() {
     destroy_graph();
 }
 
-bool CudaGraphRunner::is_compatible(const ComputeGraph& graph) {
+GraphCompatResult CudaGraphRunner::is_compatible(const ComputeGraph& graph) {
+    GraphCompatResult res;
     for (int i = 0; i < graph.num_nodes(); ++i) {
         const auto& node = graph.node(i);
 
@@ -177,19 +182,38 @@ bool CudaGraphRunner::is_compatible(const ComputeGraph& graph) {
             continue;
 
         // Must be on CUDA
-        if (node.device != DeviceType::CUDA)
-            return false;
+        if (node.device != DeviceType::CUDA) {
+            res.ok = false;
+            res.node_index = i;
+            res.reason = "node not on CUDA";
+            res.op = node.op_type;
+            res.node_name = node.name;
+            return res;
+        }
 
         // Closure-based nodes are unsafe: they may allocate, sync, or
         // use host-side control flow.
-        if (node.compute_fn)
-            return false;
+        if (node.compute_fn) {
+            res.ok = false;
+            res.node_index = i;
+            res.reason = "closure node";
+            res.op = node.op_type;
+            res.node_name = node.name;
+            return res;
+        }
 
         // Check op compatibility
-        if (!is_graph_safe_op(node.op_type))
-            return false;
+        if (!is_graph_safe_op(node.op_type)) {
+            res.ok = false;
+            res.node_index = i;
+            res.reason = "op not graph-safe";
+            res.op = node.op_type;
+            res.node_name = node.name;
+            return res;
+        }
     }
-    return true;
+    res.ok = true;
+    return res;
 }
 
 CudaGraphKey CudaGraphRunner::compute_key(const ComputeGraph& graph) const {
@@ -290,26 +314,20 @@ bool CudaGraphRunner::try_replay_or_capture(ComputeGraph& graph,
     }
 
     // --- Check compatibility before capture ---
-    if (!is_compatible(graph)) {
+    GraphCompatResult compat = is_compatible(graph);
+    if (!compat.ok) {
         // Diagnose the first offending node (visible at FORGE_LOG_LEVEL=info).
-        for (int i = 0; i < graph.num_nodes(); ++i) {
-            const auto& node = graph.node(i);
-            if (node.op_type == OpType::NONE)
-                continue;
-            const char* reason = nullptr;
-            if (node.device != DeviceType::CUDA)
-                reason = "node not on CUDA";
-            else if (node.compute_fn)
-                reason = "closure node";
-            else if (!is_graph_safe_op(node.op_type))
-                reason = "op not graph-safe";
-            if (reason) {
-                LOG_INFO("CudaGraphRunner: capture rejected at node " + std::to_string(i) + "/" +
-                         std::to_string(graph.num_nodes()) + " (" + reason + ", op=" +
-                         op_type_name(node.op_type) + ", name=" + node.name + ")");
-                break;
-            }
-        }
+        // The node name is prefixed with its layer index by the kit
+        // (e.g. "L7/attention"), so the log points at the exact layer/op.
+        std::string msg = "CudaGraphRunner: capture rejected at node " +
+                          std::to_string(compat.node_index) + "/" +
+                          std::to_string(graph.num_nodes());
+        if (compat.reason)
+            msg += std::string(" (") + compat.reason + ")";
+        msg += ", op=" + op_type_name(compat.op) + ", name=" + compat.node_name;
+        LOG_INFO(msg);
+        last_reject_reason_ = msg;
+        reject_count_++;
         return false;
     }
 
