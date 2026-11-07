@@ -16,12 +16,14 @@ void register_scheduler(py::module_& m) {
         .def_readwrite("seed", &SamplerConfig::seed)
         .def_readwrite("logit_softcapping", &SamplerConfig::logit_softcapping);
 
-    py::enum_<RequestStatus>(m, "RequestStatus")
-        .value("Waiting", RequestStatus::Waiting)
-        .value("Prefilling", RequestStatus::Prefilling)
-        .value("Decoding", RequestStatus::Decoding)
-        .value("Finished", RequestStatus::Finished)
-        .value("Failed", RequestStatus::Failed);
+    // Python keeps the name "RequestStatus" for API compatibility; the C++
+    // enum was renamed to avoid colliding with metrics.h's HTTP-outcome enum.
+    py::enum_<SchedulerRequestStatus>(m, "RequestStatus")
+        .value("Waiting", SchedulerRequestStatus::Waiting)
+        .value("Prefilling", SchedulerRequestStatus::Prefilling)
+        .value("Decoding", SchedulerRequestStatus::Decoding)
+        .value("Finished", SchedulerRequestStatus::Finished)
+        .value("Failed", SchedulerRequestStatus::Failed);
 
     py::class_<GenerateRequest>(m, "GenerateRequest")
         .def_readonly("request_id", &GenerateRequest::request_id)
@@ -31,7 +33,8 @@ void register_scheduler(py::module_& m) {
         .def_readonly("finish_reason", &GenerateRequest::finish_reason)
         .def_readonly("prefix_len", &GenerateRequest::prefix_len)
         .def_readonly("from_cache", &GenerateRequest::from_cache)
-        .def_readonly("prefill_done", &GenerateRequest::prefill_done);
+        .def_readonly("prefill_done", &GenerateRequest::prefill_done)
+        .def_readonly("stop_token_ids", &GenerateRequest::stop_token_ids);
 
     py::class_<CachedPrompt>(m, "CachedPrompt")
         .def_readonly("tokens", &CachedPrompt::tokens)
@@ -41,9 +44,14 @@ void register_scheduler(py::module_& m) {
     py::class_<PyRequestScheduler>(m, "RequestScheduler")
         .def(py::init<py::object, int, int>(), py::arg("model"), py::arg("block_size") = 16,
              py::arg("max_num_seqs") = 4)
+        // WP1 phase 0: construct with a caller-owned context (second arg is a
+        // PyInferenceContext, not an int) so the scheduler reuses its engine/KV.
+        .def(py::init<py::object, py::object, int>(), py::arg("model"), py::arg("context"),
+             py::arg("max_num_seqs") = 4)
         .def("submit", &PyRequestScheduler::submit, py::arg("prompt_tokens"),
              py::arg("max_new_tokens") = 256, py::arg("eos_token_id") = -1,
-             py::arg("sampler_config") = SamplerConfig{})
+             py::arg("sampler_config") = SamplerConfig{},
+             py::arg("stop_token_ids") = std::vector<int32_t>{})
         .def("step", &PyRequestScheduler::step)
         .def("get_finished", &PyRequestScheduler::get_finished)
         .def("get_all_requests", &PyRequestScheduler::get_all_requests)

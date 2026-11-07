@@ -189,39 +189,74 @@ void RequestScheduler::finish_request_paged(GenerateRequest& req) {
 
 // ---- Constructor ----
 
+namespace {
+// Create the engine for a context that does not own one yet. Both constructors
+// share this so the injected-context path never double-allocates a KV pool.
+void ensure_engine(Model& model, InferenceContext& ctx) {
+    if (ctx.engine())
+        return;
+    auto engine = EngineRegistry::instance().create(model.config().arch_type, model, ctx);
+    if (!engine)
+        return;
+    // Match the engine's layer placement to the model's device. Without this
+    // the engine's default gpu_layers_ = -1 maps every layer to CUDA while the
+    // weights still live on CPU (CPU-loaded model), and the first forward hangs
+    // on mixed-device ops (norm with a CPU weight pointer).
+    if (auto* tfm_eng = dynamic_cast<TransformerEngine*>(engine.get())) {
+        tfm_eng->set_gpu_layers(ctx.params().device == DeviceType::CUDA ? -1 : 0);
+        // PyModel::create_context() pushes the context's KV dtype into the
+        // engine explicitly. The scheduler's self-owned context used to skip
+        // this, so it silently ran with the engine's default KV precision and
+        // produced different logits than Generator on the same model.
+        tfm_eng->set_kv_cache_dtype(ctx.kv_cache_dtype());
+    }
+    ctx.set_engine(std::move(engine));
+}
+}  // namespace
+
 RequestScheduler::RequestScheduler(Model& model, int block_size, int max_num_seqs)
-    : model_(model), ctx_(model), sampler_(SamplerConfig{}), max_num_seqs_(max_num_seqs) {
+    : model_(model),
+      owned_ctx_(std::make_unique<InferenceContext>(model)),
+      ctx_(*owned_ctx_),
+      max_num_seqs_(max_num_seqs) {
     (void)block_size;  // block_size no longer needed with engine KVCache
 
     // Honor FORGE_KV_STORAGE_MODE=paged (same env var as PyModel::create_context):
     // the scheduler builds its own InferenceContext, so the param cannot be set
     // through the Python create_context() path. Must happen before engine
-    // creation, which sizes and allocates the KV storage.
+    // creation, which sizes and allocates the KV storage. Only the OWNED context
+    // may be mutated here; an injected context belongs to its caller.
     const char* storage_mode_env = std::getenv("FORGE_KV_STORAGE_MODE");
     if (storage_mode_env && std::string(storage_mode_env) == "paged") {
         ctx_.params_mut().kv_storage_mode = KVStorageMode::Paged;
     }
 
-    // Paged mode is selected via the InferenceContext param, set from the
-    // --paged-kv CLI flag (or Python API) before the scheduler is constructed.
-    paged_mode_ = (ctx_.params().kv_storage_mode == KVStorageMode::Paged);
+    ensure_engine(model_, ctx_);
+    init_from_context();
+}
 
-    auto engine = EngineRegistry::instance().create(model_.config().arch_type, model_, ctx_);
-    if (engine) {
-        // Match the engine's layer placement to the model's device. Without this
-        // the engine's default gpu_layers_ = -1 maps every layer to CUDA while
-        // the weights still live on CPU (CPU-loaded model), and the first
-        // forward hangs on mixed-device ops (norm with a CPU weight pointer).
-        if (auto* tfm_eng = dynamic_cast<TransformerEngine*>(engine.get())) {
-            tfm_eng->set_gpu_layers(ctx_.params().device == DeviceType::CUDA ? -1 : 0);
-        }
-        ctx_.set_engine(std::move(engine));
-    }
+RequestScheduler::RequestScheduler(Model& model, InferenceContext& ctx, int max_num_seqs)
+    : model_(model), owned_ctx_(nullptr), ctx_(ctx), max_num_seqs_(max_num_seqs) {
+    // WP1 phase 0: reuse the caller's params / engine / KV pool verbatim. An
+    // engine is created only when the caller handed us a bare context.
+    ensure_engine(model_, ctx_);
+    init_from_context();
+}
+
+void RequestScheduler::init_from_context() {
+    paged_mode_ = (ctx_.params().kv_storage_mode == KVStorageMode::Paged);
 
     // Hybrid architectures (lfm2 shortconv, qwen35/xing4/bailingmoe3 GDN/MLA
     // state) cannot answer prefix hits correctly: gate every cache path off.
-    if (auto* engine = ctx_.engine())
+    if (auto* engine = ctx_.engine()) {
         prefix_cache_enabled_ = engine->prefix_cache_supported();
+        // M3: give the batch-decode CUDA Graph runner the scheduler's
+        // concurrency ceiling so it can reserve all stable row buffers once.
+        // Without this, every new bs destroys all cached graph execs and
+        // re-captures them (continuous batching sweeps the whole bs range).
+        if (auto* tfm = dynamic_cast<TransformerEngine*>(engine))
+            tfm->set_batch_graph_rows_reserve(max_num_seqs_);
+    }
 
     // Multi-level prefix residency knobs (paged mode only): the write policy
     // selects between write-back (backup on eviction), write-through (backup
@@ -239,6 +274,13 @@ RequestScheduler::RequestScheduler(Model& model, int block_size, int max_num_seq
             }
         }
     }
+}
+
+Sampler& RequestScheduler::sampler_for(int request_id, const SamplerConfig& cfg) {
+    auto it = request_samplers_.find(request_id);
+    if (it == request_samplers_.end())
+        it = request_samplers_.emplace(request_id, std::make_unique<Sampler>(cfg)).first;
+    return *it->second;
 }
 
 // ---- KV cache cleanup ----
@@ -272,21 +314,37 @@ void RequestScheduler::release_seq_kv(int seq_id, int prompt_len) {
 int RequestScheduler::submit(const std::vector<int32_t>& prompt_tokens, int max_new_tokens,
                              int eos_token_id, const SamplerConfig& sampler_cfg,
                              GenerateRequest::Callback callback) {
+    SubmitOptions options;
+    options.max_new_tokens = max_new_tokens;
+    options.eos_token_id = eos_token_id;
+    options.sampler_config = sampler_cfg;
+    options.callback = std::move(callback);
+    return submit(prompt_tokens, options);
+}
+
+int RequestScheduler::submit(const std::vector<int32_t>& prompt_tokens,
+                             const SubmitOptions& options) {
     std::lock_guard<std::mutex> lock(mutex_);
 
     int req_id = next_request_id_++;
     GenerateRequest req;
     req.request_id = req_id;
     req.prompt_tokens = prompt_tokens;
-    req.max_new_tokens = max_new_tokens;
-    req.eos_token_id = eos_token_id;
-    req.sampler_config = sampler_cfg;
-    req.callback = callback;
-    req.status = RequestStatus::Waiting;
+    req.max_new_tokens = options.max_new_tokens;
+    req.eos_token_id = options.eos_token_id;
+    req.sampler_config = options.sampler_config;
+    req.stop_token_ids = options.stop_token_ids;
+    req.abort_flag = options.abort_flag;
+    req.callback = options.callback;
+    req.status = SchedulerRequestStatus::Waiting;
     req.current_pos = 0;
 
     requests_[req_id] = std::move(req);
     waiting_queue_.push(req_id);
+
+    // Each request owns its Sampler: token_history_ (repeat penalty) and the
+    // RNG state must never be shared with another in-flight request.
+    request_samplers_[req_id] = std::make_unique<Sampler>(options.sampler_config);
 
     // Multi-level KV: warm a host-resident prefix while this request waits for
     // its turn, so the lookup at prefill time is already a device hit.
@@ -310,6 +368,24 @@ bool RequestScheduler::step() {
     const auto step_start = std::chrono::steady_clock::now();
 
     schedule();
+
+    // WP1 phase 1: honour per-request abort flags at the step boundary, before
+    // any forward pass. Checking here (rather than after sampling) means an
+    // aborted request never emits another token and never enters the batch.
+    for (auto it = active_ids_.begin(); it != active_ids_.end();) {
+        auto req_it = requests_.find(*it);
+        if (req_it != requests_.end() && req_it->second.abort_flag &&
+            req_it->second.abort_flag->load(std::memory_order_relaxed)) {
+            const int rid = *it;
+            req_it->second.status = SchedulerRequestStatus::Failed;
+            req_it->second.finish_reason = "aborted";
+            release_seq_kv(rid);
+            request_samplers_.erase(rid);
+            it = active_ids_.erase(it);
+        } else {
+            ++it;
+        }
+    }
 
     // Roadmap 1.1: under KV memory pressure, evict low-value active sequences'
     // pages to the host pool before building the batch. Evicted sequences sit
@@ -351,7 +427,7 @@ bool RequestScheduler::step() {
             continue;
 
         auto& req = it->second;
-        if (req.status != RequestStatus::Prefilling && req.status != RequestStatus::Decoding)
+        if (req.status != SchedulerRequestStatus::Prefilling && req.status != SchedulerRequestStatus::Decoding)
             continue;
 
         // Roadmap 1.1: sequences whose pages were just swapped out skip this
@@ -372,7 +448,7 @@ bool RequestScheduler::step() {
         item.seq_id = rid;
         item.logits = true;
 
-        if (req.status == RequestStatus::Prefilling) {
+        if (req.status == SchedulerRequestStatus::Prefilling) {
             // Prefix cache lookup happens once, on the first chunk.
             if (req.prefill_done == 0 && !req.from_cache) {
                 if (paged_mode_)
@@ -384,7 +460,7 @@ bool RequestScheduler::step() {
             const int prompt_len = static_cast<int>(req.prompt_tokens.size());
             if (prompt_len <= 0) {
                 // Nothing to prefill; drop the request from this step.
-                req.status = RequestStatus::Failed;
+                req.status = SchedulerRequestStatus::Failed;
                 req.finish_reason = "empty_prompt";
                 release_seq_kv(rid);
                 continue;
@@ -448,7 +524,7 @@ bool RequestScheduler::step() {
         for (int rid : active_ids_) {
             auto it = requests_.find(rid);
             if (it != requests_.end()) {
-                it->second.status = RequestStatus::Failed;
+                it->second.status = SchedulerRequestStatus::Failed;
                 it->second.finish_reason = "error";
                 release_seq_kv(rid);
             }
@@ -478,7 +554,7 @@ bool RequestScheduler::step() {
 
         // Roadmap 1.3: every chunk advanced the prompt cursor, including the
         // intermediate ones that carry no logits.
-        if (req.status == RequestStatus::Prefilling)
+        if (req.status == SchedulerRequestStatus::Prefilling)
             req.prefill_done += static_cast<int>(batch.items[i].tokens.size());
 
         // Intermediate prefill chunks produced no logits (the engine zero-fills
@@ -505,25 +581,26 @@ bool RequestScheduler::step() {
             }
             seq_logits = logits_cpu;
         } else {
-            req.status = RequestStatus::Failed;
+            req.status = SchedulerRequestStatus::Failed;
             req.finish_reason = "error";
             release_seq_kv(rid);
             continue;
         }
 
-        // Sample with per-request config
-        sampler_.set_config(req.sampler_config);
+        // Sample with a request-local Sampler (isolated history + RNG). The old
+        // shared sampler_ leaked repeat_penalty token history across requests.
+        Sampler& sampler = sampler_for(rid, req.sampler_config);
         int64_t sample_pos =
             batch.items[i].start_pos + static_cast<int64_t>(batch.items[i].tokens.size()) - 1;
-        int token_id = sampler_.sample(seq_logits, sample_pos);
+        int token_id = sampler.sample(seq_logits, sample_pos);
 
         // Update request state
         req.output_tokens.push_back(token_id);
         req.num_generated++;
 
-        if (req.status == RequestStatus::Prefilling) {
+        if (req.status == SchedulerRequestStatus::Prefilling) {
             req.current_pos = static_cast<int>(req.prompt_tokens.size());
-            req.status = RequestStatus::Decoding;
+            req.status = SchedulerRequestStatus::Decoding;
 
             // Register this prompt in the legacy prefix cache (contiguous mode only).
             // Paged mode registers on request finish via finish_request_paged().
@@ -545,15 +622,27 @@ bool RequestScheduler::step() {
             req.callback(req.request_id, token_id, req.num_generated - 1, req.status);
         }
 
+        // Same termination order as Generator::generate(): eos -> stop -> length.
+        bool hit_stop = false;
+        for (int stop_id : req.stop_token_ids) {
+            if (token_id == stop_id) {
+                hit_stop = true;
+                break;
+            }
+        }
+
         if (req.eos_token_id >= 0 && token_id == req.eos_token_id) {
-            req.status = RequestStatus::Finished;
+            req.status = SchedulerRequestStatus::Finished;
             req.finish_reason = "eos";
+        } else if (hit_stop) {
+            req.status = SchedulerRequestStatus::Finished;
+            req.finish_reason = "stop";
         } else if (req.num_generated >= req.max_new_tokens) {
-            req.status = RequestStatus::Finished;
+            req.status = SchedulerRequestStatus::Finished;
             req.finish_reason = "length";
         }
 
-        if (req.status == RequestStatus::Finished || req.status == RequestStatus::Failed) {
+        if (req.status == SchedulerRequestStatus::Finished || req.status == SchedulerRequestStatus::Failed) {
             // Handle prefix cache cleanup
             if (paged_mode_) {
                 // Paged mode: page-level prefix cache handles register/release
@@ -573,6 +662,7 @@ bool RequestScheduler::step() {
             }
 
             release_seq_kv(rid);
+            request_samplers_.erase(rid);
             continue;
         }
 
@@ -626,7 +716,7 @@ void RequestScheduler::schedule() {
         if (it == requests_.end())
             continue;
 
-        it->second.status = RequestStatus::Prefilling;
+        it->second.status = SchedulerRequestStatus::Prefilling;
         active_ids_.push_back(rid);
 
         LOG_DEBUG("RequestScheduler: scheduled request " + std::to_string(rid));
@@ -640,7 +730,7 @@ std::vector<GenerateRequest> RequestScheduler::get_finished() {
     std::vector<int> to_remove;
 
     for (auto& [rid, req] : requests_) {
-        if (req.status == RequestStatus::Finished || req.status == RequestStatus::Failed) {
+        if (req.status == SchedulerRequestStatus::Finished || req.status == SchedulerRequestStatus::Failed) {
             finished.push_back(std::move(req));
             to_remove.push_back(rid);
         }
@@ -648,6 +738,7 @@ std::vector<GenerateRequest> RequestScheduler::get_finished() {
 
     for (int rid : to_remove) {
         requests_.erase(rid);
+        request_samplers_.erase(rid);
     }
 
     return finished;
@@ -722,7 +813,7 @@ std::vector<int> RequestScheduler::try_swap_out() {
         if (it == requests_.end())
             continue;
         const auto& req = it->second;
-        if (req.status != RequestStatus::Prefilling && req.status != RequestStatus::Decoding)
+        if (req.status != SchedulerRequestStatus::Prefilling && req.status != SchedulerRequestStatus::Decoding)
             continue;
         candidates.push_back(rid);
     }
@@ -792,9 +883,10 @@ void RequestScheduler::abort(int request_id) {
     if (it == requests_.end())
         return;
 
-    it->second.status = RequestStatus::Failed;
+    it->second.status = SchedulerRequestStatus::Failed;
     it->second.finish_reason = "aborted";
     release_seq_kv(request_id);
+    request_samplers_.erase(request_id);
 
     active_ids_.erase(std::remove(active_ids_.begin(), active_ids_.end(), request_id),
                       active_ids_.end());
@@ -804,12 +896,13 @@ void RequestScheduler::reset() {
     std::lock_guard<std::mutex> lock(mutex_);
 
     for (auto& [rid, req] : requests_) {
-        if (req.status != RequestStatus::Finished && req.status != RequestStatus::Failed) {
+        if (req.status != SchedulerRequestStatus::Finished && req.status != SchedulerRequestStatus::Failed) {
             release_seq_kv(rid);
         }
     }
 
     requests_.clear();
+    request_samplers_.clear();
     active_ids_.clear();
     while (!waiting_queue_.empty())
         waiting_queue_.pop();

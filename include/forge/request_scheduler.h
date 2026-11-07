@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -15,7 +16,11 @@
 
 namespace forge {
 
-enum class RequestStatus {
+// Distinct from forge::RequestStatus in metrics.h (HTTP outcome): this is the
+// scheduler's in-flight state. Both headers are included by forge-server, so
+// the names must not collide. The Python binding keeps the name
+// ``RequestStatus`` for API compatibility.
+enum class SchedulerRequestStatus {
     Waiting,
     Prefilling,
     Decoding,
@@ -37,7 +42,13 @@ struct GenerateRequest {
     int eos_token_id = -1;
     SamplerConfig sampler_config;
 
-    RequestStatus status = RequestStatus::Waiting;
+    // Per-request stop/abort contract (mirrors GenerationConfig). The abort
+    // flag is owned by the caller and must outlive the request; the scheduler
+    // checks it at step boundaries and never dereferences it outside step().
+    std::vector<int32_t> stop_token_ids;
+    const std::atomic<bool>* abort_flag = nullptr;
+
+    SchedulerRequestStatus status = SchedulerRequestStatus::Waiting;
     std::vector<int32_t> output_tokens;
     int num_generated = 0;
     int current_pos = 0;
@@ -54,18 +65,40 @@ struct GenerateRequest {
     // instead of monopolising one giant step.
     int prefill_done = 0;
 
-    using Callback =
-        std::function<void(int request_id, int32_t token_id, int step, RequestStatus status)>;
+    using Callback = std::function<void(int request_id, int32_t token_id, int step,
+                                        SchedulerRequestStatus status)>;
     Callback callback;
+};
+
+// Everything a caller can configure for one submitted request. The legacy
+// submit() overload stays source-compatible; the server (WP1 phase 2) can pass
+// the full contract without another positional-argument explosion.
+struct SubmitOptions {
+    int max_new_tokens = 256;
+    int eos_token_id = -1;
+    SamplerConfig sampler_config;
+    std::vector<int32_t> stop_token_ids;
+    const std::atomic<bool>* abort_flag = nullptr;
+    GenerateRequest::Callback callback;
 };
 
 class RequestScheduler {
 public:
+    // Legacy: owns its InferenceContext, engine and KV pool.
     explicit RequestScheduler(Model& model, int block_size = 16, int max_num_seqs = 4);
+
+    // WP1 phase 0: attach to a caller-owned InferenceContext instead of
+    // building a second engine / KV pool. The caller's params and engine are
+    // never replaced; an engine is created only if the context has none yet.
+    // `ctx` must outlive the scheduler.
+    RequestScheduler(Model& model, InferenceContext& ctx, int max_num_seqs = 4);
 
     int submit(const std::vector<int32_t>& prompt_tokens, int max_new_tokens = 256,
                int eos_token_id = -1, const SamplerConfig& sampler_cfg = SamplerConfig{},
                GenerateRequest::Callback callback = nullptr);
+
+    // Full per-request contract (stop tokens, abort flag, callback).
+    int submit(const std::vector<int32_t>& prompt_tokens, const SubmitOptions& options);
 
     bool step();
 
@@ -154,6 +187,14 @@ public:
     size_t host_pool_bytes() const;
 
 private:
+    // Shared tail of both constructors: read paged mode / engine capability and
+    // apply the prefix-cache residency knobs. Never mutates ContextParams.
+    void init_from_context();
+
+    // Per-request sampler: token_history_ and RNG state must not be shared
+    // between concurrent requests (repeat_penalty / seeded sampling).
+    Sampler& sampler_for(int request_id, const SamplerConfig& cfg);
+
     void schedule();
 
     // Roadmap 1.1: evict low-value active sequences' pages to the host pool
@@ -176,8 +217,12 @@ private:
     void release_seq_kv(int seq_id, int prompt_len = 0);
 
     Model& model_;
-    InferenceContext ctx_;
-    Sampler sampler_;
+    // Owned by the legacy constructor only; the injected constructor leaves it
+    // null and refers to the caller's context through ctx_.
+    std::unique_ptr<InferenceContext> owned_ctx_;
+    InferenceContext& ctx_;
+    // One Sampler per request (never shared) so history/RNG cannot leak.
+    std::unordered_map<int, std::unique_ptr<Sampler>> request_samplers_;
 
     std::queue<int> waiting_queue_;
     std::unordered_map<int, GenerateRequest> requests_;

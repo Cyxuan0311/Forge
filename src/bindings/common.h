@@ -113,6 +113,24 @@ inline py::array_t<float> tensor_to_numpy(const TensorPtr& tensor) {
                               py::cast(cpu_tensor));
 }
 
+// Python-facing inference results must OWN their data. tensor_to_numpy() is a
+// zero-copy view, but graph execution returns a Tensor pointing into the
+// planner's reusable scratch buffer -- a later forward() would silently
+// overwrite numpy arrays the caller still holds (full-vs-incremental parity
+// checks, determinism checks). Materialize an owning snapshot first.
+inline py::array_t<float> tensor_to_numpy_owned(const TensorPtr& tensor) {
+    if (!tensor)
+        throw std::runtime_error("tensor_to_numpy_owned: null tensor");
+    TensorPtr src = tensor;
+    if (src->device() == DeviceType::CUDA) {
+        src = std::make_shared<Tensor>(DataType::FP32, src->shape(), DeviceType::CPU);
+        src->copy_from(*tensor);
+    }
+    auto owned = std::make_shared<Tensor>(DataType::FP32, src->shape(), DeviceType::CPU);
+    std::memcpy(owned->data(), src->data(), src->nbytes());
+    return tensor_to_numpy(owned);
+}
+
 // ---- Utility ----
 
 // Parse KV cache dtype string. Supports: fp32, f16, q8_0, q4_0, q4_k
@@ -129,7 +147,7 @@ inline KVCacheDType parse_kv_dtype(const std::string& s) {
         return KVCacheDType::FP8_E4M3;
     if (s == "fp8_e5m2")
         return KVCacheDType::FP8_E5M2;
-    return KVCacheDType::FP32;  // default
+    return KVCacheDType::F16;  // default
 }
 
 // Resolve the effective KV-cache dtype: a non-AUTO precision profile overrides
@@ -278,7 +296,7 @@ public:
         auto req = ForwardRequest::from_ids(ids_tensor, start_pos);
         req.return_all_logits = true;
         auto logits = engine->forward_request(req);
-        return tensor_to_numpy(logits);
+        return tensor_to_numpy_owned(logits);
     }
 
     int32_t forward_sample(py::array_t<int32_t, py::array::c_style> input_ids, int start_pos,
@@ -345,7 +363,7 @@ public:
             throw std::runtime_error("No inference engine available");
 
         auto logits = engine->forward_from_hidden(hidden_tensor, start_pos);
-        return tensor_to_numpy(logits);
+        return tensor_to_numpy_owned(logits);
     }
 
     py::array_t<float> get_embeddings(py::array_t<int32_t, py::array::c_style> input_ids) {
@@ -647,7 +665,7 @@ public:
     /// Phase 1: ensure a default context exists (lazily created on first use).
     /// The default context preserves KV cache across generate() calls.
     /// Phase 2: FORGE_DISABLE_CONTEXT_REUSE=1 disables caching (rollback to old path).
-    PyInferenceContext* ensure_default_context(const std::string& kv_cache_dtype_str = "fp32",
+    PyInferenceContext* ensure_default_context(const std::string& kv_cache_dtype_str = "f16",
                                                int gpu_layers = -1,
                                                const std::string& kv_cache_precision_str = "auto") {
         // Phase 2 rollback: disable context reuse via env var
@@ -683,8 +701,19 @@ public:
     // scheduler holds a C++ Model& reference to it.
     PyRequestScheduler(py::object model, int block_size = 16, int max_num_seqs = 4)
         : model_ref_(std::move(model)),
+          ctx_ref_(),
           scheduler_(
               init_scheduler(model_ref_.cast<PyModel&>().get_model(), block_size, max_num_seqs)) {}
+
+    // WP1 phase 0: bind to a caller-owned InferenceContext (and its engine /
+    // KV pool) instead of creating a second one. The strong py::object refs
+    // keep both the Model and the context alive for the scheduler's lifetime.
+    PyRequestScheduler(py::object model, py::object context, int max_num_seqs = 4)
+        : model_ref_(std::move(model)),
+          ctx_ref_(std::move(context)),
+          scheduler_(init_scheduler_with_context(
+              model_ref_.cast<PyModel&>().get_model(),
+              ctx_ref_.cast<PyInferenceContext&>().get(), max_num_seqs)) {}
 
     static RequestScheduler init_scheduler(Model& model, int block_size, int max_num_seqs) {
         ensure_engines_registered();
@@ -692,9 +721,22 @@ public:
         return RequestScheduler(model, block_size, max_num_seqs);
     }
 
+    static RequestScheduler init_scheduler_with_context(Model& model, InferenceContext& ctx,
+                                                        int max_num_seqs) {
+        ensure_engines_registered();
+        ensure_loaders_registered();
+        return RequestScheduler(model, ctx, max_num_seqs);
+    }
+
     int submit(const std::vector<int32_t>& prompt_tokens, int max_new_tokens = 256,
-               int eos_token_id = -1, const SamplerConfig& sampler_cfg = SamplerConfig{}) {
-        return scheduler_.submit(prompt_tokens, max_new_tokens, eos_token_id, sampler_cfg);
+               int eos_token_id = -1, const SamplerConfig& sampler_cfg = SamplerConfig{},
+               const std::vector<int32_t>& stop_token_ids = {}) {
+        SubmitOptions options;
+        options.max_new_tokens = max_new_tokens;
+        options.eos_token_id = eos_token_id;
+        options.sampler_config = sampler_cfg;
+        options.stop_token_ids = stop_token_ids;
+        return scheduler_.submit(prompt_tokens, options);
     }
 
     bool step() { return scheduler_.step(); }
@@ -824,6 +866,7 @@ public:
 
 private:
     py::object model_ref_;  // keeps PyModel alive (prevents GC of Model&)
+    py::object ctx_ref_;    // keeps an injected PyInferenceContext alive
     RequestScheduler scheduler_;
 };
 
@@ -869,7 +912,7 @@ public:
         return vision_ ? vision_->config() : empty;
     }
 
-    PyInferenceContext* create_context(const std::string& kv_cache_dtype_str = "fp32",
+    PyInferenceContext* create_context(const std::string& kv_cache_dtype_str = "f16",
                                        int gpu_layers = -1,
                                        const std::string& kv_cache_precision_str = "auto",
                                        bool offload_kqv = true,
