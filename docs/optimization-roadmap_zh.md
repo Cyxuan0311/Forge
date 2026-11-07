@@ -3,7 +3,7 @@
 > 状态：**M0、M1、M2、M3、M3b、M4 已落地；既有 graph-vs-imperative 回归已修复（2026-11-06）；2026-11-07 补齐 kit 全架构默认化、图路径 FP16 KV 逐位一致、KV cache 默认全入口 f16；WP2（整体）、WP3（主体）、WP4 方案 B、WP1 阶段 2b 仍待实施**　|　基线：当前工作树，2026-11-07　|　语言：简体中文（暂无英文版）
 >
 > 本文所有路径相对仓库根目录；行号为上述基线的快照，**改动时以函数名/符号名为准**。
-> §4 的 M0、§5 的 WP1 阶段 0/1/2/3 已按本文实施并验证，§9.5 记录了图路径回归的根因与修复，§9.6 记录了 2026-11-07 的 KV 默认值与 FP16 KV 图路径收尾；**剩余待办清单见 §10.1**。
+> §4 的 M0、§5 的 WP1 阶段 0/1/2/3 已按本文实施并验证；§9.5 记录图路径回归的根因与修复，§9.6 记录 KV 默认值与 FP16 KV 图路径收尾，§9.7 记录 qwen3vl 图路径 -20% 开销的根因与修复（均为 2026-11-07）；**剩余待办清单见 §10.1**。
 
 ## 0. 如何使用本文
 
@@ -452,6 +452,31 @@ M2 之前全量 pytest 有 5 个既有失败（均为 `ctx.set_use_graph(True)` 
 
 验证（phimoe，`-n 48 --temp 0 -c 1024`）：默认 f16 KV 下 `--cuda-graph` 与命令式文本**逐位 IDENTICAL**；显式 fp32 KV 仍可用；`make` 干净、图/注意力/KV ctest 子集 22/22。此项同时兑现了 §7 优化项 2 的 FP16 部分。
 
+### 9.7 qwen3vl 图路径 -20% 开销的根因与修复（2026-11-07）
+
+**症状**：Qwen3-VL-4B-Q3_K_M 上 `--cuda-graph` decode 稳定比命令式慢约 20%（交替 3 轮：OFF 42.0 vs ON 33.8 t/s）。HEAD 基线同样存在（41.6 → 31.7），属既有问题。
+
+**排查路径**（可复用）：
+1. `FORGE_NO_CAPTURE=1`（eager 图执行）与捕获版同样慢 → 开销不在 replay / host launch，而在**图节点构成的 GPU 工作量**。
+2. `FORGE_DUMP_GRAPH=1` 对比节点链：qwen3vl 每层 18 节点（650 总），含 `ffn_norm → 2×mul_mat_transB → silu → mul → ffn_down_fused`；qwen25(Q4_0) 每层 14 节点（397 总），含 `ffn_up_fused` + `shared_x_quant`。
+3. `FORGE_NODE_GPU_TIME=1`（逐 op CUDA event）确认 `mul_mat_transB` 是主要差异源；注意该插桩强制 sync、span 含 launch gap，只能做结构对比，不能当吞吐数据。
+4. `forge-inspect --tensor` 查权重 dtype：`w1/w3 = Q3_K`、`w2 = Q5_K`、`wq/wk = Q3_K`。
+5. 对照命令式 `FfnExecutor::apply`：Q3_K/Q3_K 走 `ops::ffn_up_fused` → `launch_ffn_up_fused_q3k_q3k`（一次 Q8_1 量化 x，单内核算 gate+up）；而 `emit_ffn` 的 `use_ffn_up_fused` 门控只放行 Q4_0/Q4_K/Q5_K/Q8_0，**漏了 Q3_K/Q3_K、Q3_K/Q4_K、Q2_K/Q2_K** → 图路径退化成 2 次 GEMV（各自重复量化 x）+ SILU + MUL。
+
+**根因**：融合门控与 `cuda_ffn_up_fused` / `FfnExecutor` 的实际能力表不同步。Q3_K 融合内核、`OpType::FFN_UP_FUSED` 的 dst 内核、`is_graph_safe_op` 白名单、planner 形状传播**早已存在**，只差门控放行。
+
+**修复**（`graph_decode_kit.cpp` 的 `emit_ffn`）：
+- 默认放行 Q3_K/Q3_K、Q3_K/Q4_K（与命令式同一内核，实测拆分链与融合链文本逐位一致——两者用同一 Q8_1 点积，融合只省掉重复的 x 量化）。
+- Q2_K/Q2_K **改为 `FORGE_Q2K_FFN_FUSED=1` opt-in**：其融合点积与两次独立 GEMV 不同，切换会改变贪心轨迹（虽然图/命令式本来就有既有 1-ulp 分歧），按 §0 原则 1 不默认改。
+- 新增 `FORGE_NO_Q3K_FFN_FUSED=1` 作为 A/B 否决开关。
+
+**验证**：
+- 节点链：`ffn_up_fused` 取代 4 节点，每层 18 → 16。
+- 交替 3 轮（OFF / ON 修复 / ON 否决）：OFF 42.9/39.6/40.5、ON **41.5/40.9/40.5**、否决 33.8/33.9/33.5 t/s → **-20% 回归消除，ON 与命令式持平**。
+- 文本：qv、`llama31-Q2_K`、`phi4-Q2_K`、qwen25(Q4_0)、spark25(Q4_K) 五个模型上「修复版 vs 否决版」**全部 TEXT SAME**；`capture #1` 仍激活、`rej=0`。
+- OFF/ON 在 `-n 64` 的晚期分歧是既有 1-ulp 现象（首步 logits 逐位相同，HEAD 基线同样），修复未改变它。
+- 全套 `ctest` **73/73**，完整构建干净。
+
 ---
 
 ## 10. 执行顺序与里程碑
@@ -509,6 +534,8 @@ M2 之前全量 pytest 有 5 个既有失败（均为 `ctx.set_use_graph(True)` 
 - `[ ]` 根治 all-or-nothing：方案 B 按层降级（推荐）或方案 A 分片 graph；`ComputeGraph::execute_range()` / `GraphKey.capture_ranges` / island 边界同步全库 0 命中。`query_layer_capture_capability()` 基础原语已就位。
 - `[ ]` §11 决策点 2（A/B 选型）与「每层 island 边界同步 host 开销」测量。
 - `[x]` prefill 图化：**本文已决策不做**（理由见 §8），维持 decode-only —— 不计为待办。
+- `[x]` qwen3vl 图路径 -20% 开销：**已修复**，根因是 `emit_ffn` 的 Q3_K 融合门控缺失（§9.7）；修复后 ON 与命令式持平，文本逐位不变。
+- `[ ]` Q2_K/Q2_K FFN up 融合仍为 `FORGE_Q2K_FFN_FUSED=1` opt-in：需先做数值 A/B 确认能否默认开启（其融合点积与拆分 GEMV 不同）。
 - `[x]` 已达成：拒因可诊断 + kit 全架构模板化（M4）。
 
 **§11 未决决策点**：1（contiguous 路径，M2 已按建议回退，待正式关闭）、2（WP4 A/B）、3（HF safetensors）、4（量化分歧验收基线，fp16 已由 §9.6 消除、量化模型仍存在）、5（GPU CI runner）均**仍未正式决策**。
@@ -575,6 +602,9 @@ M2 之前全量 pytest 有 5 个既有失败（均为 `ctx.set_use_graph(True)` 
 | `FORGE_NO_ATTN_DST` | `compute_graph.cpp:446` | 关闭注意力 dst 内核 |
 | `FORGE_NO_DST` / `FORGE_NO_MATMUL_DST` | `compute_graph.cpp:443-445` | 关闭 dst 注入 |
 | `FORGE_NO_SHARED_X` | `graph_decode_kit.cpp:323` | 关闭共享 x 量化 |
+| `FORGE_NO_Q3K_FFN_FUSED=1` | `graph_decode_kit.cpp`（`emit_ffn`） | 否决 Q3_K/Q3_K、Q3_K/Q4_K 的 FFN up 融合（A/B 基线，见 §9.7） |
+| `FORGE_Q2K_FFN_FUSED=1` | `graph_decode_kit.cpp`（`emit_ffn`） | Q2_K/Q2_K FFN up 融合 opt-in（会改变贪心轨迹，默认关闭） |
+| `FORGE_NODE_GPU_TIME=1` | `compute_graph.cpp:321` | 逐 op CUDA event 计时（仅非捕获路径，span 含 launch gap） |
 | `FORGE_MATMUL_PATH=mmq/tc/dp4a` | `kernel_selector.cpp:319` | 强制计算路径 |
 | `FORCE_TC` / `FORCE_MMQ` / `FORGE_TC_CHECK` | `kernel_selector.cpp:327-330`、`matmul_cuda.cpp:409` | TC 强制与数值自检 |
 | `FORGE_AUTOTUNE` | `kernel_selector.cpp:309` | 自动调优 |
