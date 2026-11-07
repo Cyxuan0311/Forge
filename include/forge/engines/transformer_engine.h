@@ -69,6 +69,12 @@ public:
     // keep more history; the CUDA free-memory check still shrinks if needed.
     void set_kv_cache_max_seq_len(int n) { kv_cache_max_seq_len_ = n; }
 
+    // M3: the shared RequestScheduler tells the batch-decode CUDA Graph runner
+    // its concurrency ceiling (max_num_seqs). The runner then allocates all
+    // stable row buffers once, instead of destroying and re-capturing every
+    // cached graph exec whenever bs grows. 0 = legacy grow-on-demand.
+    void set_batch_graph_rows_reserve(int n) { batch_graph_rows_reserve_ = n > 0 ? n : 0; }
+
     // ---- Expert-level placement (MoE partial-activation, Phase P0+) ----
     // P0 brings the per-expert physical-location mapping into view and exposes
     // a sync hook; it does NOT change weight movement or computation. Later
@@ -286,6 +292,9 @@ protected:
     // 批式图状态: 共享钩子 + runner(档位/稳定缓冲/捕获协议/重放)。
     std::unique_ptr<BatchGraphHooks> batch_graph_hooks_;    // CommonBatchGraphHooks
     std::unique_ptr<BatchGraphRunner> batch_graph_runner_;
+    int batch_graph_rows_reserve_ = 0;  // M3: set by RequestScheduler
+#else
+    int batch_graph_rows_reserve_ = 0;  // keep the accessor usable without CUDA
 #endif
     friend class CommonBatchGraphHooks;
 };

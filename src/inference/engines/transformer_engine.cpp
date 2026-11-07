@@ -754,12 +754,12 @@ TensorPtr TransformerEngine::forward_batch_decode(const InferenceBatch& batch) {
 
 TensorPtr TransformerEngine::try_batch_graph(const InferenceBatch& batch) {
 #ifdef USE_CUDA
-    // FORGE_BATCH_GRAPH=flat: 跳过图 runner 直接走 flat 批路径(诊断/对比基准)。
-    static const bool force_flat = [] {
-        const char* e = std::getenv("FORGE_BATCH_GRAPH");
-        return e && std::string_view(e) == "flat";
-    }();
-    if (force_flat)
+    // M3: short-circuit before constructing hooks/runner. Only explicit
+    // opt-in values enable the graph path; "flat" (and any other value,
+    // including "0") is the no-graph A/B baseline. Previously the mere
+    // presence of the variable enabled it and the runner was built anyway.
+    static const bool enabled = batch_graph_env_enabled(std::getenv("FORGE_BATCH_GRAPH"));
+    if (!enabled)
         return nullptr;
     if (!batch_graph_hooks_)
         batch_graph_hooks_ = std::make_unique<CommonBatchGraphHooks>(*this);
@@ -771,8 +771,16 @@ TensorPtr TransformerEngine::try_batch_graph(const InferenceBatch& batch) {
         if (!ow && cfg.tie_embeddings)
             ow = weights_.token_embedding;
         const int vocab = ow ? static_cast<int>(ow->shape()[0]) : 0;
+        int kv_max = 0;
+        if (kv_memory_ && kv_memory_->is_paged()) {
+            // max_num_seqs() is paged-specific; storage() returns the base class.
+            if (auto* paged = dynamic_cast<PagedKVStorage*>(&kv_memory_->storage()))
+                kv_max = paged->max_num_seqs();
+        }
+        const int reserve = forge::batch_graph_rows_reserve(
+            batch_graph_rows_reserve_, kv_max, std::getenv("FORGE_BATCH_GRAPH_ROWS_CAP"));
         batch_graph_runner_ = std::make_unique<BatchGraphRunner>(
-            batch_graph_hooks_.get(), cfg.num_layers, cfg.hidden_dim, vocab);
+            batch_graph_hooks_.get(), cfg.num_layers, cfg.hidden_dim, vocab, reserve);
     }
     return batch_graph_runner_->run(batch);
 #else
@@ -1623,8 +1631,11 @@ TensorPtr TransformerEngine::forward_layers(const TensorPtr& hidden, const Forwa
             break;
         }
     }
-    const bool use_graph = use_graph_ && !captures_layer_hiddens() && !paged_kv &&
-                           (all_layers_cuda || !graph_requires_full_offload());
+    // Prefill 走图既无 CUDA-Graph 捕获收益（device_scalars_active_ 只在 decode 为真），
+    // 又在 chunked prefill 下因每块 seq_len 不同反复重建图（build 开销远大于单次执行），
+    // 且历史上引发过 prefill 数值分歧。故强制 prefill 走命令式，仅 decode 走图。
+    const bool use_graph = use_graph_ && !req.is_prefill && !captures_layer_hiddens() &&
+                           !paged_kv && (all_layers_cuda || !graph_requires_full_offload());
     if (use_graph_ && !use_graph && graph_requires_full_offload() && !all_layers_cuda) {
         static std::atomic<bool> warned{false};
         if (!warned.exchange(true)) {

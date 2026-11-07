@@ -25,86 +25,100 @@ namespace forge {
 // =========================================================================
 
 BatchGraphRunner::BatchGraphRunner(BatchGraphHooks* hooks, int n_layers, int hidden_dim,
-                                   int vocab)
-    : hooks_(hooks), n_layers_(n_layers), hidden_dim_(hidden_dim), vocab_(vocab) {}
+                                   int vocab, int rows_reserve)
+    : hooks_(hooks),
+      n_layers_(n_layers),
+      hidden_dim_(hidden_dim),
+      vocab_(vocab),
+      rows_reserve_(rows_reserve > 0 ? rows_reserve : 0) {}
 
 BatchGraphRunner::~BatchGraphRunner() {
+    const size_t tiers = execs_.size();
+    LOG_INFO("BatchGraphRunner: captured=" + std::to_string(capture_count_) +
+             " replayed=" + std::to_string(replay_count_) +
+             " over_cap=" + std::to_string(over_cap_count_) +
+             " cached_tiers=" + std::to_string(tiers));
     teardown();
 }
 
 bool BatchGraphRunner::env_enabled() {
-    static const bool v = std::getenv("FORGE_BATCH_GRAPH") != nullptr;
+    // M3: only explicit opt-in values enable the graph path. The old check
+    // was "getenv() != nullptr", so FORGE_BATCH_GRAPH=0 silently enabled it.
+    static const bool v = batch_graph_env_enabled(std::getenv("FORGE_BATCH_GRAPH"));
     return v;
 }
 
-// 档位: 小批量(bs<=16)精确捕获(零补行, matmul M 维与基线一致); 更大批量
-// 按 ~1.25x 阶梯(20,25,31,38,...)取档, 最坏补行比例 25%(对比 2 的幂阶梯
-// 的最坏 2x)。hooks->usable() 已保证 bs >= 2。
+// 档位逻辑集中在 batch_graph_runner.h 的 batch_graph_tier_for, 便于在
+// 无 GPU 的 CI runner 上做 host-only 单测。
 int BatchGraphRunner::tier_for(int bs) {
-    if (bs <= 16)
-        return bs;
-    int t = 20;
-    while (t < bs)
-        t += t / 4;
-    return t;
+    return batch_graph_tier_for(bs);
 }
 
 TensorPtr BatchGraphRunner::run(const InferenceBatch& batch) {
     if (disabled_ || !env_enabled() || !hooks_->usable(batch))
         return nullptr;
     const int bs = batch.size();
-    // 分档捕获: 小 bs 精确、大 bs 阶梯(见 tier_for)。各档图执行体缓存于
-    // execs_, 共享同一套稳定缓冲(按最大档分配, 小档图只使用前缀行)。
-    int tier = tier_for(bs);
-    // 档位缓存上限: 连续批处理下 bs 会扫过整个值域, 每个档位一次
-    // instantiate 的 exec 显存需要封顶; 超限后复用最小的 >=bs 已缓存档。
-    // 找不到 >=bs 的缓存档时忽略上限照常捕获新档(rows < bs 的图会截断
-    // 输出, 正确性优先, 上限只是软约束)。
-    if (execs_.find(tier) == execs_.end() && execs_.size() >= kMaxCachedTiers) {
-        int best = -1;
-        for (const auto& [rows, ex] : execs_) {
-            if (rows >= bs && (best < 0 || rows < best))
-                best = rows;
-        }
-        if (best > 0)
-            tier = best;
+
+    // M3b: pick the tier with a pure, testable planner. Exact tier wins (zero
+    // padding); in reserved mode the max-tier graph is reused for any smaller
+    // tier (padding rows copy row0, only the first bs output rows are read);
+    // at the hard cap we reuse the smallest >=bs cached tier before LRU-evicting.
+    std::vector<int> cached;
+    cached.reserve(execs_.size());
+    for (const auto& [rows, ex] : execs_)
+        cached.push_back(rows);
+    const auto plan =
+        batch_graph_plan_tier(bs, rows_reserve_, rows_buf_, cached, kMaxCachedTiers);
+    if (plan.over_cap) {
+        ++over_cap_count_;
+        LOG_WARN("BatchGraphRunner: bs=" + std::to_string(bs) +
+                 " exceeds reserved rows_cap=" + std::to_string(rows_buf_) +
+                 ", falling back to flat decode");
+        return nullptr;
     }
-    // 需要更大档位: 图地址烤入了缓冲指针, 缓冲按最大档分配, 因此整体
-    // 重建(先销毁全部 exec, 再 free_buffers, 最后 release_capture --
-    // 私有池协议要求 exec 全部消亡后释放)。
-    if (tier > rows_buf_ && rows_buf_ > 0) {
-        destroy_graphs();
-        free_buffers();
-        cuda_mem::release_capture();
-        rows_buf_ = 0;
-    }
+
+    const int tier = plan.tier;
     rows_cap_ = tier;
     state_.rows_cap = tier;
     auto it = execs_.find(tier);
+
     if (it != execs_.end()) {
-        // staging(含 prepare): 失败时只做了 write_kv_seq 的一个子集,
+        // replay path: staging(含 prepare) 失败时只做了 write_kv_seq 子集,
         // 非图回退路径的记账不受影响。
+        touch_tier_(tier);
         if (!hooks_->stage(batch, *this))
             return nullptr;
         cudaError_t err = cudaGraphLaunch(it->second, 0);
+        if (err == cudaSuccess)
+            ++replay_count_;
         if (err != cudaSuccess) {
             LOG_WARN("BatchGraphRunner: cudaGraphLaunch failed: " +
                      std::string(cudaGetErrorString(err)));
-            // 只销毁该档 exec: 其他档的私有池块仍被各自图引用,
-            // 此处不能 release_capture。
+            // 只销毁该档 exec: 其他档的私有池块仍被各自图引用, 此处不能
+            // release_capture。同步清理 LRU 记账。
             cudaGraphExecDestroy(it->second);
             execs_.erase(it);
+            lru_order_.remove(tier);
+            lru_pos_.erase(tier);
             return nullptr;
         }
     } else {
-        // do_capture 内部完成 staging + warmup + 捕获 + 立即 launch(产出
-        // 本步真实输出与 KV 写)。
+        // fresh-capture: evict the LRU tier first if already at the hard cap,
+        // so execs_ never grows unbounded (buffers are NOT shrunk -- other
+        // graphs bake in those addresses, so rows_buf_ is monotonic).
+        if (execs_.size() >= kMaxCachedTiers)
+            evict_lru_();
         if (!do_capture(batch, tier)) {
             LOG_WARN("BatchGraphRunner: capture failed, disabling graph decode "
                      "(falling back to the imperative path)");
             disabled_ = true;
             return nullptr;
         }
+        // M3b: also capture the reserved max tier so every later batch <= the
+        // reserve replays it instead of capturing its own tier on the hot path
+        // (eliminates the first-hit capture spike for large tiers).
+        if (rows_reserve_ > 0 && tier < rows_reserve_ && execs_.count(rows_reserve_) == 0)
+            do_capture(batch, rows_reserve_);
     }
     hooks_->commit(batch, *this);
 
@@ -124,12 +138,15 @@ bool BatchGraphRunner::do_capture(const InferenceBatch& batch, int tier) {
 
     if (!capture_stream_ && cudaStreamCreate(&capture_stream_) != cudaSuccess)
         return false;
-    // 稳定缓冲按首次档位分配(地址将烤入本档图); 小档图复用大缓冲的
-    // 前缀行, 更大档位由 run() 整体重建。
+    // M3: 稳定缓冲一次性按 rows_reserve_ 分配(地址烤入所有档位的图);
+    // 小档图复用前缀行。未预留时退化为按首次档位分配的历史行为。
     if (!hidden_in_) {
-        if (!alloc_buffers(rows_cap_))
+        const int buf_rows = std::max(rows_cap_, rows_reserve_);
+        if (!alloc_buffers(buf_rows))
             return false;
-        rows_buf_ = rows_cap_;
+        rows_buf_ = buf_rows;
+        LOG_INFO("BatchGraphRunner: reserved rows_buf=" + std::to_string(buf_rows) +
+                 " (rows_reserve=" + std::to_string(rows_reserve_) + ")");
     }
     // 本步 staging 先行(warmup 需要 prepare/表/embed 都就绪)。
     if (!hooks_->stage(batch, *this))
@@ -194,8 +211,11 @@ bool BatchGraphRunner::do_capture(const InferenceBatch& batch, int tier) {
             cudaGraphExecDestroy(ex);
     } else {
         execs_[rows_cap_] = ex;
+        ++capture_count_;
+        touch_tier_(rows_cap_);
         LOG_INFO("BatchGraphRunner: captured batch-decode graph (rows_cap=" +
-                 std::to_string(rows_cap_) + ", layers=" + std::to_string(n_layers_) + ")");
+                 std::to_string(rows_cap_) + ", layers=" + std::to_string(n_layers_) +
+                 ", capture_count=" + std::to_string(capture_count_) + ")");
     }
     return ok;
 }
@@ -204,6 +224,31 @@ void BatchGraphRunner::destroy_graphs() {
     for (auto& [rows, ex] : execs_)
         cudaGraphExecDestroy(ex);
     execs_.clear();
+}
+
+void BatchGraphRunner::touch_tier_(int tier) {
+    auto pit = lru_pos_.find(tier);
+    if (pit != lru_pos_.end())
+        lru_order_.splice(lru_order_.begin(), lru_order_, pit->second);
+    else {
+        lru_order_.push_front(tier);
+        lru_pos_[tier] = lru_order_.begin();
+    }
+}
+
+void BatchGraphRunner::evict_lru_() {
+    if (lru_order_.empty())
+        return;
+    const int t = lru_order_.back();
+    auto eit = execs_.find(t);
+    if (eit != execs_.end()) {
+        cudaGraphExecDestroy(eit->second);
+        execs_.erase(eit);
+    }
+    lru_order_.pop_back();
+    lru_pos_.erase(t);
+    LOG_INFO("BatchGraphRunner: evicted LRU tier=" + std::to_string(t) +
+             " (cached_tiers=" + std::to_string(execs_.size()) + ")");
 }
 
 void BatchGraphRunner::teardown() {
