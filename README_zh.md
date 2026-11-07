@@ -113,6 +113,7 @@ Hardware
 - [模型支持](docs/models_zh.md)
 - [KV Cache 量化](docs/kv-quant.md)
 - [LFM2 性能笔记](docs/perf-lfm2.md)
+- [对标 SGLang 优化实施规划](docs/optimization-roadmap_zh.md)
 - [Benchmark Pipeline](report/README.md)
 
 ## 性能

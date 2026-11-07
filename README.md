@@ -114,6 +114,7 @@ See [Model Support](docs/models.md) for the full matrix and [kv-quant.md](docs/k
 - [Model support](docs/models.md)
 - [KV cache quantization](docs/kv-quant.md)
 - [LFM2 performance notes](docs/perf-lfm2.md)
+- [Optimization roadmap (zh)](docs/optimization-roadmap_zh.md)
 - [Benchmark pipeline](report/README.md)
 
 ## Performance
