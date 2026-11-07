@@ -454,12 +454,34 @@ int emit_ffn(const GraphBuildContext& bctx, int after_attn_idx, bool gelu) {
     } else {
         // SiLUGated: silu(gate) * up. Fused up for supported dtypes (decode),
         // else the gate+up+SILU+MUL split (all dst-injected, bit-identical).
+        // Gate must mirror FfnExecutor::apply / cuda_ffn_up_fused's decode
+        // (M == 1) capability table. Q3_K/Q3_K, Q3_K/Q4_K and Q2_K/Q2_K have
+        // dedicated fused kernels (shared Q8_1 quantization of x) and the
+        // imperative FFN uses them; omitting them here made e.g. Qwen3-VL-Q3_K_M
+        // fall back to two separate GEMVs + SILU + MUL (four kernels, x
+        // quantized twice per layer), measurably slower than imperative.
+        const DataType dt1 = lw.w1()->dtype();
+        const DataType dt3 = lw.w3()->dtype();
+        // Q3_K/Q3_K and Q3_K/Q4_K: verified bit-identical to the split chain
+        // (both use the same Q8_1 dot; fusing only removes the duplicate
+        // activation quantization), so they are enabled by default.
+        const bool extra_fused_pair =
+            (dt1 == DataType::Q3_K && dt3 == DataType::Q3_K) ||
+            (dt1 == DataType::Q3_K && dt3 == DataType::Q4_K);
+        // A/B veto for the newly enabled Q3_K pairs.
+        const bool allow_extra_fused = (std::getenv("FORGE_NO_Q3K_FFN_FUSED") == nullptr);
+        // Q2_K/Q2_K has a fused kernel too, but its dot product differs from
+        // the two separate GEMVs, so switching it changes the greedy token
+        // trajectory. Keep it opt-in to honor the "default bit-identical" rule.
+        const bool allow_q2k_fused = (std::getenv("FORGE_Q2K_FFN_FUSED") != nullptr) &&
+                                     dt1 == DataType::Q2_K && dt3 == DataType::Q2_K;
         bool use_ffn_up_fused =
             (dev == DeviceType::CUDA && seq_len == 1 &&
-             ((lw.w1()->dtype() == DataType::Q4_0 && lw.w3()->dtype() == DataType::Q4_0) ||
-              (lw.w1()->dtype() == DataType::Q4_K && lw.w3()->dtype() == DataType::Q4_K) ||
-              (lw.w1()->dtype() == DataType::Q5_K && lw.w3()->dtype() == DataType::Q5_K) ||
-              (lw.w1()->dtype() == DataType::Q8_0 && lw.w3()->dtype() == DataType::Q8_0)));
+             ((dt1 == DataType::Q4_0 && dt3 == DataType::Q4_0) ||
+              (dt1 == DataType::Q4_K && dt3 == DataType::Q4_K) ||
+              (dt1 == DataType::Q5_K && dt3 == DataType::Q5_K) ||
+              (dt1 == DataType::Q8_0 && dt3 == DataType::Q8_0) ||
+              (allow_extra_fused && extra_fused_pair) || allow_q2k_fused));
         if (use_ffn_up_fused) {
             // Phase 11: typed FFN_UP_FUSED 节点（dst 内核 + planner 形状传播已接入）。
             int w1_idx = graph.add_input(lw.w1());
