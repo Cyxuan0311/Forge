@@ -83,7 +83,8 @@ int emit_rope_node(const GraphBuildContext& bctx, int src_idx, int is_q, int num
 }
 
 KVNodes emit_kv_nodes(const GraphBuildContext& bctx, int k_rope_idx, int v_idx, bool full_view,
-                      int read_layer, bool do_write) {
+                      int read_layer, bool do_write, int linear_window,
+                      bool fp32_mirror_view) {
     ComputeGraph& graph = bctx.graph;
     KVCache& kv_cache = bctx.kv_cache;
     const int layer_idx = bctx.layer_idx;
@@ -106,24 +107,33 @@ KVNodes emit_kv_nodes(const GraphBuildContext& bctx, int k_rope_idx, int v_idx, 
     // 路径下可用 RING_GATHER 节点把物理旋转重排成逻辑序 [window, kv_dim], 因此
     // ring 层也能走捕获友好的 typed 路径（写行按 pos%window 环绕, 读侧 reorder）。
     const bool ring = kv_cache.use_ring_buffer(rlayer);
-    if (ring)
+    // Non-ring SWA layers with a quantized KV cache (Gemma4 default F16): the
+    // ring is disabled because a wrap would overwrite rows still owned by
+    // dequantize_layer's incremental cursor, so the window is enforced at READ
+    // time. Reproduce that with a linear tail-window gather over the FP32 mirror.
+    const bool linear_windowed = (linear_window > 0 && !ring);
+    if (ring || linear_windowed)
         full_view = false;
 
     KVNodes out;
 
-    // ring 层 dst 路径: 写一个 RING_GATHER 节点, 把物理旋转的 store 重排成逻辑序。
-    // 输入是 store 的图输入, 输出是 planner 分配的 [window, kv_dim] 缓冲; 注意力
-    // 直接读该缓冲。start_pos 来 dev_dyn[0]（捕获安全）或 params[2..3] 回退。
-    auto make_ring_gather = [&](int store_in_idx) -> int {
+    // 写一个 RING_GATHER 节点, 把 store 重排成逻辑序 [window, kv_dim]。
+    // ring 模式: 物理旋转重排。linear 模式（linear_src_rows > 0）: 从整块线性
+    // FP32 mirror 取最后 window 行。start_pos 来自 dev_dyn[0]（捕获安全）。
+    auto make_ring_gather = [&](int store_in_idx, int window, int linear_src_rows) -> int {
         int32_t rg_params[OP_PARAMS_MAX_SIZE / sizeof(int32_t)] = {};
         // kv_dim / window 来自 KVCache API（稳定）: ring 层的物理 store 行数 =
         // layer_rows（可能 > 窗口, 例如 -c 1024 时 store 有 1024 行但窗口只有 256）,
         // 而旋转发生在 window_size() 内。用 store->shape() 会烤错窗口尺寸。
         rg_params[0] = kv_cache.kv_dim(rlayer);   // kv_dim
-        rg_params[1] = kv_cache.window_size();       // ring 窗口（实际旋转尺寸）
+        rg_params[1] = window;
         int64_t host_row0 = 0;
         std::memcpy(rg_params + 2, &host_row0, sizeof(int64_t));  // start_pos 回退
         std::memcpy(rg_params + 4, &bctx.dev_dyn_params, sizeof(void*));  // dev_dyn[0]
+        if (linear_src_rows > 0) {
+            rg_params[6] = 1;                 // linear tail-window mode
+            rg_params[7] = linear_src_rows;  // rows in the source mirror
+        }
         // 注意: store_in_idx 是图输入下标（>=0）, 直接引用; 不能套 ref()（ref 会把
         // 正数转成节点下标, 导致 RING_GATHER 读到错误的节点输出而非 store 输入）。
         int idx = graph.add_node(L + "ring_gather", OpType::RING_GATHER, {store_in_idx},
@@ -138,7 +148,10 @@ KVNodes emit_kv_nodes(const GraphBuildContext& bctx, int k_rope_idx, int v_idx, 
     // 闭包（闭包被 is_compatible 拒绝, 整个 decode 图无法捕获）。写入节点 build 顺序
     // 早于注意力, 同流内核 FIFO, 故 cpy_k 先于注意力完成（无需显式依赖边）。
     // 多 token 写入（prefill）需要按区间写 store, 内核只支持单行, 退回闭包。
-    bool can_dst = (dev == DeviceType::CUDA && seq_len == 1 && (full_view || ring));
+    // linear_windowed 同样有整块 store 作输入（只是读侧要 gather 成窗口视图）,
+    // 因此也属于捕获友好的 dst 路径。
+    bool can_dst =
+        (dev == DeviceType::CUDA && seq_len == 1 && (full_view || ring || linear_windowed));
     if (can_dst) {
         const KVCacheDType kdt = kv_cache.kv_dtype();
         if (kdt == KVCacheDType::FP32) {
@@ -173,8 +186,8 @@ KVNodes emit_kv_nodes(const GraphBuildContext& bctx, int k_rope_idx, int v_idx, 
                 if (ring) {
                     int k_in = graph.add_input(k_store);
                     int v_in = graph.add_input(v_store);
-                    out.k_idx = make_ring_gather(k_in);
-                    out.v_idx = make_ring_gather(v_in);
+                    out.k_idx = make_ring_gather(k_in, kv_cache.window_size(), 0);
+                    out.v_idx = make_ring_gather(v_in, kv_cache.window_size(), 0);
                     out.full_view = false;
                     out.stores_as_inputs = false;
                     out.ring_window = kv_cache.window_size();
@@ -230,11 +243,32 @@ KVNodes emit_kv_nodes(const GraphBuildContext& bctx, int k_rope_idx, int v_idx, 
                 if (ring) {
                     int k_in = graph.add_input(k_mirror);
                     int v_in = graph.add_input(v_mirror);
-                    out.k_idx = make_ring_gather(k_in);
-                    out.v_idx = make_ring_gather(v_in);
+                    out.k_idx = make_ring_gather(k_in, kv_cache.window_size(), 0);
+                    out.v_idx = make_ring_gather(v_in, kv_cache.window_size(), 0);
                     out.full_view = false;
                     out.stores_as_inputs = false;
                     out.ring_window = kv_cache.window_size();
+                } else if (linear_windowed) {
+                    // Gemma4 (F16 KV, ring disabled): mirror 是线性 store, 窗口在读取侧
+                    // 生效。发射一个线性尾部窗口 gather, 输出逻辑序 [window, kv_dim],
+                    // 注意力 kv_len 夹紧到 window（dev_dyn 槽 2）。这与命令式
+                    // get_key_filled() + slice(first_lo, total_len) 完全等价。
+                    const int src_rows = static_cast<int>(k_mirror->shape()[0]);
+                    const int window = std::min(linear_window, src_rows);
+                    int k_in = graph.add_input(k_mirror);
+                    int v_in = graph.add_input(v_mirror);
+                    out.k_idx = make_ring_gather(k_in, window, src_rows);
+                    out.v_idx = make_ring_gather(v_in, window, src_rows);
+                    out.full_view = false;
+                    out.stores_as_inputs = false;
+                    out.ring_window = window;
+                } else if (fp32_mirror_view) {
+                    // 注意力读 FP32 mirror 整块视图（命令式用 FP32 K/V 的架构, 如
+                    // Gemma4 的非 SWA 层）。指针恒定, 捕获安全; kv_len 用槽 1（end_pos）。
+                    out.full_view = true;
+                    out.stores_as_inputs = true;
+                    out.k_idx = graph.add_input(k_mirror);
+                    out.v_idx = graph.add_input(v_mirror);
                 } else {
                     out.full_view = true;
                     out.stores_as_inputs = true;

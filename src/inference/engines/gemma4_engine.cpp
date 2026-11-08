@@ -362,6 +362,14 @@ void Gemma4Engine::init_kv_cache(const ModelConfig& cfg) {
                     policies[i] = KVLayerPolicy::SlidingWindow;
             }
             kv_cache_.set_layer_policies(policies, effective_window);
+        } else if (cfg.n_swa > 0 && kv_quantized) {
+            // Ring stays OFF for quantized KV, but the decode graph path still
+            // needs the window: GraphRuntime reads window_size() to clamp
+            // dev_dyn slot 2 (min(end_pos, window)) and the builder uses it to
+            // size the linear tail-window gather. Publishing just the value
+            // leaves use_ring_buffer_/allocations untouched, so the imperative
+            // read-side slice semantics are unchanged.
+            kv_cache_.set_window_hint(std::max(1, std::min(kv_max_seq, cfg.n_swa)));
         }
         // Place each layer's KV cache on the corresponding device
         if (!layer_devices_.empty()) {

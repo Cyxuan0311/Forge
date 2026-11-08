@@ -100,17 +100,31 @@ int Gemma4GraphBuilder::build_layer(const GraphBuildContext& bctx) {
     kcfg.num_kv_heads = read_num_kv_heads;
     kcfg.head_dim = read_head_dim;
     kcfg.rope_theta = is_swa_layer ? cfg.rope_theta_swa : cfg.rope_theta;
-    // typed 分支门控（与整块闭包互斥）。KV 读侧必须可捕获: 量化 KV（默认 f16）
-    // 时 SWA 层禁用 ring、窗口在读取侧执行（slice 最后 n_swa 行）—— typed 路径读
-    // 整块 store 无法表达该语义, 故 read 侧 SWA 层仅在 ring 启用（FP32 KV）时放行。
+    // typed 分支门控（与整块闭包互斥）。
+    // FP32 KV: SWA 层启用 ring, 走 ring gather（原有路径）。
+    // F16 KV（默认）: ring 被禁用（量化 store 没有实时 FP32 mirror, ring wrap 会
+    // 覆盖 dequantize_layer 增量游标之下的物理行）, 窗口改在读取侧执行。现在由
+    // emit_kv_nodes 的 linear tail-window gather typed 节点等价表达, 因此 F16 也
+    // 放行 —— 注意力输入改用 FP32 mirror（与命令式 scaled_dot_product_attention
+    // 的 FP32 K/V 一致）, 不再是 FP16 fused-decode 快通道。
     // kv_memory 对所有架构非空（paged 时才有意义）, 正确判定是 is_paged()。
     const bool kv_read_ring = bctx.kv_cache.use_ring_buffer(read_layer);
+    const bool kv_f16 = bctx.kv_cache.kv_dtype() == KVCacheDType::F16;
+    // A/B veto: fall back to the whole-layer attention closure (pre-fix path).
+    const bool f16_typed_allowed =
+        kv_f16 && std::getenv("FORGE_NO_G4_F16_TYPED") == nullptr;
     const bool attn_typed =
         dev == DeviceType::CUDA && seq_len == 1 &&
         !(bctx.kv_memory && bctx.kv_memory->is_paged()) &&
-        bctx.kv_cache.kv_dtype() == KVCacheDType::FP32 && num_kv_heads < num_heads &&
-        (!read_is_swa || kv_read_ring) &&
+        (bctx.kv_cache.kv_dtype() == KVCacheDType::FP32 ||
+         (kv_f16 && f16_typed_allowed)) &&
+        num_kv_heads < num_heads &&
+        (!read_is_swa || kv_read_ring || f16_typed_allowed) &&
         lw.wq() && lw.wk() && lw.wv() && lw.wo();
+    // F16 且非 ring 的 SWA read 层: 线性窗口 = min(n_swa, store 行数)。
+    // 非 SWA 层传 0（读整块 FP32 mirror, kv_len 用 end_pos）。
+    const int linear_window =
+        (kv_f16 && !kv_read_ring && read_is_swa && cfg.n_swa > 0) ? cfg.n_swa : 0;
 
     // Proportional-RoPE freq factors（仅 full-attention 层; SWA 层为 nullptr）。
     // rope_freqs 与 LFM3 共用 ModelWeights::rope_freqs / GraphBuildContext::
@@ -210,11 +224,14 @@ int Gemma4GraphBuilder::build_layer(const GraphBuildContext& bctx) {
 
             // KV 写 + 读（graph_decode_kit: FP32 dst 路径 typed CPY_K, 写行来自
             // dev_dyn[0]; ring/SWA 层自动 RING_GATHER 重排 + 窗口夹紧 kv_len）
-            kv = emit_kv_nodes(bctx, k_rope_idx, v_normed_idx, /*full_view=*/true);
+            kv = emit_kv_nodes(bctx, k_rope_idx, v_normed_idx, /*full_view=*/true,
+                               /*read_layer=*/-1, /*do_write=*/true, linear_window,
+                               /*fp32_mirror_view=*/kv_f16);
         } else {
             // 共享-KV 层: 不投影/不写 KV, 直接读源层 store（只读, do_write=false）。
             kv = emit_kv_nodes(bctx, -1, -1, /*full_view=*/true, read_layer,
-                               /*do_write=*/false);
+                               /*do_write=*/false, linear_window,
+                               /*fp32_mirror_view=*/kv_f16);
         }
 
         // GQA 注意力（dst 内核内部调 ops::scaled_dot_product_attention_2d_gqa,
@@ -303,9 +320,17 @@ int Gemma4GraphBuilder::build_layer(const GraphBuildContext& bctx) {
     // 上传刷新）, 行基址恒为 0（每步缓存只有本次前向的 seq_len 行）, 故可捕获。
     // prefill / 无 per-layer embedding / 非 CUDA 退回闭包。
     int after_emb_idx;
+    // No per-layer embedding weights (e.g. Gemma-4-12B-It): the imperative
+    // apply_per_layer() returns `output` unchanged. Emitting an identity
+    // closure here would needlessly make the whole decode graph ineligible for
+    // capture, so wire the input straight through instead.
+    const bool has_ple = static_cast<bool>(lw.per_layer_inp_gate()) &&
+                         static_cast<bool>(lw.per_layer_proj());
     bool emb_typed = dev == DeviceType::CUDA && seq_len == 1 && bctx.ple_device_buffer &&
-                     lw.per_layer_inp_gate() && lw.per_layer_proj();
-    if (emb_typed) {
+                     has_ple;
+    if (!has_ple) {
+        after_emb_idx = after_ffn_idx;
+    } else if (emb_typed) {
         const int n_per = cfg.n_embd_per_layer;
         const int n_layer = cfg.num_layers;
         int gate_idx = graph.add_node("ple_gate", OpType::MUL_MAT_TRANSB,

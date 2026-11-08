@@ -251,6 +251,15 @@ public:
     bool use_ring_buffer(int layer) const;
     int window_size() const { return window_size_; }
 
+    // Publish the SWA window WITHOUT enabling ring-buffer writes. Used by
+    // architectures whose quantized KV cache cannot use a ring (a wrap would
+    // overwrite rows still owned by dequantize_layer's incremental cursor) but
+    // still enforce the window at READ time. GraphRuntime reads window_size()
+    // to clamp dev_dyn slot 2 (min(end_pos, window)) and the capture path uses
+    // it to size the linear tail-window gather. Does not touch use_ring_buffer_
+    // or any per-layer allocation.
+    void set_window_hint(int window) { window_size_ = window > 0 ? window : 0; }
+
     // --- Legacy update (single-seq, seq_id=0, pos=filled) ---
     int update(int layer, const TensorPtr& new_key, const TensorPtr& new_value, int seq_len);
 

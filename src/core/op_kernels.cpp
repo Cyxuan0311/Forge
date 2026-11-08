@@ -1324,6 +1324,13 @@ void shared_x_quant_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr d
 // [window, kv_dim] store (FP32; for F16 the dequant mirror), dst is a planned
 // [window, kv_dim] buffer. op_params layout:
 //   [0] kv_dim  [1] window  [2..3] start_pos (host fallback)  [4..5] dev_pos ptr
+//   [6] linear window mode (1 = non-ring linear store, take the LAST window rows)
+//   [7] src_rows (linear mode: rows in the source mirror)
+//
+// Linear mode is used by Gemma4 with a quantized (F16) KV cache: ring buffers
+// are disabled there because a wrap would overwrite rows still owned by
+// dequantize_layer's incremental cursor, so the SWA window is enforced at read
+// time instead. Reusing this op keeps the capture whitelist/planner unchanged.
 void ring_gather_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst,
                             const int32_t* params, cudaStream_t stream) {
     if (!params || inputs.empty() || !inputs[0] || !dst)
@@ -1337,7 +1344,10 @@ void ring_gather_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst,
     const float* src = static_cast<const float*>(inputs[0]->data());
     float* d = static_cast<float*>(dst->data());
 #ifdef USE_CUDA
-    cuda::launch_ring_gather(src, d, kv_dim, window, dev_pos, host_row, stream);
+    if (params[6] == 1 && params[7] > 0)
+        cuda::launch_window_gather(src, d, kv_dim, window, params[7], dev_pos, host_row, stream);
+    else
+        cuda::launch_ring_gather(src, d, kv_dim, window, dev_pos, host_row, stream);
 #endif
 }
 

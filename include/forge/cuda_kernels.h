@@ -820,6 +820,17 @@ void launch_kv_rows_write(const float* k_row, const float* v_row, void* k_store,
 void launch_ring_gather(const float* src, float* dst, int kv_dim, int window,
                         const int64_t* dev_pos, int64_t host_row, cudaStream_t stream = 0);
 
+// Linear (non-ring) sliding-window gather. `src` is the full [max_rows, kv_dim]
+// FP32 mirror of a quantized KV store with rows written at absolute position
+// `pos`; `dst` is a [window, kv_dim] logically-ordered buffer. Logical row l
+// maps to source row max(0, filled - window) + l (filled = start_pos + 1),
+// i.e. the LAST `window` rows in oldest->newest order. This mirrors the
+// imperative read-side SWA slice used when ring buffers are disabled.
+// `dev_pos` reads dev_dyn[0] on the GPU so captured replays track position.
+// dst must be a planned [window, kv_dim] FP32 buffer.
+void launch_window_gather(const float* src, float* dst, int kv_dim, int window, int src_rows,
+                          const int64_t* dev_pos, int64_t host_row, cudaStream_t stream = 0);
+
 void launch_quantize_q8_0_matrix(const float* data, void* q_data, int num_rows, int row_len,
                                  cudaStream_t stream = 0);
 void launch_dequant_q8_0_matrix(const void* q_data, float* out, int num_rows, int row_len,

@@ -72,6 +72,18 @@ size_t MemoryPlanner::estimate_output_size(const GraphNode& node,
         return 0;
     }
 
+    case OpType::RING_GATHER: {
+        // Only the LINEAR tail-window mode (params[6] == 1) needs an explicit
+        // size: there the input is the full [max_rows, kv_dim] mirror, so the
+        // default "copy first input nbytes" would oversize the buffer. Existing
+        // ring-rotation nodes keep their historical sizing unchanged.
+        const int64_t kv_dim = node.op_params[0];
+        const int64_t window = node.op_params[1];
+        return (node.op_params[6] == 1 && kv_dim > 0 && window > 0)
+                   ? static_cast<size_t>(kv_dim * window * sizeof(float))
+                   : input_size;
+    }
+
     case OpType::FLASH_ATTN_GQA: {
         int num_heads = node.op_params[0];
         int head_dim = node.op_params[2];
@@ -370,6 +382,14 @@ void MemoryPlanner::plan(const ComputeGraph& graph, bool release_intermediates) 
         if (node.op_type == OpType::LFM_BCX_SPLIT) {
             if (out_shape.size() == 2 && out_shape[1] % 3 == 0)
                 out_shape = {out_shape[0], out_shape[1] / 3};
+        }
+        // RING_GATHER (linear tail-window mode): output is [window, kv_dim]
+        // logical-order FP32, while the input mirror has max_rows rows. Ring
+        // rotation nodes keep the historical "first input shape" propagation.
+        if (node.op_type == OpType::RING_GATHER && node.op_params[6] == 1 &&
+            node.op_params[0] > 0 && node.op_params[1] > 0) {
+            out_shape = {static_cast<int64_t>(node.op_params[1]),
+                         static_cast<int64_t>(node.op_params[0])};
         }
         // Phimoe typed MoE: dims come from op_params {seq_len, n_expert_used,
         // n_expert, K, N} (the planner has no weight-shape shortcuts here).

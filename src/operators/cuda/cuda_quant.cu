@@ -2847,6 +2847,49 @@ void launch_ring_gather(const float* src, float* dst, int kv_dim, int window,
                                                       host_row);
 }
 
+// ---- Linear (non-ring) SWA window gather ----
+// Quantized KV stores disable the ring buffer because a wrap would overwrite
+// physical rows still owned by dequantize_layer's incremental cursor. The
+// imperative path therefore enforces the window at READ time: for decode
+// (seq_len=1) it slices rows [max(0, total_len - n_swa), total_len) and passes
+// kv_len = min(total_len, n_swa) to attention. This kernel reproduces exactly
+// that view from the full FP32 mirror, writing it into a planned contiguous
+// [window, kv_dim] buffer so the graph needs no per-step Tensor/slice.
+//
+// Rows past the valid prefix are zeroed; attention only reads kv_len rows
+// (clamped by dev_dyn slot 2), so those rows are never consumed.
+__global__ void window_gather_kernel(const float* __restrict__ src, float* __restrict__ dst,
+                                     int kv_dim, int window, int src_rows,
+                                     const int64_t* __restrict__ dev_pos, int64_t host_row) {
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int64_t total = static_cast<int64_t>(window) * kv_dim;
+    if (idx >= total)
+        return;
+    int64_t l = idx / kv_dim;
+    int c = static_cast<int>(idx % kv_dim);
+    int64_t start_pos = dev_pos ? *dev_pos : host_row;
+    int64_t filled = start_pos + 1;                       // rows logically present
+    int64_t first = filled > window ? filled - window : 0; // slice start
+    int64_t src_row = first + l;
+    // Guard the not-yet-filled tail and any source bound.
+    if (l >= filled - first || src_row >= src_rows) {
+        dst[idx] = 0.0f;
+        return;
+    }
+    dst[idx] = src[src_row * kv_dim + c];
+}
+
+void launch_window_gather(const float* src, float* dst, int kv_dim, int window, int src_rows,
+                          const int64_t* dev_pos, int64_t host_row, cudaStream_t stream) {
+    if (!src || !dst || kv_dim <= 0 || window <= 0 || src_rows <= 0)
+        return;
+    int64_t total = static_cast<int64_t>(window) * kv_dim;
+    int threads = 256;
+    int blocks = static_cast<int>((total + threads - 1) / threads);
+    window_gather_kernel<<<blocks, threads, 0, stream>>>(src, dst, kv_dim, window, src_rows,
+                                                         dev_pos, host_row);
+}
+
 // ---- PTQ1_0 (Prism private ternary, GGUF type 143) ----
 // One CUDA block handles one 1024-wide Hadamard block of one row: decode the
 // eight 128-trit sub-blocks into shared memory, run an in-place FWHT, then
