@@ -108,7 +108,21 @@ static void flash_attn_prefill_head(
                 float* row = KQ.data() + (size_t)tq * tile_kv;
                 float tile_max = -1e30f;
                 for (int tk = 0; tk < tile_kv; ++tk) tile_max = std::max(tile_max, row[tk]);
-                if (tile_max == -1e30f) continue;  // fully masked row
+                if (tile_max == -1e30f) {
+                    // Fully masked row in this tile: zero its scores so the P*V
+                    // GEMM below contributes nothing for it. Leaving the -1e30
+                    // entries in place lets simd_gemm multiply them by V and
+                    // poison this row's accumulator (VKQ32) with ~1e30-scale
+                    // garbage — which destroys the correctly accumulated state
+                    // from earlier tiles. This only triggers when a KV tile
+                    // holds a MIX of fully-masked and valid rows, i.e. exactly
+                    // the prefix-reuse prefill shape (q_len < kv_len); when
+                    // q_len == kv_len a fully-masked last tile is fully masked
+                    // for ALL rows, any_valid stays false and the GEMM is
+                    // skipped, which is why the bug stayed hidden until now.
+                    for (int tk = 0; tk < tile_kv; ++tk) row[tk] = 0.0f;
+                    continue;
+                }
                 any_valid = true;
 
                 const float Mold = M[tq];
@@ -229,7 +243,13 @@ static void flash_attn_prefill_head_partial(
                 float* row = KQ.data() + (size_t)tq * tile_kv;
                 float tile_max = -1e30f;
                 for (int tk = 0; tk < tile_kv; ++tk) tile_max = std::max(tile_max, row[tk]);
-                if (tile_max == -1e30f) continue;
+                if (tile_max == -1e30f) {
+                    // Fully masked row in this tile: zero its scores so the P*V
+                    // GEMM contributes nothing (same accumulator-poisoning bug
+                    // as flash_attn_prefill_head — see the comment there).
+                    for (int tk = 0; tk < tile_kv; ++tk) row[tk] = 0.0f;
+                    continue;
+                }
                 any_valid = true;
                 const float Mold = M[tq];
                 const float Mnew = std::max(Mold, tile_max);
@@ -757,8 +777,9 @@ TensorPtr scaled_dot_product_attention_2d_gqa(const TensorPtr& q, const TensorPt
             mask_ptr = static_cast<const float*>(mask_cuda->data());
         }
 
-        bool cuda_decode_supported = (head_dim == 64 || head_dim == 96 || head_dim == 128 ||
-                                       head_dim == 256 || head_dim == 512);
+        bool cuda_decode_supported = (head_dim == 16 || head_dim == 32 || head_dim == 64 ||
+                                       head_dim == 96 || head_dim == 128 || head_dim == 256 ||
+                                       head_dim == 512);
 
         if (q_len == 1 && cuda_decode_supported) {
             // Decode path (supported head_dim)
