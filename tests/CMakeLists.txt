@@ -105,6 +105,15 @@ add_executable(forge-metrics-test test_metrics.cpp)
 forge_link_native(forge-metrics-test)
 add_test(NAME metrics COMMAND forge-metrics-test)
 
+# WP1 phase 2b-1: continuous-batching fallback observability. The seven gates
+# are classified by a pure function, so all reasons, their gate order, the
+# routing truth table, per-reason metrics, /api/metrics JSON keys and the
+# opt-in INFO log are pinned here WITHOUT a model or a running server.
+add_executable(forge-batch-fallback-test test_batch_fallback.cpp)
+forge_link_native(forge-batch-fallback-test)
+target_link_libraries(forge-batch-fallback-test PRIVATE forge_dashboard)
+add_test(NAME batch-fallback COMMAND forge-batch-fallback-test)
+
 # Mixed-dtype fused attention (-ctk/-ctv): every (K,V) format pair the selector
 # can route to the mixed kernel, checked against a CPU FP32 reference computed
 # from the dequantized rows. Guards the per-head byte offsets (the two sides
@@ -139,6 +148,14 @@ add_test(NAME f16-gemv COMMAND forge-f16-gemv-test)
 add_executable(forge-attn-rot-test test_attn_rot.cpp)
 forge_link_native(forge-attn-rot-test)
 add_test(NAME attn-rot COMMAND forge-attn-rot-test)
+
+# CPU GQA prefill regression for the prefix-reuse (q_len < kv_len) shape. Guards
+# the fully-masked-row fix in flash_attn_prefill_head: a KV tile with a mix of
+# fully-masked and valid query rows must not let -1e30 scores leak into the
+# P*V accumulation. Host-only; builds and runs without a GPU.
+add_executable(forge-gqa-prefill-prefix-test test_gqa_prefill_prefix.cpp)
+forge_link_native(forge-gqa-prefill-prefix-test)
+add_test(NAME gqa-prefill-prefix COMMAND forge-gqa-prefill-prefix-test)
 
 # Speculative decoding (Phase 1): draft-token verification, batched forward
 # parity, and greedy end-to-end parity. Needs tinyllama gguf; skipped gracefully
@@ -429,12 +446,55 @@ if(CUDAToolkit_FOUND)
   forge_link_native(forge-attn-fp16-test)
   add_test(NAME attn-fp16 COMMAND forge-attn-fp16-test)
 
+  # WP3 optimization 3: FP16 PREFILL numerical reference sweep. The two M5
+  # sweeps above are decode-only (single query row); this net covers prefill
+  # shapes (q>1, causal right-aligned, GQA, tail lengths) x head_dim{64,96,128}
+  # against an independent CPU FP32 reference, and asserts the production
+  # entry's ROUTING bitwise (wmma vs vectorized fallback). Built BEFORE the
+  # TensorCore prefill kernel is widened past head_dim=64, per roadmap
+  # principle 2. FORGE_MMA_PREFILL_HD=1 exercises the extended arm (A/B).
+  # Skips gracefully without a GPU.
+  add_executable(forge-mma-prefill-ref-test test_mma_prefill_ref.cpp)
+  forge_link_native(forge-mma-prefill-ref-test)
+  add_test(NAME mma-prefill-ref COMMAND forge-mma-prefill-ref-test)
+
+  # Timing-only A/B for the hd>64 wmma widening (vectorized vs winner cfg),
+  # best-of-N interleaved CUDA events. Deliberately NOT an add_test: timing is
+  # noisy and correctness is already gated by mma-prefill-ref / attn-fp16.
+  add_executable(forge-bench-mma-prefill-hd bench_mma_prefill_hd.cpp)
+  forge_link_native(forge-bench-mma-prefill-hd)
+
   # Phase 6-B-6: native BF16-Q decode (BF16 Q + FP32 KV, FP32 math, BF16 out).
   # Correctness + stream A/B + selector/loud surface + graph node + kv-sweep
   # bench. Skips gracefully w/o GPU.
   add_executable(forge-attn-bf16-test test_attention_bf16.cpp)
   forge_link_native(forge-attn-bf16-test)
   add_test(NAME attn-bf16 COMMAND forge-attn-bf16-test)
+
+  # M5 (WP3) attention backend selector — capability-table regression net
+  # (roadmap §9.2 用例 6). Host-only, model-free: exercises the pure
+  # selection/capability logic so it pins the table before M5 rewires
+  # choose_attention_path(). No kernels launched.
+  add_executable(forge-attn-backend-selector-test test_attention_backend_selector.cpp)
+  forge_link_native(forge-attn-backend-selector-test)
+  add_test(NAME attn-backend-selector COMMAND forge-attn-backend-selector-test)
+
+  # M5 (WP3) multi-backend attention sweep: drives the unified selector
+  # (choose_attention_backend) with FORGE_ATTN_BACKEND isolation and checks every
+  # capable CUDA backend (fp32 materialize, fused fp16/q4_0/q8_0, fused mixed)
+  # against a CPU FP32 reference, plus the override-guard guarantees. Reuses the
+  # dequant-convention-correct cache build from test_mixed_attn.cpp. CUDA-only.
+  add_executable(forge-attention-backends-test test_attention_backends.cpp)
+  forge_link_native(forge-attention-backends-test)
+  add_test(NAME attention-backends COMMAND forge-attention-backends-test)
+
+  # M5 (WP3) FlashInfer external-oracle cross-validation: replays Forge's CUDA
+  # attention backends against golden files produced by tests/oracle/gen_oracle.py
+  # (independent engine). SKIPs cleanly when no oracle files exist, so CI without
+  # torch/flashinfer stays green. The oracle dir is passed explicitly.
+  add_executable(forge-attention-oracle-test test_attention_oracle.cpp)
+  forge_link_native(forge-attention-oracle-test)
+  add_test(NAME attention-oracle COMMAND forge-attention-oracle-test ${CMAKE_BINARY_DIR}/oracle)
 
   # Phase 6-A-8: end-to-end native FP16 validation. Minimal 2-layer llama-style
   # closed loop (RMSNorm -> QKV -> FP16 attention -> o_proj -> residual ->
