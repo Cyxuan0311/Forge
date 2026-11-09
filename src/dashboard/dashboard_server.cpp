@@ -25,6 +25,7 @@
 #include <thread>
 
 #include "forge/backend.h"
+#include "forge/batch_fallback.h"
 #include "forge/dashboard.h"
 #include "dashboard/launcher.h"
 
@@ -169,6 +170,25 @@ std::string DashboardServer::snapshot_to_json(const MetricsSnapshot& s) {
                        {"queue_ms", static_cast<double>(s.total_queue_ms)},
                        {"lifetime_tok_per_s", lifetime_tps},
                        {"prefix_hit_rate", prefix_rate}};
+
+    // WP1 phase 2b-1: why requests did (not) use continuous batching. Keys are
+    // the STABLE tokens from forge/batch_fallback.h; "none" is the eligible /
+    // batched count, the rest name the gate that fell back to the serial path.
+    // These are routing diagnostics, deliberately separate from "rejected"
+    // (those are 429/400/500 requests that never reached inference).
+    {
+        json by_reason = json::object();
+        uint64_t fallback_total = 0;
+        for (std::size_t i = 0; i < kBatchFallbackReasonCount; ++i) {
+            const auto reason = static_cast<BatchFallbackReason>(i);
+            by_reason[batch_fallback_reason_name(reason)] = s.batch_decisions[i];
+            if (reason != BatchFallbackReason::None)
+                fallback_total += s.batch_decisions[i];
+        }
+        j["batch"] = json{{"batched", s.batch_decisions[0]},
+                          {"fallback", fallback_total},
+                          {"by_reason", std::move(by_reason)}};
+    }
 
     j["latency"] =
         json{{"ttft_p50", pct(s.ttft_samples_ms, 0.50)}, {"ttft_p90", pct(s.ttft_samples_ms, 0.90)},

@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "forge/agent/agent_pipeline.h"
+#include "forge/batch_fallback.h"
 #include "forge/chat_template.h"
 #include "forge/cli_common_args.h"
 #include "forge/cli_dashboard_args.h"
@@ -377,7 +378,10 @@ private:
     void start_batch_driver();
     void stop_batch_driver();
     void batch_driver_loop();
-    bool batch_request_supported(const ChatCompletionRequest& req) const;
+    // Structured result (WP1 2b-1): names the first gate that rejects the
+    // continuous-batching path instead of a bare bool. `explicit operator bool`
+    // keeps chat_completion()'s `if (batch_enabled_ && ...)` unchanged.
+    BatchSupportResult batch_request_supported(const ChatCompletionRequest& req) const;
     ChatCompletionResult chat_completion_batched(
         const ChatCompletionRequest& req,
         const std::function<bool(const std::string& delta)>& on_token,

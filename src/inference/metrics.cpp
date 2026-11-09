@@ -313,6 +313,21 @@ void MetricsRegistry::record_rejected(int64_t arrival_ms, int prompt_tokens, Req
     push_request(rec, {});
 }
 
+void MetricsRegistry::record_batch_decision(bool batched, BatchFallbackReason reason) {
+    // Independent of enabled(): this is a cheap per-request routing diagnostic
+    // for the dashboard, not a RequestScope/percentile sample. It must stay
+    // available even when the heavier per-token metrics are switched off.
+    const int i = static_cast<int>(reason);
+    if (i < 0 || i >= static_cast<int>(kBatchFallbackReasonCount))
+        return;
+    // A batched decision is always "None"; defensively pin the index so a
+    // caller's (batched=true, reason=X) cannot inflate a fallback bucket.
+    const int idx = batched ? static_cast<int>(BatchFallbackReason::None) : i;
+    if (batched && reason != BatchFallbackReason::None)
+        return;
+    batch_decisions_[static_cast<std::size_t>(idx)].fetch_add(1, std::memory_order_relaxed);
+}
+
 MetricsSnapshot MetricsRegistry::snapshot() const {
     MetricsSnapshot s;
     s.app = app_;
@@ -349,6 +364,8 @@ MetricsSnapshot MetricsRegistry::snapshot() const {
     s.total_prefill_ms = total_prefill_us_.load(std::memory_order_relaxed) / 1000.0;
     s.total_decode_ms = total_decode_us_.load(std::memory_order_relaxed) / 1000.0;
     s.total_queue_ms = total_queue_us_.load(std::memory_order_relaxed) / 1000.0;
+    for (std::size_t i = 0; i < kBatchFallbackReasonCount; ++i)
+        s.batch_decisions[i] = batch_decisions_[i].load(std::memory_order_relaxed);
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -399,6 +416,8 @@ void MetricsRegistry::reset() {
     total_prefill_us_.store(0);
     total_decode_us_.store(0);
     total_queue_us_.store(0);
+    for (auto& c : batch_decisions_)
+        c.store(0, std::memory_order_relaxed);
 }
 
 // ---- RequestScope ----------------------------------------------------------

@@ -509,24 +509,39 @@ void ServerState::batch_driver_loop() {
     }
 }
 
-bool ServerState::batch_request_supported(const ChatCompletionRequest& req) const {
-    if (!batch_scheduler_ || !ctx_ || !ctx_->engine())
-        return false;
+BatchSupportResult ServerState::batch_request_supported(const ChatCompletionRequest& req) const {
+    // WP1 phase 2b-1: collect the state that the seven gates inspect, then let
+    // the PURE classifier decide. Gate order and first-failure-wins are exactly
+    // the original seven early returns -- the structured result only ADDS a
+    // reason, metrics and an info log; it never changes which path is taken.
+    BatchSupportFlags f;
+    f.scheduler_ready = static_cast<bool>(batch_scheduler_) && ctx_ &&
+                        ctx_->engine() != nullptr;
     // Contiguous KV has a single sequence slot: two concurrent requests would
     // overwrite each other's rows (documented as R10).
-    if (ctx_->params().kv_storage_mode != KVStorageMode::Paged)
-        return false;
-    if (tiered_kv_active())
-        return false;  // KVMem working set is one-conversation-only
-    if (has_vision())
-        return false;  // multimodal embedding injection is not wired yet
-    if (!req.tools.empty() || req.tool_choice != "auto")
-        return false;
-    if (!req.session_id.empty() || !req.delta_messages.empty() || req.reset_session)
-        return false;  // session/radix paths are still serial
-    if (opt_.perf_detail || opt_.dashboard.capture_operators)
-        return false;  // PerfProfiler is a process-wide singleton
-    return true;
+    f.kv_paged = ctx_ && ctx_->params().kv_storage_mode == KVStorageMode::Paged;
+    f.tiered_kv_active = tiered_kv_active();  // KVMem working set is one-conversation-only
+    f.has_vision = has_vision();              // multimodal embedding injection not wired yet
+    f.tools_requested = !req.tools.empty() || req.tool_choice != "auto";
+    // WP1 phase 2b-2: session_id + delta_messages are now served by the batch
+    // path (history assembled there; prefix reuse comes from the scheduler's
+    // content-addressed radix cache). Only reset_session still falls back: it
+    // releases KV, which the scheduler owns per-request, so the serial path
+    // (which holds inference_mutex_ for the whole request) is the safe place.
+    f.session_semantics = req.reset_session;
+    f.profiling_active = opt_.perf_detail || opt_.dashboard.capture_operators;
+
+    const BatchSupportResult res = evaluate_batch_support(f);
+    // Observability is process-level (atomic counters + opt-in INFO log), so
+    // this const method does not mutate ServerState. When batching is disabled
+    // the caller's `batch_enabled_ && ...` short-circuits and we are never
+    // called -- that is deliberate: no new side effects on the legacy path.
+    MetricsRegistry::instance().record_batch_decision(res.ok, res.reason);
+    if (!res.ok) {
+        LOG_INFO(std::string("[batch] fallback reason=") + res.name() + " (" + res.detail() +
+                 ") -> legacy serial path");
+    }
+    return res;
 }
 
 ChatCompletionResult ServerState::chat_completion_batched(
@@ -543,10 +558,58 @@ ChatCompletionResult ServerState::chat_completion_batched(
     std::vector<int32_t> stop_ids;
     int max_new_tokens = 0;
     int eos_id = -1;
+    // WP1 phase 2b-2: full conversation the batch path will render, and a flag
+    // telling the tail whether this request owns session state to record. The
+    // batch scheduler's content-addressed radix cache reuses the previous turn's
+    // KV automatically, so we only need to mirror the serial path's history
+    // assembly and persist the reply for the next delta request.
+    std::vector<ChatTemplateMessage> assembled_history;
+    const bool session_relevant =
+        !req.session_id.empty() || !req.delta_messages.empty() || req.reset_session;
     {
         std::lock_guard<std::mutex> lock(inference_mutex_);
+        // Conversation assembly mirrors chat_completion()'s serial path, but
+        // reset_session only clears the stored history here (never mem->release):
+        // the scheduler owns its KV sequences per request, and releasing a session
+        // seq_id would collide with the scheduler's allocator and corrupt the
+        // shared radix cache.
+        std::vector<ChatTemplateMessage> history;
+        if (req.reset_session) {
+            auto& s = sessions_[req.session_id];
+            s.messages.clear();
+            s.last_reply.clear();
+            s.last_reply_tool_calls.clear();
+            s.kv_tokens.clear();
+            history = req.messages;
+        } else if (!req.delta_messages.empty()) {
+            auto it = sessions_.find(req.session_id);
+            if (it == sessions_.end()) {
+                throw ContextLengthExceededError(
+                    "Unknown or expired session_id '" + req.session_id +
+                    "': this server holds no stored history for it. Send the full "
+                    "'messages' array for the first turn of a conversation.");
+            }
+            history = it->second.messages;
+            if (!history.empty() && history.back().role != "assistant") {
+                ChatTemplateMessage reply;
+                reply.role = "assistant";
+                reply.content = it->second.last_reply;
+                reply.tool_calls = it->second.last_reply_tool_calls;
+                if (!reply.tool_calls.empty() && !reply.content.empty())
+                    reply.content = strip_all_tool_syntax(reply.content);
+                if (!reply.content.empty() || !reply.tool_calls.empty())
+                    history.push_back(std::move(reply));
+            }
+            history.insert(history.end(), req.delta_messages.begin(),
+                           req.delta_messages.end());
+            it->second.messages = history;
+        } else {
+            history = req.messages;
+        }
+        assembled_history = history;
+
         ChatTemplateInput input;
-        input.messages = req.messages;
+        input.messages = history;
         input.add_generation_prompt = true;
         prompt_ids = chat_template_->apply(input);
         eos_id = tokenizer_->eos_token_id();
@@ -754,6 +817,40 @@ ChatCompletionResult ServerState::chat_completion_batched(
             scope->finish(result,
                           disconnected ? RequestStatus::Aborted : RequestStatus::Ok);
             publish_engine_gauges();
+        }
+        // WP1 phase 2b-2: persist the conversation so a later delta request can
+        // be assembled in full context. Guarded by inference_mutex_ (engine_lock),
+        // which is also what the serial path uses for sessions_. The scheduler owns
+        // KV reuse, so we only mirror messages + last_reply; last_reply_tool_calls
+        // and kv_tokens are left untouched (the batch path never emits tool calls,
+        // and the per-session KV mirror is unused under the scheduler's radix cache).
+        if (session_relevant) {
+            const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now().time_since_epoch())
+                                    .count();
+            auto& s = sessions_[req.session_id];
+            s.messages = assembled_history;
+            s.last_reply = result.text;
+            s.last_active_ms = now;
+            // Bound the table. Unlike acquire_session() we do NOT call
+            // mem->release(seq_id): the batch scheduler owns its KV sequences per
+            // request (request_id), and a session seq_id would collide with the
+            // scheduler's allocator and corrupt the shared radix cache. Dropping
+            // the map entry alone is enough to bound memory.
+            if (static_cast<int>(sessions_.size()) > kMaxSessions) {
+                std::string victim;
+                int64_t oldest = now;
+                bool have = false;
+                for (const auto& kv : sessions_) {
+                    if (!have || kv.second.last_active_ms < oldest) {
+                        oldest = kv.second.last_active_ms;
+                        victim = kv.first;
+                        have = true;
+                    }
+                }
+                if (have && victim != req.session_id)
+                    sessions_.erase(victim);
+            }
         }
         std::lock_guard<std::mutex> lk(batch_mutex_);
         batch_requests_.erase(rid);

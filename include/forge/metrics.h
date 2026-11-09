@@ -44,6 +44,8 @@
 
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -53,8 +55,8 @@
 #include <string>
 #include <utility>
 #include <vector>
-#include <algorithm>
 
+#include "forge/batch_fallback.h"  // BatchFallbackReason / kBatchFallbackReasonCount
 #include "forge/generator.h"   // GenerationResult full definition (finish reads its fields)
 #include "forge/speculative.h" // SpeculativeStats::acceptance_rate()
 
@@ -200,6 +202,13 @@ struct MetricsSnapshot {
     double total_decode_ms = 0.0;
     uint64_t total_queue_ms = 0.0;
 
+    // WP1 phase 2b-1: why requests did (not) use continuous batching. Indexed
+    // by BatchFallbackReason (see forge/batch_fallback.h); index 0 (None) is
+    // the eligible/batched count. These are diagnostics for the serial-fallback
+    // path, NOT rejections of requests -- nothing here touches n_rejected or
+    // the recent-requests ring.
+    std::array<uint64_t, kBatchFallbackReasonCount> batch_decisions{};
+
     // Operator breakdown of the most recent request window (not accumulated).
     std::vector<OperatorRecord> operators;
     bool operators_available = false;
@@ -274,6 +283,14 @@ public:
     // Error.
     void record_rejected(int64_t arrival_ms, int prompt_tokens, RequestStatus status,
                          bool streaming, uint32_t session_hash);
+
+    // WP1 phase 2b-1: record one continuous-batching routing decision. Unlike
+    // record_rejected() this is NOT a rejected request -- it never touches the
+    // requests ring or n_rejected. `batched == true` means the request used the
+    // batch driver (reason must be None); otherwise reason names the gate that
+    // sent it to the legacy serial path. Lock-free relaxed atomics: called once
+    // per request from HTTP worker threads.
+    void record_batch_decision(bool batched, BatchFallbackReason reason);
 
     void reset();
 
@@ -379,6 +396,9 @@ private:
     std::atomic<uint64_t> n_requests_{0};
     std::atomic<uint64_t> n_errors_{0};
     std::atomic<uint64_t> n_rejected_{0};
+    // WP1 phase 2b-1: per-reason continuous-batching routing decisions,
+    // indexed by BatchFallbackReason (index 0 = eligible / batched).
+    std::array<std::atomic<uint64_t>, kBatchFallbackReasonCount> batch_decisions_{};
     std::atomic<uint64_t> total_prompt_tokens_{0};
     std::atomic<uint64_t> total_completion_tokens_{0};
     std::atomic<uint64_t> total_prefill_us_{0};
