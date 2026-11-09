@@ -82,9 +82,11 @@ void launch_flash_attention_gqa_prefill_bf16(const __nv_bfloat16* Q, const __nv_
 // 6-A-7.2: native FP16 vectorized GQA prefill. Same dtype contract as decode;
 // mirror of launch_flash_attention_gqa_vectorized (Q tile in smem, strided KV
 // loop, local_acc kept). HD 16/32/64/96/128; larger dims rejected host-side.
-// Phase 2 round 5: production entry -- routes hd=64 causal no-mask prefill
-// through the promoted wmma kernel (Br=64/Bc=16/4 warps, round-4 scan winner)
-// and falls back to the vectorized kernel below for every other scope.
+// Phase 2 round 5: production entry -- routes causal no-mask prefill through
+// the promoted wmma kernel (Br=64/Bc=16/4 warps, round-4 scan winner): hd=64
+// always, hd=96/128 when FORGE_MMA_PREFILL_HD=1 (default off, bitwise
+// unchanged). Falls back to the vectorized kernel for every other scope,
+// including a refused dynamic-smem opt-in.
 void launch_flash_attention_gqa_prefill_fp16(const __half* Q, const __half* K, const __half* V,
                                              __half* O, int q_len, int kv_len, int num_heads,
                                              int num_kv_heads, int head_dim,

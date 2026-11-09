@@ -1,5 +1,6 @@
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 
 #include <mma.h>
 
@@ -1336,8 +1337,13 @@ __device__ __forceinline__ void mma_prefill_body(const __half* __restrict__ Q,
     const int kv_dim = num_kv_heads * HEAD_DIM;
 
     // Stage Q tile (f16, raw storage -- exact). Rows >= q_len zero-filled.
-    // Row assignment is same-warp (rows r of warp w go to threads of warp w),
-    // so a __syncwarp() is enough before the collective q_frag load.
+    // Row assignment is same-warp (rows r of warp w go to threads of warp w).
+    // The barrier BELOW must be __syncthreads(), not __syncwarp(): sm.o is
+    // zeroed cooperatively by ALL warps (strided by blockDim.x), and sm.rmax /
+    // sm.rsum are written only by threads tid<BR (warp 0/1) but read by warp
+    // 2/3 rows 32..63. A warp-only barrier left a cross-warp race that stayed
+    // hidden at hd=64 (short init loop) and grew to ~2e-2 at hd=96/128 (the
+    // init loop is BR*HEAD_DIM long). Found by the >64 prefill ref sweep.
     {
         const int r = tid / TPR_Q;
         const int dc = (tid % TPR_Q) * (HEAD_DIM / TPR_Q);
@@ -1351,7 +1357,7 @@ __device__ __forceinline__ void mma_prefill_body(const __half* __restrict__ Q,
         sm.rmax[tid] = -1e30f;
         sm.rsum[tid] = 0.0f;
     }
-    __syncwarp();  // Q staging (same-warp rows) -> collective q_frag load below
+    __syncthreads();  // cross-warp init visibility + collective q_frag load
 
     // Per-warp fragments: Q kept in registers across the whole kv loop.
     wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> q_frag[M_FRAGS][HD_CHUNKS];
@@ -1428,7 +1434,17 @@ __device__ __forceinline__ void mma_prefill_body(const __half* __restrict__ Q,
                     const int j = j0 + col;
                     bool valid = j < kv_len;
                     if (causal && j > q_pos) valid = false;
-                    if (valid) part_max = fmaxf(part_max, s_row[col]);
+                    // Keep the running max in the SAME domain as `sc` used for
+                    // p=exp(sc-new_max) below. The original code tracked the
+                    // UNSCALED QK^T max, so p ~= exp(-M) where M ~ sqrt(HD):
+                    // at hd=64 that is ~1e-3 (f16 normal, and the common factor
+                    // cancels in softmax => still correct), but at hd=96/128 it
+                    // falls into f16 subnormal/underflow and P collapses, giving
+                    // ~2e-2 error. Scope the fix to hd>64 so the long-standing
+                    // hd=64 production path stays BITWISE unchanged (roadmap
+                    // principle 1); widening is env-gated anyway.
+                    const float mx = (HEAD_DIM > 64) ? s_row[col] * scale : s_row[col];
+                    if (valid) part_max = fmaxf(part_max, mx);
                 }
                 const float tile_max_pair =
                     fmaxf(part_max, __shfl_xor_sync(0xFFFFFFFF, part_max, 1));
@@ -1488,6 +1504,12 @@ __device__ __forceinline__ void mma_prefill_body(const __half* __restrict__ Q,
                     for (int i = 0; i < 8; ++i)
                         sm.o[(r0 + r) * HEAD_DIM + c * 16 + col0 + i] +=
                             sm.osc[warp * 256 + r * 16 + col0 + i];
+                    // sm.osc is reused by the next c/p2 iteration. Without this
+                    // barrier, a fast lane can start the next store_matrix_sync
+                    // while a slow lane is still reading this tile's scratch --
+                    // a warp-level smem race that grows with HD_CHUNKS (and was
+                    // invisible at hd=64). Caught by the >64 prefill ref sweep.
+                    __syncwarp();
                 }
             }
         }
@@ -1549,10 +1571,17 @@ __global__ void flash_attn_gqa_kernel_mma_fp16_dyn(const __half* __restrict__ Q,
                                                   num_kv_heads, causal, sm);
 }
 
-// Config-dispatch helper: <=48KB configs launch the static-smem kernel; the
-// (64,64) configs launch the dynamic-smem kernel with a one-time opt-in.
+// Config-dispatch helper: <=48KB configs launch the static-smem kernel; larger
+// configs (BR=64 & BC=64 at hd=64, and EVERY hd>64 winner config) launch the
+// dynamic-smem kernel with a one-time opt-in.
+//
+// Returns false when the dynamic-smem opt-in is refused. The old code discarded
+// that result and still launched the kernel, which would leave O unwritten and
+// produce a sticky CUDA error on a later, unrelated kernel. Now the caller can
+// fall back to the vectorized baseline instead. hd=128 winner needs 66.5KB,
+// so this path is exercised by the >64 extension (sm_86/89 opt-in max 99KB).
 template <int HEAD_DIM, int BR, int BC, int NUM_WARPS>
-void launch_mma_prefill_cfg_impl(const __half* Q, const __half* K, const __half* V, __half* O,
+bool launch_mma_prefill_cfg_impl(const __half* Q, const __half* K, const __half* V, __half* O,
                                  int q_len, int kv_len, int num_heads, int num_kv_heads,
                                  bool causal, cudaStream_t stream) {
     constexpr size_t SMEM = mma_smem_bytes<HEAD_DIM, BR, BC, NUM_WARPS>();
@@ -1571,7 +1600,12 @@ void launch_mma_prefill_cfg_impl(const __half* Q, const __half* K, const __half*
             return true;
         }
     }();
-    (void)smem_attr_ok;
+    if (!smem_attr_ok) {
+        fprintf(stderr, "[WARN] mma prefill hd=%d cfg(%d,%d,%d): dynamic smem unavailable, "
+                        "falling back to vectorized\n",
+                HEAD_DIM, BR, BC, NUM_WARPS);
+        return false;
+    }
     dim3 grid((q_len + BR - 1) / BR, num_heads);
     if constexpr (NEEDS_DYN) {
         flash_attn_gqa_kernel_mma_fp16_dyn<HEAD_DIM, BR, BC, NUM_WARPS>
@@ -1582,27 +1616,78 @@ void launch_mma_prefill_cfg_impl(const __half* Q, const __half* K, const __half*
             <<<grid, NUM_WARPS * 32, 0, stream>>>(Q, K, V, O, q_len, kv_len, num_heads,
                                                   num_kv_heads, causal);
     }
+    return true;
 }
+
+// ---- head_dim widening (WP3 optimization 3) -------------------------------
+//
+// The wmma body is templated on HEAD_DIM and only requires HEAD_DIM % 16 == 0,
+// so 96 and 128 need no new kernel: only the launchers had `64` hard-coded.
+// hd=96/128 with the winner config (64,16,4) need 52.5/66.5KB of dynamic smem
+// (within the sm_86/89 99KB opt-in) and are dispatched by the dyn wrapper.
+//
+// Default behaviour is BITWISE unchanged: hd>64 stays on the vectorized
+// fallback unless FORGE_MMA_PREFILL_HD=1 is set. Principle 1 of the roadmap:
+// widen behind an env gate, then A/B before considering a default switch.
+static bool mma_prefill_hd_widening_enabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("FORGE_MMA_PREFILL_HD");
+        return v && (v[0] == '1' || (v[0] == 'o' && v[1] == 'n') ||
+                     (v[0] == 't' && v[1] == 'r' && v[2] == 'u' && v[3] == 'e'));
+    }();
+    return enabled;
+}
+
+static bool mma_prefill_hd_supported(int head_dim) {
+    return head_dim == 64 || head_dim == 96 || head_dim == 128;
+}
+
+// Compile-time HEAD_DIM dispatch for the round-4 winner config (64,16,4).
+// Template args cannot be runtime values, hence the explicit switch.
+#define FORGE_MMA_WINNER_HD(HD_)                                                              \
+    case HD_:                                                                                \
+        return launch_mma_prefill_cfg_impl<HD_, 64, 16, 4>(Q, K, V, O, q_len, kv_len,        \
+                                                            num_heads, num_kv_heads, causal,  \
+                                                            stream)
+
+static bool launch_mma_prefill_winner(const __half* Q, const __half* K, const __half* V, __half* O,
+                                      int q_len, int kv_len, int num_heads, int num_kv_heads,
+                                      int head_dim, bool causal, cudaStream_t stream) {
+    switch (head_dim) {
+        FORGE_MMA_WINNER_HD(64);
+        FORGE_MMA_WINNER_HD(96);
+        FORGE_MMA_WINNER_HD(128);
+    default:
+        return false;
+    }
+}
+#undef FORGE_MMA_WINNER_HD
 
 // Phase 2 round 3: wmma prefill candidate, round-3 default shape
 // (Br=32/Bc=32/2 warps). Round 5 promoted the wmma route into the production
 // entry launch_flash_attention_gqa_prefill_fp16 with the round-4 winning
 // config; this entry remains for the round-3/4 measurement history.
-// HEAD_DIM=64 only (the 6-A shape family);
-// other dims and arbitrary masks are loudly rejected.
+// head_dim 64/96/128 (HEAD_DIM % 16 == 0); arbitrary masks unsupported.
 void launch_flash_attention_gqa_prefill_mma_fp16(const __half* Q, const __half* K,
                                                  const __half* V, __half* O, int q_len,
                                                  int kv_len, int num_heads, int num_kv_heads,
                                                  int head_dim, bool causal, cudaStream_t stream) {
-    if (head_dim != 64) {
+#define FORGE_MMA_R3_HD(HD_)                                                                  \
+    case HD_:                                                                                \
+        launch_mma_prefill_cfg_impl<HD_, 32, 32, 2>(Q, K, V, O, q_len, kv_len, num_heads,     \
+                                                    num_kv_heads, causal, stream);            \
+        return
+    switch (head_dim) {
+        FORGE_MMA_R3_HD(64);
+        FORGE_MMA_R3_HD(96);
+        FORGE_MMA_R3_HD(128);
+    default:
         fprintf(stderr,
-                "[ERROR] flash_attn_gqa_prefill_mma_fp16: candidate supports head_dim=64 only "
+                "[ERROR] flash_attn_gqa_prefill_mma_fp16: supports head_dim 64/96/128 only "
                 "(got %d)\n",
                 head_dim);
-        return;
     }
-    launch_mma_prefill_cfg_impl<64, 32, 32, 2>(Q, K, V, O, q_len, kv_len, num_heads, num_kv_heads,
-                                               causal, stream);
+#undef FORGE_MMA_R3_HD
 }
 
 // Phase 2 round 4: explicit-config scan entry (same
@@ -1615,33 +1700,52 @@ void launch_flash_attention_gqa_prefill_mma_cfg(const __half* Q, const __half* K
                                                 int num_kv_heads, int head_dim, bool causal,
                                                 int br, int bc, int warps,
                                                 cudaStream_t stream) {
-    if (head_dim != 64) {
+    if (!mma_prefill_hd_supported(head_dim)) {
         fprintf(stderr,
-                "[ERROR] flash_attn_gqa_prefill_mma_cfg: supports head_dim=64 only (got %d)\n",
+                "[ERROR] flash_attn_gqa_prefill_mma_cfg: supports head_dim 64/96/128 only "
+                "(got %d)\n",
                 head_dim);
         return;
     }
-#define FORGE_MMA_CFG(BR_, BC_, NW_)                                                      \
-    if (br == BR_ && bc == BC_ && warps == NW_) {                                         \
-        launch_mma_prefill_cfg_impl<64, BR_, BC_, NW_>(Q, K, V, O, q_len, kv_len,         \
-                                                       num_heads, num_kv_heads, causal,   \
-                                                       stream);                           \
-        return;                                                                           \
+    // hd=128 with BC=64 exceeds the 99KB dynamic-smem opt-in (108.5KB), so
+    // those two configs are rejected loudly rather than launching a kernel that
+    // cannot fit. hd=64/96 keep the complete round-4 scan set.
+    if (head_dim == 128 && bc == 64) {
+        fprintf(stderr,
+                "[ERROR] flash_attn_gqa_prefill_mma_cfg: hd=128 with Bc=%d exceeds the 99KB "
+                "dynamic-smem limit; use Bc=16 or 32\n",
+                bc);
+        return;
     }
-    FORGE_MMA_CFG(32, 16, 2)
-    FORGE_MMA_CFG(32, 32, 2)
-    FORGE_MMA_CFG(32, 64, 2)
-    FORGE_MMA_CFG(64, 16, 2)
-    FORGE_MMA_CFG(64, 32, 2)
-    FORGE_MMA_CFG(64, 64, 2)
-    FORGE_MMA_CFG(64, 16, 4)
-    FORGE_MMA_CFG(64, 32, 4)
-    FORGE_MMA_CFG(64, 64, 4)
+#define FORGE_MMA_CFG(HD_, BR_, BC_, NW_)                                                 \
+    if (br == BR_ && bc == BC_ && warps == NW_) {                                        \
+        launch_mma_prefill_cfg_impl<HD_, BR_, BC_, NW_>(Q, K, V, O, q_len, kv_len,        \
+                                                        num_heads, num_kv_heads, causal,  \
+                                                        stream);                          \
+        return;                                                                          \
+    }
+#define FORGE_MMA_CFG_SET(HD_)                                                            \
+    FORGE_MMA_CFG(HD_, 32, 16, 2)                                                        \
+    FORGE_MMA_CFG(HD_, 32, 32, 2)                                                        \
+    FORGE_MMA_CFG(HD_, 32, 64, 2)                                                        \
+    FORGE_MMA_CFG(HD_, 64, 16, 2)                                                        \
+    FORGE_MMA_CFG(HD_, 64, 32, 2)                                                        \
+    FORGE_MMA_CFG(HD_, 64, 64, 2)                                                        \
+    FORGE_MMA_CFG(HD_, 64, 16, 4)                                                        \
+    FORGE_MMA_CFG(HD_, 64, 32, 4)                                                        \
+    FORGE_MMA_CFG(HD_, 64, 64, 4)
+    switch (head_dim) {
+    case 64:  FORGE_MMA_CFG_SET(64);  break;
+    case 96:  FORGE_MMA_CFG_SET(96);  break;
+    case 128: FORGE_MMA_CFG_SET(128); break;
+    default:  break;
+    }
+#undef FORGE_MMA_CFG_SET
 #undef FORGE_MMA_CFG
     fprintf(stderr,
-            "[ERROR] flash_attn_gqa_prefill_mma_cfg: unsupported config Br=%d Bc=%d warps=%d "
-            "(scan set: Br{32,64} x Bc{16,32,64} x warps{2,4}, minus Br=32&4w)\n",
-            br, bc, warps);
+            "[ERROR] flash_attn_gqa_prefill_mma_cfg: unsupported config hd=%d Br=%d Bc=%d "
+            "warps=%d (scan set: Br{32,64} x Bc{16,32,64} x warps{2,4}, minus Br=32&4w)\n",
+            head_dim, br, bc, warps);
 }
 
 // 6-A-7.2: the vectorized FP16 prefill kernel, now reachable through an
@@ -1700,17 +1804,26 @@ void launch_flash_attention_gqa_prefill_bf16(const __nv_bfloat16* Q, const __nv_
 // (Br=64/Bc=16/4 warps: q=64 2.44x, q=256 2.35x, q=1024 1.45x vs this entry's
 // vectorized fallback, best-of-5 interleaved A/B). Contract amendment vs the
 // vectorized baseline: PV's P operand stored f16 (documented); QK^T products
-// stay exact in f32. Dispatch scope is exactly the gated scope -- hd=64,
-// causal, no mask; anything else (other head dims, additive masks, non-causal)
-// falls back to the 6-A-7.2 vectorized kernel unchanged.
+// stay exact in f32.
+//
+// Dispatch scope: causal + no additive mask + a wmma-capable head_dim. hd=64 is
+// ALWAYS in scope (bitwise unchanged). hd=96/128 join only when
+// FORGE_MMA_PREFILL_HD=1 (WP3 optimization 3); without it they still take the
+// 6-A-7.2 vectorized kernel bitwise identically. Everything else (other head
+// dims, additive masks, non-causal, or a refused dynamic-smem opt-in) also
+// falls back to the vectorized kernel unchanged.
 void launch_flash_attention_gqa_prefill_fp16(const __half* Q, const __half* K, const __half* V,
                                              __half* O, int q_len, int kv_len, int num_heads,
                                              int num_kv_heads, int head_dim, const __half* mask,
                                              bool causal, cudaStream_t stream) {
-    if (head_dim == 64 && causal && mask == nullptr) {
-        launch_mma_prefill_cfg_impl<64, 64, 16, 4>(Q, K, V, O, q_len, kv_len, num_heads,
-                                                   num_kv_heads, causal, stream);
-        return;
+    const bool hd_ok = mma_prefill_hd_supported(head_dim) &&
+                       (head_dim == 64 || mma_prefill_hd_widening_enabled());
+    if (hd_ok && causal && mask == nullptr) {
+        if (launch_mma_prefill_winner(Q, K, V, O, q_len, kv_len, num_heads, num_kv_heads,
+                                      head_dim, causal, stream))
+            return;
+        // dynamic-smem opt-in refused -> vectorized fallback below (never leave
+        // O unwritten, which would surface as a sticky error on a later kernel)
     }
     launch_flash_attention_gqa_prefill_fp16_vectorized(Q, K, V, O, q_len, kv_len, num_heads,
                                                        num_kv_heads, head_dim, mask, causal,

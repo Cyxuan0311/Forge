@@ -488,8 +488,10 @@ void launch_flash_attention_gqa_prefill_bf16(const __nv_bfloat16* Q, const __nv_
 // 6-A-7.2: native FP16 vectorized GQA prefill (same dtype contract as decode).
 // HD 16/32/64/96/128; larger dims rejected host-side, never fallback.
 // Phase 2 round 5: this symbol is now the EXPLICIT vectorized baseline entry
-// (bench A/B arm + fallback). The production entry below routes hd=64 causal
-// no-mask prefill through the promoted wmma kernel (Br=64/Bc=16/4 warps).
+// (bench A/B arm + fallback). The production entry below routes causal
+// no-mask prefill through the promoted wmma kernel (Br=64/Bc=16/4 warps):
+// hd=64 always; hd=96/128 additionally when FORGE_MMA_PREFILL_HD=1 (default
+// off = bitwise unchanged). Dynamic-smem opt-in failure falls back here too.
 void launch_flash_attention_gqa_prefill_fp16(const __half* Q, const __half* K, const __half* V,
                                              __half* O, int q_len, int kv_len, int num_heads,
                                              int num_kv_heads, int head_dim,
@@ -519,19 +521,21 @@ void launch_flash_attention_gqa_decode_fp16_h2(const __half* Q, const __half* K,
 // Phase 2 round 3: TensorCore (wmma) prefill candidate. f16 operands, f32
 // accumulator: QK^T products exact (f16*f16 exact in f32), accumulation f32;
 // PV's P operand stored f16 (documented contract amendment -- the one new
-// rounding vs the 6-A-7 vectorized baseline). HEAD_DIM=64 only, causal/no
-// mask only. Round-3 default shape (Br=32/Bc=32/2 warps); kept for the
-// round-3/4 measurement history.
+// rounding vs the 6-A-7 vectorized baseline). head_dim 64/96/128 (kernel body
+// is HEAD_DIM-templated, requires HEAD_DIM % 16 == 0), causal/no mask only.
+// Round-3 default shape (Br=32/Bc=32/2 warps); kept for the round-3/4
+// measurement history. hd>64 configs use dynamic shared memory (>48KB).
 void launch_flash_attention_gqa_prefill_mma_fp16(const __half* Q, const __half* K, const __half* V,
                                                  __half* O, int q_len, int kv_len, int num_heads,
                                                  int num_kv_heads, int head_dim, bool causal,
                                                  cudaStream_t stream = 0);
 
 // Phase 2 round 4: explicit-tile-config scan entry for the wmma prefill
-// candidate (same contract amendment as above). Scan set: br in {32,64} x
-// bc in {16,32,64} x warps in {2,4}, minus br=32 & warps=4 (wmma M=16: each
-// warp must own >= 16 query rows). Other combos fail loudly. The round-4
-// winner (64,16,4) is now wired into launch_flash_attention_gqa_prefill_fp16.
+// candidate (same contract amendment as above). head_dim 64/96/128. Scan set:
+// br in {32,64} x bc in {16,32,64} x warps in {2,4}, minus br=32 & warps=4
+// (wmma M=16: each warp must own >= 16 query rows). hd=128 & bc=64 is refused
+// (108.5KB > 99KB dynamic-smem opt-in). Other combos fail loudly. The round-4
+// winner (64,16,4) is wired into launch_flash_attention_gqa_prefill_fp16.
 void launch_flash_attention_gqa_prefill_mma_cfg(const __half* Q, const __half* K, const __half* V,
                                                 __half* O, int q_len, int kv_len, int num_heads,
                                                 int num_kv_heads, int head_dim, bool causal, int br,

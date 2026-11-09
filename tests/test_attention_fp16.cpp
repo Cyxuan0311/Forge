@@ -23,6 +23,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <stdexcept>
@@ -683,7 +684,12 @@ void check_prefill_production_routing(std::mt19937& g) {
     }
     std::printf("  production routing: hd=64 causal no-mask == wmma(64,16,4) bitwise\n");
 
-    // hd=128 must fall back to the vectorized kernel (bitwise).
+    // hd=128 falls back to the vectorized kernel (bitwise) by DEFAULT. With
+    // FORGE_MMA_PREFILL_HD=1 (WP3 optimization 3) it routes to wmma instead,
+    // so compare against the winner cfg in that arm. The dedicated prefill
+    // reference sweep (mma-prefill-ref ctest) carries the full hd>64 coverage.
+    const char* widen = std::getenv("FORGE_MMA_PREFILL_HD");
+    const bool hd128_mma = widen && widen[0] == '1';
     {
         const int q_len = 16, kv_len = 64, nh = 8, nkv = 2, hd = 128;
         std::vector<uint16_t> qc, kc, vc;
@@ -705,13 +711,19 @@ void check_prefill_production_routing(std::mt19937& g) {
         forge::cuda::launch_flash_attention_gqa_prefill_fp16(
             qh, kh, vh, reinterpret_cast<__half*>(o_prod->data()), q_len, kv_len, nh, nkv, hd,
             nullptr, true, 0);
-        forge::cuda::launch_flash_attention_gqa_prefill_fp16_vectorized(
-            qh, kh, vh, reinterpret_cast<__half*>(o_ref->data()), q_len, kv_len, nh, nkv, hd,
-            nullptr, true, 0);
+        if (hd128_mma)
+            forge::cuda::launch_flash_attention_gqa_prefill_mma_cfg(
+                qh, kh, vh, reinterpret_cast<__half*>(o_ref->data()), q_len, kv_len, nh, nkv, hd,
+                true, 64, 16, 4, 0);
+        else
+            forge::cuda::launch_flash_attention_gqa_prefill_fp16_vectorized(
+                qh, kh, vh, reinterpret_cast<__half*>(o_ref->data()), q_len, kv_len, nh, nkv, hd,
+                nullptr, true, 0);
         cudaDeviceSynchronize();
         CHECK(to_host_u16(o_prod) == to_host_u16(o_ref));
     }
-    std::printf("  production routing: hd=128 falls back to vectorized, bitwise\n");
+    std::printf("  production routing: hd=128 -> %s, bitwise\n",
+                hd128_mma ? "wmma(64,16,4)" : "vectorized");
 }
 
 // Graph integration for prefill (incl. capture/replay, bitwise).
