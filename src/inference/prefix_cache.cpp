@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <algorithm>
 #include <chrono>
+#include <string>
 #include <climits>
 #include <utility>
 
@@ -145,7 +146,6 @@ int PrefixCache::try_lookup(const std::vector<int32_t>& tokens, int dst_seq_id, 
         misses_++;
         return 0;
     }
-
     if (node->restore_pending) {
         // A prefetched restore is still running: wait a bounded amount, then
         // give up and let the request prefill from scratch. Never touch a node
