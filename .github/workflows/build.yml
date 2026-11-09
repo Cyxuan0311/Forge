@@ -144,17 +144,20 @@ jobs:
       # GitHub-hosted runners install the CUDA toolkit but have no driver:
       # CUDAToolkit_FOUND is still true, so every CUDA test is registered even
       # though it cannot run. Several of them (q8-roundtrip, mixed-attn,
-      # paged-kv-numerics, ...) fail outright instead of skipping, so a `-E`
-      # exclusion list would rot every time a GPU test is added. Use a positive
-      # whitelist of the host-only, model-free targets instead: a new GPU test
-      # is then excluded by default rather than breaking PR builds.
-      # GPU / cross-arch targets belong on the self-hosted GPU runner or a
-      # nightly job (see docs/optimization-roadmap_zh.md, WP0).
+      # q4-0-encoding, kv-quant-segment, attn-rot, attention-backends, ...)
+      # fail outright instead of skipping, so a `-E` exclusion list would rot
+      # every time a GPU test is added. Use a positive whitelist of the
+      # host-only, model-free targets instead: a new GPU test is then excluded
+      # by default rather than breaking PR builds.
+      # (paged-kv-numerics now self-skips on a driverless runner, but most CUDA
+      # tests still do not -- keep the whitelist as the safe default.)
+      # GPU / cross-arch targets belong on the self-hosted GPU runner nightly
+      # (see .github/workflows/gpu-nightly.yml and roadmap section 10.1).
       - name: Run host-only CTest suite
         run: |
           ctest --test-dir build -N
           ctest --test-dir build \
-            -R '^(args|scheduler-context|batch-graph-tiers|server-session|metrics|f16-gemv|kvmem-working-set|kv-sizing|kv-offload|kv-defrag|qwen35-recurrent|gdn-reference|conv1d-reference|dequant-reference|generic-kernels|dtype-contract|tool-dialects|tool-registry)$' \
+            -R '^(args|scheduler-context|batch-graph-tiers|batch-fallback|server-session|metrics|f16-gemv|kvmem-working-set|kv-sizing|kv-offload|kv-defrag|qwen35-recurrent|gdn-reference|conv1d-reference|dequant-reference|generic-kernels|dtype-contract|tool-dialects|tool-registry)$' \
             --output-on-failure --no-tests=error
 
       # The dashboard is embedded at build time, so a broken embed script or an
@@ -215,6 +218,29 @@ jobs:
         run: pip install PyYAML
       - name: Verify generated GEMV instances match kernel_manifest.yaml
         run: python tools/generate_gemv_instances.py --check
+
+  # PR-layer guard for the FlashInfer attention oracle goldens (roadmap 9.8).
+  # The C++ attention-oracle test SKIPs (exit 0) when no golden files exist,
+  # and has no way to tell a good o_ref from a corrupt one. FlashInfer 0.7.3
+  # silently emitted garbage for head_dim=96, so 24 bad goldens once passed
+  # unnoticed. This job needs only NumPy -- no GPU, torch, flashinfer or Forge
+  # build -- so it runs on every hosted PR runner and re-derives each o_ref
+  # from an independent CPU FP32 attention computation. The GPU replay itself
+  # lives in gpu-nightly.yml (needs a self-hosted GPU runner).
+  attention-oracle-golden:
+    name: Attention oracle golden (host-only)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Install NumPy
+        run: pip install "numpy>=1.21.0"
+      - name: Validate all 72 golden files
+        run: python3 tests/oracle/verify_oracle_golden.py
 
   build-linux-no-cublas:
     name: Linux (CUDA ${{ matrix.cuda }}, no cuBLAS)
@@ -441,33 +467,11 @@ jobs:
             --ignore=tests/test_gguf_gpu.py `
             -x --timeout=120
 
-  # M3b: nightly acceptance for the batch-decode CUDA Graph path.
-  # Disabled by default: hosted runners have no GPU / no model. Enable on a
-  # self-hosted GPU runner by labelling it (e.g. `self-hosted-gpu`) and
-  # flipping `if: false` -> `if: github.event_name == 'schedule'`. The job
-  # mirrors the local A/B: build with CUDA, then run test_batch_graph_gpu.py
-  # (FORGE_M3_MODEL must point at a RopeType::NeoX / Proportional GGUF on the
-  # runner; qwen2 is deliberately excluded -- see docs M3 / R15). See
-  # docs/optimization-roadmap_zh.md section 10 (M3 / M3b).
-  nightly-gpu-batch-graph:
-    name: Nightly GPU batch-decode graph
-    if: false  # enable on a self-hosted GPU runner (see comment above)
-    runs-on: [self-hosted, gpu]
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - name: Install Python dependencies
-        run: pip install pytest psutil numpy
-      - name: Configure CMake (CUDA)
-        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DFORGE_BUILD_DASHBOARD=OFF
-      - name: Build
-        run: cmake --build build -j
-      - name: GPU batch-decode A/B
-        env:
-          FORGE_M3_MODEL: ${{ secrets.FORGE_M3_MODEL_PATH }}
-          FORGE_LOG_LEVEL: info
-        run: python -m pytest tests/test_batch_graph_gpu.py -v
+  # NOTE: the former `nightly-gpu-batch-graph` placeholder lived here with
+  # `if: false` and no `schedule:` trigger, so it could never run. It has moved
+  # to .github/workflows/gpu-nightly.yml, which owns the real schedule trigger,
+  # a FORGE_GPU_NIGHTLY_ENABLED gate (default off), the full GPU ctest suite,
+  # the attention-oracle replay, and the M3b batch-decode graph A/B -- all
+  # sharing a single CUDA build. See that file's header for the one-time
+  # enablement steps (self-hosted GPU runner + optional FORGE_M3_MODEL).
+  # See docs/optimization-roadmap_zh.md sections 9.8 / 10.1 and decision 5.

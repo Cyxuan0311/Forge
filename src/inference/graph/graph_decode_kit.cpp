@@ -9,6 +9,7 @@
 #include "forge/logger.h"
 #include "forge/op_enum.h"
 #include "forge/operators.h"
+#include "forge/attention_backend.h"
 
 #ifdef USE_CUDA
 #    include <cuda_runtime.h>
@@ -642,15 +643,32 @@ std::string capture_capability_reason(CaptureCapability c) {
     return "unknown";
 }
 
+// Whether layer `layer_idx` can be captured into a CUDA graph. CUDA graphs only
+// replay what was captured; any op that reads a host-patched value (rope pos, kv
+// write row, kv_len) at replay time will silently use the captured value.
+//
+// The KV-dtype decision is now the SINGLE source of truth in the M5 capability
+// table (graph_attention_capture_capable, attention_backend.cpp), shared with the
+// command-side choose_attention_path(). It allows capture only when the graph
+// attention node (OpType::FLASH_ATTN_GQA / flash_attn_gqa_kernel_dst) can serve
+// the KV dtype capture-safely — FP32 / FP16 today; everything else routes to the
+// legacy closure whose kv_len is a host param and freezes under replay.
 CaptureCapability query_layer_capture_capability(const GraphBuildContext& bctx) {
     if (bctx.device != DeviceType::CUDA)
         return CaptureCapability::NotCuda;
     if (bctx.seq_len != 1)
         return CaptureCapability::MultiToken;
-    const KVCacheDType kdt = bctx.kv_cache.kv_dtype();
-    if (kdt != KVCacheDType::FP32 && kdt != KVCacheDType::F16)
-        return CaptureCapability::KvDtypeUnsupported;
-    return CaptureCapability::Ok;
+    AttnProblem p;
+    p.device = bctx.device;
+    p.kv_type_k = bctx.kv_cache.kv_dtype();
+    p.kv_type_v = bctx.kv_cache.kv_dtype();
+    p.head_dim = 0;  // not part of the capture gate today; extend
+                      // graph_attention_capture_capable() when widened
+    p.is_prefill = (bctx.seq_len != 1);
+    p.paged = false;
+    if (forge::graph_attention_capture_capable(p))
+        return CaptureCapability::Ok;
+    return CaptureCapability::KvDtypeUnsupported;
 }
 
 int emit_decode_layer(const GraphBuildContext& bctx, const DecodeKitConfig& kcfg,

@@ -303,6 +303,7 @@ add_library(
   src/inference/layers/rope_executor.cpp
   src/inference/layers/attn_rot_executor.cpp
   src/inference/layers/attention_selector.cpp
+  src/inference/layers/attention_backend.cpp
   src/inference/layers/attention_executor.cpp
   src/inference/layers/ffn_executor.cpp
   src/inference/layers/mla_executor.cpp
