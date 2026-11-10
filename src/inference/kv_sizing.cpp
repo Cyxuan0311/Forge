@@ -37,6 +37,18 @@ int kv_layer_effective_len(const KVSizingParams& p, int layer) {
     return p.max_seq_len;
 }
 
+int swa_layer_page_cap(int effective_len, int page_size, int max_num_seqs, int page_cap) {
+    if (page_cap <= 0 || page_size <= 0 || effective_len <= 0)
+        return 0;
+
+    const int per_seq_pages = (effective_len + page_size - 1) / page_size;
+    const int seqs = std::max(1, max_num_seqs);
+    // +1: wrap-around cursor headroom, matching the old swa_pages + 1 intent.
+    const long long need = static_cast<long long>(per_seq_pages + 1) * seqs;
+    const long long capped = std::min<long long>(need, page_cap);
+    return static_cast<int>(std::max<long long>(capped, 1));
+}
+
 size_t per_seq_kv_bytes(const KVSizingParams& p) {
     if (p.num_layers <= 0 || p.max_seq_len <= 0 || p.kv_dims.empty())
         return 0;

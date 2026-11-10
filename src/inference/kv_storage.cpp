@@ -1,6 +1,7 @@
 #include "forge/kv_storage.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 
 #include "forge/cuda_kernels.h"
@@ -14,6 +15,25 @@
 namespace forge {
 
 namespace {
+
+// FORGE_NO_SWA_PAGE_SCALING=1: 回到旧的 min(swa_pages+1, page_cap) 公式。
+// 用于 A/B 对比与显存吃紧时的紧急回退。默认关闭(走并发感知的新公式)。
+bool swa_page_scaling_disabled() {
+    static const bool disabled = std::getenv("FORGE_NO_SWA_PAGE_SCALING") != nullptr;
+    return disabled;
+}
+
+// 单个 SWA 层的页池页数: init() 与 resize_to_budget() 共用, 避免两份公式漂移。
+int swa_pool_pages(int window_size, int max_seq_len, int page_size, int max_num_seqs,
+                   int page_cap) {
+    if (swa_page_scaling_disabled()) {
+        const int swa_pages = (window_size + page_size - 1) / page_size;
+        return std::min(swa_pages + 1, page_cap);
+    }
+    const int effective_len = std::min(max_seq_len, window_size);
+    return swa_layer_page_cap(effective_len, page_size, max_num_seqs, page_cap);
+}
+
 #ifdef USE_CUDA
 // Phase 2-D: free the persistent device page-table mirrors of one sequence.
 // Mirrors are owned by PagedKVStorage and never outlive a host table entry.
@@ -316,9 +336,13 @@ bool PagedKVStorage::init(int num_layers, const std::vector<int>& kv_dims, int m
             continue;
         }
         if (pool.policy == KVLayerPolicy::SlidingWindow && pool.window_size > 0) {
-            int swa_pages = (pool.window_size + page_size_ - 1) / page_size_;
-            // SWA needs a few extra pages for the wrap-around cursor
-            pool.max_pages = std::min(swa_pages + 1, page_cap);
+            // The page table is indexed by ABSOLUTE position (not wrapped), and
+            // the pool is shared by every admitted sequence. Size it for
+            // max_num_seqs_ concurrent sequences across the window, clamped by
+            // the device-memory page_cap. The old min(swa_pages+1, page_cap)
+            // covered only ONE sequence's window and exhausted under batching.
+            pool.max_pages = swa_pool_pages(pool.window_size, max_seq_len_, page_size_,
+                                            max_num_seqs_, page_cap);
         } else {
             pool.max_pages = page_cap;
         }
@@ -505,7 +529,7 @@ bool PagedKVStorage::resize_to_budget() {
 
     // Re-derive the per-layer page budget from the CURRENT device free memory.
     // Same params as init(); layer_pools_ (policies/windows) is unchanged, so
-    // SWA pools keep their window-derived sizes below.
+    // SWA pools keep their concurrency-scaled sizes below.
     KVSizingParams sp;
     sp.num_layers = num_layers_;
     sp.kv_dims = kv_dims_;
@@ -558,8 +582,10 @@ bool PagedKVStorage::resize_to_budget() {
     for (int l = 0; l < num_layers_; ++l) {
         auto& pool = layer_pools_[l];
         if (pool.policy == KVLayerPolicy::SlidingWindow && pool.window_size > 0) {
-            int swa_pages = (pool.window_size + page_size_ - 1) / page_size_;
-            pool.max_pages = std::min(swa_pages + 1, new_cap);
+            // Must match init(): the page table is addressed by absolute
+            // position and shared across sequences, so scale by concurrency.
+            pool.max_pages = swa_pool_pages(pool.window_size, max_seq_len_, page_size_,
+                                            max_num_seqs_, new_cap);
         } else {
             pool.max_pages = new_cap;
         }

@@ -4,6 +4,7 @@
 // the hard-coded `max_num_seqs = 32`, including the acceptance criterion from
 // the roadmap:
 //     max_num_seqs * per_seq_kv_bytes <= budget * safety
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <vector>
@@ -157,6 +158,59 @@ void test_device_query_is_safe() {
     check(query_free_device_bytes(DeviceType::CPU) == 0, "CPU device reports 0 free bytes");
 }
 
+void test_swa_layer_page_cap() {
+    printf("[7] SWA layer page cap scales with concurrent sequences\n");
+
+    // spark2_5 geometry from the reproduction: window=512, page_size=16,
+    // 4 concurrent requests, budget-derived page_cap=384.
+    const int window = 512;
+    const int page_size = 16;
+    const int page_cap = 384;
+    const int seqs = 4;
+    const int swa_pages = (window + page_size - 1) / page_size;  // 32
+    const int old_cap = std::min(swa_pages + 1, page_cap);       // 33
+
+    // The paged page table is indexed by ABSOLUTE position and never wraps, so
+    // each sequence may need ceil(window/page_size) pages. Reverse assertion:
+    // the old single-window formula cannot even hold 4 short sequences.
+    check(old_cap < seqs * swa_pages,
+          "old min(swa_pages+1, page_cap) is insufficient for 4 sequences");
+
+    const int cap = swa_layer_page_cap(window, page_size, seqs, page_cap);
+    check(cap >= seqs * (swa_pages + 1),
+          "new cap covers 4 sequences at full window length");
+    check(cap <= page_cap, "new cap respects the device-memory page budget");
+    check(cap > old_cap, "new cap is strictly larger than the old one");
+
+    // Single sequence degenerates to the old behaviour (plus cursor headroom).
+    check(swa_layer_page_cap(window, page_size, 1, page_cap) == swa_pages + 1,
+          "one sequence reduces to swa_pages + 1 (no regression)");
+
+    // Concurrency scales monotonically until the budget clamp binds.
+    int prev = 0;
+    bool monotonic = true;
+    for (int s = 1; s <= 8; ++s) {
+        const int c = swa_layer_page_cap(window, page_size, s, page_cap);
+        if (c < prev)
+            monotonic = false;
+        prev = c;
+    }
+    check(monotonic, "cap is monotonic in max_num_seqs");
+    check(swa_layer_page_cap(window, page_size, 100, page_cap) == page_cap,
+          "large concurrency is clamped by page_cap");
+
+    // Window larger than the model context: effective_len is clamped by caller.
+    check(swa_layer_page_cap(4096, page_size, seqs, page_cap) == page_cap,
+          "long effective length is clamped by page_cap");
+
+    // Degenerate inputs never divide by zero / produce negative caps.
+    check(swa_layer_page_cap(window, page_size, seqs, 0) == 0, "zero page_cap yields 0");
+    check(swa_layer_page_cap(window, 0, seqs, page_cap) == 0, "zero page_size yields 0");
+    check(swa_layer_page_cap(0, page_size, seqs, page_cap) == 0, "zero effective_len yields 0");
+    check(swa_layer_page_cap(window, page_size, 0, page_cap) >= swa_pages + 1,
+          "max_num_seqs=0 floors at one sequence");
+}
+
 }  // namespace
 
 int main() {
@@ -166,6 +220,7 @@ int main() {
     test_auto_size_budget();
     test_auto_size_edges();
     test_device_query_is_safe();
+    test_swa_layer_page_cap();
 
     printf("kv_sizing: failures=%d\n", g_failures);
     printf(g_failures == 0 ? "RESULT: PASS\n" : "RESULT: FAIL\n");

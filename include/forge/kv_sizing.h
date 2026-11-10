@@ -46,6 +46,21 @@ size_t kv_token_bytes(KVCacheDType type_k, KVCacheDType type_v, int kv_dim);
 // window instead of growing to max_seq_len (llama.cpp `iswa` behaviour).
 int kv_layer_effective_len(const KVSizingParams& p, int layer);
 
+// Pages a SlidingWindow layer's pool must hold for `max_num_seqs` concurrent
+// sequences, clamped by the budget-derived `page_cap`.
+//
+// The paged page table is indexed by ABSOLUTE position (page_ids[abs_pos /
+// page_size]) and is NOT wrapped, so every admitted sequence may need up to
+// ceil(effective_len / page_size) pages even though attention only reads the
+// last `window` rows. The pool is shared by ALL sequences, hence the multiply
+// by max_num_seqs. The old `min(swa_pages + 1, page_cap)` sized the pool for a
+// single sequence's window and exhausted as soon as several sequences shared it
+// (observed: 4 concurrent requests, "page pool exhausted for layer 0").
+//
+// `effective_len` is already window-clamped by the caller; page_cap <= 0 is
+// returned as 0 so the caller keeps its own default.
+int swa_layer_page_cap(int effective_len, int page_size, int max_num_seqs, int page_cap);
+
 // K+V bytes for one full-length sequence across every layer.
 size_t per_seq_kv_bytes(const KVSizingParams& p);
 
