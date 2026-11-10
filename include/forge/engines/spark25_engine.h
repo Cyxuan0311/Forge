@@ -36,6 +36,12 @@ protected:
     bool init_weights() override;
     void init_kv_cache(const ModelConfig& cfg) override;
     TensorPtr forward_layer(const TensorPtr& hidden, const LayerExecutionContext& lctx) override;
+
+    // 批式 decode（paged KV）：Spark25 用 RMSNorm，无 qk-norm，paged 后端由
+    // 公共骨架按 is_paged() + batch_kv_dtype_supported() 进一步门控。
+    bool batch_decode_supported(const ModelConfig& cfg) const override;
+    // 强制走 flat paged 批式路径（Spark25 未实现批式 CUDA Graph 捕获）。
+    bool batch_graph_extra_gates(const InferenceBatch& batch) const override;
 };
 
 }  // namespace forge

@@ -1,15 +1,21 @@
 #include "forge/engines/spark25_engine.h"
 
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 
 #include "forge/cuda_kernels.h"
+#include "forge/inference_batch.h"
+#include "forge/inference/layers/attention_executor.h"
 #include "forge/inference/layers/ffn_executor.h"
+#include "forge/inference/layers/paged_decode_batch.h"
 #include "forge/inference/tensor_device_utils.h"
 #include "forge/logger.h"
 #include "forge/operators.h"
 #include "forge/perf_profiler.h"
+
+#include <vector>
 
 namespace forge {
 
@@ -77,6 +83,29 @@ bool Spark25Engine::init_weights() {
 void Spark25Engine::init_kv_cache(const ModelConfig& cfg) {
     if (kv_cache_initialized())
         return;
+
+    // Paged batch path: delegate to base, which builds the paged storage and
+    // installs SlidingWindow layer policies for SWA layers. The per-sequence
+    // fallback (bs=1) also reads from kv_memory_, so the contiguous per-layer
+    // kv_cache_ is intentionally left unallocated here to avoid splitting a
+    // sequence's KV across two backends as concurrency shifts between bs=1 and
+    // bs>1.
+    if (kv_memory_ && kv_memory_->is_paged()) {
+        // reset_kv_cache() clears the memory "initialized" flag but keeps the
+        // paged page slabs allocated (contents only). Re-running the base
+        // init_kv_cache() here would call set_layer_policies() for the 27 SWA
+        // layers, which zeroes layer_pools_[].max_pages and makes
+        // PagedKVStorage::init() think the geometry changed -> it cudaFree()s
+        // and reallocates every layer slab. Under continuous batching that
+        // yanks the KV pages out from under the other in-flight sequences
+        // (crash / hang). Once the pool exists, just restore the flag.
+        if (kv_memory_->nbytes() > 0) {
+            set_kv_cache_initialized(true);
+            return;
+        }
+        TransformerEngine::init_kv_cache(cfg);
+        return;
+    }
 
     if (kv_cache_.nbytes() > 0 && kv_cache_.max_seq_len() > 0) {
         LOG_INFO("KV cache reusing resident buffers: max_seq_len=" +
@@ -187,6 +216,70 @@ TensorPtr Spark25Engine::graph_attention_block(const TensorPtr& normed,
         v = ops::matmul_transB(normed, lw.wv());
     }
 
+    // ---- Batch decode (paged KV): partial RoPE per-row + paged write/attend ----
+#ifdef USE_CUDA
+    const bool batch_decode =
+        lctx.request.batch && lctx.request.batch->is_decode();
+#else
+    const bool batch_decode = false;
+#endif
+    if (batch_decode) {
+#ifdef USE_CUDA
+        const auto& batch = *lctx.request.batch;
+        const int bs = batch.size();
+        const int q_hidden = num_heads * head_dim;
+        const int kv_hidden = num_kv_heads * head_dim;
+
+        // Partial RoPE with per-row positions. Decode rows are independent
+        // single-token rows, so we loop the existing single-row kernel
+        // (no new rows kernel needed).
+        TensorPtr q_rope = std::make_shared<Tensor>(DataType::FP32, q->shape(), DeviceType::CUDA);
+        TensorPtr k_rope = std::make_shared<Tensor>(DataType::FP32, k->shape(), DeviceType::CUDA);
+        for (int i = 0; i < bs; ++i) {
+            const auto& item = batch.items[static_cast<size_t>(i)];
+            int64_t pos = item.positions.empty() ? item.start_pos : item.positions[0];
+            cuda::launch_rope_partial_gqa(
+                static_cast<const float*>(q->data()) + (size_t)i * q_hidden,
+                static_cast<const float*>(k->data()) + (size_t)i * kv_hidden,
+                static_cast<float*>(q_rope->data()) + (size_t)i * q_hidden,
+                static_cast<float*>(k_rope->data()) + (size_t)i * kv_hidden, num_heads,
+                num_kv_heads, head_dim, n_rot, 1, pos, theta);
+        }
+
+        // Paged write + attention. SWA layers clip the visible window via
+        // host_starts; the paged storage's SlidingWindow policy also evicts old
+        // pages, so attending the retained segment already respects SWA.
+        std::vector<int32_t> starts;
+        BatchKvWindow window;
+        if (is_swa) {
+            starts.resize(static_cast<size_t>(bs), 0);
+            for (int i = 0; i < bs; ++i) {
+                const auto& item = batch.items[static_cast<size_t>(i)];
+                int64_t pos = item.positions.empty() ? item.start_pos : item.positions[0];
+                int64_t start = pos - (int64_t)cfg.n_swa + 1;
+                starts[static_cast<size_t>(i)] = start > 0 ? static_cast<int32_t>(start) : 0;
+            }
+            window.host_starts = starts.data();
+        }
+        TensorPtr attn_out = paged_kv_write_and_attend_rows(
+            kv_memory_.get(), kv_memory_->storage(), layer_idx, q_rope, k_rope, v, batch, nullptr,
+            bs, num_heads, num_kv_heads, head_dim, &window);
+        if (!attn_out)
+            throw std::runtime_error("Spark25 batch decode: paged attention unavailable");
+
+        // Per-head sigmoid output gate (batch-leading [bs, num_heads*head_dim]).
+        TensorPtr gate = ops::matmul_transB(normed, lw.attn_gate());  // [bs, num_heads] F32
+        cuda::launch_headwise_sigmoid_gate_mul(static_cast<float*>(attn_out->data()),
+                                               static_cast<const float*>(gate->data()), bs,
+                                               num_heads, head_dim);
+
+        return ops::matmul_transB(attn_out, lw.wo());
+#else
+        (void)batch_decode;
+#endif
+    }
+
+    // ---- Non-batch (per-sequence): existing per-layer cache, or paged KV ----
     // ---- 3. RoPE (每层 n_rot / theta 不同) ----
     TensorPtr q_rope, k_rope;
     {
@@ -226,8 +319,27 @@ TensorPtr Spark25Engine::graph_attention_block(const TensorPtr& normed,
         }
     }
 
-    // ---- 4. KV cache update ----
-    {
+    // ---- 4. KV cache update + 5. Attention ----
+    TensorPtr attn_out;
+    if (kv_memory_ && kv_memory_->is_paged()) {
+        // Paged per-seq: write KV then attend from paged storage. SWA is handled
+        // by the storage's SlidingWindow policy (only the window's pages are
+        // retained). Keeping the sequence on kv_memory_ even at bs=1 avoids
+        // splitting its KV across two backends as concurrency shifts.
+        if (!kv_memory_->write_kv(layer_idx, lctx.seq_id(), lctx.start_pos(), seq_len, k_rope,
+                                  v)) {
+            throw std::runtime_error(
+                "Spark25: paged KV write failed at layer " + std::to_string(layer_idx) +
+                " seq=" + std::to_string(lctx.seq_id()) +
+                " start_pos=" + std::to_string(lctx.start_pos()));
+        }
+        AttentionExecutor attn(kv_cache_);
+        attn.set_storage(&kv_memory_->storage());
+        attn_out = attn.attend(q_rope, cfg, layer_idx, seq_len, dev, nullptr, lctx.seq_id(),
+                               /*causal=*/true);
+    } else {
+        // SWA 的滑动窗口由 KV cache 的 ring buffer 处理, get_key_filled()/filled()
+        // 已只返回最后 window_size 个位置, 这里不再手工切片 (同 Gemma4Engine)。
         if (kv_cache_.update(layer_idx, lctx.seq_id(), lctx.start_pos(), k_rope, v, seq_len) < 0) {
             throw std::runtime_error(
                 "KV cache overflow at layer " + std::to_string(layer_idx) +
@@ -235,13 +347,6 @@ TensorPtr Spark25Engine::graph_attention_block(const TensorPtr& normed,
                 " seq_len=" + std::to_string(seq_len) +
                 " exceeds max_seq_len=" + std::to_string(kv_cache_.max_seq_len()));
         }
-    }
-
-    // ---- 5. Attention ----
-    // SWA 的滑动窗口由 KV cache 的 ring buffer 处理, get_key_filled()/filled()
-    // 已只返回最后 window_size 个位置, 这里不再手工切片 (同 Gemma4Engine)。
-    TensorPtr attn_out;
-    {
         int total_len = kv_cache_.filled(layer_idx);
         auto k_c = kv_cache_.get_key_filled(layer_idx);
         auto v_c = kv_cache_.get_value_filled(layer_idx);
@@ -288,6 +393,23 @@ TensorPtr Spark25Engine::graph_attention_block(const TensorPtr& normed,
 
     // ---- 7. Output projection ----
     return ops::matmul_transB(attn_out, lw.wo());
+}
+
+bool Spark25Engine::batch_decode_supported(const ModelConfig& cfg) const {
+    // FORGE_NO_SPARK25_BATCH=1: 强制回退到旧的逐序列 decode 路径, 用于 A/B
+    // 对比与紧急回退(旧行为 = 每个请求各占一个 slot、并发互相串行)。
+    if (std::getenv("FORGE_NO_SPARK25_BATCH"))
+        return false;
+    // Spark-X2.5 用 RMSNorm, 无 qk-norm; paged 后端由公共骨架按 is_paged() +
+    // batch_kv_dtype_supported() 进一步门控。
+    if (cfg.norm_type != NormType::RMSNorm)
+        return false;
+    return true;
+}
+
+bool Spark25Engine::batch_graph_extra_gates(const InferenceBatch&) const {
+    // Spark25 批式走 flat paged 路径; 批式 CUDA Graph 捕获未实现, 强制回退 flat。
+    return false;
 }
 
 }  // namespace forge
