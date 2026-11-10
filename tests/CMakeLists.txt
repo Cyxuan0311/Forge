@@ -96,6 +96,14 @@ add_executable(forge-server-session-test test_server_session_state.cpp)
 forge_link_native(forge-server-session-test)
 add_test(NAME server-session COMMAND forge-server-session-test)
 
+# WP1 continuous-batching hang regression: request_id is recyclable and was
+# reclaimed inside RequestScheduler::step(), so a late HTTP-worker cleanup could
+# erase a NEW request's BatchRequest entry and its completion notification was
+# silently dropped (worker stuck in cv.wait forever). Host-only, model-free.
+add_executable(forge-batch-request-lifecycle-test test_batch_request_lifecycle.cpp)
+forge_link_native(forge-batch-request-lifecycle-test)
+add_test(NAME batch-request-lifecycle COMMAND forge-batch-request-lifecycle-test)
+
 # Dashboard metrics registry: percentile math, ring bounds, TTFT/queue semantics
 # (including the backdated-arrival path the HTTP handlers use), the RAII
 # destructor that records requests which never reached finish(), and a

@@ -18,6 +18,7 @@
 
 #include "forge/agent/tool_dialect.h"
 #include "forge/agent/tool_registry.h"
+#include "forge/batch_request_lifecycle.h"
 #include "forge/arch_registry.h"
 #include "forge/engines/transformer_engine.h"
 #include "forge/gguf_model.h"
@@ -480,15 +481,21 @@ void ServerState::batch_driver_loop() {
             if (batch_scheduler_ && batch_scheduler_->has_pending()) {
                 did_work = batch_scheduler_->step();
                 for (auto& done : batch_scheduler_->get_finished()) {
+                    // 完成通知投递即解绑(见 batch_request_lifecycle.h): rid 是可
+                    // 回收且在 scheduler step() 内就归还的, 条目不能留到旧 HTTP
+                    // worker 尾部才清理, 否则新请求复用 rid 后会被旧 worker 误删。
                     std::shared_ptr<BatchRequest> br;
                     {
                         std::lock_guard<std::mutex> lk(batch_mutex_);
-                        auto it = batch_requests_.find(done.request_id);
-                        if (it != batch_requests_.end())
-                            br = it->second;
+                        br = batch_claim_finished(batch_requests_, done.request_id);
                     }
-                    if (!br)
+                    if (!br) {
+                        LOG_WARN("[batch] finished request has no BatchRequest entry rid=" +
+                                 std::to_string(done.request_id) +
+                                 " reason=" + done.finish_reason +
+                                 " (completion notification dropped)");
                         continue;
+                    }
                     {
                         std::lock_guard<std::mutex> rlk(br->mtx);
                         br->output_tokens = std::move(done.output_tokens);
@@ -852,8 +859,10 @@ ChatCompletionResult ServerState::chat_completion_batched(
                     sessions_.erase(victim);
             }
         }
+        // 身份校验(见 batch_request_lifecycle.h): 若 rid 已被新请求复用, 绝不
+        // 删它的条目; 仅清理仍是本请求 br 的残留(异常/中断路径)。
         std::lock_guard<std::mutex> lk(batch_mutex_);
-        batch_requests_.erase(rid);
+        (void)batch_release_if_owner(batch_requests_, rid, br);
     }
     return out;
 }
