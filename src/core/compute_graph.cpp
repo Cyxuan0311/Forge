@@ -218,17 +218,7 @@ void ComputeGraph::release_graph() {
 }
 
 TensorPtr ComputeGraph::execute(cudaStream_t stream) {
-    std::vector<int> ref_count(nodes_.size(), 0);
-    for (const auto& node : nodes_) {
-        for (int idx : node.input_indices) {
-            if (idx < 0) {
-                int node_idx = -idx - 1;
-                if (node_idx >= 0 && node_idx < static_cast<int>(nodes_.size())) {
-                    ref_count[node_idx]++;
-                }
-            }
-        }
-    }
+    ensure_exec_plan();
 
     // Auto-allocate graph buffer if planner is configured
     if (!graph_allocated_) {
@@ -249,6 +239,26 @@ TensorPtr ComputeGraph::execute(cudaStream_t stream) {
         }
     }
 
+    // Copy: execute_nodes mutates ref_count in place when release_intermediates_
+    // is on, so we must not hand it the cached (shared) vector.
+    std::vector<int> ref_count = cached_ref_count_;
+    return execute_nodes(cached_exec_order_, stream, ref_count);
+}
+
+void ComputeGraph::compute_exec_plan(std::vector<int>& ref_count, std::vector<int>& exec_order) const {
+    const int n = static_cast<int>(nodes_.size());
+    ref_count.assign(n, 0);
+    for (const auto& node : nodes_) {
+        for (int idx : node.input_indices) {
+            if (idx < 0) {
+                int node_idx = -idx - 1;
+                if (node_idx >= 0 && node_idx < n) {
+                    ref_count[node_idx]++;
+                }
+            }
+        }
+    }
+
     // 6-A-fix: insert_copy_nodes() appends cross-device copy nodes at the END of the
     // node list and rewires their consumers to reference them. Linear index order is
     // then no longer topological: a consumer at index i can depend on a copy node at
@@ -256,10 +266,10 @@ TensorPtr ComputeGraph::execute(cudaStream_t stream) {
     // (null deref at resolved_inputs[0]->dtype()). Detect forward references and, if
     // present, execute in topological order instead. Nodes are NOT moved (external
     // index users like start_pos_slots_ stay valid); only the iteration order changes.
-    std::vector<int> exec_order(static_cast<int>(nodes_.size()));
+    exec_order.resize(n);
     {
         bool forward_ref = false;
-        for (int i = 0; i < static_cast<int>(nodes_.size()) && !forward_ref; ++i) {
+        for (int i = 0; i < n && !forward_ref; ++i) {
             for (int idx : nodes_[i].input_indices) {
                 if (idx < 0 && (-idx - 1) > i) {
                     forward_ref = true;
@@ -268,17 +278,17 @@ TensorPtr ComputeGraph::execute(cudaStream_t stream) {
             }
         }
         if (!forward_ref) {
-            for (int i = 0; i < static_cast<int>(nodes_.size()); ++i)
+            for (int i = 0; i < n; ++i)
                 exec_order[i] = i;
         } else {
             // Kahn's algorithm; stable (index-ascending) among ready nodes.
-            std::vector<int> indegree(static_cast<int>(nodes_.size()), 0);
-            std::vector<std::vector<int>> consumers(static_cast<int>(nodes_.size()));
-            for (int i = 0; i < static_cast<int>(nodes_.size()); ++i) {
+            std::vector<int> indegree(n, 0);
+            std::vector<std::vector<int>> consumers(n);
+            for (int i = 0; i < n; ++i) {
                 for (int idx : nodes_[i].input_indices) {
                     if (idx < 0) {
                         int p = -idx - 1;
-                        if (p >= 0 && p < static_cast<int>(nodes_.size())) {
+                        if (p >= 0 && p < n) {
                             indegree[i]++;
                             consumers[p].push_back(i);
                         }
@@ -286,7 +296,7 @@ TensorPtr ComputeGraph::execute(cudaStream_t stream) {
                 }
             }
             std::vector<int> ready;
-            for (int i = 0; i < static_cast<int>(nodes_.size()); ++i)
+            for (int i = 0; i < n; ++i)
                 if (indegree[i] == 0)
                     ready.push_back(i);
             size_t head = 0;
@@ -300,17 +310,65 @@ TensorPtr ComputeGraph::execute(cudaStream_t stream) {
             }
             // Cycle/unreachable fallback: fill remaining nodes in index order
             // (should never happen for a DAG; defensive only).
-            if (out < static_cast<int>(nodes_.size())) {
-                std::vector<char> placed(static_cast<int>(nodes_.size()), 0);
+            if (out < n) {
+                std::vector<char> placed(n, 0);
                 for (int k = 0; k < out; ++k)
                     placed[exec_order[k]] = 1;
-                for (int i = 0; i < static_cast<int>(nodes_.size()); ++i)
+                for (int i = 0; i < n; ++i)
                     if (!placed[i])
                         exec_order[out++] = i;
             }
         }
     }
+}
 
+TensorPtr ComputeGraph::execute_range(int start, int end, cudaStream_t stream) {
+    const int n = static_cast<int>(nodes_.size());
+    if (start < 0) start = 0;
+    if (end > n) end = n;
+    if (start >= end)
+        return last_output();
+
+    // The planner / per-backend buffers cover the whole graph; a sub-range reads
+    // the same planned buffers a full execute() would, so allocate once (idempotent).
+    if (!graph_allocated_) {
+        allocate_graph();
+    }
+
+    if (trace_dtype_enabled())
+        dtype_trace_.clear();
+
+    // Reuse the cached topological order (recomputed only when node count changes).
+    // Without this, every island/gap replay re-ran the full Kahn pass, which was a
+    // hot-path regression for graphs with many segments.
+    ensure_exec_plan();
+
+    // Copy the topology-derived ref_count: execute_nodes decrements it in place
+    // (only when release_intermediates_ is on), so the shared cache must stay intact.
+    std::vector<int> ref_count = cached_ref_count_;
+
+    // Filter to the requested index range; topological order within it is kept
+    // because cached_exec_order_ is a permutation of all indices.
+    std::vector<int> subset;
+    subset.reserve(end - start);
+    for (int i : cached_exec_order_) {
+        if (i >= start && i < end)
+            subset.push_back(i);
+    }
+
+    return execute_nodes(subset, stream, ref_count);
+}
+
+void ComputeGraph::ensure_exec_plan() const {
+    if (topo_cached_ && cached_node_count_ == static_cast<int>(nodes_.size()))
+        return;
+    compute_exec_plan(cached_ref_count_, cached_exec_order_);
+    cached_node_count_ = static_cast<int>(nodes_.size());
+    topo_cached_ = true;
+}
+
+TensorPtr ComputeGraph::execute_nodes(const std::vector<int>& exec_order, cudaStream_t stream,
+                                     std::vector<int>& ref_count) {
     // FORGE_NODE_GPU_TIME=1 diagnostic: transient per-node CUDA event pairs
     // around each dispatch (non-captured path only; spans include launch gaps).
 #ifdef USE_CUDA

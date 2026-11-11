@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "forge/backend_scheduler.h"
+#include "forge/cuda_graph_runner.h"
 #include "forge/logger.h"
 #include "forge/op_enum.h"
 #include "forge/inference/layers/qwen35_recurrent_memory.h"
@@ -357,6 +358,20 @@ TensorPtr GraphRuntime::run(const TensorPtr& hidden, const ForwardRequest& req, 
     }
 
     // ring（SWA）窗口每次请求都刷新: inject_runtime 用它夹紧 dev_dyn_[2]。
+    if (is_decode && !reuse) {
+#ifdef USE_CUDA
+        // WP4 plan-B diagnostic (§11 决策点 2): only on (re)build of the
+        // decode graph, never per-step. Gated inside by FORGE_ISLAND_PROFILE.
+        analyze_decode_graph_islands(*active_graph);
+        // WP4 plan-B segmentation: compute islands+gap partition once per build.
+        // Opt-in via FORGE_CUDA_GRAPH_ISLANDS; the all-or-nothing path is
+        // unchanged when it is unset (decode_segments_ stays empty).
+        static const bool islands_enabled =
+            (std::getenv("FORGE_CUDA_GRAPH_ISLANDS") != nullptr);
+        decode_segments_ =
+            islands_enabled ? compute_capture_segments(*active_graph) : std::vector<GraphSegment>{};
+#endif
+    }
     dyn_ring_window_ = static_cast<int64_t>(kv_cache.window_size());
     inject_runtime(*active_graph, active_slots, req);
 
@@ -436,14 +451,41 @@ TensorPtr GraphRuntime::run(const TensorPtr& hidden, const ForwardRequest& req, 
                 // 让惰性设备资源（gemv Q8_1 scratch pool、cuBLAS workspace、
                 // dequant scratch）在捕获尝试前就绪 —— 捕获内的首次 cudaMalloc
                 // 会使整个 capture 失效（llama.cpp/vLLM 的标准做法）。
+                // dev_dyn / ple 的每步刷新在捕获外完成（eager H2D）: 重放的
+                // island 图引用恒定的 dev_dyn_ 指针, 读到每次刷新后的内容; 若把
+                // 刷新烤进 island 捕获, 每步的 rope pos / kv_len 会冻死。
+                if (dev_dyn_) {
+                    cudaMemcpyAsync(dev_dyn_, host_dyn_, kNumDynParams * sizeof(int64_t),
+                                    cudaMemcpyHostToDevice, cs);
+                }
+                if (ple_dev_buf_ && ple_host_staging_ && ple_staging_bytes_ > 0) {
+                    cudaMemcpyAsync(ple_dev_buf_->data(), ple_host_staging_->data(),
+                                    ple_staging_bytes_, cudaMemcpyHostToDevice, cs);
+                }
+
                 const bool warmup = !decode_warmed_;
-                used_cuda_graph =
-                    !warmup && cuda_graph_runner_->try_replay_or_capture(*active_graph,
-                                                                         execute_fn, cs);
-                if (!used_cuda_graph) {
-                    // Warmup run, or capture not possible (incompatible graph /
-                    // first-attempt failure): run for real on the capture stream.
-                    execute_fn();
+                if (!decode_segments_.empty()) {
+                    // WP4 plan-B: replay each island via CUDA Graph; closure gaps
+                    // run eagerly between them on the same stream. Stream ordering
+                    // preserves dependencies, so no host-side boundary sync needed.
+                    auto gap_fn = [g = active_graph.get(), cs](int s, int e) {
+                        g->execute_range(s, e, cs);
+                    };
+                    used_cuda_graph = !warmup && cuda_graph_runner_->try_replay_or_capture_segments(
+                                                     *active_graph, decode_segments_, cs, gap_fn);
+                    if (!used_cuda_graph) {
+                        // Warmup run, or segment capture failed: run for real.
+                        execute_fn();
+                    }
+                } else {
+                    used_cuda_graph =
+                        !warmup && cuda_graph_runner_->try_replay_or_capture(*active_graph,
+                                                                             execute_fn, cs);
+                    if (!used_cuda_graph) {
+                        // Warmup run, or capture not possible (incompatible graph /
+                        // first-attempt failure): run for real on the capture stream.
+                        execute_fn();
+                    }
                 }
                 decode_warmed_ = true;
                 executed = true;

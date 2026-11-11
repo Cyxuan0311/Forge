@@ -4,6 +4,8 @@
 
 #include <sstream>
 
+#include <chrono>
+
 #include "forge/compute_graph.h"
 #include "forge/cuda_stream_route.h"
 #include "forge/logger.h"
@@ -162,6 +164,12 @@ void CudaGraphRunner::destroy_graph() {
         cudaGraphDestroy(graph_);
         graph_ = nullptr;
     }
+    for (cudaGraphExec_t ex : island_execs_) {
+        if (ex) cudaGraphExecDestroy(ex);
+    }
+    island_execs_.clear();
+    segments_.clear();
+    islands_valid_ = false;
     cached_key_ = CudaGraphKey{};
     cached_node_count_ = -1;
     node_snapshots_.clear();
@@ -214,6 +222,302 @@ GraphCompatResult CudaGraphRunner::is_compatible(const ComputeGraph& graph) {
     }
     res.ok = true;
     return res;
+}
+
+// WP4 plan-B diagnostic (§11 决策点 2). Classify the decode graph into
+// capture-safe "islands" (maximal runs of CUDA + graph-safe + non-closure
+// nodes) separated by closure/sync nodes, and quantify the marginal host
+// overhead of per-layer degradation: every island costs one cudaGraphLaunch,
+// and every sync-bearing closure costs one cudaStreamSynchronize at the
+// boundary. No-op unless FORGE_ISLAND_PROFILE is set.
+std::vector<GraphSegment> compute_capture_segments(const ComputeGraph& graph) {
+    std::vector<GraphSegment> segs;
+    const int n = graph.num_nodes();
+    auto island_eligible = [&](int i) -> bool {
+        const auto& node = graph.node(i);
+        // OpType::NONE with no compute_fn is a fused/no-op placeholder — it is
+        // transparent and absorbed into the surrounding island run (executed but
+        // skipped in execute_range), so it never breaks an island.
+        if (node.op_type == OpType::NONE && !node.compute_fn)
+            return true;
+        if (node.device != DeviceType::CUDA)
+            return false;
+        if (node.compute_fn)
+            return false;
+        return is_graph_safe_op(node.op_type);
+    };
+
+    // FORGE_FORCE_ISLAND_GAP=N (diagnostic, default OFF): force a gap every N
+    // capture-safe nodes so the multi-island + eager-gap replay path is exercised
+    // even on graphs that would otherwise be a single island (e.g. fully
+    // node-ized decode graphs with 0 closures). The forced-gap nodes are ordinary
+    // capture-safe ops run eagerly between two captured islands; downstream
+    // islands read their (graph-resident) outputs exactly like a real closure
+    // gap. Only active when N>0; no effect unless FORGE_CUDA_GRAPH_ISLANDS is set
+    // (the only caller). Zero behavior change at N<=0 / unset.
+    static const int force_gap = []() {
+        const char* e = std::getenv("FORGE_FORCE_ISLAND_GAP");
+        const int v = e ? std::atoi(e) : 0;
+        return v > 0 ? v : 0;
+    }();
+    std::vector<char> forced_gap;
+    if (force_gap > 0) {
+        forced_gap.assign(static_cast<size_t>(n), 0);
+        int safe_idx = 0;
+        for (int i = 0; i < n; ++i) {
+            if (island_eligible(i)) {
+                if ((safe_idx + 1) % force_gap == 0)
+                    forced_gap[static_cast<size_t>(i)] = 1;
+                ++safe_idx;
+            }
+        }
+    }
+    auto eligible = [&](int i) -> bool {
+        if (!forced_gap.empty() && forced_gap[static_cast<size_t>(i)])
+            return false;
+        return island_eligible(i);
+    };
+
+    int i = 0;
+    while (i < n) {
+        if (eligible(i)) {
+            int s = i;
+            while (i < n && eligible(i)) ++i;
+            segs.push_back({s, i, true});
+        } else {
+            int s = i;
+            while (i < n && !eligible(i)) ++i;
+            segs.push_back({s, i, false});
+        }
+    }
+
+    if (force_gap > 0) {
+        int n_isl = 0, n_gap = 0;
+        for (const auto& sg : segs)
+            sg.is_island ? ++n_isl : ++n_gap;
+        LOG_INFO("compute_capture_segments: FORGE_FORCE_ISLAND_GAP=" +
+                 std::to_string(force_gap) + " -> " + std::to_string(n_isl) +
+                 " islands + " + std::to_string(n_gap) + " eager gaps (incl. forced)");
+    }
+    return segs;
+}
+
+bool CudaGraphRunner::try_replay_or_capture_segments(
+        ComputeGraph& graph,
+        const std::vector<GraphSegment>& segments,
+        cudaStream_t stream,
+        std::function<void(int, int)> execute_gap_fn) {
+    // O(1) replay guard: topology unchanged since capture (GraphRuntime calls
+    // invalidate() on every rebuild; per-step mutations never change node
+    // count/topology). Degrades to whole-graph capture when segments_ holds a
+    // single island (no gaps) -> identical to try_replay_or_capture.
+    if (islands_valid_ && !segments_.empty() && graph.num_nodes() == cached_node_count_) {
+        for (size_t k = 0; k < segments_.size(); ++k) {
+            if (segments_[k].is_island) {
+                cudaGraphExec_t ex = island_execs_[k];
+                cudaError_t err = cudaGraphLaunch(ex, stream);
+                if (err != cudaSuccess) {
+                    destroy_graph();
+                    return false;
+                }
+            } else {
+                execute_gap_fn(segments_[k].start, segments_[k].end);
+            }
+        }
+        replay_count_++;
+        return true;
+    }
+
+    // Capture pass: one CUDA graph per island; gaps run eagerly on the same
+    // stream, interleaved in index order so stream ordering preserves deps.
+    cudaGetLastError();  // clear any sticky error from a prior failed attempt
+    destroy_graph();
+    segments_ = segments;
+    island_execs_.assign(segments.size(), nullptr);
+
+    if (!graph.allocate_graph()) {
+        destroy_graph();
+        return false;
+    }
+
+    bool ok = true;
+    for (size_t k = 0; k < segments.size(); ++k) {
+        if (segments[k].is_island) {
+            cudaError_t err = cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal);
+            if (err != cudaSuccess) {
+                ok = false;
+                break;
+            }
+            forge::cuda::route_target = stream;
+            graph.execute_range(segments[k].start, segments[k].end, stream);
+            forge::cuda::route_target = nullptr;
+            cudaGraph_t cg = nullptr;
+            err = cudaStreamEndCapture(stream, &cg);
+            if (err != cudaSuccess || !cg) {
+                ok = false;
+                break;
+            }
+            cudaGraphExec_t ex = nullptr;
+            err = cudaGraphInstantiate(&ex, cg, 0);
+            cudaGraphDestroy(cg);
+            if (err != cudaSuccess) {
+                ok = false;
+                break;
+            }
+            island_execs_[k] = ex;
+            // Launch immediately so this (first captured) step produces output.
+            err = cudaGraphLaunch(ex, stream);
+            if (err != cudaSuccess) {
+                ok = false;
+                break;
+            }
+        } else {
+            // Gap (closure / unsafe node): run eagerly, outside any capture window.
+            execute_gap_fn(segments[k].start, segments[k].end);
+        }
+    }
+
+    if (ok) {
+        islands_valid_ = true;
+        cached_node_count_ = graph.num_nodes();
+        capture_count_++;
+        int n_islands = 0, n_gaps = 0;
+        for (cudaGraphExec_t ex : island_execs_)
+            ex ? ++n_islands : ++n_gaps;
+        LOG_INFO("CudaGraphRunner: plan-B captured " + std::to_string(n_islands) +
+                 " islands + " + std::to_string(n_gaps) + " eager gaps for " +
+                 std::to_string(graph.num_nodes()) + " nodes (capture #" +
+                 std::to_string(capture_count_) + ")");
+        return true;
+    }
+
+    // Capture failed: tear down island graphs; caller falls back to eager.
+    for (cudaGraphExec_t ex : island_execs_)
+        if (ex) cudaGraphExecDestroy(ex);
+    island_execs_.clear();
+    segments_.clear();
+    islands_valid_ = false;
+    fallback_count_++;
+    last_reject_reason_ = "segment capture failed";
+    cudaGetLastError();  // clear sticky error so eager fallback runs clean
+    return false;
+}
+
+void analyze_decode_graph_islands(const ComputeGraph& graph) {
+    static const bool enabled = (std::getenv("FORGE_ISLAND_PROFILE") != nullptr);
+    if (!enabled)
+        return;
+
+    const int n = graph.num_nodes();
+    int n_closures = 0, n_safe = 0;
+    std::vector<bool> safe(n, false);
+
+    struct ClosureInfo {
+        int idx;
+        std::string name;
+        DeviceType dev;
+        bool sync_free;  // view/async closures (get_k/get_v/cache_cpy) don't sync
+    };
+    std::vector<ClosureInfo> closures;
+
+    for (int i = 0; i < n; ++i) {
+        const auto& node = graph.node(i);
+        if (node.compute_fn) {
+            // View/async closures: get_key_filled returns a store view,
+            // update/dequantize_layer are device-async kernels — no stream sync.
+            // Other closures (e.g. phimoe MoE per-expert D2H) DO sync and are
+            // flagged for inspection.
+            const bool sync_free =
+                (node.name.find("get_k") != std::string::npos ||
+                 node.name.find("get_v") != std::string::npos ||
+                 node.name.find("cache_cpy") != std::string::npos);
+            closures.push_back({i, node.name, node.device, sync_free});
+            ++n_closures;
+        } else if (node.device == DeviceType::CUDA && is_graph_safe_op(node.op_type)) {
+            safe[i] = true;
+            ++n_safe;
+        }
+    }
+
+    // Islands = maximal runs of capture-safe nodes; closures / unsafe ops break.
+    struct Island {
+        int start, end, size;
+    };
+    std::vector<Island> islands;
+    for (int i = 0; i < n;) {
+        if (safe[i]) {
+            int s = i;
+            while (i < n && safe[i]) ++i;
+            islands.push_back({s, i - 1, i - s});
+        } else {
+            ++i;
+        }
+    }
+
+    // Micro-benchmark the two marginal costs plan B would pay per decode step:
+    // (a) cudaGraphLaunch host overhead on a real (tiny) captured graph, and
+    // (b) cudaStreamSynchronize host overhead. Use a dedicated stream so the
+    // measurement never perturbs in-flight work on the default stream.
+    double launch_us = 0.0, sync_us = 0.0;
+    cudaStream_t s = nullptr;
+    cudaStreamCreate(&s);
+    if (s) {
+        void* d = nullptr;
+        void* h = nullptr;
+        cudaMalloc(&d, 64);
+        cudaHostAlloc(&h, 64, cudaHostAllocDefault);
+        cudaGraph_t g = nullptr;
+        cudaGraphExec_t ex = nullptr;
+        cudaStreamBeginCapture(s, cudaStreamCaptureModeGlobal);
+        if (d && h) cudaMemcpyAsync(d, h, 64, cudaMemcpyHostToDevice, s);
+        cudaStreamEndCapture(s, &g);
+        if (g) {
+            cudaGraphInstantiate(&ex, g, 0);
+            const int iters = 2000;
+            auto t0 = std::chrono::steady_clock::now();
+            for (int k = 0; k < iters; ++k) cudaGraphLaunch(ex, s);
+            cudaStreamSynchronize(s);
+            auto t1 = std::chrono::steady_clock::now();
+            launch_us = std::chrono::duration<double, std::micro>(t1 - t0).count() / iters;
+            if (ex) cudaGraphExecDestroy(ex);
+            cudaGraphDestroy(g);
+        }
+        {
+            const int iters = 2000;
+            auto t0 = std::chrono::steady_clock::now();
+            for (int k = 0; k < iters; ++k) cudaStreamSynchronize(s);
+            auto t1 = std::chrono::steady_clock::now();
+            sync_us = std::chrono::duration<double, std::micro>(t1 - t0).count() / iters;
+        }
+        if (d) cudaFree(d);
+        if (h) cudaFreeHost(h);
+        cudaStreamDestroy(s);
+    }
+
+    // Report.
+    std::fprintf(stderr, "[island] nodes=%d safe=%d closures=%d unsafe_op=%d\n", n, n_safe,
+                 n_closures, n - n_safe - n_closures);
+    std::fprintf(stderr, "[island] islands=%zu sizes:", islands.size());
+    for (const auto& isl : islands) std::fprintf(stderr, " %d", isl.size);
+    std::fprintf(stderr, "\n");
+    int sync_bearing = 0;
+    for (const auto& c : closures) {
+        if (!c.sync_free) ++sync_bearing;
+        std::fprintf(stderr, "[island] closure @%-4d dev=%d sync_free=%d %s\n", c.idx,
+                     static_cast<int>(c.dev), c.sync_free, c.name.c_str());
+    }
+    const double planB_launch_us = islands.size() * launch_us;
+    const double planB_sync_us = sync_bearing * sync_us;
+    std::fprintf(stderr,
+                 "[island] micro: cudaGraphLaunch=%.3f us  cudaStreamSynchronize=%.3f us\n",
+                 launch_us, sync_us);
+    std::fprintf(stderr,
+                 "[island] plan-B marginal host ≈ %zu*launch=%.2f us (+ %d*sync=%.2f us)\n",
+                 islands.size(), planB_launch_us, sync_bearing, planB_sync_us);
+    std::fprintf(stderr,
+                 "[island] note: view/async closures need NO boundary sync (stream ordering "
+                 "suffices), so their islands replay for free; only sync-bearing closures "
+                 "(e.g. phimoe MoE D2H) add boundary sync cost.\n");
 }
 
 CudaGraphKey CudaGraphRunner::compute_key(const ComputeGraph& graph) const {

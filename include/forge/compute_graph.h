@@ -61,6 +61,15 @@ public:
     // synchronizes when it needs the results (stream plumbing != sync policy).
     TensorPtr execute(cudaStream_t stream = 0);
 
+    // Execute a contiguous index sub-range [start, end) of nodes. Used by
+    // WP4 plan-B: capture-safe "islands" are replayed via CUDA Graph while
+    // closure "gaps" in between run eagerly on the same stream. The memory
+    // planner / per-backend buffers are computed for the WHOLE graph (so a
+    // sub-range reads the same planned buffers a full execute() would); only
+    // nodes in the range are dispatched. Topological order within the range is
+    // preserved (exec_order is filtered, not re-derived).
+    TensorPtr execute_range(int start, int end, cudaStream_t stream = 0);
+
     // Execute a single node by index
     TensorPtr execute_node(int node_idx, cudaStream_t stream = 0);
 
@@ -145,6 +154,26 @@ public:
 private:
     TensorPtr ensure_device(const TensorPtr& tensor, DeviceType target_dev);
     std::unordered_set<int> find_consumers(int node_idx) const;
+
+    // Compute ref_count (for intermediate release) and a topological execution
+    // order over the whole graph. Shared by execute() and execute_range().
+    void compute_exec_plan(std::vector<int>& ref_count, std::vector<int>& exec_order) const;
+
+    // Cache the topological plan. The exec order + ref_count are pure functions of
+    // graph topology, which is fixed once a decode graph is built and reused across
+    // thousands of steps. Recomputing the Kahn order on every execute_range() call
+    // (WP4 plan-B replays ~20 islands/gaps per step) was a measurable hot-path
+    // regresssion, so we derive it once and reuse until the node count changes.
+    void ensure_exec_plan() const;
+    mutable std::vector<int> cached_ref_count_;
+    mutable std::vector<int> cached_exec_order_;
+    mutable int cached_node_count_ = -1;
+    mutable bool topo_cached_ = false;
+
+    // Dispatch the given (already-filtered) node-index order. Contains the hot
+    // per-node loop shared by execute() and execute_range().
+    TensorPtr execute_nodes(const std::vector<int>& order, cudaStream_t stream,
+                           std::vector<int>& ref_count);
 
     std::vector<TensorPtr> inputs_;
     std::vector<GraphNode> nodes_;

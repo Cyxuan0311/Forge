@@ -151,6 +151,13 @@ private:
     TensorPtr decode_input_buf_;
     bool decode_warmed_ = false;  // warmup-before-capture 标志
 
+    // WP4 plan-B: ordered partition of the decode graph into capture-safe
+    // islands + closure/unsafe gaps, computed once per decode-graph build.
+    // Empty unless FORGE_CUDA_GRAPH_ISLANDS is set, in which case
+    // try_replay_or_capture_segments replays islands via CUDA Graph and runs
+    // gaps eagerly on the same stream.
+    std::vector<forge::GraphSegment> decode_segments_;
+
     // Gemma4 per-layer embedding 稳定设备缓冲（捕获路径）。ple_host_cache_ 是
     // 每步刷新的 host 缓存（指针随请求变化, 仅作数据源）, ple_dev_buf_ 是指针
     // 恒定的 device 镜像（节点烤入其指针 + 设备 row-offset）。每步先把它拷入

@@ -48,6 +48,24 @@ struct GraphCompatResult {
     std::string node_name;
 };
 
+// WP4 plan-B: an ordered partition of a decode graph into capture-safe
+// "islands" (replayable via CUDA Graph) and "gaps" (closure / unsafe nodes
+// that run eagerly on the same stream). Segments are contiguous in index order;
+// a gap's execute_range runs between island replays, so stream ordering alone
+// preserves data dependencies (no host-side sync needed at island boundaries).
+struct GraphSegment {
+    int start = 0;
+    int end = 0;
+    bool is_island = false;
+};
+
+// WP4 plan-B: partition a decode graph into capture-safe islands separated by
+// closure / non-graph-safe gaps. A node is island-eligible when it is on CUDA,
+// has no compute_fn, and is a graph-safe op (OpType::NONE with no compute_fn is
+// transparent and absorbed into the surrounding island run). Returns an ordered
+// list of segments covering [0, num_nodes).
+std::vector<GraphSegment> compute_capture_segments(const ComputeGraph& graph);
+
 // Per-node tracking for CUDA Graph update detection.
 struct CudaGraphNodeSnapshot {
     std::vector<void*> input_ptrs;  // Input tensor data pointers (device)
@@ -91,6 +109,20 @@ public:
                                std::function<void()> execute_fn,
                                cudaStream_t stream);
 
+    // WP4 plan-B: replay/capture a segmented decode graph. Islands are replayed
+    // via CUDA Graph; gaps (closure / unsafe nodes) are dispatched eagerly via
+    // execute_gap_fn on the same stream, interleaved in index order so stream
+    // ordering preserves dependencies. Returns true if the segmented path was
+    // used (replay or newly captured), false if the caller must fall back to a
+    // full eager execute.
+    //
+    // execute_gap_fn(start, end): runs ComputeGraph::execute_range(start, end)
+    //   on the stream for a gap segment.
+    bool try_replay_or_capture_segments(ComputeGraph& graph,
+                                       const std::vector<GraphSegment>& segments,
+                                       cudaStream_t stream,
+                                       std::function<void(int, int)> execute_gap_fn);
+
     // Invalidate the captured graph. Next call will re-capture.
     void invalidate();
 
@@ -133,6 +165,14 @@ private:
     std::vector<CudaGraphNodeSnapshot> node_snapshots_;
     bool needs_capture_ = true;  // True = next call should capture
 
+    // WP4 plan-B island state: one captured exec graph per island segment, plus
+    // the segment partition (parallel to island_execs_). Replay uses the O(1)
+    // node-count guard below; the whole-island path degenerates to a single
+    // island (== current whole-graph capture) when there are no gaps.
+    std::vector<GraphSegment> segments_;
+    std::vector<cudaGraphExec_t> island_execs_;
+    bool islands_valid_ = false;
+
     // Stats
     int replay_count_ = 0;
     int capture_count_ = 0;
@@ -140,6 +180,14 @@ private:
     int reject_count_ = 0;
     std::string last_reject_reason_;
 };
+
+// WP4 plan-B diagnostic (§11 决策点 2): classify a decode graph into
+// capture-safe "islands" separated by closure/sync nodes, micro-benchmark the
+// per-boundary host cost (cudaGraphLaunch / cudaStreamSynchronize), and print a
+// marginal-overhead cost model for per-layer degradation (plan B) vs the
+// current all-or-nothing rejection. Gated by FORGE_ISLAND_PROFILE; no-op (and
+// zero capture side effects) when the env var is unset.
+void analyze_decode_graph_islands(const ComputeGraph& graph);
 
 }  // namespace forge
 
