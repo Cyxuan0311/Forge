@@ -77,6 +77,11 @@ void register_scheduler(py::module_& m) {
         // Roadmap 1.3: chunked prefill / continuous-batching metrics
         .def_property("prefill_chunk_size", &PyRequestScheduler::prefill_chunk_size,
                       &PyRequestScheduler::set_prefill_chunk_size)
+        // WP1 scheduling policy (opt-in, default OFF).
+        .def_property("lpm_enabled", &PyRequestScheduler::lpm_enabled,
+                      &PyRequestScheduler::set_lpm_enabled)
+        .def_property("prefill_step_budget", &PyRequestScheduler::prefill_step_budget,
+                      &PyRequestScheduler::set_prefill_step_budget)
         .def_property_readonly("last_step_prefill_tokens",
                                &PyRequestScheduler::last_step_prefill_tokens)
         .def_property_readonly("last_step_decode_tokens",

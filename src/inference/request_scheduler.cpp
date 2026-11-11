@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
@@ -19,6 +20,33 @@
 #endif
 
 namespace forge {
+
+namespace {
+
+// WP1 scheduling policy knobs. Both default OFF so the historical FIFO /
+// unlimited-prefill behaviour stays byte-for-byte unchanged unless an operator
+// explicitly opts in (roadmap section 0, principles 1/4). The public setters
+// are the per-instance override; env is the process-wide default.
+bool sched_lpm_from_env() {
+    const char* v = std::getenv("FORGE_SCHED_LPM");
+    if (!v || !*v)
+        return false;
+    const std::string s(v);
+    return !(s == "0" || s == "off" || s == "false" || s == "no");
+}
+
+int sched_prefill_budget_from_env() {
+    const char* v = std::getenv("FORGE_SCHED_PREFILL_BUDGET");
+    if (!v || !*v)
+        return 0;
+    char* end = nullptr;
+    const long long n = std::strtoll(v, &end, 10);
+    if (end == v || n < 0 || n > INT_MAX)
+        return 0;
+    return static_cast<int>(n);
+}
+
+}  // namespace
 
 // ---- Prompt hash (FNV-1a) ----
 
@@ -140,7 +168,7 @@ bool RequestScheduler::try_prefix_cache_paged(GenerateRequest& req) {
 
     int prefix_len = 0;
     PrefixHitKind hit_kind = PrefixHitKind::Miss;
-    prefix_len = prefix_cache_.try_lookup(req.prompt_tokens, req.request_id, memory->storage(),
+    prefix_len = prefix_cache_->try_lookup(req.prompt_tokens, req.request_id, memory->storage(),
                                           &hit_kind);
     if (prefix_len > 0 && hit_kind == PrefixHitKind::Host) {
         LOG_DEBUG("PrefixCache: HOST hit restored " + std::to_string(prefix_len) +
@@ -174,17 +202,17 @@ void RequestScheduler::finish_request_paged(GenerateRequest& req) {
     if (req.from_cache) {
         // Request used a cached prefix: release its prefix reference.
         // Suffix pages (beyond prefix) are released by release_seq_kv below.
-        prefix_cache_.release_prefix(req.request_id, memory->storage());
+        prefix_cache_->release_prefix(req.request_id, memory->storage());
     } else if (prefix_cache_enabled_ &&
                static_cast<int>(req.prompt_tokens.size()) >= MIN_CACHE_PROMPT_LEN) {
         // Request owns a new prefix: register it in the page-level cache.
         // register_prefix transfers prefix page ownership to a cache seq_id
         // and removes them from the request's page table.
-        prefix_cache_.register_prefix(req.prompt_tokens, req.request_id, memory->storage());
+        prefix_cache_->register_prefix(req.prompt_tokens, req.request_id, memory->storage());
     }
 
     // Evict LRU entries to keep cache bounded
-    prefix_cache_.evict_lru(PrefixCache::DEFAULT_MAX_ENTRIES, memory->storage());
+    prefix_cache_->evict_lru(PrefixCache::DEFAULT_MAX_ENTRIES, memory->storage());
 }
 
 // ---- Constructor ----
@@ -218,7 +246,10 @@ RequestScheduler::RequestScheduler(Model& model, int block_size, int max_num_seq
     : model_(model),
       owned_ctx_(std::make_unique<InferenceContext>(model)),
       ctx_(*owned_ctx_),
-      max_num_seqs_(max_num_seqs) {
+      max_num_seqs_(max_num_seqs),
+      owned_prefix_cache_(std::make_unique<PrefixCache>()),
+      prefix_cache_(owned_prefix_cache_.get()),
+      owns_prefix_cache_(true) {
     (void)block_size;  // block_size no longer needed with engine KVCache
 
     // Honor FORGE_KV_STORAGE_MODE=paged (same env var as PyModel::create_context):
@@ -235,16 +266,36 @@ RequestScheduler::RequestScheduler(Model& model, int block_size, int max_num_seq
     init_from_context();
 }
 
-RequestScheduler::RequestScheduler(Model& model, InferenceContext& ctx, int max_num_seqs)
-    : model_(model), owned_ctx_(nullptr), ctx_(ctx), max_num_seqs_(max_num_seqs) {
+RequestScheduler::RequestScheduler(Model& model, InferenceContext& ctx, int max_num_seqs,
+                                   PrefixCache* shared_prefix_cache)
+    : model_(model),
+      owned_ctx_(nullptr),
+      ctx_(ctx),
+      max_num_seqs_(max_num_seqs),
+      owned_prefix_cache_(shared_prefix_cache ? nullptr : std::make_unique<PrefixCache>()),
+      prefix_cache_(shared_prefix_cache ? shared_prefix_cache : owned_prefix_cache_.get()),
+      owns_prefix_cache_(shared_prefix_cache == nullptr) {
     // WP1 phase 0: reuse the caller's params / engine / KV pool verbatim. An
     // engine is created only when the caller handed us a bare context.
+    // WP1 2b-3 / B.2: with a shared radix tree the serial and batched paths
+    // share cached prefixes; ServerState owns it and outlives us.
     ensure_engine(model_, ctx_);
     init_from_context();
 }
 
 void RequestScheduler::init_from_context() {
     paged_mode_ = (ctx_.params().kv_storage_mode == KVStorageMode::Paged);
+
+    // WP1 scheduling policy (opt-in, default OFF). Applied for BOTH a shared
+    // and an owned radix tree -- unlike the KV residency knobs below, these are
+    // scheduler-local and must not depend on who owns the tree.
+    lpm_enabled_ = sched_lpm_from_env();
+    prefill_step_budget_ = sched_prefill_budget_from_env();
+    if (lpm_enabled_)
+        LOG_INFO("RequestScheduler: LPM scheduling enabled (FORGE_SCHED_LPM)");
+    if (prefill_step_budget_ > 0)
+        LOG_INFO("RequestScheduler: prefill step budget = " +
+                 std::to_string(prefill_step_budget_) + " tokens");
 
     // Hybrid architectures (lfm2 shortconv, qwen35/xing4/bailingmoe3 GDN/MLA
     // state) cannot answer prefix hits correctly: gate every cache path off.
@@ -262,11 +313,16 @@ void RequestScheduler::init_from_context() {
     // selects between write-back (backup on eviction), write-through (backup
     // at registration) and off (legacy hard eviction), and the host blob pool
     // budget bounds the swapper's prefix pool (0 = grow-only).
-    if (paged_mode_) {
-        prefix_cache_.set_policy(kv_write_policy_from_env());
-        prefix_cache_.set_async_backup(kv_async_backup_from_env());
-        prefix_cache_.set_prefetch(kv_prefetch_from_env());
-        prefix_cache_.set_restore_wait_ms(kv_restore_wait_ms_from_env());
+    //
+    // B.2: when the radix tree is shared, ServerState has already applied all
+    // of these from CommonArgs in load(); re-applying env defaults here would
+    // silently override the server's CLI flags on the very same object (and on
+    // the very same KVStorage for the L3 backend / pool budget).
+    if (paged_mode_ && owns_prefix_cache_) {
+        prefix_cache_->set_policy(kv_write_policy_from_env());
+        prefix_cache_->set_async_backup(kv_async_backup_from_env());
+        prefix_cache_->set_prefetch(kv_prefetch_from_env());
+        prefix_cache_->set_restore_wait_ms(kv_restore_wait_ms_from_env());
         if (auto* engine = ctx_.engine()) {
             if (auto* memory = engine->kv_memory()) {
                 memory->storage().set_prefix_pool_max_bytes(kv_host_pool_bytes_from_env());
@@ -290,7 +346,7 @@ void RequestScheduler::prefix_cache_flush() {
         return;
     if (auto* engine = ctx_.engine()) {
         if (auto* memory = engine->kv_memory())
-            prefix_cache_.flush(memory->storage());
+            prefix_cache_->flush(memory->storage());
     }
 }
 
@@ -309,6 +365,19 @@ void RequestScheduler::release_seq_kv(int seq_id, int prompt_len) {
         // No position info: release all cells
         memory->release_sequence(seq_id);
     }
+
+    // B.2: this is the single funnel for every request termination path
+    // (finished / aborted / failed / reset()). Also drop the shared radix
+    // node's reference: finish_request_paged() already did it for a normal
+    // completion (so this is a no-op there), but the abort/error paths skip
+    // it and would otherwise pin the node's ref_count forever, making its
+    // pages unevictable for BOTH paths. release_prefix() is idempotent.
+    // Then return the live seq id to the unified allocator. Contiguous ids
+    // come from the local counter and are never registered with it.
+    if (paged_mode_) {
+        prefix_cache_->release_prefix(seq_id, memory->storage());
+        memory->storage().reclaim_live_seq(seq_id);
+    }
 }
 
 int RequestScheduler::submit(const std::vector<int32_t>& prompt_tokens, int max_new_tokens,
@@ -326,7 +395,16 @@ int RequestScheduler::submit(const std::vector<int32_t>& prompt_tokens,
                              const SubmitOptions& options) {
     std::lock_guard<std::mutex> lock(mutex_);
 
-    int req_id = next_request_id_++;
+    // B.2: paged request ids come from the KVStorage's unified seq allocator,
+    // so they can never alias a server session seq or a radix cache-node seq.
+    // Contiguous mode keeps its small local counter: its ids double as KVCache
+    // sequence indices (ContiguousKVStorage rejects ids >= max_seqs()).
+    int req_id;
+    if (paged_mode_ && ctx_.engine() && ctx_.engine()->kv_memory()) {
+        req_id = ctx_.engine()->kv_memory()->storage().acquire_live_seq();
+    } else {
+        req_id = next_request_id_++;
+    }
     GenerateRequest req;
     req.request_id = req_id;
     req.prompt_tokens = prompt_tokens;
@@ -340,7 +418,7 @@ int RequestScheduler::submit(const std::vector<int32_t>& prompt_tokens,
     req.current_pos = 0;
 
     requests_[req_id] = std::move(req);
-    waiting_queue_.push(req_id);
+    waiting_queue_.push_back(req_id);
 
     // Each request owns its Sampler: token_history_ (repeat penalty) and the
     // RNG state must never be shared with another in-flight request.
@@ -351,7 +429,7 @@ int RequestScheduler::submit(const std::vector<int32_t>& prompt_tokens,
     if (paged_mode_ && prefix_cache_enabled_) {
         if (auto* eng = ctx_.engine()) {
             if (auto* km = eng->kv_memory(); km && km->is_paged())
-                prefix_cache_.prefetch_prefix(prompt_tokens, km->storage());
+                prefix_cache_->prefetch_prefix(prompt_tokens, km->storage());
         }
     }
 
@@ -449,6 +527,15 @@ bool RequestScheduler::step() {
         item.logits = true;
 
         if (req.status == SchedulerRequestStatus::Prefilling) {
+            // WP1 2b-3 (R7): open the per-request prefill window on the first
+            // prefill step. Using step_start (not the submit time) keeps the
+            // queue wait out of prefill_ms, matching GenerationResult's
+            // "prompt forward + first-token sample" semantic.
+            if (!req.timing_started_) {
+                req.prefill_start_ = step_start;
+                req.timing_started_ = true;
+            }
+
             // Prefix cache lookup happens once, on the first chunk.
             if (req.prefill_done == 0 && !req.from_cache) {
                 if (paged_mode_)
@@ -482,6 +569,18 @@ bool RequestScheduler::step() {
                 // need one token to sample the first output.
                 begin = prompt_len - 1;
                 len = 1;
+            }
+
+            // WP1 scheduling: cap the TOTAL prompt tokens forwarded by this
+            // step, summed over every prefilling request. Decoding requests
+            // (one token each) are never throttled, so a running request keeps
+            // producing tokens while a long prompt is admitted. Every prefilling
+            // request still advances >= 1 token, which keeps the batch /
+            // sample_flags indices aligned and prevents starvation. With the
+            // default budget of 0 this branch is skipped entirely.
+            if (prefill_step_budget_ > 0) {
+                const int left = prefill_step_budget_ - step_prefill_tokens;
+                len = std::max(1, std::min(len, left));
             }
 
             const bool last_chunk = (begin + len >= prompt_len);
@@ -553,9 +652,15 @@ bool RequestScheduler::step() {
         auto& req = it->second;
 
         // Roadmap 1.3: every chunk advanced the prompt cursor, including the
-        // intermediate ones that carry no logits.
+        // intermediate ones that carry no logits. Use the ABSOLUTE cursor
+        // (start_pos + forwarded length), not a running sum: with a cached
+        // prefix the first chunk starts at prefix_len, so a running sum would
+        // drag `begin` back and re-forward the same tokens on the next chunk.
+        // Without a cache hit start_pos == prefill_done, so this is identical
+        // to the old += behaviour.
         if (req.status == SchedulerRequestStatus::Prefilling)
-            req.prefill_done += static_cast<int>(batch.items[i].tokens.size());
+            req.prefill_done = static_cast<int>(batch.items[i].start_pos) +
+                               static_cast<int>(batch.items[i].tokens.size());
 
         // Intermediate prefill chunks produced no logits (the engine zero-fills
         // their row), so they must not be sampled — they just stay active.
@@ -602,6 +707,14 @@ bool RequestScheduler::step() {
             req.current_pos = static_cast<int>(req.prompt_tokens.size());
             req.status = SchedulerRequestStatus::Decoding;
 
+            // WP1 2b-3 (R7): close the prefill window (it may span several
+            // chunked steps) and open the decode window.
+            const auto now = std::chrono::steady_clock::now();
+            req.prefill_ms =
+                std::chrono::duration<double, std::milli>(now - req.prefill_start_).count();
+            req.decode_start_ = now;
+            req.decode_started_ = true;
+
             // Register this prompt in the legacy prefix cache (contiguous mode only).
             // Paged mode registers on request finish via finish_request_paged().
             if (!paged_mode_ && prefix_cache_enabled_ && !req.from_cache &&
@@ -643,6 +756,13 @@ bool RequestScheduler::step() {
         }
 
         if (req.status == SchedulerRequestStatus::Finished || req.status == SchedulerRequestStatus::Failed) {
+            // WP1 2b-3 (R7): close the decode window if it was ever opened.
+            if (req.decode_started_) {
+                const auto now = std::chrono::steady_clock::now();
+                req.decode_ms =
+                    std::chrono::duration<double, std::milli>(now - req.decode_start_).count();
+            }
+
             // Handle prefix cache cleanup
             if (paged_mode_) {
                 // Paged mode: page-level prefix cache handles register/release
@@ -709,8 +829,34 @@ void RequestScheduler::schedule() {
         if (!has_capacity)
             break;
 
-        int rid = waiting_queue_.front();
-        waiting_queue_.pop();
+        // WP1 LPM: pick the waiting request with the longest cached radix
+        // prefix. B.2 made the tree SHARED across the serial and batched paths,
+        // so prefixes registered by either path are visible here. Strict '>'
+        // keeps FIFO for ties (and keeps requests that share no prefix from
+        // starving each other). match_len() is a pure query: scheduling must
+        // never perturb the tree's stats / refcounts / LRU order or create a
+        // destination page table before the request is actually admitted.
+        size_t pick = 0;
+        if (lpm_enabled_ && paged_mode_ && prefix_cache_enabled_ && prefix_cache_ && memory) {
+            const int page_size = memory->storage().page_size();
+            if (page_size > 0) {
+                int best = -1;
+                for (size_t i = 0; i < waiting_queue_.size(); ++i) {
+                    auto cand = requests_.find(waiting_queue_[i]);
+                    if (cand == requests_.end() ||
+                        cand->second.status != SchedulerRequestStatus::Waiting)
+                        continue;
+                    const int score =
+                        prefix_cache_->match_len(cand->second.prompt_tokens, page_size);
+                    if (score > best) {
+                        best = score;
+                        pick = i;
+                    }
+                }
+            }
+        }
+        const int rid = waiting_queue_[pick];
+        waiting_queue_.erase(waiting_queue_.begin() + static_cast<std::ptrdiff_t>(pick));
 
         auto it = requests_.find(rid);
         if (it == requests_.end())
@@ -904,10 +1050,13 @@ void RequestScheduler::reset() {
     requests_.clear();
     request_samplers_.clear();
     active_ids_.clear();
-    while (!waiting_queue_.empty())
-        waiting_queue_.pop();
+    waiting_queue_.clear();
     prompt_cache_.clear();
-    prefix_cache_.clear();
+    // B.2: a shared radix tree belongs to ServerState. Clearing it here would
+    // wipe the serial path's prefixes AND shut down its async worker (and the
+    // old clear() also reset the cache-seq counter, reintroducing id aliasing).
+    if (owns_prefix_cache_)
+        prefix_cache_->clear();
     prefix_cache_hits_ = 0;
     prefix_cache_misses_ = 0;
 

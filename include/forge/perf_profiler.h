@@ -275,6 +275,22 @@ public:
         acc.min_ms = std::min(acc.min_ms, ms);
         acc.max_ms = std::max(acc.max_ms, ms);
         acc.last_ms = ms;
+
+        // WP1 2b-3 / R5: per-request sharding. When a request_id is set in the
+        // current perf context (SET_PERF_CONTEXT), also attribute the sample to
+        // that request's bucket so concurrent / sequential requests no longer
+        // merge into the single global total. Only compiled in under
+        // FORGE_PROFILING builds, so the extra lock is profiling-only.
+        const int64_t rid = get_perf_context().request_id;
+        if (rid >= 0) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto& racc = request_records_[rid][id];
+            racc.count++;
+            racc.total_ms += ms;
+            racc.min_ms = std::min(racc.min_ms, ms);
+            racc.max_ms = std::max(racc.max_ms, ms);
+            racc.last_ms = ms;
+        }
     }
 
 #ifdef USE_CUDA
@@ -340,6 +356,17 @@ public:
             acc.min_ms = std::min(acc.min_ms, static_cast<double>(ms));
             acc.max_ms = std::max(acc.max_ms, static_cast<double>(ms));
             acc.last_ms = static_cast<double>(ms);
+            // WP1 2b-3 / R5: mirror into the per-request bucket (flush_deferred
+            // already holds mutex_).
+            const int64_t rid = get_perf_context().request_id;
+            if (rid >= 0) {
+                auto& racc = request_records_[rid][ev.id];
+                racc.count++;
+                racc.total_ms += static_cast<double>(ms);
+                racc.min_ms = std::min(racc.min_ms, static_cast<double>(ms));
+                racc.max_ms = std::max(racc.max_ms, static_cast<double>(ms));
+                racc.last_ms = static_cast<double>(ms);
+            }
             ev.slot->in_use = false;
         }
     }
@@ -350,6 +377,7 @@ public:
     void reset() {
         std::lock_guard<std::mutex> lock(mutex_);
         records_.clear();
+        request_records_.clear();
         for (auto* ptr : all_thread_locals()) {
             ptr->fill(PerfAccumulator{});
         }
@@ -403,6 +431,15 @@ public:
         printf("%-45s %8s %10.2f\n", "TOTAL", "", grand_total);
         printf("==========================================\n\n");
     }
+
+    // WP1 2b-3 / R5: per-request sharded profiling. When a request_id is set in
+    // the current PerfContext (SET_PERF_CONTEXT), record() / flush_deferred()
+    // attribute samples to that request's bucket instead of merging every request
+    // into the single global total. request_summary() returns one request's
+    // operator breakdown; reset_for_request() drops a request's bucket (call it
+    // when the request finishes to bound memory on long-running profiled servers).
+    std::vector<std::pair<std::string, PerfRecord>> request_summary(int64_t request_id) const;
+    void reset_for_request(int64_t request_id);
 
 private:
     PerfProfiler() = default;
@@ -516,6 +553,13 @@ private:
     // 全局 records_，供 summary/print_summary 使用。
     mutable std::mutex mutex_;
     mutable std::unordered_map<std::string, PerfRecord> records_;
+
+    // WP1 2b-3 / R5: per-request accumulator buckets, keyed by
+    // PerfContext::request_id. Populated by record() / flush_deferred() when a
+    // request_id is set; read by request_summary() and cleared by
+    // reset_for_request() / reset().
+    mutable std::unordered_map<int64_t, std::unordered_map<PerfEventId, PerfAccumulator>>
+        request_records_;
 
 #ifdef USE_CUDA
     std::vector<std::pair<PerfEventId, size_t>> deferred_events_;

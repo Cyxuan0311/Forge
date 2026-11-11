@@ -200,6 +200,15 @@ add_executable(forge-kv-offload-test test_kv_offload.cpp)
 forge_link_native(forge-kv-offload-test)
 add_test(NAME kv-offload COMMAND forge-kv-offload-test)
 
+# Roadmap WP1 2b-3 (B.2): acceptance for the single shared radix tree and the
+# unified KVStorage SeqIdAllocator. Host-only; exercises only the public
+# PrefixCache / KVStorage API. Covers allocator uniqueness (H3 long tail),
+# serial <-> batched cross-path prefix sharing, dst_seq bookkeeping isolation
+# (H2), and clear() not restarting the id namespace.
+add_executable(forge-prefix-cache-seq-collision-test test_prefix_cache_seq_collision.cpp)
+forge_link_native(forge-prefix-cache-seq-collision-test)
+add_test(NAME prefix-cache-seq-collision COMMAND forge-prefix-cache-seq-collision-test)
+
 # Roadmap 2.2: contiguous KV cache defragmentation (host-only).
 add_executable(forge-kv-defrag-test test_kv_defrag.cpp)
 forge_link_native(forge-kv-defrag-test)

@@ -62,7 +62,8 @@ class Server:
         else:
             env.pop("FORGE_SERVER_BATCH", None)
         env["FORGE_LOG_LEVEL"] = "info"
-        # stdout is block-buffered when redirected; INFO goes to stderr anyway.
+        # Both streams share one log: INFO / [batch] reasons go to stderr, the
+        # --perf-detail operator report goes to stdout (flushed explicitly).
         cmd = [
             str(SERVER_BIN), "-m", MODEL,
             "--port", str(self.port),
@@ -77,7 +78,7 @@ class Server:
             mode="w+", prefix="forge-batch-fallback-", suffix=".log", delete=False
         )
         self.proc = subprocess.Popen(
-            cmd, env=env, stdout=subprocess.DEVNULL, stderr=self.logfile,
+            cmd, env=env, stdout=self.logfile, stderr=self.logfile,
         )
 
     def logs(self):
@@ -161,11 +162,9 @@ def _text(payload):
 def test_fallback_reasons_in_log_and_metrics():
     """Every reachable gate reports a stable token in INFO logs + /api/metrics."""
     with Server(batch=True) as srv:
-        # Elicitable request-level reasons. Each pair is (label, request extra).
-        # session_id / delta_messages are now served by the batch path (WP1 2b-2),
-        # so the only session_semantics fallback left is reset_session.
+        # WP1 2b-2 follow-up: reset_session and --perf-detail are now served by
+        # the batch path, so tools_requested is the only request-level gate left.
         cases = [
-            ("session_semantics", {"reset_session": True, "session_id": "obs-reset"}),
             ("tools_requested", {"tool_choice": "none"}),
             ("tools_requested", {"tools": [{
                 "type": "function",
@@ -173,7 +172,7 @@ def test_fallback_reasons_in_log_and_metrics():
                              "parameters": {"type": "object", "properties": {}}},
             }]}),
         ]
-        for label, extra in cases:
+        for _label, extra in cases:
             srv.chat(extra=extra)
 
         logs = srv.logs()
@@ -182,47 +181,49 @@ def test_fallback_reasons_in_log_and_metrics():
 
         assert "by_reason" in j["batch"]
         assert "batched" in j["batch"] and "fallback" in j["batch"]
-        for label in ("session_semantics", "tools_requested"):
-            assert label in by_reason, "missing stable token in /api/metrics: " + label
-            assert by_reason[label] >= 1, "no count for " + label
-            assert re.search(r"\[batch\] fallback reason=" + label, logs), (
-                "INFO log missing reason=" + label + "; logs:\n" + logs[-3000:]
-            )
+        label = "tools_requested"
+        assert label in by_reason, "missing stable token in /api/metrics: " + label
+        assert by_reason[label] >= len(cases), "no count for " + label
+        assert re.search(r"\[batch\] fallback reason=" + label, logs), (
+            "INFO log missing reason=" + label + "; logs:\n" + logs[-3000:]
+        )
         assert j["batch"]["fallback"] >= len(cases), "fallback total too small"
         assert j["totals"]["rejected"] == 0, "fallbacks must not count as rejections"
         # Untouched reasons stay explicit zeros (dashboard can render all keys).
         assert by_reason["kv_not_paged"] == 0
         assert by_reason["vision_active"] == 0
+        # Retired gates are gone from the metrics schema (2b-2 follow-up).
+        assert "session_semantics" not in by_reason
+        assert "profiling_active" not in by_reason
 
-        # session_id without reset/delta must be served by the batch path (no
-        # session_semantics fallback), proving 2b-2 opened the gate.
+        # reset_session now reaches the batch path: batched rises, no fallback.
         before = j["batch"]["batched"]
-        srv.chat(extra={"session_id": "obs-batched-session"})
+        srv.chat(extra={"reset_session": True, "session_id": "obs-reset"})
         j2 = srv.metrics()
-        assert j2["batch"]["batched"] >= before + 1, "session_id request not batched"
-        assert (j2["batch"]["by_reason"]["session_semantics"]
-                == j["batch"]["by_reason"]["session_semantics"]), \
-            "session_id request tripped session_semantics fallback"
+        assert j2["batch"]["batched"] >= before + 1, "reset_session request not batched"
+        assert j2["batch"]["fallback"] == j["batch"]["fallback"], \
+            "reset_session tripped a fallback"
+
+        # Plain session_id must also be served by the batch path.
+        before2 = j2["batch"]["batched"]
+        srv.chat(extra={"session_id": "obs-batched-session"})
+        j3 = srv.metrics()
+        assert j3["batch"]["batched"] >= before2 + 1, "session_id request not batched"
 
 
 def test_session_delta_routed_to_batch_path():
-    """WP1 2b-2: session_id + delta_messages are accepted by the batch path
-    (previously they tripped the session_semantics fallback and ran serially).
+    """WP1 2b-2: session_id + delta_messages are accepted by the batch path.
 
     Acceptance for this slice:
       * the conversation is assembled in the batch path (history + re-inserted
         assistant reply + delta), mirroring the serial assembly exactly;
-      * the delta turn is routed through the batch path, never the serial
-        fallback (metrics: batched, session_semantics == 0);
+      * both turns are routed through batching (metrics: batched >= 2, no fallback);
       * the delta turn produces a non-empty response.
 
-    Note: end-to-end multi-turn *correctness* on the batch path is NOT asserted
-    here. A pre-existing batch-scheduler defect -- the radix prefix cache reuses
-    KV inconsistently across turns (the same prompt yields different output on a
-    cache hit vs a fresh compute) -- makes the batch path unreliable for any
-    multi-turn request (session or not). That is tracked separately; 2b-2 only
-    opens the gate and keeps the assembly 1:1 with the serial path. Do not rely
-    on batch multi-turn until that defect is fixed.
+    2026-11-09: the CPU attention prefill defect that made batch multi-turn
+    unreliable was fixed (roadmap section 9.12), and B.2 unified the radix tree
+    and seq-id allocator, so the earlier "do not rely on batch multi-turn"
+    caveat no longer applies.
     """
     sid = "mt-batch-2b2"
     with Server(batch=True) as srv:
@@ -240,8 +241,9 @@ def test_session_delta_routed_to_batch_path():
 
         j = srv.metrics()
         assert j["batch"]["batched"] >= 2, "turn1 + delta must be batched"
-        assert j["batch"]["by_reason"]["session_semantics"] == 0, \
-            "delta turn tripped session_semantics fallback (gate not opened)"
+        assert "session_semantics" not in j["batch"]["by_reason"], \
+            "retired gate still present in /api/metrics"
+        assert j["batch"]["fallback"] == 0, "delta turn tripped a fallback"
 
 
 def test_eligible_request_is_counted_as_batched():
@@ -254,13 +256,33 @@ def test_eligible_request_is_counted_as_batched():
         assert "[batch] fallback reason=none" not in srv.logs()
 
 
-def test_profiling_active_reason():
-    """--perf-detail (process-wide profiler) is reported, not silently serial."""
+def test_perf_detail_served_by_batch_path():
+    """--perf-detail no longer forces the serial path (R5 per-request sharding
+    is now read by chat_completion_batched(); B.2 retired this gate)."""
     with Server(batch=True, extra_args=("--perf-detail",)) as srv:
         srv.chat()
         j = srv.metrics()
-        assert j["batch"]["by_reason"]["profiling_active"] >= 1
-        assert re.search(r"\[batch\] fallback reason=profiling_active", srv.logs())
+        assert j["batch"]["batched"] >= 1, "--perf-detail request not batched"
+        assert "profiling_active" not in j["batch"]["by_reason"], \
+            "retired gate still present in /api/metrics"
+        assert "[batch] fallback reason=profiling_active" not in srv.logs()
+        assert "[perf] top operators (this request):" in srv.logs(), \
+            "--perf-detail operator report lost on the batch path"
+
+
+def test_reset_session_routed_to_batch_path():
+    """WP1 2b-2 follow-up: reset_session reaches batching. B.2's unified
+    SeqIdAllocator removed the session/scheduler seq-id collision that kept it
+    on the serial path; the batch path already cleared the stored history."""
+    with Server(batch=True) as srv:
+        srv.chat(extra={"session_id": "reset-first"})
+        before = srv.metrics()["batch"]["batched"]
+        reply = srv.chat(extra={"reset_session": True, "session_id": "reset-first"})
+        assert _text(reply), "reset_session turn produced no text"
+        j = srv.metrics()
+        assert j["batch"]["batched"] >= before + 1, "reset_session not batched"
+        assert "session_semantics" not in j["batch"]["by_reason"]
+        assert j["batch"]["fallback"] == 0, "reset_session tripped a fallback"
 
 
 def test_batch_on_off_text_identical():

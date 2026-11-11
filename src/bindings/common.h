@@ -847,6 +847,12 @@ public:
     int prefill_chunk_size() const { return scheduler_.prefill_chunk_size(); }
     void set_prefill_chunk_size(int v) { scheduler_.set_prefill_chunk_size(v); }
 
+    // WP1 scheduling policy (both opt-in; FORGE_SCHED_* seeds the default).
+    bool lpm_enabled() const { return scheduler_.lpm_enabled(); }
+    void set_lpm_enabled(bool on) { scheduler_.set_lpm_enabled(on); }
+    int prefill_step_budget() const { return scheduler_.prefill_step_budget(); }
+    void set_prefill_step_budget(int n) { scheduler_.set_prefill_step_budget(n); }
+
     int last_step_prefill_tokens() const { return scheduler_.last_step_prefill_tokens(); }
     int last_step_decode_tokens() const { return scheduler_.last_step_decode_tokens(); }
     double last_step_decode_ratio() const { return scheduler_.last_step_decode_ratio(); }

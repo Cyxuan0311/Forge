@@ -70,4 +70,32 @@ void dump_phase_profile(const char* title, double wall_ms, int n_tokens,
     fflush(stderr);
 }
 
+std::vector<std::pair<std::string, PerfRecord>> PerfProfiler::request_summary(
+    int64_t request_id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<std::pair<std::string, PerfRecord>> result;
+    auto it = request_records_.find(request_id);
+    if (it == request_records_.end())
+        return result;
+    for (const auto& [id, acc] : it->second) {
+        const std::string* name = name_for_id(id);
+        if (!name)
+            continue;
+        PerfRecord rec;
+        rec.name = *name;
+        rec.count = acc.count;
+        rec.total_ms = acc.total_ms;
+        rec.min_ms = acc.min_ms;
+        rec.max_ms = acc.max_ms;
+        rec.last_ms = acc.last_ms;
+        result.push_back({*name, rec});
+    }
+    return result;
+}
+
+void PerfProfiler::reset_for_request(int64_t request_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    request_records_.erase(request_id);
+}
+
 }  // namespace forge

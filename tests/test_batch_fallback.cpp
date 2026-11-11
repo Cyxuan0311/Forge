@@ -1,10 +1,12 @@
 // WP1 phase 2b-1: continuous-batching fallback observability.
 //
-// Host-only, model-free. The seven gates that reject the batch path used to
-// return a bare bool, so an operator could not tell why FORGE_SERVER_BATCH=1
-// was silently falling back to the serial path. This test pins:
-//   1. every reason is classified by the PURE classifier (no ServerState),
-//   2. gate order / first-failure-wins matches the original seven early returns,
+// Host-only, model-free. The gates that reject the batch path used to return a
+// bare bool, so an operator could not tell why FORGE_SERVER_BATCH=1 was
+// silently falling back to the serial path. WP1 2b-2 follow-up RETIRED the
+// session_semantics and profiling_active gates (see batch_fallback.h): B.2 made
+// reset_session safe and R5 made operator profiling per-request. This test pins:
+//   1. every remaining reason is classified by the PURE classifier (no ServerState),
+//   2. gate order / first-failure-wins matches the remaining early returns,
 //   3. BatchSupportResult's operator bool keeps the routing truth table intact,
 //   4. reason tokens are stable and non-empty (they are /api/metrics keys),
 //   5. MetricsRegistry counts decisions per reason, reset() clears them, and
@@ -53,8 +55,6 @@ static BatchSupportFlags trip(BatchFallbackReason r) {
         case BatchFallbackReason::TieredKvActive:    f.tiered_kv_active = true; break;
         case BatchFallbackReason::VisionActive:      f.has_vision = true;       break;
         case BatchFallbackReason::ToolsRequested:    f.tools_requested = true;  break;
-        case BatchFallbackReason::SessionSemantics:  f.session_semantics = true; break;
-        case BatchFallbackReason::ProfilingActive:   f.profiling_active = true; break;
         case BatchFallbackReason::None:
         case BatchFallbackReason::Count: break;
     }
@@ -62,12 +62,11 @@ static BatchSupportFlags trip(BatchFallbackReason r) {
 }
 
 static void test_classifier() {
-    std::printf("\n--- seven fallback reasons ---\n");
+    std::printf("\n--- remaining fallback reasons ---\n");
     const BatchFallbackReason reasons[] = {
         BatchFallbackReason::SchedulerNotReady, BatchFallbackReason::KvNotPaged,
         BatchFallbackReason::TieredKvActive,    BatchFallbackReason::VisionActive,
-        BatchFallbackReason::ToolsRequested,    BatchFallbackReason::SessionSemantics,
-        BatchFallbackReason::ProfilingActive,
+        BatchFallbackReason::ToolsRequested,
     };
     for (auto r : reasons) {
         const BatchSupportResult res = evaluate_batch_support(trip(r));
@@ -94,8 +93,6 @@ static void test_classifier() {
     all.tiered_kv_active = true;
     all.has_vision = true;
     all.tools_requested = true;
-    all.session_semantics = true;
-    all.profiling_active = true;
     CHECK(evaluate_batch_support(all).reason == BatchFallbackReason::SchedulerNotReady,
           "all gates trip -> scheduler_not_ready (first gate wins)");
     // Remove the first gate, the next one must win, and so on.
@@ -112,12 +109,6 @@ static void test_classifier() {
     CHECK(evaluate_batch_support(all).reason == BatchFallbackReason::ToolsRequested,
           "next gate -> tools_requested");
     all.tools_requested = false;
-    CHECK(evaluate_batch_support(all).reason == BatchFallbackReason::SessionSemantics,
-          "next gate -> session_semantics");
-    all.session_semantics = false;
-    CHECK(evaluate_batch_support(all).reason == BatchFallbackReason::ProfilingActive,
-          "next gate -> profiling_active");
-    all.profiling_active = false;
     CHECK(evaluate_batch_support(all).ok, "all gates cleared -> eligible");
 
     std::printf("\n--- stable reason tokens (JSON keys) ---\n");
@@ -140,7 +131,6 @@ static void test_metrics_and_json() {
     reg.record_batch_decision(false, BatchFallbackReason::KvNotPaged);
     reg.record_batch_decision(false, BatchFallbackReason::ToolsRequested);
     reg.record_batch_decision(false, BatchFallbackReason::ToolsRequested);
-    reg.record_batch_decision(false, BatchFallbackReason::SessionSemantics);
 
     MetricsSnapshot s = reg.snapshot();
     CHECK(s.batch_decisions[static_cast<int>(BatchFallbackReason::None)] == 2,
@@ -149,8 +139,6 @@ static void test_metrics_and_json() {
           "1 kv_not_paged counted");
     CHECK(s.batch_decisions[static_cast<int>(BatchFallbackReason::ToolsRequested)] == 2,
           "2 tools_requested counted");
-    CHECK(s.batch_decisions[static_cast<int>(BatchFallbackReason::SessionSemantics)] == 1,
-          "1 session_semantics counted");
     CHECK(s.batch_decisions[static_cast<int>(BatchFallbackReason::VisionActive)] == 0,
           "untouched reason stays 0");
     CHECK(s.n_rejected == 0 && s.requests.empty(),
@@ -167,7 +155,7 @@ static void test_metrics_and_json() {
     nlohmann::json j = nlohmann::json::parse(DashboardServer::snapshot_to_json(s));
     CHECK(j.contains("batch"), "JSON has 'batch' block");
     CHECK(j["batch"]["batched"] == 2, "batch.batched == 2");
-    CHECK(j["batch"]["fallback"] == 4, "batch.fallback == 4 (sum of fallback reasons)");
+    CHECK(j["batch"]["fallback"] == 3, "batch.fallback == 3 (sum of fallback reasons)");
     CHECK(j["batch"]["by_reason"].contains("kv_not_paged"), "by_reason has stable token");
     CHECK(j["batch"]["by_reason"]["tools_requested"] == 2, "by_reason.tools_requested == 2");
     CHECK(j["batch"]["by_reason"]["none"] == 2, "by_reason.none == 2");
@@ -187,7 +175,7 @@ static void test_info_logging() {
     // Assert the assembled message carries both, and that no side effect occurs
     // at the default WARN level (the macro does not evaluate its argument).
     const BatchSupportResult res =
-        evaluate_batch_support(trip(BatchFallbackReason::SessionSemantics));
+        evaluate_batch_support(trip(BatchFallbackReason::ToolsRequested));
     int evaluated = 0;
     auto build = [&]() {
         ++evaluated;
@@ -204,9 +192,9 @@ static void test_info_logging() {
     Logger::instance().reset_sink();
     Logger::instance().set_level(LogLevel::WARN);
     CHECK(evaluated == 1, "LOG_INFO argument evaluated at INFO level");
-    CHECK(captured.find("session_semantics") != std::string::npos,
+    CHECK(captured.find("tools_requested") != std::string::npos,
           "INFO log contains stable reason token");
-    CHECK(captured.find("session_id") != std::string::npos,
+    CHECK(captured.find("serial agent pipeline") != std::string::npos,
           "INFO log contains human-readable detail");
 }
 

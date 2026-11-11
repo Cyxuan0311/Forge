@@ -110,8 +110,13 @@ struct RadixNode {
 
 class PrefixCache {
 public:
-    PrefixCache() = default;
-    explicit PrefixCache(KVWritePolicy policy) : policy_(policy) {}
+    // B.2: cache-node seq ids come from the owning KVStorage's unified
+    // SeqIdAllocator (see kv_storage.h), not from a per-instance counter. Any
+    // number of PrefixCache instances may therefore share one KVStorage safely
+    // — and in the server they do: ServerState owns the single radix tree and
+    // the RequestScheduler holds a reference to it, so prefixes registered on
+    // the serial path are visible to batched requests and vice versa.
+    explicit PrefixCache(KVWritePolicy policy = KVWritePolicy::WriteBack) : policy_(policy) {}
     ~PrefixCache();
 
     PrefixCache(const PrefixCache&) = delete;
@@ -158,6 +163,19 @@ public:
     // reports where the hit was served from.
     int try_lookup(const std::vector<int32_t>& tokens, int dst_seq_id, KVStorage& storage,
                    PrefixHitKind* kind = nullptr);
+
+    // Pure longest-prefix match length for SCHEDULING (WP1 LPM). Zero side
+    // effects: no seq_share, no ref_count / last_used / clock_ / hits_ /
+    // misses_ / seq_matched_ changes, no host restore, no blocking. It walks the
+    // same tree as try_lookup but returns only the page-aligned number of
+    // leading tokens the tree currently holds.
+    //
+    // This is a STRUCTURAL hint, not a hit promise: try_lookup() may still miss
+    // when a host restore is pending or fails. Callers must use it only to order
+    // waiting requests, never to assume cached KV will be available.
+    // Non-const because it takes the tree mutex (mu_) like every other entry
+    // point; it still mutates nothing.
+    int match_len(const std::vector<int32_t>& tokens, int page_size);
 
     // Register a prefix for future requests. Called when a request finishes its
     // prefill (and did NOT use a cached prefix). Transfers prefix page ownership
@@ -318,9 +336,6 @@ private:
     int hits_host_ = 0;
     int misses_ = 0;
     uint64_t clock_ = 0;
-
-    static constexpr int CACHE_SEQ_ID_BASE = 1000000;
-    int next_cache_seq_id_ = CACHE_SEQ_ID_BASE;
 
     // ---- Phase 2: async state ----
     // mu_ guards the tree: the worker takes it for restore jobs, so every

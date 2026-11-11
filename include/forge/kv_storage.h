@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -23,12 +24,113 @@
 namespace forge {
 
 // =========================================================================
+// SeqIdAllocator — single source of truth for KVStorage sequence ids
+// =========================================================================
+//
+// WP1 phase 2b-3 / B.2. Before this, four independent allocators each owned a
+// hard-coded numeric range against the SAME KVStorage: server session working
+// sets (0/1..), scheduler request ids (1000..), and the two radix trees'
+// cache-node owners (1e9.. / 2e9..). PagedKVStorage keys its page tables by a
+// plain int in an unordered_map with no upper bound, so after enough ids had
+// been handed out those ranges silently overlapped (H2: dst_seq namespaces
+// collide; H3: request_id / session ids eventually enter the cache range).
+//
+// This allocator has NO ranges. Every live consumer takes an id from one
+// monotonic counter, so two simultaneously live sequences can never be equal.
+// Live working-set ids are reclaimable (reused from a free list); radix
+// cache-node ids are persistent and never reused while the storage lives.
+class SeqIdAllocator {
+public:
+    // id 0 stays reserved for the legacy fixed working set (forge-cli and the
+    // server's default session); the allocator never issues it.
+    static constexpr int kReservedWorkingSetSeq = 0;
+
+    // Reclaimable id for a live working set (session / in-flight request).
+    int acquire_live() {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!free_live_.empty()) {
+            int id = free_live_.back();
+            free_live_.pop_back();
+            live_.insert(id);
+            return id;
+        }
+        int id = take_next_unlocked();
+        live_.insert(id);
+        return id;
+    }
+
+    // Non-reclaimable id for a radix cache-node owner (outlives the request
+    // that registered it, so it must never be reused).
+    int acquire_persistent() {
+        std::lock_guard<std::mutex> lock(mu_);
+        return take_next_unlocked();
+    }
+
+    // Return a live id so a later working set may reuse it. Persistent ids and
+    // the reserved working set must never be passed here.
+    void reclaim_live(int id) {
+        if (id <= kReservedWorkingSetSeq)
+            return;
+        std::lock_guard<std::mutex> lock(mu_);
+        if (live_.erase(id) == 0)
+            return;  // not handed out (or already reclaimed)
+        free_live_.push_back(id);
+    }
+
+    bool is_live(int id) const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return live_.count(id) != 0;
+    }
+    int live_count() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return static_cast<int>(live_.size());
+    }
+    // Ids issued from the monotonic counter (diagnostics / H3 regression test).
+    int64_t issued() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return next_ - 1;
+    }
+
+private:
+    int take_next_unlocked() {
+        if (next_ > kMaxId) {
+            // Explicit failure beats silent aliasing: a stale id would corrupt
+            // another sequence's KV pages with no error anywhere.
+            throw std::runtime_error(
+                "SeqIdAllocator: exhausted 32-bit sequence id space; restart "
+                "the server to reclaim ids");
+        }
+        return static_cast<int>(next_++);
+    }
+
+    static constexpr int64_t kMaxId = 2147483646;  // INT32_MAX - 1
+    mutable std::mutex mu_;
+    int64_t next_ = 1;
+    std::vector<int> free_live_;
+    std::unordered_set<int> live_;
+};
+
+// =========================================================================
 // KVStorage — abstract storage backend
 // =========================================================================
 
 class KVStorage {
 public:
     virtual ~KVStorage() = default;
+
+    // ---- Unified seq_id allocation (WP1 2b-3 / B.2) ----
+    // Every sequence id used against this storage must be obtained here rather
+    // than from a per-subsystem counter. `acquire_live_seq` is for short-lived
+    // working sets (server sessions, in-flight scheduler requests) and must be
+    // paired with `reclaim_live_seq`; `acquire_persistent_seq` is for radix
+    // cache-node owners, which outlive the registering request and are never
+    // reused. This removes the numeric-range assumption that H2/H3 relied on.
+    int acquire_live_seq() { return seq_ids_.acquire_live(); }
+    int acquire_persistent_seq() { return seq_ids_.acquire_persistent(); }
+    void reclaim_live_seq(int id) { seq_ids_.reclaim_live(id); }
+    bool is_live_seq(int id) const { return seq_ids_.is_live(id); }
+    int live_seq_count() const { return seq_ids_.live_count(); }
+    int64_t issued_seq_count() const { return seq_ids_.issued(); }
 
     // ---- Storage type ----
     virtual bool is_paged() const = 0;
@@ -342,6 +444,10 @@ public:
     // Phase 6: per-layer page pool max sizes (for SWA pool isolation verification).
     // Returns empty vector for non-paged storage; PagedKVStorage overrides.
     virtual std::vector<int> layer_pool_max_pages() const { return {}; }
+
+protected:
+    // Owned by every storage backend; all KV-producing paths draw seq ids here.
+    SeqIdAllocator seq_ids_;
 };
 
 // =========================================================================

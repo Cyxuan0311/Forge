@@ -129,6 +129,10 @@ static size_t utf8_complete_len(const std::string& s) {
 
 bool ServerState::load(const ServerOptions& opt, std::string& error) {
     opt_ = opt;
+    // Base admission cap (serial / non-batch path): identical to the historical
+    // behaviour of rejecting overflow with 429. start_batch_driver() overrides
+    // this with a decoupled cap (max_num_seqs + backlog) when batching is on.
+    admission_cap_ = opt_.max_inflight > 0 ? opt_.max_inflight : 1;
     // Tool-call dialect selection is a process-wide setting: resolve the env
     // override once (FORGE_TOOL_DIALECT, default "auto").
     agent_cfg_ = agent_pipeline_config_from_env();
@@ -318,8 +322,9 @@ bool ServerState::load(const ServerOptions& opt, std::string& error) {
 
     // Multi-level prefix residency knobs (paged mode only): write policy, host
     // blob pool budget and the L3 disk backend — --kv-* flags over the
-    // FORGE_KV_* env vars. The server owns a separate PrefixCache instance from
-    // the RequestScheduler path, so both wiring points need this.
+    // FORGE_KV_* env vars. B.2: ServerState owns the single radix tree shared
+    // with the RequestScheduler, so this is the ONLY configuration point —
+    // the scheduler skips its env-default setters when it shares the tree.
     if (tfm_eng) {
         prefix_cache_enabled_ = tfm_eng->prefix_cache_supported();
         if (auto* kv_mem = tfm_eng->kv_memory()) {
@@ -444,12 +449,34 @@ void ServerState::start_batch_driver() {
     if (batch_enabled_)
         return;
     const int max_seqs = opt_.max_inflight > 0 ? opt_.max_inflight : 4;
-    batch_scheduler_ = std::make_unique<RequestScheduler>(*model_, *ctx_, max_seqs);
+    // Decouple the 429 admission cap from the scheduler's active cap so that,
+    // when LPM is enabled, requests beyond max_num_seqs form a *bounded waiting
+    // backlog* instead of being rejected. LPM then has real candidates to pick
+    // the longest cached prefix from when a slot frees
+    // (RequestScheduler::schedule). backlog defaults to max_num_seqs when LPM is
+    // on (backlog as deep as the active window), is overrideable via
+    // FORGE_SCHED_BACKLOG, and is 0 otherwise (preserving historical 429-on-
+    // overflow behaviour). admission_cap_ thus becomes max_num_seqs + backlog;
+    // the scheduler's own active cap stays max_num_seqs.
+    int backlog = 0;
+    if (const char* bl = std::getenv("FORGE_SCHED_BACKLOG")) {
+        backlog = std::max(0, std::atoi(bl));
+    } else if (const char* lpm = std::getenv("FORGE_SCHED_LPM")) {
+        if (std::atoi(lpm) != 0)
+            backlog = max_seqs;
+    }
+    admission_cap_ = max_seqs + backlog;
+    // B.2: hand the scheduler our single radix tree. Both paths share one
+    // KVStorage and one tree, so a serial request's cached prefix is reusable
+    // by a batched request (and vice versa).
+    batch_scheduler_ =
+        std::make_unique<RequestScheduler>(*model_, *ctx_, max_seqs, &prefix_cache_);
     batch_enabled_ = true;
     batch_running_.store(true, std::memory_order_relaxed);
     batch_thread_ = std::thread([this] { batch_driver_loop(); });
     std::cout << "[batch] continuous batching enabled (max_num_seqs=" << max_seqs
-              << ", paged KV)\n";
+              << ", admission_cap=" << admission_cap_ << " (backlog=" << backlog
+              << "), paged KV)\n";
 }
 
 void ServerState::stop_batch_driver() {
@@ -500,6 +527,11 @@ void ServerState::batch_driver_loop() {
                         std::lock_guard<std::mutex> rlk(br->mtx);
                         br->output_tokens = std::move(done.output_tokens);
                         br->finish_reason = done.finish_reason;
+                        // WP1 2b-3 (R7): carry the scheduler's real per-stage
+                        // timings across to the worker thread / result assembly.
+                        br->prefill_ms = done.prefill_ms;
+                        br->decode_ms = done.decode_ms;
+                        br->spec_stats = done.spec_stats;
                         br->finished = true;
                     }
                     br->cv.notify_all();
@@ -517,10 +549,16 @@ void ServerState::batch_driver_loop() {
 }
 
 BatchSupportResult ServerState::batch_request_supported(const ChatCompletionRequest& req) const {
-    // WP1 phase 2b-1: collect the state that the seven gates inspect, then let
-    // the PURE classifier decide. Gate order and first-failure-wins are exactly
-    // the original seven early returns -- the structured result only ADDS a
-    // reason, metrics and an info log; it never changes which path is taken.
+    // WP1 phase 2b-1: collect the state the gates inspect, then let the PURE
+    // classifier decide. Gate order and first-failure-wins are unchanged; the
+    // structured result only ADDS a reason, metrics and an info log.
+    //
+    // WP1 2b-2 follow-up (2026-11-09): the `session_semantics` and
+    // `profiling_active` gates are RETIRED, so reset_session, --perf-detail and
+    // --dashboard-ops now reach continuous batching. B.2's unified
+    // SeqIdAllocator removed the session/scheduler seq collision that kept
+    // reset_session serial; R5's per-request PerfProfiler sharding is now read
+    // by chat_completion_batched() too. See batch_fallback.h.
     BatchSupportFlags f;
     f.scheduler_ready = static_cast<bool>(batch_scheduler_) && ctx_ &&
                         ctx_->engine() != nullptr;
@@ -530,13 +568,6 @@ BatchSupportResult ServerState::batch_request_supported(const ChatCompletionRequ
     f.tiered_kv_active = tiered_kv_active();  // KVMem working set is one-conversation-only
     f.has_vision = has_vision();              // multimodal embedding injection not wired yet
     f.tools_requested = !req.tools.empty() || req.tool_choice != "auto";
-    // WP1 phase 2b-2: session_id + delta_messages are now served by the batch
-    // path (history assembled there; prefix reuse comes from the scheduler's
-    // content-addressed radix cache). Only reset_session still falls back: it
-    // releases KV, which the scheduler owns per-request, so the serial path
-    // (which holds inference_mutex_ for the whole request) is the safe place.
-    f.session_semantics = req.reset_session;
-    f.profiling_active = opt_.perf_detail || opt_.dashboard.capture_operators;
 
     const BatchSupportResult res = evaluate_batch_support(f);
     // Observability is process-level (atomic counters + opt-in INFO log), so
@@ -575,11 +606,12 @@ ChatCompletionResult ServerState::chat_completion_batched(
         !req.session_id.empty() || !req.delta_messages.empty() || req.reset_session;
     {
         std::lock_guard<std::mutex> lock(inference_mutex_);
-        // Conversation assembly mirrors chat_completion()'s serial path, but
+        // Conversation assembly mirrors chat_completion()'s serial path.
         // reset_session only clears the stored history here (never mem->release):
-        // the scheduler owns its KV sequences per request, and releasing a session
-        // seq_id would collide with the scheduler's allocator and corrupt the
-        // shared radix cache.
+        // the batch scheduler owns its KV sequences per request (request_id, from
+        // B.2's unified SeqIdAllocator), so there is no session working set to
+        // release. The next request is rendered from req.messages and the shared
+        // content-addressed radix cache matches purely by token content.
         std::vector<ChatTemplateMessage> history;
         if (req.reset_session) {
             auto& s = sessions_[req.session_id];
@@ -665,6 +697,16 @@ ChatCompletionResult ServerState::chat_completion_batched(
         batch_requests_[rid] = br;
     }
     br->request_id = rid;
+    // WP1 2b-2: --perf-detail / --dashboard-ops now reach the batch path. The
+    // batch driver tags layer samples with SET_PERF_CONTEXT(item.seq_id, ...)
+    // where seq_id == this request_id (R5 sharding), so all profiling below
+    // uses that per-request bucket instead of the process-wide reset()/summary()
+    // the serial path uses. Enabling here mirrors chat_completion()'s own reset.
+    const bool want_operator_panel = opt_.perf_detail || (scope && scope->recording());
+    if (want_operator_panel) {
+        PerfProfiler::instance().reset_for_request(rid);
+        PerfProfiler::instance().enable();
+    }
     batch_cv_.notify_all();
 
     // ---- Drain tokens on THIS worker thread ----
@@ -762,9 +804,13 @@ ChatCompletionResult ServerState::chat_completion_batched(
     result.num_generated_tokens = static_cast<int>(br->output_tokens.size());
     result.finish_reason = br->finish_reason;
     result.text = tokenizer_->decode(result.token_ids, false, false);
-    result.prefill_ms = 0.0;  // per-stage timing belongs to the legacy path
-    result.decode_ms =
-        std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
+    // WP1 2b-3 (R7): use the scheduler's real per-stage timings instead of the
+    // old stub (prefill_ms = 0, decode_ms = whole-request wall clock). These are
+    // set on br by the scheduler thread before br->finished is signalled, so
+    // they are safe to read here after the drain loop returns.
+    result.prefill_ms = br->prefill_ms;
+    result.decode_ms = br->decode_ms;
+    result.spec_stats = br->spec_stats;
 
     ChatCompletionResult out;
     out.text = result.text;
@@ -820,11 +866,63 @@ ChatCompletionResult ServerState::chat_completion_batched(
 
     {
         std::lock_guard<std::mutex> engine_lock(inference_mutex_);
+
+        // WP1 2b-2: read this request's operator bucket BEFORE finish() (which
+        // publishes the dashboard snapshot). flush_deferred() merges CUDA-event
+        // timings recorded asynchronously during the request.
+        std::vector<std::pair<std::string, PerfRecord>> perf_rows;
+        if (want_operator_panel) {
+#ifdef USE_CUDA
+            PerfProfiler::instance().flush_deferred();
+#endif
+            perf_rows = PerfProfiler::instance().request_summary(rid);
+            std::sort(perf_rows.begin(), perf_rows.end(),
+                      [](const std::pair<std::string, PerfRecord>& a,
+                         const std::pair<std::string, PerfRecord>& b) {
+                          return a.second.total_ms > b.second.total_ms;
+                      });
+        }
         if (scope && scope->recording()) {
+            std::vector<OperatorRecord> ops;
+            ops.reserve(perf_rows.size());
+            for (const auto& [name, r] : perf_rows) {
+                OperatorRecord o;
+                o.name = name;
+                o.total_ms = r.total_ms;
+                o.count = r.count;
+                o.min_ms = r.min_ms;
+                o.max_ms = r.max_ms;
+                o.avg_ms = r.count > 0 ? r.total_ms / static_cast<double>(r.count) : 0.0;
+                ops.push_back(std::move(o));
+            }
+            scope->set_operators(std::move(ops));
             scope->finish(result,
                           disconnected ? RequestStatus::Aborted : RequestStatus::Ok);
             publish_engine_gauges();
         }
+        // --perf-detail report (stdout). Mirrors chat_completion()'s block so a
+        // profiled request routed through batching does not lose its report.
+        if (opt_.perf_detail) {
+            const size_t top_n = 12;
+            std::cout << "[perf] top operators (this request):\n";
+            if (perf_rows.empty()) {
+                std::cout << "  (no operator data - rebuild with "
+                             "FORGE_PROFILING=ON for --perf-detail)\n";
+            }
+            for (size_t i = 0; i < perf_rows.size() && i < top_n; ++i) {
+                const auto& [rname, rec] = perf_rows[i];
+                const double avg =
+                    rec.count > 0 ? rec.total_ms / static_cast<double>(rec.count) : 0.0;
+                std::cout << "  " << std::left << std::setw(38) << rname << std::right
+                          << " n=" << std::setw(6) << rec.count << "  total=" << std::fixed
+                          << std::setprecision(2) << std::setw(9) << rec.total_ms << " ms"
+                          << "  avg=" << std::setw(7) << avg << " ms\n";
+            }
+            std::cout.flush();
+        }
+        if (want_operator_panel)
+            PerfProfiler::instance().reset_for_request(rid);  // bound bucket growth
+
         // WP1 phase 2b-2: persist the conversation so a later delta request can
         // be assembled in full context. Guarded by inference_mutex_ (engine_lock),
         // which is also what the serial path uses for sessions_. The scheduler owns
@@ -841,9 +939,9 @@ ChatCompletionResult ServerState::chat_completion_batched(
             s.last_active_ms = now;
             // Bound the table. Unlike acquire_session() we do NOT call
             // mem->release(seq_id): the batch scheduler owns its KV sequences per
-            // request (request_id), and a session seq_id would collide with the
-            // scheduler's allocator and corrupt the shared radix cache. Dropping
-            // the map entry alone is enough to bound memory.
+            // request (request_id, from B.2's unified SeqIdAllocator), so a
+            // session here is only a history mirror with no KV working set.
+            // Dropping the map entry alone is enough to bound memory.
             if (static_cast<int>(sessions_.size()) > kMaxSessions) {
                 std::string victim;
                 int64_t oldest = now;
@@ -980,8 +1078,14 @@ ChatCompletionResult ServerState::chat_completion(
         // rebuilds from whatever it carries.
         if (ctx_) {
             if (auto* eng = ctx_->engine()) {
-                if (auto* mem = eng->kv_memory())
-                    mem->release(acquire_session(req.session_id).seq_id);
+                if (auto* mem = eng->kv_memory()) {
+                    const int sess_seq = acquire_session(req.session_id).seq_id;
+                    // B.2: the radix tree is shared with batched requests now;
+                    // clear this seq's node reference before dropping the pages.
+                    // The session itself survives (and keeps its seq id).
+                    prefix_cache_.release_prefix(sess_seq, mem->storage());
+                    mem->release(sess_seq);
+                }
             }
         }
         sessions_[req.session_id].messages.clear();
@@ -1927,12 +2031,6 @@ ChatCompletionResult ServerState::chat_completion(
 // ============================================================================
 // Session state
 // ============================================================================
-namespace {
-// Session working-set seq ids start well above PrefixCache::CACHE_SEQ_ID_BASE
-// (1e6) and its successors, so the two allocators can never hand out the same id.
-constexpr int kSessionSeqBase = 1;
-}  // namespace
-
 ServerState::SessionState& ServerState::acquire_session(const std::string& session_id) {
     const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::steady_clock::now().time_since_epoch())
@@ -1967,7 +2065,18 @@ ServerState::SessionState& ServerState::acquire_session(const std::string& sessi
     SessionState st;
     // seq 0 is reserved for the default session so that a request without a
     // session_id keeps hitting exactly the pages it did before sessions existed.
-    st.seq_id = session_id.empty() ? 0 : kSessionSeqBase + static_cast<int>(next_session_seq_++);
+    // B.2: named sessions take an id from the shared KVStorage allocator,
+    // alongside scheduler request ids and radix cache-node ids. The old private
+    // monotonic counter (starting at 1) eventually reached the scheduler's
+    // request-id range, at which point release_prefix() would erase the other
+    // request's radix reference and drop its shared pages (H2).
+    st.seq_id = 0;
+    if (!session_id.empty()) {
+        if (auto* eng = ctx_ ? ctx_->engine() : nullptr) {
+            if (auto* mem = eng->kv_memory())
+                st.seq_id = mem->storage().acquire_live_seq();
+        }
+    }
     st.last_active_ms = now;
     st.use_count = 1;
     auto res = sessions_.emplace(session_id, std::move(st));
@@ -1980,8 +2089,16 @@ void ServerState::drop_session(const std::string& session_id, bool release_kv) {
         return;
     if (release_kv) {
         if (auto* eng = ctx_ ? ctx_->engine() : nullptr) {
-            if (auto* mem = eng->kv_memory())
+            if (auto* mem = eng->kv_memory()) {
+                // B.2: the radix tree is shared now — clear this seq's node
+                // reference before dropping its pages, otherwise the node keeps
+                // ref_count >= 1 forever and can never be evicted. Then return
+                // the live id so a later session/request may reuse it.
+                prefix_cache_.release_prefix(it->second.seq_id, mem->storage());
                 mem->release(it->second.seq_id);
+                if (it->second.seq_id != 0)
+                    mem->storage().reclaim_live_seq(it->second.seq_id);
+            }
         }
     }
     sessions_.erase(it);
@@ -2000,7 +2117,8 @@ bool ServerState::tiered_kv_active() const {
 
 bool ServerState::try_acquire_slot() {
     int cur = active_requests_.load(std::memory_order_relaxed);
-    int cap = opt_.max_inflight > 0 ? opt_.max_inflight : 1;
+    int cap = admission_cap_ > 0 ? admission_cap_
+                                 : (opt_.max_inflight > 0 ? opt_.max_inflight : 1);
     // KVMem's working set is a single-conversation policy object: logical_hist_,
     // the segment table and archived_chunks_ are per-instance, not per-seq, and
     // the class documents itself as "not thread-safe: one conversation at a time".

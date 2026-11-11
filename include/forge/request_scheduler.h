@@ -1,13 +1,14 @@
 #pragma once
 
 #include <atomic>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <queue>
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include <chrono>
 
 #include "context.h"
 #include "model.h"
@@ -15,6 +16,11 @@
 #include "sampler.h"
 
 namespace forge {
+
+// Forward declaration: the scheduler path does not yet produce speculative
+// decoding stats, but GenerateRequest carries a pointer so the batch result can
+// forward them once the engine gains that capability (WP1 2b-3 / R7).
+struct SpeculativeStats;
 
 // Distinct from forge::RequestStatus in metrics.h (HTTP outcome): this is the
 // scheduler's in-flight state. Both headers are included by forge-server, so
@@ -68,6 +74,19 @@ struct GenerateRequest {
     using Callback = std::function<void(int request_id, int32_t token_id, int step,
                                         SchedulerRequestStatus status)>;
     Callback callback;
+
+    // Roadmap WP1 2b-3 (R7): per-request stage timing surfaced into the batched
+    // ChatCompletionResult so prefill_ms / decode_ms are real. The batch path
+    // previously reported prefill_ms = 0 and decode_ms = whole-request wall
+    // clock. spec_stats is null: the scheduler path does no speculative decoding
+    // yet, so it forwards whatever the engine provides (nothing today).
+    double prefill_ms = 0.0;  // prompt forward + first-token sample
+    double decode_ms = 0.0;   // decode loop, excludes prefill
+    const SpeculativeStats* spec_stats = nullptr;
+    std::chrono::steady_clock::time_point prefill_start_{};
+    std::chrono::steady_clock::time_point decode_start_{};
+    bool timing_started_ = false;  // entered the prefill window at least once
+    bool decode_started_ = false;  // crossed into the decode window
 };
 
 // Everything a caller can configure for one submitted request. The legacy
@@ -91,7 +110,15 @@ public:
     // building a second engine / KV pool. The caller's params and engine are
     // never replaced; an engine is created only if the context has none yet.
     // `ctx` must outlive the scheduler.
-    RequestScheduler(Model& model, InferenceContext& ctx, int max_num_seqs = 4);
+    //
+    // WP1 2b-3 / B.2: `shared_prefix_cache` lets the server hand us its single
+    // radix tree, so prefixes registered on the serial path are visible to
+    // batched requests and vice versa (both paths already share one KVStorage
+    // and are serialized by ServerState::inference_mutex_). Pass nullptr for a
+    // stand-alone scheduler (Python / tests), which then owns a private tree.
+    // A non-null pointer must outlive the scheduler.
+    RequestScheduler(Model& model, InferenceContext& ctx, int max_num_seqs = 4,
+                     PrefixCache* shared_prefix_cache = nullptr);
 
     int submit(const std::vector<int32_t>& prompt_tokens, int max_new_tokens = 256,
                int eos_token_id = -1, const SamplerConfig& sampler_cfg = SamplerConfig{},
@@ -128,6 +155,22 @@ public:
     void set_prefill_chunk_size(int n) { prefill_chunk_size_ = n; }
     int prefill_chunk_size() const { return prefill_chunk_size_; }
 
+    // ---- WP1 scheduling policy (both OPT-IN, default OFF) ----
+    // LPM: prefer the waiting request with the longest cached radix prefix, so
+    // B.2's cross-path prefix sharing pays off. Ties keep FIFO order. Default
+    // OFF preserves the historical FIFO behaviour bit-for-bit.
+    void set_lpm_enabled(bool on) { lpm_enabled_ = on; }
+    bool lpm_enabled() const { return lpm_enabled_; }
+
+    // Max TOTAL prompt tokens forwarded by ONE step, summed over all prefilling
+    // requests. Decoding requests (1 token each) are never throttled, and every
+    // prefilling request still advances >= 1 token so no batch index is dropped
+    // and nothing can starve. 0 (default) = unlimited / historical behaviour.
+    void set_prefill_step_budget(int tokens) {
+        prefill_step_budget_ = tokens > 0 ? tokens : 0;
+    }
+    int prefill_step_budget() const { return prefill_step_budget_; }
+
     // Per-step token accounting (last completed step).
     int last_step_prefill_tokens() const { return last_step_prefill_tokens_; }
     int last_step_decode_tokens() const { return last_step_decode_tokens_; }
@@ -145,21 +188,22 @@ public:
     // Number of prefill chunks issued (grows >1 per request when chunking).
     int prefill_chunks_issued() const { return prefill_chunks_issued_; }
 
-    // Prefix cache stats
+    // Prefix cache stats. In server wiring these read the SHARED radix tree, so
+    // the dashboard sees one hit/miss stream for both serial and batched paths.
     int prefix_cache_hits() const {
-        return paged_mode_ ? prefix_cache_.hits() : prefix_cache_hits_;
+        return paged_mode_ ? prefix_cache_->hits() : prefix_cache_hits_;
     }
     // Hits served by restoring pages from the host blob pool (paged mode only).
     int prefix_cache_host_hits() const {
-        return paged_mode_ ? prefix_cache_.host_hits() : 0;
+        return paged_mode_ ? prefix_cache_->host_hits() : 0;
     }
     int prefix_cache_misses() const {
-        return paged_mode_ ? prefix_cache_.misses() : prefix_cache_misses_;
+        return paged_mode_ ? prefix_cache_->misses() : prefix_cache_misses_;
     }
     // In-flight async backup/restore jobs (paged mode only). 0 means the worker
     // is idle; a non-zero value after operations settle indicates a leak.
     int prefix_cache_pending_jobs() const {
-        return paged_mode_ ? prefix_cache_.pending_jobs() : 0;
+        return paged_mode_ ? prefix_cache_->pending_jobs() : 0;
     }
     // Block until the background backup/restore worker has drained all queued
     // jobs (async backup only; no-op for non-paged mode).
@@ -224,20 +268,32 @@ private:
     // One Sampler per request (never shared) so history/RNG cannot leak.
     std::unordered_map<int, std::unique_ptr<Sampler>> request_samplers_;
 
-    std::queue<int> waiting_queue_;
+    // deque (was queue) so LPM can scan waiting candidates and erase the chosen
+    // one; FIFO semantics are preserved when LPM is off (front/pop_front).
+    std::deque<int> waiting_queue_;
     std::unordered_map<int, GenerateRequest> requests_;
     std::vector<int> active_ids_;
+    // Contiguous-mode request ids double as KVCache sequence indices, so they
+    // must stay below KVCache::max_seqs() (ContiguousKVStorage::seq_share
+    // rejects larger ids). They also seed the legacy hash-map prefix cache's
+    // persistent seqs. Paged mode does NOT use this counter: it draws request
+    // ids from KVStorage::acquire_live_seq() (B.2), which is the only mode where
+    // the server's serial path and this scheduler are active simultaneously.
     int next_request_id_ = 0;
     int max_num_seqs_ = 4;
 
-    // Prefix cache: keyed by hash of prompt tokens
+    // Prefix cache: keyed by hash of prompt tokens (contiguous mode only)
     static constexpr int MIN_CACHE_PROMPT_LEN = 16;
     std::unordered_map<size_t, CachedPrompt> prompt_cache_;
     int prefix_cache_hits_ = 0;
     int prefix_cache_misses_ = 0;
 
-    // Page-level prefix cache (paged mode only)
-    PrefixCache prefix_cache_;
+    // Page-level radix prefix cache (paged mode only). B.2: in server wiring
+    // this points at ServerState's single tree; a stand-alone scheduler owns a
+    // private one. Both paths are serialized by ServerState::inference_mutex_.
+    std::unique_ptr<PrefixCache> owned_prefix_cache_;
+    PrefixCache* prefix_cache_ = nullptr;
+    bool owns_prefix_cache_ = false;
     bool paged_mode_ = false;
 
     // False when the engine keeps per-sequence state outside the KV storage
@@ -247,6 +303,12 @@ private:
 
     // Roadmap 1.3: chunked prefill state and metrics.
     int prefill_chunk_size_ = 0;  // 0 => follow ContextParams::n_ubatch
+
+    // WP1 scheduling policy. Both default OFF; FORGE_SCHED_LPM /
+    // FORGE_SCHED_PREFILL_BUDGET seed them at construction (init_from_context).
+    bool lpm_enabled_ = false;
+    int prefill_step_budget_ = 0;  // 0 = unlimited
+
     int last_step_prefill_tokens_ = 0;
     int last_step_decode_tokens_ = 0;
     double max_step_latency_ms_ = 0.0;

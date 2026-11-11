@@ -126,6 +126,18 @@ RadixNode* PrefixCache::lookup_deepest(RadixNode* cur, const std::vector<int32_t
     return deepest;
 }
 
+int PrefixCache::match_len(const std::vector<int32_t>& tokens, int page_size) {
+    if (page_size <= 0)
+        return 0;
+    std::lock_guard<std::mutex> lock(mu_);
+    int matched = 0;
+    // lookup_deepest is a read-only traversal (it only returns a node pointer
+    // and writes the out-param). Unlike try_lookup we deliberately skip
+    // harvest_async / restore / seq_share / stats / LRU updates here.
+    lookup_deepest(&root_, tokens, page_size, matched);
+    return matched;
+}
+
 int PrefixCache::try_lookup(const std::vector<int32_t>& tokens, int dst_seq_id, KVStorage& storage,
                             PrefixHitKind* kind) {
     if (kind)
@@ -332,7 +344,7 @@ bool PrefixCache::restore_node(RadixNode* node, KVStorage& storage) {
     if (!chain_ok || path.empty())
         return false;
 
-    const int new_owner = next_cache_seq_id_++;
+    const int new_owner = storage.acquire_persistent_seq();
     bool ok = true;
     if (anc != &root_ && anc->cumulative_len > 0) {
         ok = storage.seq_share(anc->owner_seq_id, new_owner, 0, anc->cumulative_len);
@@ -363,7 +375,7 @@ bool PrefixCache::restore_node(RadixNode* node, KVStorage& storage) {
     // whole matched chain becomes device-resident again.
     for (size_t k = 1; k < path.size(); ++k) {
         RadixNode* h = path[k];
-        const int h_owner = next_cache_seq_id_++;
+        const int h_owner = storage.acquire_persistent_seq();
         if (!storage.seq_share(new_owner, h_owner, 0, h->cumulative_len)) {
             LOG_WARN("PrefixCache: restore path promotion failed; continuing");
             break;
@@ -586,7 +598,7 @@ RadixNode* PrefixCache::insert_prefix(RadixNode* cur, const std::vector<int32_t>
         auto node = std::make_unique<RadixNode>();
         node->seg.assign(tokens.begin() + pos, tokens.begin() + total);
         node->cumulative_len = total;
-        node->owner_seq_id = next_cache_seq_id_++;
+        node->owner_seq_id = storage.acquire_persistent_seq();
         node->ref_count = 0;
         node->last_used = tick();
         node->valid = true;
@@ -638,7 +650,7 @@ RadixNode* PrefixCache::insert_prefix(RadixNode* cur, const std::vector<int32_t>
         auto node = std::make_unique<RadixNode>();
         node->seg.assign(tokens.begin() + pos, tokens.begin() + total);
         node->cumulative_len = total;
-        node->owner_seq_id = next_cache_seq_id_++;
+        node->owner_seq_id = storage.acquire_persistent_seq();
         node->ref_count = 0;
         node->last_used = tick();
         node->valid = true;
@@ -670,7 +682,7 @@ RadixNode* PrefixCache::insert_prefix(RadixNode* cur, const std::vector<int32_t>
     auto pnode = std::make_unique<RadixNode>();
     pnode->seg.assign(child->seg.begin(), child->seg.begin() + page_boundary);
     pnode->cumulative_len = pos + page_boundary;
-    pnode->owner_seq_id = next_cache_seq_id_++;
+    pnode->owner_seq_id = storage.acquire_persistent_seq();
     pnode->ref_count = 0;
     pnode->last_used = tick();
     pnode->valid = true;
@@ -995,7 +1007,9 @@ void PrefixCache::clear(KVStorage* storage) {
     hits_host_ = 0;
     misses_ = 0;
     clock_ = 0;
-    next_cache_seq_id_ = CACHE_SEQ_ID_BASE;
+    // B.2: cache-node ids belong to the storage's SeqIdAllocator and are never
+    // reused, so clear() must NOT reset any per-instance counter here (the old
+    // reset silently reintroduced id aliasing after RequestScheduler::reset()).
 }
 
 }  // namespace forge

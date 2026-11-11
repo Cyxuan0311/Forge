@@ -192,6 +192,10 @@ struct ContextLengthExceededError : std::runtime_error {
 
 // WP1 phase 2 (M2): one in-flight batched request. The single background
 // scheduler thread pushes sampled tokens here; the HTTP worker that owns the
+// Forward declaration: the batch result only forwards a pointer; it never owns
+// speculative stats (the scheduler path does not produce them yet).
+struct SpeculativeStats;
+
 // SSE DataSink drains the queue and is the ONLY thread that writes to the sink.
 // httplib's DataSink captures worker-stack state, so writing from the scheduler
 // thread would be a use-after-free (see server_routes.cpp provider lambda).
@@ -207,6 +211,13 @@ struct BatchRequest {
     bool finished = false;
     std::string finish_reason;
     std::chrono::steady_clock::time_point start;
+
+    // WP1 2b-3 (R7): real per-stage timings copied from the scheduler's
+    // GenerateRequest when the request finishes. Surfaced into the batched
+    // ChatCompletionResult so prefill_ms / decode_ms are no longer 0 / wall-clock.
+    double prefill_ms = 0.0;
+    double decode_ms = 0.0;
+    const SpeculativeStats* spec_stats = nullptr;
 };
 
 // Owns tokenizer / model / inference context. One instance per process.
@@ -272,8 +283,10 @@ public:
     // session, which is exactly the old single-slot behaviour -- existing clients are
     // unaffected.
     struct SessionState {
-        // Working-set seq. Allocated from a range above the radix cache's cache
-        // seq_ids so the two allocators cannot collide.
+        // Working-set seq. id 0 stays reserved for the default session; named
+        // sessions draw from KVStorage::acquire_live_seq() (B.2), the same
+        // allocator that issues scheduler request ids and radix cache-node
+        // ids, so no two live sequences can ever alias.
         int seq_id = 0;
         // Tokens this session has resident: prompt + generated. The prefix-reuse
         // mirror for the contiguous backend.
@@ -344,18 +357,27 @@ private:
     std::mutex inference_mutex_;     // serializes all inference (single KV cache)
     std::string model_id_;
     std::atomic<int> active_requests_{0};
+    // Admission cap for try_acquire_slot(): the total number of requests allowed
+    // in-system (active + waiting). Decoupled from the scheduler's active cap
+    // (max_num_seqs) so that, when LPM is enabled, overflow requests form a
+    // bounded waiting backlog instead of being 429'd -- giving LPM real
+    // candidates to pick the longest cached prefix from. Set in load() (base)
+    // and overridden in start_batch_driver() (batch path, with backlog).
+    int admission_cap_{0};
 
     // Session token mirrors live in SessionState::kv_tokens (see acquire_session()).
 
     // Live sessions, keyed by the request's session_id ("" = default session).
     // Guarded by inference_mutex_.
     std::unordered_map<std::string, SessionState> sessions_;
-    int next_session_seq_ = 0;
 
-    // ---- Paged-mode radix prefix cache ----
-    // Mirrors the RequestScheduler's page-level prefix sharing. Each request's
-    // working set is seq_id 0; cached prefixes live in dedicated cache seq_ids
-    // whose KV pages are reference-counted. Guarded by inference_mutex_.
+    // ---- Paged-mode radix prefix cache (B.2: ONE tree for both paths) ----
+    // ServerState owns the single radix tree and passes a reference to the
+    // RequestScheduler in start_batch_driver(), so prefixes registered by a
+    // serial request are reusable by a batched request and vice versa. Both
+    // paths run under inference_mutex_, so the tree's own mutex is sufficient.
+    // Cache-node seq ids come from the shared KVStorage's unified allocator
+    // (see SeqIdAllocator), which also issues session/request working-set ids.
     PrefixCache prefix_cache_;
     // False for hybrid architectures whose recurrent state lives outside the
     // paged KV storage (see InferenceEngine::prefix_cache_supported()); gates
