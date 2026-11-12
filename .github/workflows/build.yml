@@ -157,7 +157,7 @@ jobs:
         run: |
           ctest --test-dir build -N
           ctest --test-dir build \
-            -R '^(args|scheduler-context|batch-graph-tiers|batch-fallback|batch-request-lifecycle|prefix-cache-seq-collision|server-session|metrics|f16-gemv|kvmem-working-set|kv-sizing|kv-offload|kv-defrag|qwen35-recurrent|gdn-reference|conv1d-reference|dequant-reference|generic-kernels|dtype-contract|tool-dialects|tool-registry|f16-subnormal|q2k-q3k-requant|q5k-q6k-quant-abs)$' \
+            -R '^(args|scheduler-context|batch-graph-tiers|batch-fallback|batch-request-lifecycle|prefix-cache-seq-collision|server-session|metrics|f16-gemv|kvmem-working-set|kv-sizing|kv-offload|kv-defrag|qwen35-recurrent|gdn-reference|conv1d-reference|dequant-reference|generic-kernels|dtype-contract|tool-dialects|tool-registry|f16-subnormal|q2k-q3k-requant|q5k-q6k-quant-abs|quant-format-gemv-parity)$' \
             --output-on-failure --no-tests=error
 
       # The dashboard is embedded at build time, so a broken embed script or an
