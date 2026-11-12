@@ -41,6 +41,7 @@ TensorPtr paged_kv_write_and_attend_rows(KVMemory* kv_mem, KVStorage& st, int la
     case KVCacheDType::F16:
     case KVCacheDType::Q8_0:
     case KVCacheDType::Q4_0:
+    case KVCacheDType::Q4_K:
     case KVCacheDType::FP8_E4M3:
     case KVCacheDType::FP8_E5M2:
         break;
@@ -195,6 +196,9 @@ TensorPtr paged_kv_write_and_attend_rows(KVMemory* kv_mem, KVStorage& st, int la
         break;
     case KVCacheDType::Q4_0:
         FORGE_PAGED_DECODE_ROWS(cuda::launch_paged_flash_attention_gqa_decode_rows_q4_0);
+        break;
+    case KVCacheDType::Q4_K:
+        FORGE_PAGED_DECODE_ROWS(cuda::launch_paged_flash_attention_gqa_decode_rows_q4_k);
         break;
     case KVCacheDType::FP8_E4M3:
         FORGE_PAGED_DECODE_ROWS(cuda::launch_paged_flash_attention_gqa_decode_rows_fp8_e4m3);

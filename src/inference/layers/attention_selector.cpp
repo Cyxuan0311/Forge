@@ -168,6 +168,8 @@ const char* attention_path_name(AttentionPath path) {
         return "CUDA_FUSED_FP8_E4M3_DECODE";
     case AttentionPath::CUDA_FUSED_FP8_E5M2_DECODE:
         return "CUDA_FUSED_FP8_E5M2_DECODE";
+    case AttentionPath::CUDA_FUSED_Q4_K_DECODE:
+        return "CUDA_FUSED_Q4_K_DECODE";
     case AttentionPath::CUDA_FUSED_MIXED_DECODE:
         return "CUDA_FUSED_MIXED_DECODE";
     case AttentionPath::CUDA_FUSED_Q4_0_PREFILL:
@@ -204,6 +206,8 @@ const char* attention_path_name(AttentionPath path) {
         return "CUDA_PAGED_FP8_E4M3_DECODE";
     case AttentionPath::CUDA_PAGED_FP8_E5M2_DECODE:
         return "CUDA_PAGED_FP8_E5M2_DECODE";
+    case AttentionPath::CUDA_PAGED_Q4_K_DECODE:
+        return "CUDA_PAGED_Q4_K_DECODE";
     case AttentionPath::CUDA_PAGED_MIXED_DECODE:
         return "CUDA_PAGED_MIXED_DECODE";
     case AttentionPath::CUDA_PAGED_MIXED_PREFILL:

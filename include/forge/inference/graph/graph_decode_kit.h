@@ -18,7 +18,6 @@
 // 本 kit 承担同样的角色, 只是参数回填走 GraphRuntime 的 op_params 槽。
 
 #include <cstdint>
-#include <functional>
 #include <vector>
 
 #include "forge/inference/graph/layer_graph_builder.h"
@@ -59,9 +58,8 @@ struct KVNodes {
     // 用正数下标引用）; false = 节点下标（闭包模式, 必须 ref() 成负数引用）。
     // 两者都是正数, 不能靠符号区分 —— 这是 dst KV 写入链路引入时的实际 bug。
     bool stores_as_inputs = false;
-    // >0: 本层有 SWA 窗口且走 dst 路径。k_idx/v_idx 是 RING_GATHER 节点下标,
+    // >0: 本层是 SWA ring 层且走 dst 路径。k_idx/v_idx 是 RING_GATHER 节点下标,
     // 输出为逻辑序 [window, kv_dim]; 注意力 kv_len 需夹紧到 window。
-    // ring 层（物理环绕）与 linear 层（非 ring，读取侧窗口）都用它。
     int ring_window = 0;
 };
 
@@ -98,17 +96,6 @@ int emit_rope_node(const GraphBuildContext& bctx, int src_idx, int is_q, int num
 //   从 n_layer_kv_from_start-1(全) / -2(SWA) 层的 store 读, 用以支持无闭包 typed）。
 // do_write: 是否发射 KV 写节点（CPY_K / kv_cache.update）。共享-KV 层设 false
 //   —— 它们只读不写, 否则会错误地往共享源的 store 重复写入。
-// linear_window > 0: this layer's KV is a LINEAR (non-ring) store with a
-// read-side SWA window of that many rows. The F16 path then feeds attention
-// from the FP32 mirror through a RING_GATHER node in linear mode (last
-// `linear_window` rows, logical order) instead of the FP16 store view. This is
-// what Gemma4 needs with the default F16 KV cache: ring buffers are disabled
-// there, and the imperative path enforces the window by slicing the FP32
-// mirror. kv_len is clamped to the window via dev_dyn slot 2.
-//
-// fp32_mirror_view: force the F16 path to feed attention from the FP32 mirror
-// (needed when the imperative attention consumes FP32 K/V, e.g. Gemma4's
-// scaled_dot_product_attention_2d_gqa) rather than the FP16 fused-decode lane.
 KVNodes emit_kv_nodes(const GraphBuildContext& bctx, int k_rope_idx, int v_idx,
                       bool full_view = true, int read_layer = -1, bool do_write = true,
                       int linear_window = 0, bool fp32_mirror_view = false);

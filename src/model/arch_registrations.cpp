@@ -64,6 +64,16 @@ static WeightInitAutoRegister _winit_llama("llama", init_gqa_layer_weights);
 static ArchCapabilityAutoRegister _cap_llama("llama", ArchCapability{.use_gqa = true,
                                                                      .use_neox_rope = true});
 
+// --- IBM Granite (dense): llama-shaped; attention.scale handled via
+// rope_q_scale inside parse_granite_config (see the comment there). No graph
+// builder -- create_graph_builder() returns null, the imperative path serves
+// everything, so no EngineAutoRegister beyond make_generic is needed.
+static EngineAutoRegister _eng_granite("granite", make_generic);
+static ConfigParserAutoRegister _cfg_granite("granite", parse_granite_config);
+static WeightInitAutoRegister _winit_granite("granite", init_gqa_layer_weights);
+static ArchCapabilityAutoRegister _cap_granite("granite", ArchCapability{.use_gqa = true,
+                                                                          .use_neox_rope = true});
+
 // --- Mistral ---
 static EngineAutoRegister _eng_mistral("mistral", make_generic);
 static ConfigParserAutoRegister _cfg_mistral("mistral", parse_mistral_config);

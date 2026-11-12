@@ -51,6 +51,9 @@ enum class AttentionPath {
     CUDA_FUSED_Q8_0_DECODE,      // CUDA GQA decode with Q8_0 KV
     CUDA_FUSED_FP8_E4M3_DECODE,  // CUDA GQA decode with FP8 E4M3 KV
     CUDA_FUSED_FP8_E5M2_DECODE,  // CUDA GQA decode with FP8 E5M2 KV
+    CUDA_FUSED_Q4_K_DECODE,      // CUDA GQA decode with Q4_K KV (HEAD_DIM==256 only; the
+                                 // 256-element Q4_K super-block aligns with per-kv-head
+                                 // boundaries only when HEAD_DIM is a multiple of 256)
     // K and V in DIFFERENT formats (-ctk/-ctv), read straight from the cache
     // with independent row sizes. Replaces the FP32 materialisation fallback
     // that an asymmetric pair used to land in.
@@ -59,9 +62,12 @@ enum class AttentionPath {
     // CUDA fused quantized prefill (Phase 2-B): KV stays in its quantized form
     // and is dequantized on the fly inside the kernel. Long-context win = no
     // FP32 materialization of the whole KV cache during prefill.
-    // Q4_K has no fused policy: its 256-element super-blocks do not align with
-    // per-head boundaries for HEAD_DIM < 256, and its decode path materializes
-    // too, so it keeps the FP32 materialize route.
+    // Q4_K fused DECODE exists for HEAD_DIM==256 (CUDA_FUSED_Q4_K_DECODE): the
+    // 256-element Q4_K super-block aligns with per-kv-head boundaries exactly when
+    // HEAD_DIM is a multiple of 256, and the fused decode kernel is implemented for
+    // HEAD_DIM==256. For HEAD_DIM < 256 the contiguous store packs two kv-heads per
+    // super-block, so those configs (and every Q4_K prefill, which has no fused
+    // kernel) keep the FP32 materialize route.
     CUDA_FUSED_Q4_0_PREFILL,      // CUDA GQA prefill with Q4_0 KV
     CUDA_FUSED_F16_PREFILL,       // CUDA GQA prefill with F16 KV
     CUDA_FUSED_Q8_0_PREFILL,      // CUDA GQA prefill with Q8_0 KV
@@ -81,6 +87,9 @@ enum class AttentionPath {
     CUDA_PAGED_FP32_DECODE,      // CUDA paged GQA decode with FP32 KV
     CUDA_PAGED_FP8_E4M3_DECODE,  // CUDA paged GQA decode with FP8 E4M3 KV
     CUDA_PAGED_FP8_E5M2_DECODE,  // CUDA paged GQA decode with FP8 E5M2 KV
+    CUDA_PAGED_Q4_K_DECODE,      // CUDA paged GQA decode with Q4_K KV (HEAD_DIM==256 only; the
+                                 // 256-element Q4_K super-block aligns with per-kv-head
+                                 // boundaries only when HEAD_DIM is a multiple of 256)
 
     // CUDA paged quantized prefill (Phase 2-B). FP32 paged KV now has a direct
     // paged policy as well, so nothing paged needs to materialize anymore.

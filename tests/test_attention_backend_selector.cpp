@@ -64,7 +64,13 @@ static void test_capability_table() {
     CHECK(backend_capable(CudaAttnBackend::Fp32Materialize, mk_contig(KVCacheDType::FP32, KVCacheDType::FP32, 128)),
           "Fp32Materialize capable: fp32/fp32 hd128 contig");
     CHECK(backend_capable(CudaAttnBackend::Fp32Materialize, mk_contig(KVCacheDType::Q4_K, KVCacheDType::Q4_K, 128)),
-          "Fp32Materialize capable: q4_k/q4_k (no fused policy) hd128 contig");
+          "Fp32Materialize capable: q4_k/q4_k hd128 contig (fused misaligned -> materialize)");
+    CHECK(backend_capable(CudaAttnBackend::FusedQ4_K, mk_contig(KVCacheDType::Q4_K, KVCacheDType::Q4_K, 256)),
+          "FusedQ4_K capable: q4_k/q4_k hd256 contig (aligned super-block)");
+    CHECK(!backend_capable(CudaAttnBackend::FusedQ4_K, mk_contig(KVCacheDType::Q4_K, KVCacheDType::Q4_K, 128)),
+          "FusedQ4_K not capable: hd128 misaligned (falls to materialize)");
+    CHECK(!backend_capable(CudaAttnBackend::FusedQ4_K, mk_paged(KVCacheDType::Q4_K, KVCacheDType::Q4_K, 256)),
+          "FusedQ4_K not capable: paged (no paged q4_k policy)");
     CHECK(!backend_capable(CudaAttnBackend::Fp32Materialize, mk_paged(KVCacheDType::FP32, KVCacheDType::FP32, 128)),
           "Fp32Materialize not capable: paged (needs PagedFp32)");
 
@@ -75,6 +81,14 @@ static void test_capability_table() {
           "PagedFp32 not capable: contiguous");
     CHECK(!backend_capable(CudaAttnBackend::PagedFp32, mk_paged(KVCacheDType::Q4_K, KVCacheDType::Q4_K, 128)),
           "PagedFp32 not capable: paged q4_k (only paged fp32)");
+
+    // Paged Q4_K decode: head_dim==256 only (aligned super-block), paged storage.
+    CHECK(backend_capable(CudaAttnBackend::PagedQ4_K, mk_paged(KVCacheDType::Q4_K, KVCacheDType::Q4_K, 256)),
+          "PagedQ4_K capable: paged q4_k/q4_k hd256 (aligned super-block)");
+    CHECK(!backend_capable(CudaAttnBackend::PagedQ4_K, mk_paged(KVCacheDType::Q4_K, KVCacheDType::Q4_K, 128)),
+          "PagedQ4_K not capable: hd128 misaligned (falls to materialize)");
+    CHECK(!backend_capable(CudaAttnBackend::PagedQ4_K, mk_contig(KVCacheDType::Q4_K, KVCacheDType::Q4_K, 256)),
+          "PagedQ4_K not capable: contiguous (use FusedQ4_K)");
 
     // Mixed (asymmetric K/V): only hd 64/96/128 over {q8_0,q4_0,f16}, contiguous.
     CHECK(backend_capable(CudaAttnBackend::FusedMixed, mk_contig(KVCacheDType::Q8_0, KVCacheDType::F16, 128)),
@@ -103,7 +117,9 @@ static void test_selection() {
     CHECK(choose_attention_backend(mk_contig(KVCacheDType::FP32, KVCacheDType::FP32, 128)) == CudaAttnBackend::Fp32Materialize,
           "select fp32/fp32 -> Fp32Materialize");
     CHECK(choose_attention_backend(mk_contig(KVCacheDType::Q4_K, KVCacheDType::Q4_K, 128)) == CudaAttnBackend::Fp32Materialize,
-          "select q4_k/q4_k -> Fp32Materialize (no fused policy)");
+          "select q4_k/q4_k hd128 -> Fp32Materialize (fused misaligned)");
+    CHECK(choose_attention_backend(mk_contig(KVCacheDType::Q4_K, KVCacheDType::Q4_K, 256)) == CudaAttnBackend::FusedQ4_K,
+          "select q4_k/q4_k hd256 -> FusedQ4_K (fused decode)");
     CHECK(choose_attention_backend(mk_contig(KVCacheDType::Q8_0, KVCacheDType::F16, 128)) == CudaAttnBackend::FusedMixed,
           "select mixed q8_0/f16 hd128 -> FusedMixed");
     CHECK(choose_attention_backend(mk_contig(KVCacheDType::Q8_0, KVCacheDType::F16, 256)) == CudaAttnBackend::Fp32Materialize,
@@ -168,7 +184,8 @@ static void test_names() {
         CudaAttnBackend::FusedQ8_0, CudaAttnBackend::FusedFp8E4M3, CudaAttnBackend::FusedFp8E5M2,
         CudaAttnBackend::FusedMixed, CudaAttnBackend::PagedFp32, CudaAttnBackend::PagedFp16,
         CudaAttnBackend::PagedQ4_0, CudaAttnBackend::PagedQ8_0, CudaAttnBackend::PagedFp8E4M3,
-        CudaAttnBackend::PagedFp8E5M2, CudaAttnBackend::PagedMixed, CudaAttnBackend::Unsupported};
+        CudaAttnBackend::PagedFp8E5M2, CudaAttnBackend::PagedQ4_K, CudaAttnBackend::PagedMixed,
+        CudaAttnBackend::Unsupported};
     for (auto b : all)
         CHECK(attn_backend_name(b) != nullptr && std::strlen(attn_backend_name(b)) > 0,
               "name non-empty for every backend");

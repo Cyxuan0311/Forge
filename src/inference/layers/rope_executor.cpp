@@ -311,9 +311,14 @@ RopeExecutor::Result RopeExecutor::apply(const TensorPtr& q, const TensorPtr& k,
         }
     }
 
-    // Apply Q scaling after RoPE (Gemma/Gemma2/Gemma4 pattern: rope_q_scale > 0)
+    // Apply Q scaling after RoPE (Gemma/Gemma2/Gemma4 pattern: rope_q_scale > 0).
+    // Scale by cfg.rope_q_scale itself, not a hardcoded 1/sqrt(head_dim): the
+    // batch CUDA branch (generic_engine) passes cfg.rope_q_scale to the rope
+    // kernel, and granite (attention.scale -> attention_scale*sqrt(head_dim))
+    // relies on the two paths agreeing. All gemma parsers set exactly
+    // 1/sqrt(head_dim), so their behaviour is bit-identical to before.
     if (cfg.rope_q_scale > 0.0f) {
-        float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+        float scale = cfg.rope_q_scale;
         bool was_cuda = (q_rope->device() == DeviceType::CUDA);
         if (was_cuda) {
             auto q_cpu = std::make_shared<Tensor>(DataType::FP32, q_rope->shape(), DeviceType::CPU);

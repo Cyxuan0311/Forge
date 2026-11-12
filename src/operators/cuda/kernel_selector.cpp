@@ -66,7 +66,7 @@ cuda::GemvBatchFn lookup_gemv_batch(DataType dt) {
 
 cuda::MmqFn lookup_mmq(DataType dt) {
     int idx = static_cast<int>(dt);
-    if (idx < 0 || idx >= 20)
+    if (idx < 0 || idx >= static_cast<int>(cuda::mmq_dispatch_size))
         return nullptr;
     return cuda::mmq_dispatch[idx];
 }

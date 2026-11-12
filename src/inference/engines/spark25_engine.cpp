@@ -149,7 +149,18 @@ void Spark25Engine::init_kv_cache(const ModelConfig& cfg) {
              ", dev=" + (kv_dev == DeviceType::CUDA ? "CUDA" : "CPU") +
              ", n_swa=" + std::to_string(cfg.n_swa));
 
-    kv_cache_.init_per_layer(cfg.num_layers, kv_dims, kv_max_seq, kv_dev);
+    // Pass the resolved K/V type config, like TransformerEngine::init_kv_cache
+    // does for init_quantized(). The old call relied on init_per_layer()'s
+    // default {} (FP32), which made --kv-cache-dtype (and -ctk/-ctv) a silent
+    // no-op for Spark2_5 on the contiguous path, while the paged path delegated
+    // to the base and honored them -- the two paths disagreed.
+    //
+    // DEFAULT-BEHAVIOUR DECISION: align with the global default (f16), i.e. the
+    // same value every other architecture gets. The implicit FP32 cache was an
+    // accident of this bug, not a deliberate choice; f16 halves KV VRAM. Users
+    // who need the old behaviour can pass --kv-cache-dtype fp32 explicitly.
+    kv_cache_.init_per_layer(cfg.num_layers, kv_dims, kv_max_seq, kv_dev, {},
+                             kv_cache_type_config_);
 
     // SWA 层用 ring buffer 逐出; 全注意力层线性增长
     if (cfg.n_swa > 0) {
@@ -338,8 +349,6 @@ TensorPtr Spark25Engine::graph_attention_block(const TensorPtr& normed,
         attn_out = attn.attend(q_rope, cfg, layer_idx, seq_len, dev, nullptr, lctx.seq_id(),
                                /*causal=*/true);
     } else {
-        // SWA 的滑动窗口由 KV cache 的 ring buffer 处理, get_key_filled()/filled()
-        // 已只返回最后 window_size 个位置, 这里不再手工切片 (同 Gemma4Engine)。
         if (kv_cache_.update(layer_idx, lctx.seq_id(), lctx.start_pos(), k_rope, v, seq_len) < 0) {
             throw std::runtime_error(
                 "KV cache overflow at layer " + std::to_string(layer_idx) +
@@ -347,22 +356,42 @@ TensorPtr Spark25Engine::graph_attention_block(const TensorPtr& normed,
                 " seq_len=" + std::to_string(seq_len) +
                 " exceeds max_seq_len=" + std::to_string(kv_cache_.max_seq_len()));
         }
-        int total_len = kv_cache_.filled(layer_idx);
-        auto k_c = kv_cache_.get_key_filled(layer_idx);
-        auto v_c = kv_cache_.get_value_filled(layer_idx);
+        if (kv_cache_.use_ring_buffer(layer_idx)) {
+            // SWA 的滑动窗口由 KV cache 的 ring buffer 处理, get_key_filled()/filled()
+            // 已只返回最后 window_size 个位置, 这里不再手工切片 (同 Gemma4Engine)。
+            // 融合量化解码内核按物理连续 d_q_key_cache 线性读取、不旋转, 对 ring 层会
+            // 读错序, 因此 ring 层保留物化路径 (与改动前一致)。
+            // 非 FP32 KV (f16/q8_0/q4_k/...) 的 FP32 物化视图由 dequantize_layer()
+            // 增量生成; 缺了它 get_key_filled() 返回 nullptr 导致 attention 崩溃。
+            // FP32 时该函数是 no-op (与改动前一致), 其他引擎 (generic/gemma4) 的
+            // 物化路径同样先调用它。
+            kv_cache_.dequantize_layer(layer_idx);
+            int total_len = kv_cache_.filled(layer_idx);
+            auto k_c = kv_cache_.get_key_filled(layer_idx);
+            auto v_c = kv_cache_.get_value_filled(layer_idx);
 
-        if (dev == DeviceType::CUDA && k_c && k_c->device() == DeviceType::CPU) {
-            auto k_cuda = std::make_shared<Tensor>(DataType::FP32, k_c->shape(), DeviceType::CUDA);
-            k_cuda->copy_from(*k_c);
-            k_c = k_cuda;
-            auto v_cuda = std::make_shared<Tensor>(DataType::FP32, v_c->shape(), DeviceType::CUDA);
-            v_cuda->copy_from(*v_c);
-            v_c = v_cuda;
+            if (dev == DeviceType::CUDA && k_c && k_c->device() == DeviceType::CPU) {
+                auto k_cuda =
+                    std::make_shared<Tensor>(DataType::FP32, k_c->shape(), DeviceType::CUDA);
+                k_cuda->copy_from(*k_c);
+                k_c = k_cuda;
+                auto v_cuda =
+                    std::make_shared<Tensor>(DataType::FP32, v_c->shape(), DeviceType::CUDA);
+                v_cuda->copy_from(*v_c);
+                v_c = v_cuda;
+            }
+
+            attn_out = ops::scaled_dot_product_attention_2d_gqa(q_rope, k_c, v_c, seq_len, total_len,
+                                                                num_heads, num_kv_heads, head_dim,
+                                                                nullptr, true);
+        } else {
+            // 非 ring 层走统一 M5 能力表 (AttentionExecutor::attend ->
+            // choose_attention_path), 受 FORGE_ATTN_BACKEND 覆盖影响; Q4_K +
+            // head_dim==256 可选 fused_q4_k 解码内核。与 paged 分支调用形式一致。
+            AttentionExecutor attn(kv_cache_);
+            attn_out = attn.attend(q_rope, cfg, layer_idx, seq_len, dev, nullptr, lctx.seq_id(),
+                                   /*causal=*/true);
         }
-
-        attn_out = ops::scaled_dot_product_attention_2d_gqa(q_rope, k_c, v_c, seq_len, total_len,
-                                                            num_heads, num_kv_heads, head_dim,
-                                                            nullptr, true);
     }
 
     // ---- 6. Per-head sigmoid 输出门控 (门控输入 = 归一化后的输入) ----

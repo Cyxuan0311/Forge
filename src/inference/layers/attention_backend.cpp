@@ -1,10 +1,11 @@
-// M5 (WP3) Attention backend abstraction — SKELETON implementation.
+// M5 (WP3) Attention backend abstraction — capability table + selector.
 //
 // See include/forge/attention_backend.h for the scope note. This file is the
-// capability table + selector that M5 will eventually rewire choose_attention_path()
-// to use; it is not yet consumed by any attention path, so it cannot change
-// runtime behaviour. The host-only test test_attention_backend_selector.cpp is
-// the regression net that pins the table until the rewire lands.
+// single source of truth for KV-format / head_dim / paged backend selection,
+// consumed by choose_attention_path() (attention_selector.cpp) on the command
+// side and by graph_attention_capture_capable() (graph_decode_kit.cpp) on the
+// graph side. The host-only test test_attention_backend_selector.cpp is the
+// regression net that pins the table.
 
 #include "forge/attention_backend.h"
 
@@ -20,6 +21,7 @@ const char* attn_backend_name(CudaAttnBackend b) {
     case CudaAttnBackend::FusedFp16: return "fused_fp16";
     case CudaAttnBackend::FusedQ4_0: return "fused_q4_0";
     case CudaAttnBackend::FusedQ8_0: return "fused_q8_0";
+    case CudaAttnBackend::FusedQ4_K: return "fused_q4_k";
     case CudaAttnBackend::FusedFp8E4M3: return "fused_fp8_e4m3";
     case CudaAttnBackend::FusedFp8E5M2: return "fused_fp8_e5m2";
     case CudaAttnBackend::FusedMixed: return "fused_mixed";
@@ -29,6 +31,7 @@ const char* attn_backend_name(CudaAttnBackend b) {
     case CudaAttnBackend::PagedQ8_0: return "paged_q8_0";
     case CudaAttnBackend::PagedFp8E4M3: return "paged_fp8_e4m3";
     case CudaAttnBackend::PagedFp8E5M2: return "paged_fp8_e5m2";
+    case CudaAttnBackend::PagedQ4_K: return "paged_q4_k";
     case CudaAttnBackend::PagedMixed: return "paged_mixed";
     case CudaAttnBackend::Unsupported: return "unsupported";
     }
@@ -73,6 +76,14 @@ bool backend_capable(CudaAttnBackend b, const AttnProblem& p) {
     case CudaAttnBackend::FusedQ8_0:
         return !p.paged && p.kv_type_k == KVCacheDType::Q8_0 &&
                p.kv_type_v == KVCacheDType::Q8_0 && hd_decode_ok(p.head_dim);
+    case CudaAttnBackend::FusedQ4_K:
+        // Fused Q4_K decode reads the contiguous Q4_K store directly. The 256-element
+        // Q4_K super-block aligns with per-kv-head boundaries only when HEAD_DIM is a
+        // multiple of 256; the fused decode kernel is implemented for HEAD_DIM==256.
+        // For HEAD_DIM < 256 the store packs two kv-heads per super-block, so the
+        // fused kernel would mis-stride and we fall through to Fp32Materialize.
+        return !p.paged && p.kv_type_k == KVCacheDType::Q4_K &&
+               p.kv_type_v == KVCacheDType::Q4_K && p.head_dim == 256;
     case CudaAttnBackend::FusedFp8E4M3:
         return !p.paged && p.kv_type_k == KVCacheDType::FP8_E4M3 &&
                p.kv_type_v == KVCacheDType::FP8_E4M3 && hd_decode_ok(p.head_dim);
@@ -104,6 +115,12 @@ bool backend_capable(CudaAttnBackend b, const AttnProblem& p) {
     case CudaAttnBackend::PagedFp8E5M2:
         return p.paged && p.kv_type_k == KVCacheDType::FP8_E5M2 &&
                p.kv_type_v == KVCacheDType::FP8_E5M2 && hd_decode_ok(p.head_dim);
+    case CudaAttnBackend::PagedQ4_K:
+        // Paged Q4_K decode reads the paged Q4_K store directly (no materialize).
+        // Same HEAD_DIM==256 super-block alignment constraint as the contiguous
+        // FusedQ4_K backend (see backend_capable / choose_attention_backend).
+        return p.paged && p.kv_type_k == KVCacheDType::Q4_K &&
+               p.kv_type_v == KVCacheDType::Q4_K && p.head_dim == 256;
     case CudaAttnBackend::PagedMixed:
         return p.paged && p.kv_type_k != p.kv_type_v && hd_mixed_ok(p.head_dim) &&
                mixed_format_ok(p.kv_type_k) && mixed_format_ok(p.kv_type_v);
@@ -158,6 +175,7 @@ CudaAttnBackend choose_attention_backend(const AttnProblem& p) {
             return CudaAttnBackend::PagedFp8E4M3;
         if (backend_capable(CudaAttnBackend::PagedFp8E5M2, p))
             return CudaAttnBackend::PagedFp8E5M2;
+        if (backend_capable(CudaAttnBackend::PagedQ4_K, p)) return CudaAttnBackend::PagedQ4_K;
         if (backend_capable(CudaAttnBackend::PagedFp32, p)) return CudaAttnBackend::PagedFp32;
         return CudaAttnBackend::Fp32Materialize;
     }
@@ -167,6 +185,7 @@ CudaAttnBackend choose_attention_backend(const AttnProblem& p) {
     if (backend_capable(CudaAttnBackend::FusedFp16, p)) return CudaAttnBackend::FusedFp16;
     if (backend_capable(CudaAttnBackend::FusedQ4_0, p)) return CudaAttnBackend::FusedQ4_0;
     if (backend_capable(CudaAttnBackend::FusedQ8_0, p)) return CudaAttnBackend::FusedQ8_0;
+    if (backend_capable(CudaAttnBackend::FusedQ4_K, p)) return CudaAttnBackend::FusedQ4_K;
     if (backend_capable(CudaAttnBackend::FusedFp8E4M3, p))
         return CudaAttnBackend::FusedFp8E4M3;
     if (backend_capable(CudaAttnBackend::FusedFp8E5M2, p))
@@ -186,6 +205,7 @@ CudaAttnBackend parse_attn_backend_override(const char* value) {
         {"fused_fp16", CudaAttnBackend::FusedFp16},
         {"fused_q4_0", CudaAttnBackend::FusedQ4_0},
         {"fused_q8_0", CudaAttnBackend::FusedQ8_0},
+        {"fused_q4_k", CudaAttnBackend::FusedQ4_K},
         {"fused_fp8_e4m3", CudaAttnBackend::FusedFp8E4M3},
         {"fused_fp8_e5m2", CudaAttnBackend::FusedFp8E5M2},
         {"fused_mixed", CudaAttnBackend::FusedMixed},
@@ -195,6 +215,7 @@ CudaAttnBackend parse_attn_backend_override(const char* value) {
         {"paged_q8_0", CudaAttnBackend::PagedQ8_0},
         {"paged_fp8_e4m3", CudaAttnBackend::PagedFp8E4M3},
         {"paged_fp8_e5m2", CudaAttnBackend::PagedFp8E5M2},
+        {"paged_q4_k", CudaAttnBackend::PagedQ4_K},
         {"paged_mixed", CudaAttnBackend::PagedMixed},
     };
     for (auto& e : table)
@@ -222,6 +243,11 @@ AttentionPath backend_to_path(CudaAttnBackend b, bool is_prefill, bool paged) {
     case CudaAttnBackend::FusedQ8_0:
         return is_prefill ? AttentionPath::CUDA_FUSED_Q8_0_PREFILL
                           : AttentionPath::CUDA_FUSED_Q8_0_DECODE;
+    case CudaAttnBackend::FusedQ4_K:
+        // Decode is served by the fused Q4_K kernel; prefill has no fused Q4_K
+        // kernel, so it materializes to FP32 (correct, just not fused).
+        return is_prefill ? AttentionPath::CUDA_FP32_PREFILL
+                          : AttentionPath::CUDA_FUSED_Q4_K_DECODE;
     case CudaAttnBackend::FusedFp8E4M3:
         return is_prefill ? AttentionPath::CUDA_FUSED_FP8_E4M3_PREFILL
                           : AttentionPath::CUDA_FUSED_FP8_E4M3_DECODE;
@@ -251,6 +277,12 @@ AttentionPath backend_to_path(CudaAttnBackend b, bool is_prefill, bool paged) {
     case CudaAttnBackend::PagedFp8E5M2:
         return is_prefill ? AttentionPath::CUDA_PAGED_FP8_E5M2_PREFILL
                           : AttentionPath::CUDA_PAGED_FP8_E5M2_DECODE;
+    case CudaAttnBackend::PagedQ4_K:
+        // Decode is served by the paged Q4_K kernel; prefill has no paged Q4_K
+        // kernel, so it materializes to FP32 (reads paged storage via
+        // get_kv_on_device, identical to the legacy fall-through).
+        return is_prefill ? AttentionPath::CUDA_FP32_PREFILL
+                          : AttentionPath::CUDA_PAGED_Q4_K_DECODE;
     case CudaAttnBackend::PagedMixed:
         return is_prefill ? AttentionPath::CUDA_PAGED_MIXED_PREFILL
                           : AttentionPath::CUDA_PAGED_MIXED_DECODE;

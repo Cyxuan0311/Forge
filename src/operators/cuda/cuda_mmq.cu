@@ -1908,32 +1908,13 @@ void launch_mmq_q2_k(const float* x, const void* q_weight, float* out,
 
 // ============================================================================
 // MMQ dispatch table
+//
+// NOTE: mmq_dispatch is no longer defined here. It is generated into
+// cuda_gemv_instances.cu from kernel_manifest.yaml (see generate_gemv_instances.py)
+// alongside gemv_dispatch / gemv_batch_dispatch, so the manifest is the single
+// source of truth and the table size is derived (mmq_dispatch_size), not a
+// hard-coded `20`. This file only defines the launch_mmq_* kernels above.
 // ============================================================================
-
-using MmqFn = void (*)(const float*, const void*, float*, int, int, int, cudaStream_t);
-
-extern const MmqFn mmq_dispatch[20] = {
-    /* FP32=0  */ nullptr,
-    /* FP16=1  */ nullptr,
-    /* Q4_0=2  */ launch_mmq_q4_0,
-    /* Q4_1=3  */ nullptr,
-    /* Q4_K=4  */ launch_mmq_q4_k,
-    /* INT8=5  */ nullptr,
-    /* INT32=6 */ nullptr,
-    /* Q8_0=7  */ launch_mmq_q8_0,
-    /* Q5_0=8  */ nullptr,
-    /* Q5_1=9  */ nullptr,
-    /* Q2_K=10 */ launch_mmq_q2_k,
-    /* Q3_K=11 */ launch_mmq_q3_k,
-    /* Q5_K=12 */ launch_mmq_q5_k,
-    /* Q6_K=13 */ launch_mmq_q6_k,
-    /* IQ2_S=14  */ nullptr,
-    /* BF16=15  */ nullptr,
-    /* IQ2_XXS=16 */ nullptr,
-    /* IQ4_NL=17  */ nullptr,
-    /* IQ2_XS=18 */ nullptr,
-    /* IQ3_S=19  */ nullptr,
-};
 
 }  // namespace cuda
 }  // namespace forge

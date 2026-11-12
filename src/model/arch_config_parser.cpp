@@ -90,6 +90,59 @@ ModelConfig parse_llama_config(ModelLoader& loader, const std::string& arch) {
     return cfg;
 }
 
+// IBM Granite (dense 3.x): llama-shaped stack (RMSNorm + GQA + SiLU-gated FFN)
+// with four extra scalar transforms (llama.cpp src/models/granite.cpp):
+//   logits *= 1/logit_scale, residual *= residual_scale (x2), embedding *=
+//   embedding_scale, and kq_scale = attention.scale > 0 ? attention.scale
+//   : 1/sqrt(head_dim).
+// Granite's attention.scale uses 1/d instead of 1/sqrt(d), which is
+// mathematically IDENTICAL to a standard attention (1/sqrt(d)) whose Q was
+// pre-scaled by attention.scale * sqrt(head_dim) == 1/sqrt(head_dim) -- exactly
+// the existing rope_q_scale mechanism (rope_executor applies it after RoPE on
+// every path that feeds attention/KV-write). We reuse that; no kernel changes.
+// The other three scales are rejected unless identity (=1): Forge has no
+// generic embedding/residual scaling, and silently mis-scaling would produce
+// plausible-looking garbage. Logits use 1/logit_scale, so identity is 1 there
+// as well. GenericEngine has no graph builder (create_graph_builder returns
+// null for granite), so the imperative path below is the whole story.
+ModelConfig parse_granite_config(ModelLoader& loader, const std::string& arch) {
+    auto cfg = parse_common_gguf_config(loader, arch);
+
+    const float embedding_scale =
+        static_cast<float>(loader.get_metadata_float(arch + ".embedding_scale", 1.0));
+    const float residual_scale =
+        static_cast<float>(loader.get_metadata_float(arch + ".residual_scale", 1.0));
+    const float logit_scale =
+        static_cast<float>(loader.get_metadata_float(arch + ".logit_scale", 1.0));
+    if (embedding_scale != 1.0f || residual_scale != 1.0f || logit_scale != 1.0f) {
+        throw std::runtime_error(
+            "granite: only identity embedding/residual/logit scales (=1) are supported; "
+            "this checkpoint has embedding_scale=" + std::to_string(embedding_scale) +
+            " residual_scale=" + std::to_string(residual_scale) +
+            " logit_scale=" + std::to_string(logit_scale));
+    }
+
+    // attention.scale -> standard attention with a Gemma-style Q pre-scale.
+    // llama.cpp: kq_scale = f_attention_scale > 0 ? f_attention_scale
+    //                                          : 1/sqrt(head_dim).
+    const float attention_scale =
+        static_cast<float>(loader.get_metadata_float(arch + ".attention.scale", 0.0));
+    if (attention_scale > 0.0f) {
+        // Attention's own kq scale becomes attention_scale, i.e. the standard
+        // 1/sqrt(head_dim) times (attention_scale * sqrt(head_dim)) applied to
+        // Q. The transform is exact for ANY attention_scale: the kq product
+        // QK is linear in Q, so pre-scaling Q by attention_scale*sqrt(head_dim)
+        // reproduces kq_scale == attention_scale with the untouched kernels.
+        cfg.rope_q_scale =
+            attention_scale * std::sqrt(static_cast<float>(cfg.head_dim));
+    }
+
+    cfg.use_neox_rope = true;  // llama.cpp-converted weights: interleaved layout
+    cfg.rope_type = RopeType::NeoX;
+    cfg.ffn_type = FFNType::SiLUGated;
+    return cfg;
+}
+
 // DFlash / DSPark: lightweight standalone drafter for speculative decoding.
 // Decoder layers are plain GQA transformer blocks; the target model's token
 // embedding and lm_head are shared, and the encoder fuses hidden states taken

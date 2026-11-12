@@ -5,7 +5,8 @@
 // MMQ / matrix-dequant kernel?" queries. Shared by the unified kernel
 // selector (kernel_selector.cpp) and the matmul launchers (matmul_cuda.cpp).
 // The dispatch arrays themselves are declared in forge/cuda_kernels.h and
-// defined in cuda_gemv_instances.cu / cuda_mmq.cu.
+// defined in cuda_gemv_instances.cu (generated from kernel_manifest.yaml;
+// mmq_dispatch moved out of cuda_mmq.cu so the manifest is the single source).
 // =========================================================================
 
 #pragma once

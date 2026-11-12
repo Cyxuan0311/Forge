@@ -553,6 +553,11 @@ int run_cli(const CliArgs& args) {
     model.set_offload_embedding(args.common.offload_embedding);
     model.set_prefetch(args.common.prefetch);
 
+    // Load-side mixed-precision requant policy (e.g. q3_k_m): applied during
+    // model.load() so eligible quantized weights are requantized to lower bits by
+    // tensor name. A disabled preset (default) is a no-op.
+    model.set_quant_policy(args.quant_policy);
+
     // --info only prints metadata, so it must never offload weights. With the
     // default -ngl -1 (all layers on GPU) a model larger than VRAM died here
     // ("CUDA malloc failed" -> uncaught -> core dump) before printing anything.

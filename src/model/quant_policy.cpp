@@ -132,197 +132,443 @@ static void quantize_q4_0_cpu(const float* data, uint8_t* q_data, int n) {
     }
 }
 
-// Q4_K: 144 bytes / 256 elements. 使用子块 scale/min 正确处理负值。
-// 反量化公式: out = d * sc * qs_val - dmin * m, qs_val ∈ [0,15]
+// Q4_K: 144 bytes / 256 elements.
+//
+// Single super-block scale: sc_j = m_j = 1 for all 8 sub-blocks, so EVERY
+// decoder (dequantize_q4_k_row, CUDA GEMV/MMQ, KV materialize, fused attn)
+// reads y = d*q - dmin with q in [0,15]. This is exactly the scheme of the
+// validated KV-cache encoder in kv_cache.cpp; one scale per 256 elements is a
+// little lossier than llama.cpp's per-sub-block fit but is exact up to 4-bit
+// rounding and, crucially, matches all decoders byte-for-byte.
+//
+// The previous implementation used a q4_0-style qs grouping (low/high nibble
+// of qs[j*16+l] holding elements j*32+l / j*32+16+l), which does NOT match the
+// K-quant 64-element grouping (low nibble of qs[g*32+l] = element g*64+l,
+// high nibble = g*64+32+l). It also divided d by 63, pushing small weights into
+// fp16 subnormal/zero. Both made requantized weights pure garbage.
 static void quantize_q4_k_cpu(const float* data, uint8_t* q_data, int n) {
     constexpr int QK = 256;
-    int nb = (n + QK - 1) / QK;
+    const int nb = (n + QK - 1) / QK;
+    const uint8_t ones[8] = {1, 1, 1, 1, 1, 1, 1, 1};
     for (int b = 0; b < nb; ++b) {
-        int bs = b * QK;
-        uint8_t* block = q_data + b * 144;
-        // 遍历 8 个子块，收集 sc/m 信息
-        uint8_t sc_arr[8] = {}, m_arr[8] = {};
-        float sub_max[8] = {}, sub_min[8] = {};
-        for (int j = 0; j < 8; ++j) {
-            for (int l = 0; l < 32; ++l) {
-                int idx = bs + j * 32 + l;
-                float v = (idx < n) ? data[idx] : 0.0f;
-                if (l == 0) { sub_max[j] = sub_min[j] = v; }
-                else { sub_max[j] = std::max(sub_max[j], v); sub_min[j] = std::min(sub_min[j], v); }
-            }
+        const int bs = b * QK;
+        uint8_t* block = q_data + static_cast<size_t>(b) * 144;
+        float lo = 0.0f, hi = 0.0f;
+        for (int i = 0; i < QK; ++i) {
+            const int idx = bs + i;
+            const float v = (idx < n) ? data[idx] : 0.0f;
+            lo = std::min(lo, v);
+            hi = std::max(hi, v);
         }
-        // 计算超块 d / dmin
-        float max_sc = 0, max_m = 0;
-        for (int j = 0; j < 8; ++j) {
-            float range = sub_max[j] - sub_min[j];
-            max_sc = std::max(max_sc, range / 15.0f);
-            max_m  = std::max(max_m, std::fabs(sub_min[j]));
-        }
-        float d = max_sc / 63.0f;    if (d == 0) d = 1.0f;
-        float dm = max_m / 63.0f;    if (dm == 0) dm = 1.0f;
-        uint16_t df = fp32_to_fp16(d), dminf = fp32_to_fp16(dm);
+        const float offset = std::max(0.0f, -lo);
+        float d = (hi + offset) / 15.0f;
+        if (!(d > 0.0f)) d = 1.0f;
+        const uint16_t df = fp32_to_fp16(d);
+        const uint16_t dminf = fp32_to_fp16(offset);
         std::memcpy(block, &df, 2);
         std::memcpy(block + 2, &dminf, 2);
-        for (int j = 0; j < 8; ++j) {
-            float range = sub_max[j] - sub_min[j];
-            sc_arr[j] = static_cast<uint8_t>(std::min(63.0f, std::round(range / (15.0f * d))));
-            m_arr[j]  = static_cast<uint8_t>(std::min(63.0f, std::round(-sub_min[j] / dm)));
-            if (sc_arr[j] == 0) sc_arr[j] = 1;
+        encode_scales_k4(ones, ones, block + 4);
+
+        // Quantize with the fp16-rounded values the decoders actually use.
+        float d_r = fp16_to_fp32(df);
+        if (!(d_r > 0.0f)) d_r = 1.0f;  // fp16 underflow guard
+        const float off_r = fp16_to_fp32(dminf);
+        uint8_t L[QK];
+        for (int i = 0; i < QK; ++i) {
+            const int idx = bs + i;
+            const float v = (idx < n) ? data[idx] : 0.0f;
+            int q = static_cast<int>(std::round((v + off_r) / d_r));
+            L[i] = static_cast<uint8_t>(std::max(0, std::min(15, q)));
         }
-        encode_scales_k4(sc_arr, m_arr, block + 4);
-        // 量化每个元素: qs_val = round((data + dmin*m) / (d*sc)), clamp [0,15]
         uint8_t* qs = block + 16;
-        for (int j = 0; j < 8; ++j) {
-            float inv_scale = (d * sc_arr[j] != 0) ? 1.0f / (d * sc_arr[j]) : 0;
-            float offset = dm * m_arr[j];
-            for (int l = 0; l < 16; ++l) {
-                int i0 = bs + j * 32 + l, i1 = i0 + 16;
-                float v0 = (i0 < n) ? data[i0] : -offset;
-                float v1 = (i1 < n) ? data[i1] : -offset;
-                int q0 = static_cast<int>(std::round((v0 + offset) * inv_scale));
-                int q1 = static_cast<int>(std::round((v1 + offset) * inv_scale));
-                q0 = std::max(0, std::min(15, q0));
-                q1 = std::max(0, std::min(15, q1));
-                qs[j * 16 + l] = static_cast<uint8_t>(q0 | (q1 << 4));
-            }
-        }
+        for (int g = 0; g < 4; ++g)
+            for (int l = 0; l < 32; ++l)
+                qs[g * 32 + l] = static_cast<uint8_t>(L[g * 64 + l] |
+                                                      (L[g * 64 + 32 + l] << 4));
     }
 }
 
-// Q5_K: 176 bytes / 256 elements. 与 Q4_K 类似但 5-bit (qs_val ∈ [0,31])
+// Q5_K: 176 bytes / 256 elements. Same single-super-block-scale scheme as
+// Q4_K, but 5-bit quants: low 4 bits in ql, 5th bit in qh. Every decoder reads
+// y = d*(ql_nibble + 16*qh_bit) - dmin, q in [0,31].
 static void quantize_q5_k_cpu(const float* data, uint8_t* q_data, int n) {
     constexpr int QK = 256;
-    int nb = (n + QK - 1) / QK;
+    const int nb = (n + QK - 1) / QK;
+    const uint8_t ones[8] = {1, 1, 1, 1, 1, 1, 1, 1};
     for (int b = 0; b < nb; ++b) {
-        int bs = b * QK;
-        uint8_t* block = q_data + b * 176;
-        uint8_t sc_arr[8] = {}, m_arr[8] = {};
-        float sub_max[8] = {}, sub_min[8] = {};
-        // Q5_K 子块: 4 × 64 元素, 每块 2 组 (sc, m)
-        for (int j = 0; j < 8; ++j) {
-            for (int l = 0; l < 32; ++l) {
-                int idx = bs + j * 32 + l;
-                float v = (idx < n) ? data[idx] : 0.0f;
-                if (l == 0) { sub_max[j] = sub_min[j] = v; }
-                else { sub_max[j] = std::max(sub_max[j], v); sub_min[j] = std::min(sub_min[j], v); }
-            }
+        const int bs = b * QK;
+        uint8_t* block = q_data + static_cast<size_t>(b) * 176;
+        float lo = 0.0f, hi = 0.0f;
+        for (int i = 0; i < QK; ++i) {
+            const int idx = bs + i;
+            const float v = (idx < n) ? data[idx] : 0.0f;
+            lo = std::min(lo, v);
+            hi = std::max(hi, v);
         }
-        float max_sc = 0, max_m = 0;
-        for (int j = 0; j < 8; ++j) {
-            max_sc = std::max(max_sc, (sub_max[j] - sub_min[j]) / 31.0f);
-            max_m  = std::max(max_m, std::fabs(sub_min[j]));
-        }
-        float d = max_sc / 63.0f;    if (d == 0) d = 1.0f;
-        float dm = max_m / 63.0f;    if (dm == 0) dm = 1.0f;
-        uint16_t df = fp32_to_fp16(d), dminf = fp32_to_fp16(dm);
+        const float offset = std::max(0.0f, -lo);
+        float d = (hi + offset) / 31.0f;
+        if (!(d > 0.0f)) d = 1.0f;
+        const uint16_t df = fp32_to_fp16(d);
+        const uint16_t dminf = fp32_to_fp16(offset);
         std::memcpy(block, &df, 2);
         std::memcpy(block + 2, &dminf, 2);
-        for (int j = 0; j < 8; ++j) {
-            sc_arr[j] = static_cast<uint8_t>(std::min(63.0f, std::round((sub_max[j] - sub_min[j]) / (31.0f * d))));
-            m_arr[j]  = static_cast<uint8_t>(std::min(63.0f, std::round(-sub_min[j] / dm)));
-            if (sc_arr[j] == 0) sc_arr[j] = 1;
+        encode_scales_k4(ones, ones, block + 4);
+
+        float d_r = fp16_to_fp32(df);
+        if (!(d_r > 0.0f)) d_r = 1.0f;
+        const float off_r = fp16_to_fp32(dminf);
+        uint8_t L[QK];
+        for (int i = 0; i < QK; ++i) {
+            const int idx = bs + i;
+            const float v = (idx < n) ? data[idx] : 0.0f;
+            int q = static_cast<int>(std::round((v + off_r) / d_r));
+            L[i] = static_cast<uint8_t>(std::max(0, std::min(31, q)));
         }
-        encode_scales_k4(sc_arr, m_arr, block + 4);
         uint8_t* qh = block + 16;
         uint8_t* ql = block + 48;
         std::memset(qh, 0, 32);
-        // 每 64 元素一组: 32 个低 nibble + 32 个高 nibble
-        // u1/u2 掩码对应 qh 的 bit 位 (参考 dequantize_q5_k_row)
-        for (int grp = 0; grp < 4; ++grp) {
-            int grp_base = grp * 64;
+        // 4 groups of 64 elements; qh[l] bit (2*g) / (2*g+1) is the 5th bit
+        // of element g*64+l / g*64+32+l (matches dequantize_q5_k_row).
+        for (int g = 0; g < 4; ++g) {
             for (int l = 0; l < 32; ++l) {
-                // 前半 32 元素
-                int i0 = bs + grp_base + l;
-                int i1 = bs + grp_base + l + 32;
-                float offset0 = dm * m_arr[grp * 2], offset1 = dm * m_arr[grp * 2 + 1];
-                float inv0 = (d * sc_arr[grp * 2] != 0) ? 1.0f / (d * sc_arr[grp * 2]) : 0;
-                float inv1 = (d * sc_arr[grp * 2 + 1] != 0) ? 1.0f / (d * sc_arr[grp * 2 + 1]) : 0;
-                float v0 = (i0 < n) ? data[i0] : -offset0;
-                float v1 = (i1 < n) ? data[i1] : -offset1;
-                int q0 = static_cast<int>(std::round((v0 + offset0) * inv0));
-                int q1 = static_cast<int>(std::round((v1 + offset1) * inv1));
-                q0 = std::max(0, std::min(31, q0));
-                q1 = std::max(0, std::min(31, q1));
-                ql[grp * 32 + l] = static_cast<uint8_t>((q0 & 0xF) | ((q1 & 0xF) << 4));
-                if (q0 & 0x10) qh[l] |= (1 << (grp * 2));
-                if (q1 & 0x10) qh[l] |= (1 << (grp * 2 + 1));
+                const uint8_t a = L[g * 64 + l];
+                const uint8_t c = L[g * 64 + 32 + l];
+                ql[g * 32 + l] = static_cast<uint8_t>((a & 0xF) | ((c & 0xF) << 4));
+                if (a & 0x10) qh[l] |= static_cast<uint8_t>(1u << (2 * g));
+                if (c & 0x10) qh[l] |= static_cast<uint8_t>(1u << (2 * g + 1));
             }
         }
     }
 }
 
-// Q6_K: 210 bytes / 256 elements. 有符号 6-bit, int8 子块 scale.
-// 反量化: out = d * int8(sc) * (q6_val - 32), q6_val ∈ [0,63]
+// Q6_K: 210 bytes / 256 elements. Layout ql[128] + qh[64] + sc[16] + d[2].
+// Single super-block scale: all int8 sub-block scales = 1, so every decoder
+// reads y = d * (q - 32), q in [0,63]. The previous implementation looped
+// k=0..16 and OR'd 16 different elements into the SAME ql/qh byte, producing
+// pure noise; it also recomputed sc_g[is+{0,2,4,6}] 32 times per group.
 static void quantize_q6_k_cpu(const float* data, uint8_t* q_data, int n) {
     constexpr int QK = 256;
-    int nb = (n + QK - 1) / QK;
+    const int nb = (n + QK - 1) / QK;
     for (int b = 0; b < nb; ++b) {
-        int bs = b * QK;
-        uint8_t* block = q_data + b * 210;
+        const int bs = b * QK;
+        uint8_t* block = q_data + static_cast<size_t>(b) * 210;
         uint8_t* ql = block;
         uint8_t* qh = ql + 128;
         int8_t* sc = reinterpret_cast<int8_t*>(qh + 64);
-        // 计算超块 d: 使 int8(sc) × (q6-32) 覆盖最大范围
-        float max_abs = 0;
+
+        float max_abs = 0.0f;
         for (int i = 0; i < QK; ++i) {
-            int idx = bs + i;
+            const int idx = bs + i;
             if (idx < n) max_abs = std::max(max_abs, std::fabs(data[idx]));
         }
-        // d * 127 * 31 ≥ max_abs  →  d = max_abs / (127*31)
-        float d = max_abs / (127.0f * 31.0f);
-        if (d == 0) d = 1.0f;
-        uint16_t df = fp32_to_fp16(d);
-        // 处理 2 个 128 元素组
-        for (int grp = 0; grp < 2; ++grp) {
-            int gb = bs + grp * 128;
-            uint8_t* ql_g = ql + grp * 64;
-            uint8_t* qh_g = qh + grp * 32;
-            int8_t* sc_g  = sc + grp * 8;
-            std::memset(ql_g, 0, 64);
-            std::memset(qh_g, 0, 32);
+        // q-32 spans [-32, 31]; use 31 so the positive side is exact.
+        float d = max_abs / 31.0f;
+        if (!(d > 0.0f)) d = 1.0f;
+        const uint16_t df = fp32_to_fp16(d);
+        float d_r = fp16_to_fp32(df);
+        if (!(d_r > 0.0f)) d_r = 1.0f;  // fp16 underflow guard
+
+        for (int i = 0; i < 16; ++i) sc[i] = 1;
+        uint8_t L[QK];
+        for (int i = 0; i < QK; ++i) {
+            const int idx = bs + i;
+            const float v = (idx < n) ? data[idx] : 0.0f;
+            int q = static_cast<int>(std::round(v / d_r)) + 32;
+            L[i] = static_cast<uint8_t>(std::max(0, std::min(63, q)));
+        }
+        // 2 groups of 128 elements; ql low/high nibble and qh 2-bit high parts
+        // exactly mirror dequantize_q6_k_row's q1/q2/q3/q4 extraction.
+        for (int g = 0; g < 2; ++g) {
+            uint8_t* ql_g = ql + g * 64;
+            uint8_t* qh_g = qh + g * 32;
             for (int l = 0; l < 32; ++l) {
-                int is = l / 16;  // scale index: 0 or 1
-                // 找该子块 (16 元素) 的 amax
-                float amax0 = 0, amax1 = 0, amax2 = 0, amax3 = 0;
-                for (int k = 0; k < 16; ++k) {
-                    int idx0 = gb + l + k;       if (idx0 < n) amax0 = std::max(amax0, std::fabs(data[idx0]));
-                    int idx1 = gb + l + 32 + k;  if (idx1 < n) amax1 = std::max(amax1, std::fabs(data[idx1]));
-                    int idx2 = gb + l + 64 + k;  if (idx2 < n) amax2 = std::max(amax2, std::fabs(data[idx2]));
-                    int idx3 = gb + l + 96 + k;  if (idx3 < n) amax3 = std::max(amax3, std::fabs(data[idx3]));
-                }
-                sc_g[is + 0] = static_cast<int8_t>(std::max(-127, std::min(127, static_cast<int>(std::round(amax0 / (d * 31.0f))))));
-                sc_g[is + 2] = static_cast<int8_t>(std::max(-127, std::min(127, static_cast<int>(std::round(amax1 / (d * 31.0f))))));
-                sc_g[is + 4] = static_cast<int8_t>(std::max(-127, std::min(127, static_cast<int>(std::round(amax2 / (d * 31.0f))))));
-                sc_g[is + 6] = static_cast<int8_t>(std::max(-127, std::min(127, static_cast<int>(std::round(amax3 / (d * 31.0f))))));
-                if (sc_g[is + 0] == 0) sc_g[is + 0] = 1;
-                if (sc_g[is + 2] == 0) sc_g[is + 2] = 1;
-                if (sc_g[is + 4] == 0) sc_g[is + 4] = 1;
-                if (sc_g[is + 6] == 0) sc_g[is + 6] = 1;
-                for (int k = 0; k < 16; ++k) {
-                    auto q6 = [&](int idx, int8_t s) -> int {
-                        float v = (idx < n) ? data[idx] : 0;
-                        float scale = d * s;
-                        int q = (scale != 0) ? static_cast<int>(std::round(v / scale)) + 32 : 32;
-                        return std::max(0, std::min(63, q));
-                    };
-                    int idx0 = gb + l + k;
-                    int idx1 = gb + l + 32 + k;
-                    int idx2 = gb + l + 64 + k;
-                    int idx3 = gb + l + 96 + k;
-                    int q0 = q6(idx0, sc_g[is + 0]);
-                    int q1 = q6(idx1, sc_g[is + 2]);
-                    int q2 = q6(idx2, sc_g[is + 4]);
-                    int q3 = q6(idx3, sc_g[is + 6]);
-                    // ql: 低 4 bit (q0,q2 共享 byte, q1,q3 共享 byte)
-                    ql_g[l]      |= static_cast<uint8_t>((q0 & 0xF) | ((q2 & 0xF) << 4));
-                    ql_g[l + 32] |= static_cast<uint8_t>((q1 & 0xF) | ((q3 & 0xF) << 4));
-                    // qh: 高 2 bit
-                    qh_g[l] |= static_cast<uint8_t>(((q0 >> 4) & 3) | (((q1 >> 4) & 3) << 2) |
-                                                     (((q2 >> 4) & 3) << 4) | (((q3 >> 4) & 3) << 6));
-                }
+                const uint8_t a = L[g * 128 + 0 + l];
+                const uint8_t c = L[g * 128 + 32 + l];
+                const uint8_t e = L[g * 128 + 64 + l];
+                const uint8_t f = L[g * 128 + 96 + l];
+                ql_g[l]      = static_cast<uint8_t>((a & 0xF) | ((e & 0xF) << 4));
+                ql_g[l + 32] = static_cast<uint8_t>((c & 0xF) | ((f & 0xF) << 4));
+                qh_g[l] = static_cast<uint8_t>(((a >> 4) & 3) | (((c >> 4) & 3) << 2) |
+                                               (((e >> 4) & 3) << 4) | (((f >> 4) & 3) << 6));
             }
         }
-        std::memcpy(block + 208, &df, 2);
+        std::memcpy(sc + 16, &df, 2);
+    }
+}
+
+// ---- Q2_K / Q3_K CPU quantizers (load-side requant targets) ----
+// 端口自 llama.cpp quantize_row_q{N}_K_ref，与 dequantize_q{N}_k_row 互逆。
+// 仅用于 requant_tensor 的加载侧格式转换（零 CUDA）。
+
+static inline int nearest_int(float fval) {
+    float val = fval + 12582912.f;
+    int i; std::memcpy(&i, &val, sizeof(int));
+    return (i & 0x007fffff) - 0x00400000;
+}
+
+// 子块标量化（Q2_K 用）：返回步长 scale，并通过 the_min 输出偏移 (-min)。
+static float make_qkx2_quants(int n, int nmax, const float* x, const float* weights,
+                              uint8_t* L, float* the_min, uint8_t* Laux,
+                              float rmin, float rdelta, int nstep, bool use_mad) {
+    float min = x[0];
+    float max = x[0];
+    float sum_w = weights[0];
+    float sum_x = sum_w * x[0];
+    for (int i = 1; i < n; ++i) {
+        if (x[i] < min) min = x[i];
+        if (x[i] > max) max = x[i];
+        float w = weights[i];
+        sum_w += w;
+        sum_x += w * x[i];
+    }
+    if (min > 0) min = 0;
+    if (max == min) {
+        for (int i = 0; i < n; ++i) L[i] = 0;
+        *the_min = -min;
+        return 0.f;
+    }
+    float iscale = nmax / (max - min);
+    float scale = 1 / iscale;
+    float best_error = 0;
+    for (int i = 0; i < n; ++i) {
+        int l = nearest_int(iscale * (x[i] - min));
+        L[i] = static_cast<uint8_t>(std::max(0, std::min(nmax, l)));
+        float diff = scale * L[i] + min - x[i];
+        diff = use_mad ? std::fabs(diff) : diff * diff;
+        best_error += weights[i] * diff;
+    }
+    if (nstep < 1) {
+        *the_min = -min;
+        return scale;
+    }
+    for (int is = 0; is <= nstep; ++is) {
+        iscale = (rmin + rdelta * is + nmax) / (max - min);
+        float sum_l = 0, sum_l2 = 0, sum_xl = 0;
+        for (int i = 0; i < n; ++i) {
+            int l = nearest_int(iscale * (x[i] - min));
+            l = std::max(0, std::min(nmax, l));
+            Laux[i] = static_cast<uint8_t>(l);
+            float w = weights[i];
+            sum_l += w * l;
+            sum_l2 += w * l * l;
+            sum_xl += w * l * x[i];
+        }
+        float D = sum_w * sum_l2 - sum_l * sum_l;
+        if (D > 0) {
+            float this_scale = (sum_w * sum_xl - sum_x * sum_l) / D;
+            float this_min = (sum_l2 * sum_x - sum_l * sum_xl) / D;
+            if (this_min > 0) {
+                this_min = 0;
+                this_scale = sum_xl / sum_l2;
+            }
+            float cur_error = 0;
+            for (int i = 0; i < n; ++i) {
+                float diff = this_scale * Laux[i] + this_min - x[i];
+                diff = use_mad ? std::fabs(diff) : diff * diff;
+                cur_error += weights[i] * diff;
+            }
+            if (cur_error < best_error) {
+                for (int i = 0; i < n; ++i) L[i] = Laux[i];
+                best_error = cur_error;
+                scale = this_scale;
+                min = this_min;
+            }
+        }
+    }
+    *the_min = -min;
+    return scale;
+}
+
+// 子块标量化（Q3_K 用）：do_rmse=true 路径。
+static float make_q3_quants(int n, int nmax, const float* x, int8_t* L, bool do_rmse) {
+    float max = 0;
+    float amax = 0;
+    for (int i = 0; i < n; ++i) {
+        float ax = std::fabs(x[i]);
+        if (ax > amax) { amax = ax; max = x[i]; }
+    }
+    if (amax < 1e-15f) {
+        for (int i = 0; i < n; ++i) L[i] = 0;
+        return 0.f;
+    }
+    float iscale = -nmax / max;
+    if (do_rmse) {
+        float sumlx = 0, suml2 = 0;
+        for (int i = 0; i < n; ++i) {
+            int l = nearest_int(iscale * x[i]);
+            l = std::max(-nmax, std::min(nmax - 1, l));
+            L[i] = static_cast<int8_t>(l);
+            float w = x[i] * x[i];
+            sumlx += w * x[i] * l;
+            suml2 += w * l * l;
+        }
+        for (int itry = 0; itry < 5; ++itry) {
+            int n_changed = 0;
+            for (int i = 0; i < n; ++i) {
+                float w = x[i] * x[i];
+                float slx = sumlx - w * x[i] * L[i];
+                if (slx > 0) {
+                    float sl2 = suml2 - w * L[i] * L[i];
+                    int new_l = nearest_int(x[i] * sl2 / slx);
+                    new_l = std::max(-nmax, std::min(nmax - 1, new_l));
+                    if (new_l != L[i]) {
+                        slx += w * x[i] * new_l;
+                        sl2 += w * new_l * new_l;
+                        if (sl2 > 0 && slx * slx * suml2 > sumlx * sumlx * sl2) {
+                            L[i] = static_cast<int8_t>(new_l);
+                            sumlx = slx; suml2 = sl2;
+                            ++n_changed;
+                        }
+                    }
+                }
+            }
+            if (!n_changed) break;
+        }
+        for (int i = 0; i < n; ++i) L[i] = static_cast<int8_t>(L[i] + nmax);
+        return suml2 > 0.0f ? sumlx / suml2 : 0.0f;
+    }
+    for (int i = 0; i < n; ++i) {
+        int l = nearest_int(iscale * x[i]);
+        l = std::max(-nmax, std::min(nmax - 1, l));
+        L[i] = static_cast<int8_t>(l + nmax);
+    }
+    return 1 / iscale;
+}
+
+static void quantize_q2_k_cpu(const float* data, uint8_t* q_data, int n) {
+    constexpr int QK_K = 256;
+    constexpr int BLK = 84;
+    int nb = (n + QK_K - 1) / QK_K;
+    for (int b = 0; b < nb; ++b) {
+        int bs = b * QK_K;
+        uint8_t* block = q_data + b * BLK;
+        float xbuf[QK_K];
+        int count = std::min(QK_K, n - bs);
+        for (int i = 0; i < QK_K; ++i) xbuf[i] = (i < count) ? data[bs + i] : 0.0f;
+        const float* x = xbuf;
+
+        uint8_t L[QK_K]; std::memset(L, 0, sizeof(L));
+        uint8_t Laux[16];
+        float weights[16], mins[QK_K / 16], scales[QK_K / 16];
+        const float q4scale = 15.f;
+
+        float max_scale = 0, max_min = 0;
+        for (int j = 0; j < QK_K / 16; ++j) {
+            for (int l = 0; l < 16; ++l) weights[l] = std::fabs(x[16 * j + l]);
+            scales[j] = make_qkx2_quants(16, 3, x + 16 * j, weights, L + 16 * j, &mins[j], Laux, -0.5f, 0.1f, 15, true);
+            if (scales[j] > max_scale) max_scale = scales[j];
+            if (mins[j] > max_min) max_min = mins[j];
+        }
+
+        uint8_t sb[16]; std::memset(sb, 0, 16);
+        if (max_scale > 0) {
+            float iscale = q4scale / max_scale;
+            for (int j = 0; j < 16; ++j)
+                sb[j] = static_cast<uint8_t>(std::max(0, std::min(15, nearest_int(iscale * scales[j]))));
+            uint16_t df = fp32_to_fp16(max_scale / q4scale);
+            std::memcpy(block + 80, &df, 2);
+        } else {
+            uint16_t df = fp32_to_fp16(0.f);
+            std::memcpy(block + 80, &df, 2);
+        }
+        if (max_min > 0) {
+            float iscale = q4scale / max_min;
+            for (int j = 0; j < 16; ++j)
+                sb[j] |= static_cast<uint8_t>(std::max(0, std::min(15, nearest_int(iscale * mins[j]))) << 4);
+            uint16_t dmf = fp32_to_fp16(max_min / q4scale);
+            std::memcpy(block + 82, &dmf, 2);
+        } else {
+            uint16_t dmf = fp32_to_fp16(0.f);
+            std::memcpy(block + 82, &dmf, 2);
+        }
+
+        for (int j = 0; j < 16; ++j) {
+            float d = fp16_to_fp32(*reinterpret_cast<uint16_t*>(block + 80)) * (sb[j] & 0xF);
+            if (d == 0) continue;
+            float dm = fp16_to_fp32(*reinterpret_cast<uint16_t*>(block + 82)) * (sb[j] >> 4);
+            for (int ii = 0; ii < 16; ++ii) {
+                int l = nearest_int((x[16 * j + ii] + dm) / d);
+                l = std::max(0, std::min(3, l));
+                L[16 * j + ii] = static_cast<uint8_t>(l);
+            }
+        }
+
+        uint8_t qs[64]; std::memset(qs, 0, 64);
+        for (int j = 0; j < QK_K; j += 128) {
+            for (int l = 0; l < 32; ++l)
+                qs[j / 4 + l] = static_cast<uint8_t>(L[j + l] | (L[j + l + 32] << 2) | (L[j + l + 64] << 4) | (L[j + l + 96] << 6));
+        }
+        std::memcpy(block, sb, 16);
+        std::memcpy(block + 16, qs, 64);
+    }
+}
+
+static void quantize_q3_k_cpu(const float* data, uint8_t* q_data, int n) {
+    constexpr int QK_K = 256;
+    constexpr int BLK = 110;
+    int nb = (n + QK_K - 1) / QK_K;
+    for (int b = 0; b < nb; ++b) {
+        int bs = b * QK_K;
+        uint8_t* block = q_data + b * BLK;
+        float xbuf[QK_K];
+        int count = std::min(QK_K, n - bs);
+        for (int i = 0; i < QK_K; ++i) xbuf[i] = (i < count) ? data[bs + i] : 0.0f;
+        const float* x = xbuf;
+
+        int8_t L[QK_K]; std::memset(L, 0, sizeof(L));
+        float scales[QK_K / 16];
+
+        float max_scale = 0, amax = 0;
+        for (int j = 0; j < QK_K / 16; ++j) {
+            scales[j] = make_q3_quants(16, 4, x + 16 * j, L + 16 * j, true);
+            float scale = std::fabs(scales[j]);
+            if (scale > amax) { amax = scale; max_scale = scales[j]; }
+        }
+
+        uint8_t sb[12]; std::memset(sb, 0, 12);
+        if (max_scale) {
+            float iscale = -32.f / max_scale;
+            for (int j = 0; j < QK_K / 16; ++j) {
+                int8_t l = static_cast<int8_t>(nearest_int(iscale * scales[j]));
+                l = static_cast<int8_t>(std::max(-32, std::min(31, (int)l)) + 32);
+                if (j < 8) sb[j] = l & 0xF;
+                else sb[j - 8] |= ((l & 0xF) << 4);
+                l >>= 4;
+                sb[j % 4 + 8] |= (l << (2 * (j / 4)));
+            }
+            uint16_t df = fp32_to_fp16(1 / iscale);
+            std::memcpy(block + 108, &df, 2);
+        } else {
+            uint16_t df = fp32_to_fp16(0.f);
+            std::memcpy(block + 108, &df, 2);
+        }
+
+        for (int j = 0; j < QK_K / 16; ++j) {
+            int8_t sc = j < 8 ? static_cast<int8_t>(sb[j] & 0xF) : static_cast<int8_t>(sb[j - 8] >> 4);
+            sc = static_cast<int8_t>((sc | (((sb[8 + j % 4] >> (2 * (j / 4))) & 3) << 4)) - 32);
+            float d = fp16_to_fp32(*reinterpret_cast<uint16_t*>(block + 108)) * sc;
+            if (!d) continue;
+            for (int ii = 0; ii < 16; ++ii) {
+                int l = nearest_int(x[16 * j + ii] / d);
+                l = std::max(-4, std::min(3, l));
+                L[16 * j + ii] = static_cast<int8_t>(l + 4);
+            }
+        }
+
+        uint8_t hmask[32]; std::memset(hmask, 0, 32);
+        int m = 0; uint8_t hm = 1;
+        for (int j = 0; j < QK_K; ++j) {
+            if (L[j] > 3) { hmask[m] |= hm; L[j] -= 4; }
+            if (++m == QK_K / 8) { m = 0; hm <<= 1; }
+        }
+        uint8_t qs[64]; std::memset(qs, 0, 64);
+        for (int j = 0; j < QK_K; j += 128) {
+            for (int l = 0; l < 32; ++l)
+                qs[j / 4 + l] = static_cast<uint8_t>(L[j + l] | (L[j + l + 32] << 2) | (L[j + l + 64] << 4) | (L[j + l + 96] << 6));
+        }
+        std::memcpy(block, hmask, 32);
+        std::memcpy(block + 32, qs, 64);
+        std::memcpy(block + 96, sb, 12);
     }
 }
 
@@ -337,6 +583,8 @@ static bool quantize_dispatch(const float* fp32_data, uint8_t* q_data, int64_t n
     case DataType::Q4_K: quantize_q4_k_cpu(fp32_data, q_data, n); return true;
     case DataType::Q5_K: quantize_q5_k_cpu(fp32_data, q_data, n); return true;
     case DataType::Q6_K: quantize_q6_k_cpu(fp32_data, q_data, n); return true;
+    case DataType::Q2_K: quantize_q2_k_cpu(fp32_data, q_data, n); return true;
+    case DataType::Q3_K: quantize_q3_k_cpu(fp32_data, q_data, n); return true;
     default: return false;
     }
 }
@@ -344,12 +592,24 @@ static bool quantize_dispatch(const float* fp32_data, uint8_t* q_data, int64_t n
 // ---- select_quant_type: 按 GGUF tensor 名称模式匹配 ----
 
 DataType select_quant_type(const QuantPolicy& policy, const std::string& name) {
-    // output.weight → output_type (最高精度)
-    if (name == "output.weight") return policy.output_type;
-    // blk.N.attn_v.weight / blk.N.attn_v.bias → attn_wv_type
-    if (name.find("attn_v") != std::string::npos) return policy.attn_wv_type;
-    // blk.N.ffn_down.weight → ffn_down_type
-    if (name.find("ffn_down") != std::string::npos) return policy.ffn_down_type;
+    // 每类槽位仅在“显式区别于 default_type”时覆盖，否则回落默认，避免未设置的
+    // 槽位被误判为覆盖（与 QuantPolicy::enabled 的语义对称）。
+    // 注意：MoE 专家权重的名字（ffn_*_exps）包含 ffn_gate/up/down 子串，必须在
+    // 通用 ffn_* 分支之前匹配；attn_q_norm 等 norm 不应被 attn_q 命中，故用带点的
+    // 子串精确匹配投影权重。
+    auto cat = [&](DataType t) { return t != policy.default_type ? t : policy.default_type; };
+    if (name.find(".ffn_gate_exps.") != std::string::npos ||
+        name.find(".ffn_up_exps.")   != std::string::npos ||
+        name.find(".ffn_down_exps.")  != std::string::npos)
+        return cat(policy.moe_expert_type);
+    if (name == "output.weight") return cat(policy.output_type);
+    if (name.find("token_embd.") != std::string::npos) return cat(policy.emb_type);
+    if (name.find(".attn_v.") != std::string::npos) return cat(policy.attn_wv_type);
+    if (name.find(".attn_q.") != std::string::npos ||
+        name.find(".attn_k.") != std::string::npos) return cat(policy.attn_qk_type);
+    if (name.find(".ffn_gate.") != std::string::npos) return cat(policy.ffn_gate_type);
+    if (name.find(".ffn_up.") != std::string::npos) return cat(policy.ffn_up_type);
+    if (name.find(".ffn_down.") != std::string::npos) return cat(policy.ffn_down_type);
     return policy.default_type;
 }
 
@@ -386,8 +646,10 @@ TensorPtr requant_tensor(const TensorPtr& src, DataType target_type) {
             return src;
         }
         auto* q_data = static_cast<const uint8_t*>(cpu_src->data());
+        // NOTE: dequant_fn writes each row to dst[0..K) (uses `row` only for the
+        // *source* offset), so the destination must be advanced per row.
         for (int64_t r = 0; r < n_rows; ++r)
-            dequant_fn(q_data, fp32_data, static_cast<int>(K), static_cast<int>(r));
+            dequant_fn(q_data, fp32_data + r * K, static_cast<int>(K), static_cast<int>(r));
     } else {
         LOG_WARN("requant_tensor: unsupported source type " + dtype_name(cpu_src->dtype()));
         return src;

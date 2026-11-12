@@ -331,7 +331,11 @@ extern const GemvBatchFn gemv_batch_dispatch[26];
 // Pre-quantizes FP32 activations to Q8_1_mmq, then tiled dp4a dot products.
 using MmqFn = void (*)(const float*, const void*, float*, int, int, int, cudaStream_t);
 
-extern const MmqFn mmq_dispatch[20];
+// mmq_dispatch is defined in cuda_gemv_instances.cu (generated from
+// kernel_manifest.yaml). Sized via the exported mmq_dispatch_size so the
+// kernel selector never hard-codes the table length.
+extern const MmqFn mmq_dispatch[];
+extern const std::size_t mmq_dispatch_size;
 
 void launch_mmq_q3_k(const float* x, const void* q_weight, float* out, int M, int K, int N,
                      cudaStream_t stream = 0);
@@ -344,6 +348,8 @@ void launch_mmq_q4_0(const float* x, const void* q_weight, float* out, int M, in
 void launch_mmq_q6_k(const float* x, const void* q_weight, float* out, int M, int K, int N,
                      cudaStream_t stream = 0);
 void launch_mmq_q2_k(const float* x, const void* q_weight, float* out, int M, int K, int N,
+                     cudaStream_t stream = 0);
+void launch_mmq_q8_0(const float* x, const void* q_weight, float* out, int M, int K, int N,
                      cudaStream_t stream = 0);
 
 // ---- Fused kernels ----
@@ -905,6 +911,15 @@ void launch_fused_flash_attention_gqa_decode_q8_0(const float* Q, const void* q_
                                                   const float* mask_row = nullptr,
                                                   cudaStream_t stream = 0);
 
+// Q4_K fused GQA decode (online dequant). PoC only — not yet wired into the engine
+// router. Reads Q4_K-quantized KV blocks directly. head_dim must be a multiple of 256
+// (one Q4_K block per kv-head) to align with the contiguous KV store layout.
+void launch_fused_flash_attention_gqa_decode_q4_k(const float* Q, const void* q_K, const void* q_V,
+                                                  float* O, int kv_len, int num_heads,
+                                                  int num_kv_heads, int head_dim, size_t q_row_size,
+                                                  const float* mask_row = nullptr,
+                                                  cudaStream_t stream = 0);
+
 // Mixed-dtype fused GQA decode: K and V may be stored in different formats with
 // independent row sizes. k_fmt / v_fmt are 0 = q8_0, 1 = q4_0, 2 = f16.
 //
@@ -1048,6 +1063,11 @@ void launch_paged_flash_attention_gqa_decode_q8_0(
     float* O, int kv_len, int num_heads, int num_kv_heads, int head_dim, int page_size,
     size_t q_row_size, const float* mask_row = nullptr, int kv_start = 0, cudaStream_t stream = 0);
 
+void launch_paged_flash_attention_gqa_decode_q4_k(
+    const float* Q, void* const* k_page_ptrs, void* const* v_page_ptrs, const int32_t* page_ids,
+    float* O, int kv_len, int num_heads, int num_kv_heads, int head_dim, int page_size,
+    size_t q_row_size, const float* mask_row = nullptr, int kv_start = 0, cudaStream_t stream = 0);
+
 void launch_paged_flash_attention_gqa_decode_fp32(
     const float* Q, void* const* k_page_ptrs, void* const* v_page_ptrs, const int32_t* page_ids,
     float* O, int kv_len, int num_heads, int num_kv_heads, int head_dim, int page_size,
@@ -1094,6 +1114,7 @@ void launch_paged_flash_attention_gqa_decode_rows_q8_0_sinks(
 FORGE_DECL_PAGED_DECODE_ROWS(launch_paged_flash_attention_gqa_decode_rows_f16);
 FORGE_DECL_PAGED_DECODE_ROWS(launch_paged_flash_attention_gqa_decode_rows_q8_0);
 FORGE_DECL_PAGED_DECODE_ROWS(launch_paged_flash_attention_gqa_decode_rows_q4_0);
+FORGE_DECL_PAGED_DECODE_ROWS(launch_paged_flash_attention_gqa_decode_rows_q4_k);
 FORGE_DECL_PAGED_DECODE_ROWS(launch_paged_flash_attention_gqa_decode_rows_fp8_e4m3);
 FORGE_DECL_PAGED_DECODE_ROWS(launch_paged_flash_attention_gqa_decode_rows_fp8_e5m2);
 

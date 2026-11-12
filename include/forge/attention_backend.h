@@ -38,6 +38,7 @@ enum class CudaAttnBackend : int {
     FusedFp16,            // fused F16 KV decode/prefill (symmetric)
     FusedQ4_0,            // fused Q4_0 KV (symmetric)
     FusedQ8_0,            // fused Q8_0 KV (symmetric)
+    FusedQ4_K,            // fused Q4_K KV (symmetric, HEAD_DIM==256 only)
     FusedFp8E4M3,         // fused FP8-E4M3 KV (symmetric)
     FusedFp8E5M2,         // fused FP8-E5M2 KV (symmetric)
     FusedMixed,           // asymmetric K/V on contiguous storage (hd 64/96/128)
@@ -47,6 +48,7 @@ enum class CudaAttnBackend : int {
     PagedQ8_0,            // paged Q8_0 KV (symmetric)
     PagedFp8E4M3,         // paged FP8-E4M3 KV (symmetric)
     PagedFp8E5M2,         // paged FP8-E5M2 KV (symmetric)
+    PagedQ4_K,            // paged Q4_K KV (symmetric, HEAD_DIM==256 only)
     PagedMixed,           // asymmetric K/V on paged storage (hd 64/96/128)
     Unsupported
 };

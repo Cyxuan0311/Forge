@@ -251,6 +251,14 @@ target_include_directories(
                                        ${PROJECT_SOURCE_DIR}/src)
 add_test(NAME dequant-reference COMMAND forge-dequant-reference-test)
 
+# CPU scalar FP16 encode/decode at the subnormal boundary. The paged f16 KV
+# writer uses CUDA __float2half, while forge_infer (no USE_AVX2) uses the
+# scalar path; an off-by-one there made device/CPU bytes differ only for tiny
+# KV values. Deterministic IEEE-754 goldens, no CUDA required (host-only).
+add_executable(forge-f16-subnormal-test test_f16_subnormal.cpp)
+forge_link_native(forge-f16-subnormal-test)
+add_test(NAME f16-subnormal COMMAND forge-f16-subnormal-test)
+
 # Roadmap 2.5: prefill whole-segment quantized write (requires CUDA).
 add_executable(forge-kv-quant-segment-test test_kv_quant_segment.cpp)
 forge_link_native(forge-kv-quant-segment-test)
@@ -300,6 +308,27 @@ add_executable(
 target_include_directories(forge-dtype-contract-test
                            PRIVATE ${PROJECT_SOURCE_DIR}/include)
 add_test(NAME dtype-contract COMMAND forge-dtype-contract-test)
+
+# WP2 load-side format conversion: Q2_K / Q3_K requant round-trip (spec decoder as
+# oracle) + select_quant_type routing. Host-only (CPU quantizers + Forge decoders,
+# no CUDA). The Q2_K/Q3_K CPU encoders are new and must match the GGUF block layout
+# every decoder reads, so this is the regression net for that addition.
+add_executable(forge-q2k-q3k-requant-test test_q2k_q3k_requant.cpp)
+forge_link_native(forge-q2k-q3k-requant-test)
+target_include_directories(
+  forge-q2k-q3k-requant-test PRIVATE ${PROJECT_SOURCE_DIR}/include
+                                      ${PROJECT_SOURCE_DIR})
+add_test(NAME q2k-q3k-requant COMMAND forge-q2k-q3k-requant-test)
+
+# Q4_K / Q5_K / Q6_K load-side requant round-trip (spec decoder as oracle).
+# Guards the CPU K-type encoders used by --quant-policy q4_k_m, including the
+# MULTI-ROW case that catches the per-row dst offset bug. Host-only.
+add_executable(forge-q5k-q6k-quant-abs-test test_q5k_q6k_quant_abs.cpp)
+forge_link_native(forge-q5k-q6k-quant-abs-test)
+target_include_directories(
+  forge-q5k-q6k-quant-abs-test PRIVATE ${PROJECT_SOURCE_DIR}/include
+                                        ${PROJECT_SOURCE_DIR})
+add_test(NAME q5k-q6k-quant-abs COMMAND forge-q5k-q6k-quant-abs-test)
 
 # Agent module: tool-call dialect parsing (forge_text / xml_function /
 # qwen_json + auto-detect) and <think> reasoning separation. Pure host logic —
@@ -504,6 +533,23 @@ if(CUDAToolkit_FOUND)
   add_executable(forge-attention-backends-test test_attention_backends.cpp)
   forge_link_native(forge-attention-backends-test)
   add_test(NAME attention-backends COMMAND forge-attention-backends-test)
+
+  # WP3 (optimization item 5) Q4_K fused decode PoC: validates that reading Q4_K
+  # KV blocks directly (online dequant) matches the materialize-to-FP32 path, and
+  # reports the KV storage saving vs FP32 / Q8_0. CUDA-only. head_dim=256 only.
+  add_executable(forge-q4k-decode-poc-test test_q4k_decode_poc.cpp)
+  forge_link_native(forge-q4k-decode-poc-test)
+  add_test(NAME q4k-decode-poc COMMAND forge-q4k-decode-poc-test)
+
+  # Q4_K ABSOLUTE-accuracy net. The tests above build their reference by
+  # dequantizing the SAME bytes, so a quantizer whose format matches no decoder
+  # is still "self-consistent" and passes. This one decodes the bytes with a
+  # standalone GGUF block_q4_K decoder and compares to an independent FP32
+  # golden (plus an end-to-end fused-attention check and a detector-power
+  # self-check). CUDA-only.
+  add_executable(forge-q4k-quant-abs-test test_q4k_quant_abs.cpp)
+  forge_link_native(forge-q4k-quant-abs-test)
+  add_test(NAME q4k-quant-abs COMMAND forge-q4k-quant-abs-test)
 
   # M5 (WP3) FlashInfer external-oracle cross-validation: replays Forge's CUDA
   # attention backends against golden files produced by tests/oracle/gen_oracle.py

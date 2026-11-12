@@ -90,8 +90,14 @@ void register_core_types(py::module_& m) {
         .def_readwrite("attn_wv_type", &QuantPolicy::attn_wv_type)
         .def_readwrite("ffn_down_type", &QuantPolicy::ffn_down_type)
         .def_readwrite("output_type", &QuantPolicy::output_type)
+        .def_readwrite("attn_qk_type", &QuantPolicy::attn_qk_type)
+        .def_readwrite("ffn_gate_type", &QuantPolicy::ffn_gate_type)
+        .def_readwrite("ffn_up_type", &QuantPolicy::ffn_up_type)
+        .def_readwrite("emb_type", &QuantPolicy::emb_type)
+        .def_readwrite("moe_expert_type", &QuantPolicy::moe_expert_type)
         .def("enabled", &QuantPolicy::enabled)
-        .def_static("q4_k_m", &QuantPolicy::q4_k_m);
+        .def_static("q4_k_m", &QuantPolicy::q4_k_m)
+        .def_static("q3_k_m", &QuantPolicy::q3_k_m);
 
     // ---- SpeculativeConfig ----
     // SpeculativeConfig is an aggregate (no multi-arg constructor), so the legacy

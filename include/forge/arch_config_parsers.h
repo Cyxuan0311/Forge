@@ -8,6 +8,7 @@
 namespace forge {
 
 ModelConfig parse_llama_config(ModelLoader& loader, const std::string& arch);
+ModelConfig parse_granite_config(ModelLoader& loader, const std::string& arch);
 ModelConfig parse_mistral_config(ModelLoader& loader, const std::string& arch);
 ModelConfig parse_qwen_config(ModelLoader& loader, const std::string& arch);
 ModelConfig parse_qwen2_config(ModelLoader& loader, const std::string& arch);

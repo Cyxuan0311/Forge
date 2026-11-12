@@ -2104,59 +2104,95 @@ void launch_dequant_q8_0_matrix_fp16(const void* q_data, void* out, int N, int K
 // Simplified: uniform scale per 256-element block (dmin=0, all sub-scales=1)
 // Block format: fp16 d (2B) + fp16 dmin (2B) + scales[12] + qs[128] = 144B
 
+// Q4_K quantize -> STANDARD GGUF block_q4_K.
+//
+// Every Q4_K decoder in Forge (dequant_q4_k_matrix, dequantize_q4_k_row,
+// fused_attn_q4_k_decode_kernel, and the GGUF weight loaders) reads the same
+// standard layout: y = (d*sc_j)*q - (dmin*m_j), q in [0,15], d/dmin fp16,
+// sc_j/m_j 6-bit packed in scales[12], qs[128] with a 64-element grouping.
+//
+// We emit a valid block_q4_K with ONE scale for the whole 256-element super
+// block: sc_j = m_j = 1 for all 8 sub-blocks, so
+//   offset = max(0, -min(x)),  d = (max(x) + offset)/15
+//   q      = clamp(round((x + offset)/d), 0, 15)   ->  d*q - offset == x
+// up to 4-bit rounding. This is a plain uniform 4-bit quantizer (no llama.cpp
+// RMSE search) but the on-disk format is exact, so KV cache and GGUF weights
+// share the very same decoder. The previous encoder wrote a non-standard
+// "+8.5 zero point" with a different qs interleave; it was self-consistent
+// with nothing and produced a large DC offset (garbage attention output).
 __global__ void quantize_q4_k_matrix_kernel(const float* __restrict__ data,
                                             uint8_t* __restrict__ q_data, int num_rows,
                                             int row_len) {
-    const int QK_K = 256;
-    const int Q4_K_BLOCK_SIZE = 144;
-    int num_blocks_row = (row_len + QK_K - 1) / QK_K;
+    constexpr int QK_K = 256;
+    constexpr int Q4_K_BLOCK_SIZE = 144;
+    const int num_blocks_row = (row_len + QK_K - 1) / QK_K;
 
-    int row = blockIdx.x;
+    const int row = blockIdx.x;
     if (row >= num_rows)
         return;
 
     const float* row_data = data + row * row_len;
-    uint8_t* row_q = q_data + row * num_blocks_row * Q4_K_BLOCK_SIZE;
+    uint8_t* row_q = q_data + static_cast<size_t>(row) * num_blocks_row * Q4_K_BLOCK_SIZE;
 
     for (int bi = threadIdx.x; bi < num_blocks_row; bi += blockDim.x) {
-        int start = bi * QK_K;
-        int end = min(start + QK_K, row_len);
+        const int start = bi * QK_K;
+        const int end = min(start + QK_K, row_len);
+        uint8_t* bp = row_q + static_cast<size_t>(bi) * Q4_K_BLOCK_SIZE;
 
-        float amax = 0.0f;
+        float lo = 0.0f, hi = 0.0f;
         for (int i = start; i < end; ++i) {
-            amax = fmaxf(amax, fabsf(row_data[i]));
+            lo = fminf(lo, row_data[i]);
+            hi = fmaxf(hi, row_data[i]);
         }
-        float d = amax / 7.0f;
-        if (d == 0.0f)
+        const float offset = fmaxf(0.0f, -lo);
+        float d = (hi + offset) / 15.0f;
+        if (d <= 0.0f)
             d = 1.0f;
-        float id = 1.0f / d;
 
-        uint8_t* block_ptr = row_q + bi * Q4_K_BLOCK_SIZE;
-        // Store fp16 d/dmin as 16-bit stores (see q8_0 kernel comment about
-        // memcpy/byte-store clobbering by subsequent aliased writes).
-        {
-            __half d_half = __float2half(d);
-            uint16_t sd;
-            memcpy(&sd, &d_half, sizeof(uint16_t));
-            *reinterpret_cast<uint16_t*>(block_ptr) = sd;
-            __half dmin_half = __float2half(0.0f);
-            uint16_t sdm;
-            memcpy(&sdm, &dmin_half, sizeof(uint16_t));
-            *reinterpret_cast<uint16_t*>(block_ptr + 2) = sdm;
+        // fp16 d / dmin, stored as 16-bit writes (see q8_0 comment about
+        // aliased byte stores clobbering adjacent fields).
+        const __half d_h = __float2half(d);
+        const __half dm_h = __float2half(offset);
+        uint16_t d_bits, dm_bits;
+        memcpy(&d_bits, &d_h, sizeof(uint16_t));
+        memcpy(&dm_bits, &dm_h, sizeof(uint16_t));
+        *reinterpret_cast<uint16_t*>(bp) = d_bits;
+        *reinterpret_cast<uint16_t*>(bp + 2) = dm_bits;
+
+        // scales: sc_j = m_j = 1 for all 8 sub-blocks (standard 6-bit pack).
+        // j<4: s[j]=sc, s[j+4]=m; j>=4: s[j+4] = (sc&0xF)|((m&0xF)<<4),
+        // with the high-2 bits OR'ed into s[0..3]/s[4..7] (both zero here).
+        uint8_t* s = bp + 4;
+        for (int j = 0; j < 4; ++j) {
+            s[j] = 1;
+            s[j + 4] = 1;
+        }
+        for (int j = 4; j < 8; ++j)
+            s[j + 4] = 0x11;
+
+        // Match the decoder exactly: it uses fp16-rounded d/dmin, so quantize
+        // with those same rounded values (otherwise a scale mismatch appears).
+        float d_r = __half2float(d_h);
+        if (!(d_r > 0.0f))
+            d_r = 1.0f;  // fp16 underflow guard (all-zero / denormal block)
+        const float off_r = __half2float(dm_h);
+        const float inv_d = 1.0f / d_r;
+        uint8_t L[QK_K];
+        for (int i = 0; i < QK_K; ++i) {
+            const int idx = start + i;
+            const float v = (idx < end) ? row_data[idx] : 0.0f;
+            int q = static_cast<int>((v + off_r) * inv_d + 0.5f);
+            q = min(15, max(0, q));
+            L[i] = static_cast<uint8_t>(q);
         }
 
-        // Set all 6-bit scales to sc=1, m=0 → encoding: (m<<4)|sc = 0x01
-        memset(block_ptr + 4, 0x01, 12);
-
-        uint8_t* qs = block_ptr + 16;
-        for (int i = 0; i < 128; ++i) {
-            int idx0 = start + i;
-            int idx1 = start + i + 128;
-            float x0 = (idx0 < end) ? row_data[idx0] * id : 0.0f;
-            float x1 = (idx1 < end) ? row_data[idx1] * id : 0.0f;
-            uint8_t xi0 = min(15, max(0, (int)(x0 + 8.5f)));
-            uint8_t xi1 = min(15, max(0, (int)(x1 + 8.5f)));
-            qs[i] = (xi0 & 0x0F) | ((xi1 & 0x0F) << 4);
+        // Standard qs interleave: 4 groups of 64 elements, 32 bytes each,
+        // low nibble = first 32, high nibble = second 32.
+        uint8_t* qs = bp + 16;
+        for (int g = 0; g < 4; ++g) {
+            for (int l = 0; l < 32; ++l)
+                qs[g * 32 + l] = static_cast<uint8_t>(L[g * 64 + l] |
+                                                      (L[g * 64 + 32 + l] << 4));
         }
     }
 }
@@ -2847,17 +2883,12 @@ void launch_ring_gather(const float* src, float* dst, int kv_dim, int window,
                                                       host_row);
 }
 
-// ---- Linear (non-ring) SWA window gather ----
-// Quantized KV stores disable the ring buffer because a wrap would overwrite
-// physical rows still owned by dequantize_layer's incremental cursor. The
-// imperative path therefore enforces the window at READ time: for decode
-// (seq_len=1) it slices rows [max(0, total_len - n_swa), total_len) and passes
-// kv_len = min(total_len, n_swa) to attention. This kernel reproduces exactly
-// that view from the full FP32 mirror, writing it into a planned contiguous
-// [window, kv_dim] buffer so the graph needs no per-step Tensor/slice.
-//
-// Rows past the valid prefix are zeroed; attention only reads kv_len rows
-// (clamped by dev_dyn slot 2), so those rows are never consumed.
+// ---- Ring/linear KV gather (SWA layers, decode graph path) ----
+// Generalized from launch_ring_gather(): when src_rows > 0 the source is a
+// LINEAR (non-ring) store of that many rows and we gather the last `window`
+// rows in logical order (SWA read-side window); when src_rows <= 0 we fall back
+// to the rotated ring gather above. See launch_window_gather() doc in
+// cuda_kernels.h.
 __global__ void window_gather_kernel(const float* __restrict__ src, float* __restrict__ dst,
                                      int kv_dim, int window, int src_rows,
                                      const int64_t* __restrict__ dev_pos, int64_t host_row) {
@@ -2865,29 +2896,37 @@ __global__ void window_gather_kernel(const float* __restrict__ src, float* __res
     int64_t total = static_cast<int64_t>(window) * kv_dim;
     if (idx >= total)
         return;
-    int64_t l = idx / kv_dim;
+    int64_t l = idx / kv_dim;  // logical row in [0, window)
     int c = static_cast<int>(idx % kv_dim);
-    int64_t start_pos = dev_pos ? *dev_pos : host_row;
-    int64_t filled = start_pos + 1;                       // rows logically present
-    int64_t first = filled > window ? filled - window : 0; // slice start
-    int64_t src_row = first + l;
-    // Guard the not-yet-filled tail and any source bound.
-    if (l >= filled - first || src_row >= src_rows) {
-        dst[idx] = 0.0f;
+    if (src_rows > 0) {
+        // Linear tail-window: the most recent `window` rows of a linear source
+        // of `src_rows` rows, in linear (logical) order.
+        int64_t src_row = static_cast<int64_t>(src_rows) - window + l;
+        dst[idx] = src[src_row * kv_dim + c];
         return;
     }
-    dst[idx] = src[src_row * kv_dim + c];
+    // Ring rotation (identical to ring_gather_kernel).
+    int64_t start_pos = dev_pos ? *dev_pos : host_row;
+    int64_t filled = start_pos + 1;
+    int src_row;
+    if (filled <= window) {
+        src_row = static_cast<int>(l);
+    } else {
+        int64_t cursor = (start_pos + 1) % window;  // oldest position
+        src_row = static_cast<int>((cursor + l) % window);
+    }
+    dst[idx] = src[static_cast<int64_t>(src_row) * kv_dim + c];
 }
 
 void launch_window_gather(const float* src, float* dst, int kv_dim, int window, int src_rows,
                           const int64_t* dev_pos, int64_t host_row, cudaStream_t stream) {
-    if (!src || !dst || kv_dim <= 0 || window <= 0 || src_rows <= 0)
+    if (!src || !dst || kv_dim <= 0 || window <= 0)
         return;
     int64_t total = static_cast<int64_t>(window) * kv_dim;
     int threads = 256;
     int blocks = static_cast<int>((total + threads - 1) / threads);
     window_gather_kernel<<<blocks, threads, 0, stream>>>(src, dst, kv_dim, window, src_rows,
-                                                         dev_pos, host_row);
+                                                       dev_pos, host_row);
 }
 
 // ---- PTQ1_0 (Prism private ternary, GGUF type 143) ----

@@ -76,6 +76,11 @@ static void print_usage(const char* prog) {
             "       --offload-embedding    Offload token_embedding to GPU (default: on)\n"
            "       --no-offload-embedding Keep token_embedding on CPU during partial offload\n"
            "\n"
+           "Load-side mixed precision:\n"
+           "       --quant-policy NAME   Requant eligible weights at load time by tensor name:\n"
+           "                           q3_k_m (ffn_down->Q2_K, output->Q4_K, rest->Q3_K),\n"
+           "                           q4_k_m, none (default)\n"
+           "\n"
             "Speculative Decoding:\n"
             "       --spec                 Enable speculative decoding (n-gram, off by default)\n"
             "       --spec-mtp             Use bundled qwen35 DeepSeek-MTP head\n"
@@ -434,6 +439,22 @@ CliArgs parse_args(int argc, char** argv) {
             args.common.offload_embedding = false;
         } else if (arg == "--no-jinja") {
             args.no_jinja = true;
+        } else if (arg == "--quant-policy" || arg == "-qp") {
+            if (++i >= argc) {
+                std::cerr << "Error: " << arg << " requires an argument\n";
+                std::exit(1);
+            }
+            const std::string name = argv[i];
+            if (name == "q3_k_m") {
+                args.quant_policy = forge::QuantPolicy::q3_k_m();
+            } else if (name == "q4_k_m") {
+                args.quant_policy = forge::QuantPolicy::q4_k_m();
+            } else if (name == "none" || name == "default" || name == "off") {
+                args.quant_policy = forge::QuantPolicy{};  // disabled preset
+            } else {
+                std::cerr << "Error: --quant-policy must be q3_k_m | q4_k_m | none\n";
+                std::exit(1);
+            }
         } else if (arg == "--prefetch") {
             args.common.prefetch = true;
         } else if (arg == "--no-prefetch") {

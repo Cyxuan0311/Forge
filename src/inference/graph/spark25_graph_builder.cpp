@@ -20,9 +20,10 @@ int Spark25GraphBuilder::build_layer(const GraphBuildContext& bctx) {
     const int layer_idx = bctx.layer_idx;
     const int seq_len = bctx.seq_len;
 
-    // M4: kit 路径为 spark2_5 默认路径（RoPE_PARTIAL + headwise gate + GeGLU 由
-    // hooks 注入）。FORGE_NO_KIT_LAYER=1 回退到手工路径。
-    if (std::getenv("FORGE_NO_KIT_LAYER") == nullptr) {
+    // M4: kit 路径（FORGE_KIT_LAYER=1 门控, 默认仍手工）。spark2_5 仍是标准
+    // GQA + 残差 + FFN, 差异仅 RoPE_PARTIAL（per-layer n_rot/theta + dev_dyn 位置）
+    // 与 headwise 输出门控 + GeGLU FFN, 全部由 hooks 注入。
+    if (std::getenv("FORGE_KIT_LAYER")) {
         DecodeKitConfig kcfg;
         kcfg.num_heads = cfg.num_heads;
         kcfg.num_kv_heads = cfg.num_kv_heads;

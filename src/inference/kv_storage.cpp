@@ -2260,11 +2260,10 @@ bool PagedKVStorage::read_window_cuda(int layer, int seq_id, TensorPtr* k_out,
 // attention paths (attention sinks / FP32 softmax, flint prefill). A CUDA
 // paged pool answers read_key* with null by design — its rows are only
 // reachable through the page table — so paths that need contiguous FP32
-// K/V had no way to run at all. FP32 pages copy D2D; F16 pages dequantize
-// straight into the destination on device. Quantized formats beyond F16
-// return false (their paged prefill kernels cover them without
-// materialization; a whole-window host round-trip would be a silent
-// regression).
+// K/V had no way to run at all. FP32 pages copy D2D; F16/Q8_0/Q4_K pages
+// dequantize straight into the destination on device (the Q4_K dequant
+// matches the paged Q4_K write encoding, so prefill materialization is exact).
+// A whole-window host round-trip is avoided — only device dequant happens here.
 // =========================================================================
 bool PagedKVStorage::read_window_device(int layer, int seq_id, TensorPtr* k_out,
                                         TensorPtr* v_out) {
@@ -2285,8 +2284,10 @@ bool PagedKVStorage::read_window_device(int layer, int seq_id, TensorPtr* k_out,
     const bool v_f16 = kv_config_.type_v == KVCacheDType::F16;
     const bool k_q80 = kv_config_.type_k == KVCacheDType::Q8_0;
     const bool v_q80 = kv_config_.type_v == KVCacheDType::Q8_0;
-    if (!((k_fp32 || k_f16 || k_q80) && (v_fp32 || v_f16 || v_q80)))
-        return miss("dtype not fp32/f16/q8_0");
+    const bool k_q4k = kv_config_.type_k == KVCacheDType::Q4_K;
+    const bool v_q4k = kv_config_.type_v == KVCacheDType::Q4_K;
+    if (!((k_fp32 || k_f16 || k_q80 || k_q4k) && (v_fp32 || v_f16 || v_q80 || v_q4k)))
+        return miss("dtype not fp32/f16/q8_0/q4_k");
 
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = seq_tables_.find(seq_id);
@@ -2341,12 +2342,16 @@ bool PagedKVStorage::read_window_device(int layer, int seq_id, TensorPtr* k_out,
                 cudaMemcpyAsync(k_dst, page_dev(page.key), span_bytes, cudaMemcpyDeviceToDevice);
             else if (k_f16)
                 cuda::launch_dequant_f16_matrix(page_dev(page.key), k_dst, cnt, kv_dim, 0);
+            else if (k_q4k)
+                cuda::launch_dequant_q4_k_matrix(page_dev(page.key), k_dst, cnt, kv_dim, 0);
             else
                 cuda::launch_dequant_q8_0_matrix(page_dev(page.key), k_dst, cnt, kv_dim, 0);
             if (v_fp32)
                 cudaMemcpyAsync(v_dst, page_dev(page.value), span_bytes, cudaMemcpyDeviceToDevice);
             else if (v_f16)
                 cuda::launch_dequant_f16_matrix(page_dev(page.value), v_dst, cnt, kv_dim, 0);
+            else if (v_q4k)
+                cuda::launch_dequant_q4_k_matrix(page_dev(page.value), v_dst, cnt, kv_dim, 0);
             else
                 cuda::launch_dequant_q8_0_matrix(page_dev(page.value), v_dst, cnt, kv_dim, 0);
         }

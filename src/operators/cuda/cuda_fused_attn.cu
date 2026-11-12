@@ -925,6 +925,192 @@ void launch_fused_flash_attention_gqa_decode_q8_0(const float* Q, const void* q_
 }
 
 // =========================================================================
+// Q4_K 融合 GQA Decode Kernel（PoC / 未接线到引擎路由）
+// 单遍在线 softmax + 在线反量化 Q4_K KV 块。
+// Q4_K block = 256 元素 / 144 字节: d[fp16] + dmin[fp16] + scales[12] + qs[128]。
+// 每个 block 内 4 个 group（每 64 元素一组），group 内 32 元素共享一对 6-bit scale/min。
+// 布局约定与 q4_0/q8_0 fused 一致：q_K 为 [kv_len][num_kv_heads*NB*144]，
+// head_byte_offset = kv_h*NB*144（NB = ceil(head_dim/256)）。
+// 仅当 head_dim 为 256 的倍数时与生产 contiguous KV store 对齐（head_dim=256 → 每 kv-head 1 block）。
+// =========================================================================
+
+template <int HEAD_DIM, int NUM_WARPS>
+__global__ void fused_attn_q4_k_decode_kernel(const float* __restrict__ Q,
+                                              const uint8_t* __restrict__ q_K,
+                                              const uint8_t* __restrict__ q_V, float* __restrict__ O,
+                                              int kv_len, int num_heads, int num_kv_heads,
+                                              size_t q_row_size, const float* __restrict__ mask_row) {
+    int h = blockIdx.x;
+    if (h >= num_heads)
+        return;
+
+    int kv_groups = num_heads / num_kv_heads;
+    int kv_h = h / kv_groups;
+
+    int lane = threadIdx.x & 31;
+    int warp_id = threadIdx.x >> 5;
+    int tid = threadIdx.x;
+    int block_size = blockDim.x;
+
+    constexpr int QK_K = 256;
+    constexpr int Q4_K_BLOCK_SIZE = 144;
+    constexpr int NUM_BLOCKS_PER_HEAD = (HEAD_DIM + QK_K - 1) / QK_K;
+
+    const size_t head_byte_offset = (size_t)kv_h * NUM_BLOCKS_PER_HEAD * Q4_K_BLOCK_SIZE;
+
+    __shared__ float s_q[HEAD_DIM];
+    for (int d = tid; d < HEAD_DIM; d += block_size) {
+        s_q[d] = Q[h * HEAD_DIM + d];
+    }
+    __syncthreads();
+
+    const float scale = 1.0f / sqrtf(static_cast<float>(HEAD_DIM));
+
+    float local_max = -1e30f;
+    float local_sum = 0.0f;
+    float local_acc[HEAD_DIM];
+#pragma unroll
+    for (int d = 0; d < HEAD_DIM; ++d)
+        local_acc[d] = 0.0f;
+
+    for (int j = tid; j < kv_len; j += block_size) {
+        if (mask_row != nullptr && mask_row[j] < -1e20f)
+            continue;
+
+        const uint8_t* k_row = q_K + (size_t)j * q_row_size + head_byte_offset;
+        const uint8_t* v_row = q_V + (size_t)j * q_row_size + head_byte_offset;
+
+        // ---- Q·K 点积（K 在线反量化 Q4_K）----
+        float dot = 0.0f;
+        for (int bi = 0; bi < NUM_BLOCKS_PER_HEAD; ++bi) {
+            const uint8_t* bp = k_row + bi * Q4_K_BLOCK_SIZE;
+            uint16_t d_bits, dmin_bits;
+            memcpy(&d_bits, bp, 2);
+            memcpy(&dmin_bits, bp + 2, 2);
+            float dscale = __half2float(reinterpret_cast<const __half&>(d_bits));
+            float dmin = __half2float(reinterpret_cast<const __half&>(dmin_bits));
+            const uint8_t* scales = bp + 4;
+            const uint8_t* qs = bp + 16;
+            int base = bi * QK_K;
+            for (int j_in_block = 0; j_in_block < QK_K && base + j_in_block < HEAD_DIM;
+                 ++j_in_block) {
+                int group = j_in_block / 64;
+                int l = j_in_block % 64;
+                int is = group * 2;
+                uint8_t sc, m_val;
+                if (l < 32)
+                    get_scale_min_k4(is, scales, &sc, &m_val);
+                else
+                    get_scale_min_k4(is + 1, scales, &sc, &m_val);
+                float d1 = dscale * static_cast<float>(sc);
+                float m1 = dmin * static_cast<float>(m_val);
+                int qs_offset = group * 32;
+                float kv_val;
+                if (l < 32)
+                    kv_val = d1 * static_cast<float>(qs[qs_offset + l] & 0xF) - m1;
+                else
+                    kv_val = d1 * static_cast<float>((qs[qs_offset + l - 32] >> 4) & 0xF) - m1;
+                dot += s_q[base + j_in_block] * kv_val;
+            }
+        }
+        dot *= scale;
+        if (mask_row != nullptr)
+            dot += mask_row[j];
+
+        float new_max = fmaxf(local_max, dot);
+        float correction = expf(local_max - new_max);
+        float weight = expf(dot - new_max);
+        local_sum = local_sum * correction + weight;
+
+        // ---- 累加加权 V（V 在线反量化 Q4_K）----
+        for (int bi = 0; bi < NUM_BLOCKS_PER_HEAD; ++bi) {
+            const uint8_t* bp = v_row + bi * Q4_K_BLOCK_SIZE;
+            uint16_t d_bits, dmin_bits;
+            memcpy(&d_bits, bp, 2);
+            memcpy(&dmin_bits, bp + 2, 2);
+            float dscale = __half2float(reinterpret_cast<const __half&>(d_bits));
+            float dmin = __half2float(reinterpret_cast<const __half&>(dmin_bits));
+            const uint8_t* scales = bp + 4;
+            const uint8_t* qs = bp + 16;
+            int base = bi * QK_K;
+            for (int j_in_block = 0; j_in_block < QK_K && base + j_in_block < HEAD_DIM;
+                 ++j_in_block) {
+                int group = j_in_block / 64;
+                int l = j_in_block % 64;
+                int is = group * 2;
+                uint8_t sc, m_val;
+                if (l < 32)
+                    get_scale_min_k4(is, scales, &sc, &m_val);
+                else
+                    get_scale_min_k4(is + 1, scales, &sc, &m_val);
+                float d1 = dscale * static_cast<float>(sc);
+                float m1 = dmin * static_cast<float>(m_val);
+                int qs_offset = group * 32;
+                float kv_val;
+                if (l < 32)
+                    kv_val = d1 * static_cast<float>(qs[qs_offset + l] & 0xF) - m1;
+                else
+                    kv_val = d1 * static_cast<float>((qs[qs_offset + l - 32] >> 4) & 0xF) - m1;
+                local_acc[base + j_in_block] =
+                    local_acc[base + j_in_block] * correction + weight * kv_val;
+            }
+        }
+        local_max = new_max;
+    }
+
+    float warp_max = warp_reduce_max(local_max);
+    float rescale = expf(local_max - warp_max);
+    float warp_sum = warp_reduce_sum(local_sum * rescale);
+    float warp_acc[HEAD_DIM];
+#pragma unroll
+    for (int d = 0; d < HEAD_DIM; ++d)
+        warp_acc[d] = local_acc[d] * rescale;
+#pragma unroll
+    for (int d = 0; d < HEAD_DIM; ++d)
+        warp_acc[d] = warp_reduce_sum(warp_acc[d]);
+
+    __shared__ float s_warp_max[NUM_WARPS];
+    __shared__ float s_warp_sum[NUM_WARPS];
+    __shared__ float s_warp_acc[NUM_WARPS * HEAD_DIM];
+
+    if (lane == 0) {
+        s_warp_max[warp_id] = warp_max;
+        s_warp_sum[warp_id] = warp_sum;
+    }
+    for (int d = lane; d < HEAD_DIM; d += 32) {
+        s_warp_acc[warp_id * HEAD_DIM + d] = warp_acc[d];
+    }
+    __syncthreads();
+
+    cross_warp_merge_and_write<HEAD_DIM, NUM_WARPS>(s_warp_max, s_warp_sum, s_warp_acc, O, h, lane);
+}
+
+void launch_fused_flash_attention_gqa_decode_q4_k(const float* Q, const void* q_K, const void* q_V,
+                                                  float* O, int kv_len, int num_heads,
+                                                  int num_kv_heads, int head_dim, size_t q_row_size,
+                                                  const float* mask_row, cudaStream_t stream) {
+    int blocks = num_heads;
+
+#define LAUNCH_FUSED_Q4_K_DECODE(HD)                                                        \
+    fused_attn_q4_k_decode_kernel<HD, 4><<<blocks, 128, 0, stream>>>(                        \
+        Q, static_cast<const uint8_t*>(q_K), static_cast<const uint8_t*>(q_V), O, kv_len,    \
+        num_heads, num_kv_heads, q_row_size, mask_row)
+
+    switch (head_dim) {
+    case 256:
+        LAUNCH_FUSED_Q4_K_DECODE(256);
+        break;
+    default:
+        fprintf(stderr,
+                "[ERROR] fused_attn_q4_k_decode: unsupported head_dim=%d (Q4_K requires "
+                "head_dim a multiple of 256)\n",
+                head_dim);
+        break;
+    }
+#undef LAUNCH_FUSED_Q4_K_DECODE
+}
+
+// =========================================================================
 // FP8 融合 GQA Decode Kernel（E4M3 / E5M2）
 // 每元素 1 字节、无 block/scale；kernel 内按 Fp8Fmt 在线反量化。
 // 单遍在线 softmax（与 q8_0 large 版本同构），支持 HEAD_DIM 64..512。

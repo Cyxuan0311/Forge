@@ -4,9 +4,10 @@
 // Two responsibilities:
 //   1. launch_kv_scatter(): batch-writes FP32 K/V rows directly into pages,
 //      quantizing to the target dtype in-place. No host staging.
-//   2. launch_paged_flash_attention_gqa_decode_{q4_0,f16,q8_0}(): paged
+//   2. launch_paged_flash_attention_gqa_decode_{q4_0,f16,q8_0,q4_k}(): paged
 //      attention decode kernels that traverse the sequence page table
-//      directly, never materializing a contiguous K/V tensor.
+//      directly, never materializing a contiguous K/V tensor. The q4_k variant
+//      reads the GGUF block_q4_K layout (head_dim==256 only).
 //
 // Page data layout: each page is a fixed-size device buffer of
 // (page_size * row_bytes) bytes. A device pointer table (page_ptrs[page_id])
@@ -211,6 +212,68 @@ __device__ __forceinline__ void quantize_row_q4_0(const float* __restrict__ src,
     }
 }
 
+// ---- Q4_K row: standard GGUF block_q4_K, 144 bytes per 256-elem block ----
+// Encoding MUST match cuda_quant.cu::quantize_q4_k_matrix_kernel EXACTLY (same
+// fp16 scale/min rounding, same 6-bit scale pack, same nibble interleave) so the
+// paged Q4_K store shares the decoder with the contiguous fused_q4_k /
+// FusedQ4_K kernels. See that kernel's header comment for the format rationale.
+__device__ __forceinline__ void quantize_row_q4_k(const float* __restrict__ src,
+                                                  uint8_t* __restrict__ dst, int n) {
+    constexpr int QK_K = 256;
+    constexpr int Q4_K_BLOCK_SIZE = 144;
+    int num_blocks = (n + QK_K - 1) / QK_K;
+    for (int bi = 0; bi < num_blocks; ++bi) {
+        const int start = bi * QK_K;
+        const int end = min(start + QK_K, n);
+        uint8_t* bp = dst + static_cast<size_t>(bi) * Q4_K_BLOCK_SIZE;
+
+        float lo = 0.0f, hi = 0.0f;
+        for (int i = start; i < end; ++i) {
+            lo = fminf(lo, src[i]);
+            hi = fmaxf(hi, src[i]);
+        }
+        const float offset = fmaxf(0.0f, -lo);
+        float d = (hi + offset) / 15.0f;
+        if (d <= 0.0f) d = 1.0f;
+
+        const __half d_h = __float2half(d);
+        const __half dm_h = __float2half(offset);
+        uint16_t d_bits, dm_bits;
+        memcpy(&d_bits, &d_h, sizeof(uint16_t));
+        memcpy(&dm_bits, &dm_h, sizeof(uint16_t));
+        *reinterpret_cast<uint16_t*>(bp) = d_bits;
+        *reinterpret_cast<uint16_t*>(bp + 2) = dm_bits;
+
+        uint8_t* s = bp + 4;
+        for (int j = 0; j < 4; ++j) {
+            s[j] = 1;
+            s[j + 4] = 1;
+        }
+        for (int j = 4; j < 8; ++j)
+            s[j + 4] = 0x11;
+
+        float d_r = __half2float(d_h);
+        if (!(d_r > 0.0f)) d_r = 1.0f;
+        const float off_r = __half2float(dm_h);
+        const float inv_d = 1.0f / d_r;
+        uint8_t L[QK_K];
+        for (int i = 0; i < QK_K; ++i) {
+            const int idx = start + i;
+            const float v = (idx < end) ? src[idx] : 0.0f;
+            int q = static_cast<int>((v + off_r) * inv_d + 0.5f);
+            q = min(15, max(0, q));
+            L[i] = static_cast<uint8_t>(q);
+        }
+
+        uint8_t* qs = bp + 16;
+        for (int g = 0; g < 4; ++g) {
+            for (int l = 0; l < 32; ++l)
+                qs[g * 32 + l] =
+                    static_cast<uint8_t>(L[g * 64 + l] | (L[g * 64 + 32 + l] << 4));
+        }
+    }
+}
+
 // =========================================================================
 // kv_scatter_kernel — one block per token, writes K and V rows for that token.
 //
@@ -274,6 +337,9 @@ struct RowFnQ8_0 {
 struct RowFnQ4_0 {
     __device__ void operator()(const float* s, uint8_t* d, int n) { quantize_row_q4_0(s, d, n); }
 };
+struct RowFnQ4_K {
+    __device__ void operator()(const float* s, uint8_t* d, int n) { quantize_row_q4_k(s, d, n); }
+};
 
 // =========================================================================
 // launch_kv_scatter — public entry point.
@@ -312,6 +378,7 @@ void launch_kv_scatter(const float* k_src, const float* v_src, void* const* k_pa
     else if (type_k == KVCacheDType::Q4_0 && type_v == KVCacheDType::F16) kfn(RowFnQ4_0{}, RowFnF16{});
     else if (type_k == KVCacheDType::Q4_0 && type_v == KVCacheDType::Q8_0) kfn(RowFnQ4_0{}, RowFnQ8_0{});
     else if (type_k == KVCacheDType::Q4_0 && type_v == KVCacheDType::Q4_0) kfn(RowFnQ4_0{}, RowFnQ4_0{});
+    else if (type_k == KVCacheDType::Q4_K && type_v == KVCacheDType::Q4_K) kfn(RowFnQ4_K{}, RowFnQ4_K{});
     else {
         fprintf(stderr, "[ERROR] launch_kv_scatter: unsupported dtype pair K=%d V=%d\n",
                 static_cast<int>(type_k), static_cast<int>(type_v));
@@ -384,6 +451,7 @@ void launch_kv_scatter_rows(const float* k_src, const float* v_src, void* const*
     else if (type_k == KVCacheDType::Q4_0 && type_v == KVCacheDType::F16) kfn(RowFnQ4_0{}, RowFnF16{});
     else if (type_k == KVCacheDType::Q4_0 && type_v == KVCacheDType::Q8_0) kfn(RowFnQ4_0{}, RowFnQ8_0{});
     else if (type_k == KVCacheDType::Q4_0 && type_v == KVCacheDType::Q4_0) kfn(RowFnQ4_0{}, RowFnQ4_0{});
+    else if (type_k == KVCacheDType::Q4_K && type_v == KVCacheDType::Q4_K) kfn(RowFnQ4_K{}, RowFnQ4_K{});
     else {
         fprintf(stderr, "[ERROR] launch_kv_scatter_rows: unsupported dtype pair K=%d V=%d\n",
                 static_cast<int>(type_k), static_cast<int>(type_v));
@@ -808,6 +876,184 @@ __global__ void paged_attn_q8_0_decode_kernel(const float* __restrict__ Q,
     cross_warp_merge_and_write<HEAD_DIM, NUM_WARPS>(s_warp_max, s_warp_sum, s_warp_acc, O, h, lane);
 }
 
+// ---- Q4_K paged decode ----
+// Page-table variant of the contiguous fused Q4_K decode kernel. Reads the
+// standard GGUF block_q4_K layout (256 elements / 144 bytes, 4 groups of 64
+// with per-group scale/min) directly from paged storage. Only HEAD_DIM==256 is
+// supported: the 256-element Q4_K super-block aligns with per-kv-head
+// boundaries exactly when HEAD_DIM is a multiple of 256, so the per-head byte
+// offset is kv_h * 144 (NUM_BLOCKS_PER_HEAD == 1). This mirrors the contiguous
+// fused_q4_k kernel's capability gate (see attention_backend.cpp).
+template <int HEAD_DIM, int NUM_WARPS>
+__global__ void paged_attn_q4_k_decode_kernel(const float* __restrict__ Q,
+                                              void* const* __restrict__ k_page_ptrs,
+                                              void* const* __restrict__ v_page_ptrs,
+                                              const int32_t* __restrict__ page_ids,
+                                              float* __restrict__ O, int kv_len, int num_heads,
+                                              int num_kv_heads, int page_size, size_t q_row_size,
+                                              const float* __restrict__ mask_row, int kv_start,
+                                              int q_row_elems = 0,
+                                              const int32_t* const* page_ids_by_row = nullptr,
+                                              const int* d_kv_len = nullptr,
+                                              const int* d_kv_start = nullptr) {
+    const int row = (q_row_elems > 0) ? (blockIdx.x / num_heads) : 0;
+    int h = (q_row_elems > 0) ? (blockIdx.x - row * num_heads) : blockIdx.x;
+    if (h >= num_heads)
+        return;
+    if (q_row_elems > 0) {
+        Q += (size_t)row * q_row_elems;
+        O += (size_t)row * q_row_elems;
+    }
+    if (page_ids_by_row != nullptr)
+        page_ids = page_ids_by_row[row];
+    if (d_kv_len != nullptr)
+        kv_len = d_kv_len[row];
+    if (d_kv_start != nullptr)
+        kv_start = d_kv_start[row];
+
+    int kv_groups = num_heads / num_kv_heads;
+    int kv_h = h / kv_groups;
+
+    int lane = threadIdx.x & 31;
+    int warp_id = threadIdx.x >> 5;
+    int tid = threadIdx.x;
+    int block_size = blockDim.x;
+
+    constexpr int QK_K = 256;
+    constexpr int Q4_K_BLOCK_SIZE = 144;
+    constexpr int NUM_BLOCKS_PER_HEAD = (HEAD_DIM + QK_K - 1) / QK_K;
+
+    const size_t head_byte_offset = (size_t)kv_h * NUM_BLOCKS_PER_HEAD * Q4_K_BLOCK_SIZE;
+
+    __shared__ float s_q[HEAD_DIM];
+    for (int d = tid; d < HEAD_DIM; d += block_size) {
+        s_q[d] = Q[h * HEAD_DIM + d];
+    }
+    __syncthreads();
+
+    const float scale = 1.0f / sqrtf(static_cast<float>(HEAD_DIM));
+
+    float local_max = -1e30f;
+    float local_sum = 0.0f;
+    float local_acc[HEAD_DIM];
+#pragma unroll
+    for (int d = 0; d < HEAD_DIM; ++d)
+        local_acc[d] = 0.0f;
+
+    for (int j = kv_start + tid; j < kv_len; j += block_size) {
+        if (mask_row != nullptr && mask_row[j] < -1e20f)
+            continue;
+
+        const uint8_t* k_row =
+            paged_kv_row(nullptr, page_ids, k_page_ptrs, page_size, q_row_size, j) +
+            head_byte_offset;
+        const uint8_t* v_row =
+            paged_kv_row(nullptr, page_ids, v_page_ptrs, page_size, q_row_size, j) +
+            head_byte_offset;
+
+        float dot = 0.0f;
+        for (int bi = 0; bi < NUM_BLOCKS_PER_HEAD; ++bi) {
+            const uint8_t* bp = k_row + bi * Q4_K_BLOCK_SIZE;
+            uint16_t d_bits, dmin_bits;
+            memcpy(&d_bits, bp, 2);
+            memcpy(&dmin_bits, bp + 2, 2);
+            float dscale = __half2float(reinterpret_cast<const __half&>(d_bits));
+            float dmin = __half2float(reinterpret_cast<const __half&>(dmin_bits));
+            const uint8_t* scales = bp + 4;
+            const uint8_t* qs = bp + 16;
+            int base = bi * QK_K;
+            for (int j_in_block = 0; j_in_block < QK_K && base + j_in_block < HEAD_DIM;
+                 ++j_in_block) {
+                int group = j_in_block / 64;
+                int l = j_in_block % 64;
+                int is = group * 2;
+                uint8_t sc, m_val;
+                if (l < 32)
+                    get_scale_min_k4(is, scales, &sc, &m_val);
+                else
+                    get_scale_min_k4(is + 1, scales, &sc, &m_val);
+                float d1 = dscale * static_cast<float>(sc);
+                float m1 = dmin * static_cast<float>(m_val);
+                int qs_offset = group * 32;
+                float kv_val;
+                if (l < 32)
+                    kv_val = d1 * static_cast<float>(qs[qs_offset + l] & 0xF) - m1;
+                else
+                    kv_val = d1 * static_cast<float>((qs[qs_offset + l - 32] >> 4) & 0xF) - m1;
+                dot += s_q[base + j_in_block] * kv_val;
+            }
+        }
+        dot *= scale;
+        if (mask_row != nullptr)
+            dot += mask_row[j];
+
+        float new_max = fmaxf(local_max, dot);
+        float correction = expf(local_max - new_max);
+        float weight = expf(dot - new_max);
+        local_sum = local_sum * correction + weight;
+
+        for (int bi = 0; bi < NUM_BLOCKS_PER_HEAD; ++bi) {
+            const uint8_t* bp = v_row + bi * Q4_K_BLOCK_SIZE;
+            uint16_t d_bits, dmin_bits;
+            memcpy(&d_bits, bp, 2);
+            memcpy(&dmin_bits, bp + 2, 2);
+            float dscale = __half2float(reinterpret_cast<const __half&>(d_bits));
+            float dmin = __half2float(reinterpret_cast<const __half&>(dmin_bits));
+            const uint8_t* scales = bp + 4;
+            const uint8_t* qs = bp + 16;
+            int base = bi * QK_K;
+            for (int j_in_block = 0; j_in_block < QK_K && base + j_in_block < HEAD_DIM;
+                 ++j_in_block) {
+                int group = j_in_block / 64;
+                int l = j_in_block % 64;
+                int is = group * 2;
+                uint8_t sc, m_val;
+                if (l < 32)
+                    get_scale_min_k4(is, scales, &sc, &m_val);
+                else
+                    get_scale_min_k4(is + 1, scales, &sc, &m_val);
+                float d1 = dscale * static_cast<float>(sc);
+                float m1 = dmin * static_cast<float>(m_val);
+                int qs_offset = group * 32;
+                float kv_val;
+                if (l < 32)
+                    kv_val = d1 * static_cast<float>(qs[qs_offset + l] & 0xF) - m1;
+                else
+                    kv_val = d1 * static_cast<float>((qs[qs_offset + l - 32] >> 4) & 0xF) - m1;
+                local_acc[base + j_in_block] =
+                    local_acc[base + j_in_block] * correction + weight * kv_val;
+            }
+        }
+        local_max = new_max;
+    }
+
+    float warp_max = warp_reduce_max(local_max);
+    float rescale = expf(local_max - warp_max);
+    float warp_sum = warp_reduce_sum(local_sum * rescale);
+    float warp_acc[HEAD_DIM];
+#pragma unroll
+    for (int d = 0; d < HEAD_DIM; ++d)
+        warp_acc[d] = local_acc[d] * rescale;
+#pragma unroll
+    for (int d = 0; d < HEAD_DIM; ++d)
+        warp_acc[d] = warp_reduce_sum(warp_acc[d]);
+
+    __shared__ float s_warp_max[NUM_WARPS];
+    __shared__ float s_warp_sum[NUM_WARPS];
+    __shared__ float s_warp_acc[NUM_WARPS * HEAD_DIM];
+
+    if (lane == 0) {
+        s_warp_max[warp_id] = warp_max;
+        s_warp_sum[warp_id] = warp_sum;
+    }
+    for (int d = lane; d < HEAD_DIM; d += 32) {
+        s_warp_acc[warp_id * HEAD_DIM + d] = warp_acc[d];
+    }
+    __syncthreads();
+
+    cross_warp_merge_and_write<HEAD_DIM, NUM_WARPS>(s_warp_max, s_warp_sum, s_warp_acc, O, h, lane);
+}
+
 // ---- FP32 paged decode ----
 // Dedicated seq_len==1 kernel for FP32 paged KV. Before this existed, the
 // selector routed FP32 paged decode to the tiled prefill kernel — decode-shaped
@@ -1074,6 +1320,72 @@ void launch_paged_flash_attention_gqa_decode_q8_0(const float* Q, void* const* k
         break;
     default:
         fprintf(stderr, "[ERROR] paged_attn_q8_0_decode: unsupported head_dim=%d\n", head_dim);
+        break;
+    }
+#undef LAUNCH
+}
+
+void launch_paged_flash_attention_gqa_decode_q4_k(const float* Q, void* const* k_page_ptrs,
+                                                  void* const* v_page_ptrs, const int32_t* page_ids,
+                                                  float* O, int kv_len, int num_heads,
+                                                  int num_kv_heads, int head_dim, int page_size,
+                                                  size_t q_row_size, const float* mask_row, int kv_start,
+                                                  cudaStream_t stream) {
+    int blocks = num_heads;
+    // Q4_K requires HEAD_DIM a multiple of 256 (one super-block per kv-head).
+    if (head_dim != 256) {
+        fprintf(stderr,
+                "[ERROR] paged_attn_q4_k_decode: unsupported head_dim=%d (Q4_K requires "
+                "head_dim a multiple of 256)\n",
+                head_dim);
+        return;
+    }
+
+#define LAUNCH_Q4_K_PAGED(HD)                                                                     \
+    paged_attn_q4_k_decode_kernel<HD, 4>                                                           \
+        <<<blocks, 128, 0, stream>>>(Q, k_page_ptrs, v_page_ptrs, page_ids, O, kv_len, num_heads, \
+                                     num_kv_heads, page_size, q_row_size, mask_row, kv_start)
+
+    switch (head_dim) {
+    case 256:
+        LAUNCH_Q4_K_PAGED(256);
+        break;
+    default:
+        fprintf(stderr, "[ERROR] paged_attn_q4_k_decode: unsupported head_dim=%d\n", head_dim);
+        break;
+    }
+#undef LAUNCH_Q4_K_PAGED
+}
+
+void launch_paged_flash_attention_gqa_decode_rows_q4_k(
+    const float* Q, void* const* k_page_ptrs, void* const* v_page_ptrs,
+    const int32_t* const* page_ids_by_row, float* O, int rows, const int* d_kv_len,
+    const int* d_kv_start, int num_heads, int num_kv_heads, int head_dim, int page_size,
+    size_t q_row_size, int max_kv_len, cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
+    const int blocks = rows * num_heads;
+    const int q_row_elems = num_heads * head_dim;
+    (void)max_kv_len;
+    if (head_dim != 256) {
+        fprintf(stderr,
+                "[ERROR] paged_attn_q4_k_decode_rows: unsupported head_dim=%d (Q4_K requires "
+                "head_dim a multiple of 256)\n",
+                head_dim);
+        return;
+    }
+
+#define LAUNCH(HD)                                                                                 \
+    paged_attn_q4_k_decode_kernel<HD, 4>                                                            \
+        <<<blocks, 128, 0, stream>>>(Q, k_page_ptrs, v_page_ptrs, nullptr, O, 0, num_heads,         \
+                                     num_kv_heads, page_size, q_row_size, nullptr, 0,               \
+                                     q_row_elems, page_ids_by_row, d_kv_len, d_kv_start)
+
+    switch (head_dim) {
+    case 256:
+        LAUNCH(256);
+        break;
+    default:
+        fprintf(stderr, "[ERROR] paged_attn_q4_k_decode_rows: unsupported head_dim=%d\n", head_dim);
         break;
     }
 #undef LAUNCH

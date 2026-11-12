@@ -34,6 +34,7 @@ inline void cli_setenv(const char* name, const char* value) {
 #include "forge/kv_working_set.h"
 #include "forge/metrics.h"
 #include "forge/prefix_cache.h"
+#include "forge/quant_policy.h"
 #include "forge/speculative.h"
 
 // Forward declarations
@@ -105,6 +106,11 @@ struct CliArgs {
     // forge_infer so the two binaries cannot disagree about the default port or
     // whether a browser is launched.
     forge::DashboardArgs dashboard;
+
+    // Load-side mixed-precision requant policy (e.g. q3_k_m): applied during
+    // model load so eligible quantized weights are requantized to lower bits by
+    // tensor name. Resolved from --quant-policy <name>. Default = no-op preset.
+    forge::QuantPolicy quant_policy;
 };
 
 CliArgs parse_args(int argc, char** argv);

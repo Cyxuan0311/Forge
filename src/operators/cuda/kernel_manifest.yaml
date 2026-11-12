@@ -48,42 +48,49 @@ template_instances:
   - Q6_K
 
 # ---------------------------------------------------------------------------
-# GEMV dispatch 表。索引必须严格对应 include/forge/types.h 的 DataType 枚举值。
+# GEMV / MMQ dispatch 表。索引必须严格对应 include/forge/types.h 的 DataType 枚举值。
 #
 # 字段:
 #   i     - DataType 枚举索引
 #   name  - 枚举名 (仅用于生成注释, 便于人工核对)
 #   gemv  - M == 1 的 GEMV 入口, 无实现填 null
 #   batch - M > 1 的 batched GEMV 入口, 无实现填 null
+#   mmq   - 多行矩阵乘 (prefill, M>32) 入口, 无实现填 null (见 cuda_mmq.cu)
 #   note  - 注释, 说明该路径的实现特征
+#
+# mmq 列此前是 cuda_mmq.cu 里手写硬编码的 mmq_dispatch[20] 数组 + kernel_selector.cpp
+# 的 `idx >= 20` 魔法上界: 与 GEMV 表两份真相源, 且每次新增格式都要同步改两处、易踩尺寸坑。
+# 现统一收编进本 manifest, 由生成器一并产出 mmq_dispatch 与 mmq_dispatch_size, 消除硬编码。
+# 当前 mmq 仅覆盖有 tiled dp4a 内核的 GGUF 格式 (Q4_0/Q4_K/Q8_0/Q2_K/Q3_K/Q5_K/Q6_K);
+# iq 系列与较新格式 (IQ4_XS/FP8_E4M3/IQ1_S/IQ3_XXS/IQ1_M/PTQ1_0) 仍为 null。
 # ---------------------------------------------------------------------------
 dispatch:
   # --- 非量化 / 未支持 ---
-  - {i: 0,  name: FP32,     gemv: null,                     batch: null,                          note: "" }
-  - {i: 1,  name: FP16,     gemv: null,                     batch: null,                          note: "" }
+  - {i: 0,  name: FP32,     gemv: null,                     batch: null,                          mmq: null,              note: "" }
+  - {i: 1,  name: FP16,     gemv: null,                     batch: null,                          mmq: null,              note: "" }
   # --- GGUF 量化格式 ---
-  - {i: 2,  name: Q4_0,     gemv: launch_gemv_q4_0_q8_1,    batch: launch_gemv_q4_0_q8_1_batch,   note: "Q8_1+dp4a" }
-  - {i: 3,  name: Q4_1,     gemv: launch_gemv_q4_1_q8_1,    batch: launch_gemv_q4_1_q8_1_batch,   note: "Q8_1+dp4a (Phase 5)" }
-  - {i: 4,  name: Q4_K,     gemv: launch_gemv_q4_k_q8_1,    batch: launch_gemv_q4_k_q8_1_batch,   note: "special Q8_1+dp4a" }
-  - {i: 5,  name: INT8,     gemv: null,                     batch: null,                          note: "" }
-  - {i: 6,  name: INT32,    gemv: null,                     batch: null,                          note: "" }
-  - {i: 7,  name: Q8_0,     gemv: launch_gemv_q8_0_q8_1,    batch: launch_gemv_q8_0_q8_1_batch,   note: "Q8_1+dp4a (Phase 5)" }
-  - {i: 8,  name: Q5_0,     gemv: launch_gemv_q5_0_q8_1,    batch: launch_gemv_q5_0_q8_1_batch,   note: "Q8_1+dp4a (Phase 5)" }
-  - {i: 9,  name: Q5_1,     gemv: launch_gemv_q5_1_q8_1,    batch: launch_gemv_q5_1_q8_1_batch,   note: "Q8_1+dp4a (Phase 5)" }
-  - {i: 10, name: Q2_K,     gemv: launch_gemv_q2_k_q8_1,    batch: launch_gemv_q2_k_q8_1_batch,   note: "special Q8_1+dp4a" }
-  - {i: 11, name: Q3_K,     gemv: launch_gemv_q3_k_smem,    batch: launch_gemv_q3_k_q8_1_batch,   note: "special smem+dp4a" }
-  - {i: 12, name: Q5_K,     gemv: launch_gemv_q5_k_q8_1,    batch: launch_gemv_q5_k_q8_1_batch,   note: "Q8_1+dp4a (Phase 5)" }
-  - {i: 13, name: Q6_K,     gemv: launch_gemv_q6_k_q8_1,    batch: launch_gemv_q6_k_q8_1_batch,   note: "Q8_1+dp4a (Phase 5)" }
+  - {i: 2,  name: Q4_0,     gemv: launch_gemv_q4_0_q8_1,    batch: launch_gemv_q4_0_q8_1_batch,   mmq: launch_mmq_q4_0,    note: "Q8_1+dp4a" }
+  - {i: 3,  name: Q4_1,     gemv: launch_gemv_q4_1_q8_1,    batch: launch_gemv_q4_1_q8_1_batch,   mmq: null,              note: "Q8_1+dp4a (Phase 5)" }
+  - {i: 4,  name: Q4_K,     gemv: launch_gemv_q4_k_q8_1,    batch: launch_gemv_q4_k_q8_1_batch,   mmq: launch_mmq_q4_k,    note: "special Q8_1+dp4a" }
+  - {i: 5,  name: INT8,     gemv: null,                     batch: null,                          mmq: null,              note: "" }
+  - {i: 6,  name: INT32,    gemv: null,                     batch: null,                          mmq: null,              note: "" }
+  - {i: 7,  name: Q8_0,     gemv: launch_gemv_q8_0_q8_1,    batch: launch_gemv_q8_0_q8_1_batch,   mmq: launch_mmq_q8_0,    note: "Q8_1+dp4a (Phase 5)" }
+  - {i: 8,  name: Q5_0,     gemv: launch_gemv_q5_0_q8_1,    batch: launch_gemv_q5_0_q8_1_batch,   mmq: null,              note: "Q8_1+dp4a (Phase 5)" }
+  - {i: 9,  name: Q5_1,     gemv: launch_gemv_q5_1_q8_1,    batch: launch_gemv_q5_1_q8_1_batch,   mmq: null,              note: "Q8_1+dp4a (Phase 5)" }
+  - {i: 10, name: Q2_K,     gemv: launch_gemv_q2_k_q8_1,    batch: launch_gemv_q2_k_q8_1_batch,   mmq: launch_mmq_q2_k,    note: "special Q8_1+dp4a" }
+  - {i: 11, name: Q3_K,     gemv: launch_gemv_q3_k_smem,    batch: launch_gemv_q3_k_q8_1_batch,   mmq: launch_mmq_q3_k,    note: "special smem+dp4a" }
+  - {i: 12, name: Q5_K,     gemv: launch_gemv_q5_k_q8_1,    batch: launch_gemv_q5_k_q8_1_batch,   mmq: launch_mmq_q5_k,    note: "Q8_1+dp4a (Phase 5)" }
+  - {i: 13, name: Q6_K,     gemv: launch_gemv_q6_k_q8_1,    batch: launch_gemv_q6_k_q8_1_batch,   mmq: launch_mmq_q6_k,    note: "Q8_1+dp4a (Phase 5)" }
   # --- iq 系列 (llama.cpp 风格极低比特) ---
-  - {i: 14, name: IQ2_S,    gemv: launch_gemv_iq2_s_q8_1,   batch: launch_gemv_iq2_s_q8_1_batch,  note: "Q8_1+dp4a (Phase 5)" }
-  - {i: 15, name: BF16,     gemv: null,                     batch: null,                          note: "" }
-  - {i: 16, name: IQ2_XXS,  gemv: launch_gemv_iq2_xxs_q8_1, batch: launch_gemv_iq2_xxs_q8_1_batch, note: "Q8_1+dp4a (Phase 5)" }
-  - {i: 17, name: IQ4_NL,   gemv: launch_gemv_iq4_nl_q8_1,  batch: launch_gemv_iq4_nl_q8_1_batch,  note: "Q8_1+dp4a (Phase 5)" }
-  - {i: 18, name: IQ2_XS,   gemv: launch_gemv_iq2_xs_q8_1,  batch: launch_gemv_iq2_xs_q8_1_batch,  note: "Q8_1+dp4a (M=1, direct quantized GEMV)" }
-  - {i: 19, name: IQ3_S,    gemv: launch_gemv_iq3_s_q8_1,   batch: launch_gemv_iq3_s_q8_1_batch,   note: "Q8_1+dp4a (M=1, direct quantized GEMV)" }
-  - {i: 20, name: IQ4_XS,   gemv: launch_gemv_iq4_xs_q8_1,  batch: launch_gemv_iq4_xs_q8_1_batch,  note: "Q8_1+dp4a (136B/256elem block)" }
-  - {i: 21, name: FP8_E4M3, gemv: null, batch: null, note: "" }
-  - {i: 22, name: IQ1_S, gemv: null, batch: null, note: "暂未实现 CUDA GEMV" }
-  - {i: 23, name: IQ3_XXS, gemv: launch_gemv_iq3_xxs_q8_1, batch: launch_gemv_iq3_xxs_q8_1_batch, note: "Q8_1+dp4a (98B/256elem block)" }
-  - {i: 24, name: IQ1_M, gemv: launch_gemv_iq1_m_q8_1, batch: launch_gemv_iq1_m_q8_1_batch, note: "Q8_1+dp4a (56B/256elem block)" }
-  - {i: 25, name: PTQ1_0, gemv: launch_gemv_ptq1_0, batch: launch_gemv_ptq1_0_batch, note: "fused WHT+sign+GDN GEMV (no FP32 materialization)" }
+  - {i: 14, name: IQ2_S,    gemv: launch_gemv_iq2_s_q8_1,   batch: launch_gemv_iq2_s_q8_1_batch,  mmq: null,              note: "Q8_1+dp4a (Phase 5)" }
+  - {i: 15, name: BF16,     gemv: null,                     batch: null,                          mmq: null,              note: "" }
+  - {i: 16, name: IQ2_XXS,  gemv: launch_gemv_iq2_xxs_q8_1, batch: launch_gemv_iq2_xxs_q8_1_batch, mmq: null,              note: "Q8_1+dp4a (Phase 5)" }
+  - {i: 17, name: IQ4_NL,   gemv: launch_gemv_iq4_nl_q8_1,  batch: launch_gemv_iq4_nl_q8_1_batch,  mmq: null,              note: "Q8_1+dp4a (Phase 5)" }
+  - {i: 18, name: IQ2_XS,   gemv: launch_gemv_iq2_xs_q8_1,  batch: launch_gemv_iq2_xs_q8_1_batch,  mmq: null,              note: "Q8_1+dp4a (M=1, direct quantized GEMV)" }
+  - {i: 19, name: IQ3_S,    gemv: launch_gemv_iq3_s_q8_1,   batch: launch_gemv_iq3_s_q8_1_batch,   mmq: null,              note: "Q8_1+dp4a (M=1, direct quantized GEMV)" }
+  - {i: 20, name: IQ4_XS,   gemv: launch_gemv_iq4_xs_q8_1,  batch: launch_gemv_iq4_xs_q8_1_batch,  mmq: null,              note: "Q8_1+dp4a (136B/256elem block)" }
+  - {i: 21, name: FP8_E4M3, gemv: null,                     batch: null,                          mmq: null,              note: "" }
+  - {i: 22, name: IQ1_S,    gemv: null,                     batch: null,                          mmq: null,              note: "暂未实现 CUDA GEMV" }
+  - {i: 23, name: IQ3_XXS,  gemv: launch_gemv_iq3_xxs_q8_1, batch: launch_gemv_iq3_xxs_q8_1_batch, mmq: null,              note: "Q8_1+dp4a (98B/256elem block)" }
+  - {i: 24, name: IQ1_M,    gemv: launch_gemv_iq1_m_q8_1,   batch: launch_gemv_iq1_m_q8_1_batch,  mmq: null,              note: "Q8_1+dp4a (56B/256elem block)" }
+  - {i: 25, name: PTQ1_0,   gemv: launch_gemv_ptq1_0,       batch: launch_gemv_ptq1_0_batch,      mmq: null,              note: "fused WHT+sign+GDN GEMV (no FP32 materialization)" }

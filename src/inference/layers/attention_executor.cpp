@@ -1,6 +1,7 @@
 #include "cpu/common/thread_pool.h"
 #include "forge/inference/layers/attention_executor.h"
 
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -714,6 +715,24 @@ TensorPtr AttentionExecutor::attend(const TensorPtr& q, const ModelConfig& cfg, 
 
     AttentionPath path = choose_attention_path(problem);
 
+    // Opt-in observability: an override that names an INCAPABLE backend is
+    // silently ignored by design, so an A/B of "default vs FORCE" can look
+    // identical without the forced path ever running ("false green"). This
+    // prints the actually-selected path so such an A/B can be verified.
+    // Default off (no getenv hit in the hot decode loop beyond one branch).
+    if (problem.seq_len == 1 && getenv("FORGE_ATTN_DEBUG")) {
+        static int nprint = 0;
+        if (nprint++ < 8) {
+            std::fprintf(stderr, "[attn] layer=%d seq_len=%d kv_k=%s kv_v=%s "
+                                 "quantized=%d paged=%d -> %s\n",
+                         layer_idx, problem.seq_len,
+                         kv_cache_dtype_name(problem.kv_type_k),
+                         kv_cache_dtype_name(problem.kv_type_v),
+                         problem.has_quantized_kv ? 1 : 0, problem.paged ? 1 : 0,
+                         attention_path_name(path));
+        }
+    }
+
     // ---- Dispatch ----
     TensorPtr attn_out;
 
@@ -1152,6 +1171,29 @@ TensorPtr AttentionExecutor::attend(const TensorPtr& q, const ModelConfig& cfg, 
 #endif
         break;
 
+    case AttentionPath::CUDA_FUSED_Q4_K_DECODE:
+#ifdef USE_CUDA
+        // Fused decode reads quantized Q4_K KV directly — no materialize.
+        // Only valid for HEAD_DIM==256 (see backend_capable / choose_attention_backend);
+        // the selector routes HEAD_DIM<256 Q4_K to Fp32Materialize instead.
+        attn_out = std::make_shared<Tensor>(
+            DataType::FP32, std::vector<int64_t>{seq_len, num_heads * head_dim}, DeviceType::CUDA);
+        {
+            void* d_q_K = kv_cache_.d_q_key_cache(layer_idx);
+            void* d_q_V = kv_cache_.d_q_value_cache(layer_idx);
+            size_t q_row_size = KVCache::block_nbytes(KVCacheDType::Q4_K, num_kv_heads * head_dim);
+            cuda::launch_fused_flash_attention_gqa_decode_q4_k(
+                static_cast<const float*>(q->data()), d_q_K, d_q_V,
+                static_cast<float*>(attn_out->data()), total_len, num_heads, num_kv_heads, head_dim,
+                q_row_size, mask_row, 0);
+        }
+#else
+        attn_out = ops::scaled_dot_product_attention_2d_gqa(
+            q, kv_cache_.get_key_filled(layer_idx), kv_cache_.get_value_filled(layer_idx), seq_len,
+            total_len, num_heads, num_kv_heads, head_dim, mask, true);
+#endif
+        break;
+
     case AttentionPath::CUDA_FUSED_MIXED_DECODE: {
 #ifdef USE_CUDA
         attn_out = std::make_shared<Tensor>(
@@ -1413,6 +1455,29 @@ TensorPtr AttentionExecutor::attend(const TensorPtr& q, const ModelConfig& cfg, 
             size_t q_row_size =
                 KVCache::block_nbytes(KVCacheDType::FP8_E5M2, num_kv_heads * head_dim);
             cuda::launch_paged_flash_attention_gqa_decode_fp8_e5m2(
+                static_cast<const float*>(q->data()), storage_->d_key_page_ptrs(layer_idx),
+                storage_->d_value_page_ptrs(layer_idx), d_page_ids,
+                static_cast<float*>(attn_out->data()), total_len, num_heads, num_kv_heads, head_dim,
+                storage_->page_size(), q_row_size, mask_row, 0);
+        }
+#else
+    {
+        TensorPtr k_, v_;
+        get_kv_on_device(k_, v_);
+        attn_out = ops::scaled_dot_product_attention_2d_gqa(
+            q, k_, v_, seq_len, total_len, num_heads, num_kv_heads, head_dim, mask, true);
+    }
+#endif
+        break;
+
+    case AttentionPath::CUDA_PAGED_Q4_K_DECODE:
+#ifdef USE_CUDA
+        attn_out = std::make_shared<Tensor>(
+            DataType::FP32, std::vector<int64_t>{seq_len, num_heads * head_dim}, DeviceType::CUDA);
+        {
+            const int32_t* d_page_ids = paged_tables(layer_idx, seq_id);
+            size_t q_row_size = KVCache::block_nbytes(KVCacheDType::Q4_K, num_kv_heads * head_dim);
+            cuda::launch_paged_flash_attention_gqa_decode_q4_k(
                 static_cast<const float*>(q->data()), storage_->d_key_page_ptrs(layer_idx),
                 storage_->d_value_page_ptrs(layer_idx), d_page_ids,
                 static_cast<float*>(attn_out->data()), total_len, num_heads, num_kv_heads, head_dim,

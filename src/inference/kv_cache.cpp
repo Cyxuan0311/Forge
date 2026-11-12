@@ -62,13 +62,24 @@ static inline uint16_t fp32_to_fp16(float f) {
         }
         return static_cast<uint16_t>((sign << 15) | (static_cast<uint32_t>(e + 15) << 10) | m);
     }
-    if (e >= -24) {  // subnormal
+    // Subnormal fp16 has a fixed quantum of 2^-24. With the 24-bit
+    // significand mant24 = 0x800000|mant representing x = mant24 * 2^(e-23),
+    // the code is m = x / 2^-24 = mant24 * 2^(e+1) = mant24 >> (-e-1).
+    // The previous shift (28 + e) was one too small, so every subnormal was
+    // encoded at TWICE its magnitude (0x8400 instead of 0x8200 for -2^-15)
+    // and diverged from CUDA's __float2half -- which made the paged f16 KV
+    // writer's bytes differ from the CPU writer's for tiny KV values.
+    // e == -25 (half of the smallest subnormal) is included so RNE can round
+    // up to 1 or, on the exact tie, back to even (zero).
+    if (e >= -25) {  // subnormal (or just below it)
         mant |= 0x800000u;
-        const int shift = 13 - (-14 - e) + 1;  // bring msb into place, keep one guard bit
+        const int shift = -e - 1;  // 14 .. 24
         uint32_t m = mant >> shift;
         const uint32_t rem = mant & ((1u << shift) - 1u);
         const uint32_t half = 1u << (shift - 1);
         if (rem > half || (rem == half && (m & 1u))) ++m;
+        // m == 0x400 is exactly the encoding of 2^-14 (smallest NORMAL fp16),
+        // so a rounding carry across the subnormal/normal boundary is correct.
         return static_cast<uint16_t>((sign << 15) | m);
     }
     return static_cast<uint16_t>(sign << 15);  // underflow -> zero
@@ -84,13 +95,19 @@ static inline float fp16_to_fp32(uint16_t h) {
         if (mant == 0) {
             x = sign << 31;
         } else {
-            int e = -1;
+            // fp16 subnormal: value = mant * 2^-24. Normalize the 10-bit
+            // mantissa into 1.f by shifting until bit 10 is set; after `shift`
+            // left shifts the fp32 exponent is -14-shift (biased 113-shift).
+            // The old (127 + e - 14) with e starting at -1 was one too small,
+            // so every subnormal decoded at HALF its magnitude -- the mirror
+            // image of the encoder bug, which masked itself in CPU-only tests.
+            int shift = 0;
             while (!(mant & 0x400)) {
                 mant <<= 1;
-                --e;
+                ++shift;
             }
-            mant &= 0x3FF;
-            x = (sign << 31) | ((127 + e - 14) << 23) | (mant << 13);
+            x = (sign << 31) | (static_cast<uint32_t>(113 - shift) << 23) |
+                ((mant & 0x3FF) << 13);
         }
     } else if (exp == 0x1F) {
         x = (sign << 31) | (0xFF << 23) | (mant << 13);
@@ -451,42 +468,66 @@ static void get_scale_min_k4(int j, const uint8_t* q, uint8_t* d, uint8_t* m) {
     }
 }
 
+// Standard GGUF block_q4_K encoder (CPU mirror of quantize_q4_k_matrix_kernel
+// in cuda_quant.cu). All decoders -- dequantize_q4_k_row (GGUF weights),
+// dequantize_q4_k_cpu (KV cache), dequant_q4_k_matrix (CUDA KV), and the fused
+// Q4_K attention kernel -- read y = (d*sc_j)*q - (dmin*m_j) with a 64-element
+// qs grouping. We use one scale for the whole 256-element super block
+// (sc_j = m_j = 1), so d = (max + offset)/15, dmin = offset = max(0,-min),
+// q = clamp(round((x+offset)/d),0,15), and d*q - offset == x up to 4-bit
+// rounding. The earlier "+8.5 zero point" encoder did not match ANY decoder
+// and silently injected a large DC offset into the KV cache.
 static void quantize_q4_k_cpu(const float* data, uint8_t* q_data, int n) {
     constexpr int BLOCK = 256;
-    int num_blocks = (n + BLOCK - 1) / BLOCK;
+    const int num_blocks = (n + BLOCK - 1) / BLOCK;
 
     for (int b = 0; b < num_blocks; ++b) {
-        int start = b * BLOCK;
-        int end = std::min(start + BLOCK, n);
-
-        float amax = 0.0f;
-        for (int i = start; i < end; ++i)
-            amax = std::max(amax, std::fabs(data[i]));
-
-        float d = amax / 7.0f;
-        if (d == 0.0f)
-            d = 1.0f;
-        float id = 1.0f / d;
-
+        const int start = b * BLOCK;
+        const int end = std::min(start + BLOCK, n);
         uint8_t* block = q_data + b * 144;
-        uint16_t d_fp16 = fp32_to_fp16(d);
-        uint16_t dmin_fp16 = fp32_to_fp16(0.0f);
+
+        float lo = 0.0f, hi = 0.0f;
+        for (int i = start; i < end; ++i) {
+            lo = std::min(lo, data[i]);
+            hi = std::max(hi, data[i]);
+        }
+        const float offset = std::max(0.0f, -lo);
+        float d = (hi + offset) / 15.0f;
+        if (d <= 0.0f)
+            d = 1.0f;
+
+        const uint16_t d_fp16 = fp32_to_fp16(d);
+        const uint16_t dmin_fp16 = fp32_to_fp16(offset);
         std::memcpy(block, &d_fp16, 2);
         std::memcpy(block + 2, &dmin_fp16, 2);
 
-        std::memset(block + 4, 0x01, 12);
+        // sc_j = m_j = 1 for all 8 sub-blocks (standard 6-bit packing).
+        for (int j = 0; j < 4; ++j) {
+            block[4 + j] = 1;
+            block[8 + j] = 1;
+        }
+        for (int j = 4; j < 8; ++j)
+            block[4 + j + 4] = 0x11;
+
+        // Quantize with the fp16-rounded values the decoder will actually use.
+        float d_r = fp16_to_fp32(d_fp16);
+        if (!(d_r > 0.0f))
+            d_r = 1.0f;  // fp16 underflow guard, mirror the CUDA encoder
+        const float off_r = fp16_to_fp32(dmin_fp16);
+        uint8_t L[BLOCK];
+        for (int i = 0; i < BLOCK; ++i) {
+            const int idx = start + i;
+            const float v = (idx < end) ? data[idx] : 0.0f;
+            int q = static_cast<int>((v + off_r) / d_r + 0.5f);
+            q = std::max(0, std::min(15, q));
+            L[i] = static_cast<uint8_t>(q);
+        }
 
         uint8_t* qs = block + 16;
-        for (int i = 0; i < 128; ++i) {
-            int idx0 = start + i;
-            int idx1 = start + i + 128;
-            int8_t v0 = (idx0 < end) ? static_cast<int8_t>(std::round(
-                                           std::max(-8.0f, std::min(7.0f, data[idx0] * id))))
-                                     : 0;
-            int8_t v1 = (idx1 < end) ? static_cast<int8_t>(std::round(
-                                           std::max(-8.0f, std::min(7.0f, data[idx1] * id))))
-                                     : 0;
-            qs[i] = (static_cast<uint8_t>(v0) & 0x0F) | ((static_cast<uint8_t>(v1) & 0x0F) << 4);
+        for (int g = 0; g < 4; ++g) {
+            for (int l = 0; l < 32; ++l)
+                qs[g * 32 + l] = static_cast<uint8_t>(L[g * 64 + l] |
+                                                      (L[g * 64 + 32 + l] << 4));
         }
     }
 }

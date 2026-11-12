@@ -19,6 +19,10 @@
 
 #include "cuda_gemv_tmpl.cuh"
 #include "cuda_gemv.h"
+// MmqFn type + launch_mmq_* declarations, needed for the generated mmq_dispatch
+// table below. Keep this include so the manifest is the ONLY place that lists
+// which dtypes have an MMQ kernel.
+#include "forge/cuda_kernels.h"
 
 namespace forge {
 namespace cuda {
@@ -56,6 +60,9 @@ INST_GEMV(DataType::Q6_K)
 // ============================================================================
 // Function pointer dispatch tables
 // Indexed by DataType enum value. nullptr for unsupported types.
+//
+// mmq_dispatch_size is exported (extern) so the kernel selector can bounds-check
+// without a hard-coded magic number; it equals the enum max index + 1.
 // ============================================================================
 
 
@@ -116,6 +123,38 @@ const GemvBatchFn gemv_batch_dispatch[26] = {
     /* IQ1_M=24 */ launch_gemv_iq1_m_q8_1_batch,      // Q8_1+dp4a (56B/256elem block)
     /* PTQ1_0=25 */ launch_gemv_ptq1_0_batch,         // fused WHT+sign+GDN GEMV (no FP32 materialization)
 };
+
+const MmqFn mmq_dispatch[26] = {
+    /* FP32=0 */ nullptr,
+    /* FP16=1 */ nullptr,
+    /* Q4_0=2 */ launch_mmq_q4_0,   // Q8_1+dp4a
+    /* Q4_1=3 */ nullptr,           // Q8_1+dp4a (Phase 5)
+    /* Q4_K=4 */ launch_mmq_q4_k,   // special Q8_1+dp4a
+    /* INT8=5 */ nullptr,
+    /* INT32=6 */ nullptr,
+    /* Q8_0=7 */ launch_mmq_q8_0,   // Q8_1+dp4a (Phase 5)
+    /* Q5_0=8 */ nullptr,           // Q8_1+dp4a (Phase 5)
+    /* Q5_1=9 */ nullptr,           // Q8_1+dp4a (Phase 5)
+    /* Q2_K=10 */ launch_mmq_q2_k,  // special Q8_1+dp4a
+    /* Q3_K=11 */ launch_mmq_q3_k,  // special smem+dp4a
+    /* Q5_K=12 */ launch_mmq_q5_k,  // Q8_1+dp4a (Phase 5)
+    /* Q6_K=13 */ launch_mmq_q6_k,  // Q8_1+dp4a (Phase 5)
+    /* IQ2_S=14 */ nullptr,         // Q8_1+dp4a (Phase 5)
+    /* BF16=15 */ nullptr,
+    /* IQ2_XXS=16 */ nullptr,       // Q8_1+dp4a (Phase 5)
+    /* IQ4_NL=17 */ nullptr,        // Q8_1+dp4a (Phase 5)
+    /* IQ2_XS=18 */ nullptr,        // Q8_1+dp4a (M=1, direct quantized GEMV)
+    /* IQ3_S=19 */ nullptr,         // Q8_1+dp4a (M=1, direct quantized GEMV)
+    /* IQ4_XS=20 */ nullptr,        // Q8_1+dp4a (136B/256elem block)
+    /* FP8_E4M3=21 */ nullptr,
+    /* IQ1_S=22 */ nullptr,         // 暂未实现 CUDA GEMV
+    /* IQ3_XXS=23 */ nullptr,       // Q8_1+dp4a (98B/256elem block)
+    /* IQ1_M=24 */ nullptr,         // Q8_1+dp4a (56B/256elem block)
+    /* PTQ1_0=25 */ nullptr,        // fused WHT+sign+GDN GEMV (no FP32 materialization)
+};
+
+extern const std::size_t mmq_dispatch_size =
+    sizeof(mmq_dispatch) / sizeof(mmq_dispatch[0]);
 
 
 }  // namespace cuda

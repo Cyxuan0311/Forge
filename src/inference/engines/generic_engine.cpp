@@ -423,11 +423,15 @@ TensorPtr GenericEngine::forward_layer(const TensorPtr& hidden,
         k_rope = std::make_shared<Tensor>(DataType::FP32, k->shape(), DeviceType::CUDA);
         // NeoX 数学, q_scale=1(通用模型无 Gemma 的 sqrt(head_dim) 预缩放);
         // Proportional 经 freq_factors 缩放频率, 与 rope_executor_ 语义一致。
+        // cfg.rope_q_scale (gemma 系 = 1/sqrt(head_dim), granite =
+        // attention.scale*sqrt(head_dim)) 必须与 rope_executor 的命令式分支
+        // 一致地应用, 否则批式 decode 的 Q 与单序列路径数值不同。
+        const float rope_q_scale = cfg.rope_q_scale > 0.0f ? cfg.rope_q_scale : 1.0f;
         cuda::launch_rope_gemma4_gqa_rows(
             static_cast<const float*>(q->data()), static_cast<const float*>(k->data()),
             static_cast<float*>(q_rope->data()), static_cast<float*>(k_rope->data()), num_heads,
-            num_kv_heads, head_dim, rows, cfg.rope_theta, batch_rope_freq_factors(cfg), 1.0f,
-            d_positions, 0);
+            num_kv_heads, head_dim, rows, cfg.rope_theta, batch_rope_freq_factors(cfg),
+            rope_q_scale, d_positions, 0);
 #endif  // USE_CUDA
     } else {
         PERF_SCOPE("layer/rope");

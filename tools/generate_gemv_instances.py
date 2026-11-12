@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Generate src/operators/cuda/cuda_gemv_instances.cu from kernel_manifest.yaml.
 
-kernel_manifest.yaml is the SINGLE SOURCE OF TRUTH for the quantized GEMV
-dispatch tables. This script only renders it into C++.
+kernel_manifest.yaml is the SINGLE SOURCE OF TRUTH for the quantized GEMV and
+MMQ dispatch tables. This script only renders it into C++.
 
 Why this exists
 ---------------
@@ -67,6 +67,10 @@ HEADER = """\
 
 #include "cuda_gemv_tmpl.cuh"
 #include "cuda_gemv.h"
+// MmqFn type + launch_mmq_* declarations, needed for the generated mmq_dispatch
+// table below. Keep this include so the manifest is the ONLY place that lists
+// which dtypes have an MMQ kernel.
+#include "forge/cuda_kernels.h"
 
 namespace forge {
 namespace cuda {
@@ -97,6 +101,9 @@ namespace cuda {
 // ============================================================================
 // Function pointer dispatch tables
 // Indexed by DataType enum value. nullptr for unsupported types.
+//
+// mmq_dispatch_size is exported (extern) so the kernel selector can bounds-check
+// without a hard-coded magic number; it equals the enum max index + 1.
 // ============================================================================
 """
 
@@ -163,6 +170,14 @@ def validate(manifest: dict) -> list[str]:
                 f"{label} ({e.get('name')}): only one of gemv/batch is set "
                 f"(gemv={e.get('gemv')!r}, batch={e.get('batch')!r})"
             )
+        # mmq is independent of gemv/batch, but if present it must be a function
+        # name string (or null). A bare non-string value would render as garbage.
+        mmq = e.get("mmq")
+        if mmq is not None and not isinstance(mmq, str):
+            errors.append(
+                f"{label} ({e.get('name')}): 'mmq' must be a function name string "
+                f"or null, got {mmq!r}"
+            )
 
     expected = list(range(len(dispatch)))
     if sorted(seen) != expected:
@@ -192,6 +207,13 @@ def render(manifest: dict) -> str:
         render_table("gemv_dispatch", "GemvFn", entries, "gemv"),
         "",
         render_table("gemv_batch_dispatch", "GemvBatchFn", entries, "batch"),
+        "",
+        render_table("mmq_dispatch", "MmqFn", entries, "mmq"),
+        "",
+        # Exported so kernel_selector.cpp::lookup_mmq() bounds-checks against the
+        # real table size instead of a hard-coded magic number (was `idx >= 20`).
+        "extern const std::size_t mmq_dispatch_size =\n"
+        "    sizeof(mmq_dispatch) / sizeof(mmq_dispatch[0]);",
         "",
         FOOTER,
     ]

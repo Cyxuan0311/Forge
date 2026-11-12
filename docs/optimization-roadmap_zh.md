@@ -1,6 +1,6 @@
 # 对标 SGLang 的差距分析与优化实施规划
 
-> 状态：**M0、M1、M2、M3、M3b、M4、M5 已落地；既有 graph-vs-imperative 回归已修复（2026-11-06）；2026-11-07 补齐 kit 全架构默认化、图路径 FP16 KV 逐位一致、KV cache 默认全入口 f16；2026-11-08 补齐 M5 多后端验证层（549/549）、GPU CI 两层防回归网、WP3 优化项 3（MMA prefill 扩到 hd 96/128，opt-in）、以及 WP1 阶段 2b-1（批处理回退原因可观测，零行为改动）；**2026-11-09 修复 2b-2 并发多轮一致性根因（CPU 注意力 prefill 内核在「前缀跳过」形状下全掩码行泄漏 `-1e30` 进 `P·V`，产出 `1e30` 量级垃圾；新增 `gqa-prefill-prefix` 回归测试），2b-2 门控可放心保持放开**；**2026-11-09 完成 2b-3 全套：B.1 不重叠 seq 区间 + B.2 单树强统一（`ServerState` 持有唯一 radix，scheduler 持引用；`KVStorage` 统一 `SeqIdAllocator` 取消数值区间，根除 H2/H3）**；**2026-11-09 完成 2b-2 门控收尾：退役 `session_semantics` / `profiling_active`（B.2 统一 seq + R5 per-request profiler 接线），批处理回退门控由 7 条收敛为 5 条**；**2026-11-09 完成调度策略：LPM 优先共享前缀 + 单步 prefill token 预算（opt-in 默认关闭，B.2 单树使其生效）**；WP2（整体）、WP3 剩余优化项仍待实施；**WP4 方案 B 已于 2026-11-10 实施（按层降级 eager island + 拓扑缓存修复）**；**2026-11-10 完成决策点 7 上限解耦（`FORGE_SCHED_BACKLOG`：解耦 429 准入上限与 scheduler 活跃上限，LPM 现可在 server 路径从 waiting 积压挑最长前缀；spark25 A/B 显示小模型 prefill 主导负载下排序无可见吞吐收益，保持 opt-in）**　|　**2026-11-11 收口决策点 1/4/5/6/7**（1 contiguous 回退正式关闭、4 量化验收双重门槛固化、5 GPU CI 决策落地仅剩运维、6 MMA prefill hd>64 扩面端到端 A/B 无可见收益保持 opt-in、7 LPM/prefill 预算保持 opt-in 关闭）　|　基线：已提交落地（HEAD，工作树干净），2026-11-11　|　语言：简体中文（暂无英文版）
+> 状态：**M0、M1、M2、M3、M3b、M4、M5 已落地；既有 graph-vs-imperative 回归已修复（2026-11-06）；2026-11-07 补齐 kit 全架构默认化、图路径 FP16 KV 逐位一致、KV cache 默认全入口 f16；2026-11-08 补齐 M5 多后端验证层（549/549）、GPU CI 两层防回归网、WP3 优化项 3（MMA prefill 扩到 hd 96/128，opt-in）、以及 WP1 阶段 2b-1（批处理回退原因可观测，零行为改动）；**2026-11-09 修复 2b-2 并发多轮一致性根因（CPU 注意力 prefill 内核在「前缀跳过」形状下全掩码行泄漏 `-1e30` 进 `P·V`，产出 `1e30` 量级垃圾；新增 `gqa-prefill-prefix` 回归测试），2b-2 门控可放心保持放开**；**2026-11-09 完成 2b-3 全套：B.1 不重叠 seq 区间 + B.2 单树强统一（`ServerState` 持有唯一 radix，scheduler 持引用；`KVStorage` 统一 `SeqIdAllocator` 取消数值区间，根除 H2/H3）**；**2026-11-09 完成 2b-2 门控收尾：退役 `session_semantics` / `profiling_active`（B.2 统一 seq + R5 per-request profiler 接线），批处理回退门控由 7 条收敛为 5 条**；**2026-11-09 完成调度策略：LPM 优先共享前缀 + 单步 prefill token 预算（opt-in 默认关闭，B.2 单树使其生效）**；WP2（manifest 收编 + 加载侧 Q2_K/Q3_K/Q4_K/Q5_K/Q6_K requant 与三个 K-type 编码器布局修复均于 2026-11-12 完成，M6 仅剩 §9.2 用例 5；FP8 block-wise / FP4 待实施）、WP3 优化项 4（去 RING_GATHER，已确认架构阻挡）待实施（paged Q4_K 直索引已于 2026-11-12 闭环，§9.15）；**WP4 方案 B 已于 2026-11-10 实施（按层降级 eager island + 拓扑缓存修复）**；**2026-11-10 完成决策点 7 上限解耦（`FORGE_SCHED_BACKLOG`：解耦 429 准入上限与 scheduler 活跃上限，LPM 现可在 server 路径从 waiting 积压挑最长前缀；spark25 A/B 显示小模型 prefill 主导负载下排序无可见吞吐收益，保持 opt-in）**　|　**2026-11-11 收口决策点 1/4/5/6/7**（1 contiguous 回退正式关闭、4 量化验收双重门槛固化、5 GPU CI 决策落地仅剩运维、6 MMA prefill hd>64 扩面端到端 A/B 无可见收益保持 opt-in、7 LPM/prefill 预算保持 opt-in 关闭）　|　**2026-11-11 补做 Q4_K 端到端闭环（§9.13）：修正 CUDA/CPU 两个 Q4_K 量化器产出标准 GGUF `block_q4_K`，补 `q4k-quant-abs` 独立 golden 绝对精度网，修 spark2_5 `--kv-cache-dtype` 失效（含默认 f16 对齐决策），真实 Spark2_5 A/B 确认 `FUSED_Q4_K_DECODE` 被选中且文本与物化基线逐字一致**；**2026-11-11 修 fp16 subnormal 既有失败（§9.14）：CPU 标量 FP32↔FP16 转换各差一位、令 `paged-kv-numerics` 的 f16 writer 字节不等；补 `f16-subnormal` 确定性回归网，全量 ctest 74/74**　|　基线：**2026-11-12 已收口并提交**（M5 Q4_K 接线、paged Q4_K、f16 subnormal、WP2 加载侧 requant 与编码器修复等累计改动，见 git log）；此后工作树干净　|　语言：简体中文（暂无英文版）
 >
 > 本文所有路径相对仓库根目录；行号为 2026-11-10 代码状态（已全部提交落地）的快照，**改动时以函数名/符号名为准**。
 > §4 的 M0、§5 的 WP1 阶段 0/1/2/3 已按本文实施并验证；§9.5 记录图路径回归的根因与修复，§9.6 记录 KV 默认值与 FP16 KV 图路径收尾，§9.7 记录 qwen3vl 图路径 -20% 开销的根因与修复（均为 2026-11-07）；**§9.8 记录 M5 验证层与 oracle 三个根因、§9.9 记录 GPU CI 两层落地、§9.10 记录 MMA prefill 扩面、§9.11 记录 WP1 2b-1 回退可观测（2026-11-08）**；**剩余待办清单见 §10.1**。
@@ -22,12 +22,12 @@
 
 ## 1. 摘要与优先级
 
-| WP | 名称 | 性质 | 收益 | 风险 | 优先级 | 状态（2026-11-08） |
+| WP | 名称 | 性质 | 收益 | 风险 | 优先级 | 状态（2026-11-12） |
 |---|---|---|---|---|---|---|
-| WP0 | 测试与 CI 固化 | 工程保障 | 把手工验证变成防回归网 | 极低 | **P0，前置** | **基本完成**：81 个 ctest（host-only 白名单 **21 项**，新增 `mma-prefill-ref` / `batch-fallback` / `prefix-cache-seq-collision` / `batch-request-lifecycle`）+ 2 个 A/B 脚本 + HTTP 用例；**GPU CI 两层已落地（§9.9）**：PR 层 golden 自检已生效、nightly 层代码就位待 self-hosted GPU runner；全量 GPU ctest 尚待基础设施 |
+| WP0 | 测试与 CI 固化 | 工程保障 | 把手工验证变成防回归网 | 极低 | **P0，前置** | **基本完成**：本机 `FORGE_BUILD_CROSS_TESTS=OFF` 配置下 **76 个 ctest、76/76 全绿**（2026-11-12）；host-only 白名单 **24 项**（新增 `q2k-q3k-requant`、`q5k-q6k-quant-abs`；`q4k-quant-abs` 为 CUDA-only 归 GPU nightly 全量覆盖）+ 2 个 A/B 脚本 + HTTP 用例；**GPU CI 两层已落地（§9.9）**：PR 层 golden 自检已生效、nightly 层代码就位待 self-hosted GPU runner；全量 GPU ctest 尚待基础设施 |
 | WP1 | `RequestScheduler` ↔ `forge-server` 接线 | 已有代码接线 | 吞吐随并发增长 | 中 | **P0** | **阶段 0–3 + 2b-1 完成**（2b-1 回退原因可观测，§9.11）；2b-2 已收口 session_id/delta/reset_session/--perf-detail（tools/多模态/KVMem tiered 仍需功能接线，见 §10.1 [~]）；2b-3 已收口；调度策略（LPM + 单步 prefill 预算）已实现、opt-in 默认关闭（2026-11-09，见 §10.1 [x]）；**Spark25 批式 decode 已打通（A/B +25~40%）+ 连续批处理偶发挂死已修 + SWA 页池耗尽已修 + prefill 预算标定完成（保持 opt-in），见 §10.1 [x]** |
-| WP2 | 量化格式扩展 | 新能力 | 扩大可加载模型面 | 中高 | P2 | **未启动**（M6） |
-| WP3 | Attention 后端抽象与优化 | 新抽象 + 优化 | 可维护性 + prefill 提速 | 中 | P1 | **M5 主体 + 优化项 3 已完成**（caps 表统一、命令/图侧接线、多后端验证层、MMA prefill 扩到 hd 96/128，env opt-in）；剩余优化项 4/5 与新后端扩面 |
+| WP2 | 量化格式扩展 | 新能力 | 扩大可加载模型面 | 中高 | P2 | **主体已完成（M6，2026-11-12）**：`kernel_manifest.yaml` 收编 + 加载侧 `requant_tensor` 覆盖 Q2_K/Q3_K/Q4_K/Q5_K/Q6_K 目标，并修掉三个 K-type CPU 编码器的布局错误（§10.1 WP2）；剩余 §9.2 用例 5（本次补齐）与 FP8/FP4（高投入，Sm90 限定，本机 sm_89 无法验收，见 §10.1） |
+| WP3 | Attention 后端抽象与优化 | 新抽象 + 优化 | 可维护性 + prefill 提速 | 中 | P1 | **M5 主体 + 优化项 3 已完成**（caps 表统一、命令/图侧接线、多后端验证层、MMA prefill 扩到 hd 96/128，env opt-in）；**优化项 5 的 contiguous Q4_K 已于 2026-11-11 打通**（§9.13：标准编码修复 + `q4k-quant-abs` 独立 golden 网 + 真实 Spark2_5 A/B `FUSED_Q4_K_DECODE` 逐字一致）；**paged Q4_K 直索引也于 2026-11-12 打通**（§9.15：专用 paged decode 内核 + 物化 fallback 双路，head_dim==256 对齐约束）；剩余 优化项 4 与新后端扩面 |
 | WP4 | CUDA Graph 门控稳健化 | 健壮性 | 捕获覆盖率、可诊断性 | 中高 | P1 | **低成本项完成**（M4）；**方案 B（按层降级 eager island）已实施**（2026-11-10）：`ComputeGraph::execute_range()` + `compute_capture_segments` 分区，闭包走 eager、可捕获 island 单独 capture/replay，并补拓扑规划惰性缓存消除多段重算开销；默认 OFF 字节级不变，spark25 q4_0 无回归 |
 
 一句话结论（原基线）：**最痛的短板不是缺内核，而是已经写好的连续批处理调度器没有接进服务端**；其次是这些手工验证没有固化进 CI。
@@ -89,7 +89,7 @@
 | Attention | 单一自研分发点，MMA kernel 已有但未接通 | FlashInfer/Triton/FA3/MLA 可插拔 | WP3 |
 | CUDA Graph | decode-only、全图 all-or-nothing、逐 builder 适配 | decode/prefill 分离 runner + piecewise + torch.compile | WP4 |
 | 多卡/多硬件 | 仅 `-ngl N:M` 层切分、CPU+CUDA | TP/PP/EP/DP + 7 种平台 | 本文不列入 |
-| 测试/CI | 81 个 ctest（M0 前 62；M5 新增 `attn-backend-selector` / `attention-backends` / `attention-oracle`，M8 新增 `mma-prefill-ref`，2b-1 新增 `batch-fallback`，2b-3 新增 `prefix-cache-seq-collision`，2026-11-10 新增 `batch-request-lifecycle`）；CI 已跑 21 项 host-only 白名单 + PR 层 golden 自检；GPU nightly workflow 已就位、待 self-hosted runner 启用（§9.9） | 113 workflows + 2613 测试文件 | WP0（部分） |
+| 测试/CI | 本机 `FORGE_BUILD_CROSS_TESTS=OFF` 下 76 个 ctest（M0 前 62；M5 新增 `attn-backend-selector` / `attention-backends` / `attention-oracle`，M8 新增 `mma-prefill-ref`，2b-1 新增 `batch-fallback`，2b-3 新增 `prefix-cache-seq-collision`，2026-11-10 新增 `batch-request-lifecycle`；WP2 新增 `q2k-q3k-requant` / `q5k-q6k-quant-abs` / `q4k-quant-abs` / `q4k-decode-poc` / `f16-subnormal`）；CI 已跑 24 项 host-only 白名单 + PR 层 golden 自检；GPU nightly workflow 已就位、待 self-hosted runner 启用（§9.9） | 113 workflows + 2613 测试文件 | WP0（部分） |
 | 文档/可观测性 | 14 篇文档、仅 dashboard `/api/metrics` | 348 篇 mdx + Prometheus `/metrics` + tracing | 仅 WP0 覆盖测试面 |
 
 ---
@@ -113,7 +113,7 @@
 
 1. `build.yml` 的 `build-linux` Configure 步骤增加 `-DFORGE_BUILD_TESTS=ON`。
 2. Build 步骤之后增加 `ctest` 步骤。**GitHub-hosted runner 只装 CUDA toolkit 无驱动**，`CUDAToolkit_FOUND` 仍为真 → CUDA 用例全部注册，且其中若干（如 `tests/test_q8_roundtrip.cu:45`、`mixed-attn`、`paged-kv-numerics`）不会优雅跳过而是直接失败。实际采用**正向白名单 `-R`** 而非排除正则 `-E`：新加的 GPU 用例默认不进 PR 必跑，不会突然打红 CI。已验证的 16 个 host-only 目标为
-   `args | scheduler-context | batch-graph-tiers | batch-fallback | batch-request-lifecycle | prefix-cache-seq-collision | server-session | metrics | f16-gemv | kvmem-working-set | kv-sizing | kv-offload | kv-defrag | qwen35-recurrent | gdn-reference | conv1d-reference | dequant-reference | generic-kernels | dtype-contract | tool-dialects | tool-registry`（M0 时 16 项，M1 加 `scheduler-context`、M3 加 `batch-graph-tiers`，2b-1 加 `batch-fallback`、2b-3 加 `prefix-cache-seq-collision`、2026-11-10 加 `batch-request-lifecycle` 后为 **21 项**）。
+   `args | scheduler-context | batch-graph-tiers | batch-fallback | batch-request-lifecycle | prefix-cache-seq-collision | server-session | metrics | f16-gemv | kvmem-working-set | kv-sizing | kv-offload | kv-defrag | qwen35-recurrent | gdn-reference | conv1d-reference | dequant-reference | generic-kernels | dtype-contract | tool-dialects | tool-registry | f16-subnormal`（M0 时 16 项，M1 加 `scheduler-context`、M3 加 `batch-graph-tiers`，2b-1 加 `batch-fallback`、2b-3 加 `prefix-cache-seq-collision`、2026-11-10 加 `batch-request-lifecycle` 后为 21 项，**2026-11-11 加 `f16-subnormal` 后为 22 项**）。
    - `ctest --test-dir build -N` 列出注册目标（诊断用）；
    - `ctest --test-dir build -R '<上述白名单>' --output-on-failure --no-tests=error` 为 PR 必跑；
    - GPU / 交叉架构用例另开 self-hosted GPU runner 或 nightly job，workflow 注释中已明确标注跳过原因。
@@ -315,7 +315,7 @@ PR 上 host-only ctest 稳定通过；A/B 脚本能给出 `IDENTICAL` / `DIFF at
 | 2 | 给 FP16/BF16/paged decode launcher 补 `const int64_t* dev_kvlen`（现仅 `cuda_flash_attn.cu:578/611` 三个 FP32 重载支持） | 解锁图路径下非 FP32 后端 | 中 |
 | 3 | 接通 MMA prefill 到 >64 head_dim | prefill 提速 | 中，需数值对齐 |
 | 4 | 去掉 `RING_GATHER` 整窗 D2D（`cuda_quant.cu:2843`），改 kernel 按 `pos%window` 直索 store | 每步每 ring 层省 `window*kv_dim*4B` | 中高，须保逻辑序与窗口夹紧 |
-| 5 | paged 直索引扩面（`attention_selector.cpp:160-171` 非对称 KV 仍在物化并 warn） | 省 FP32 物化 | 高 |
+| 5 | paged 直索引：**核心已落地**（f16/q4_0/q8_0 对称 + 非对称 `PagedMixed`，由 M5 完成并接线）；**contiguous `Q4_K` 已于 2026-11-11 打通**（§9.13，标准编码修复 + 真实模型 A/B）；**paged `Q4_K` 也已于 2026-11-12 打通**（§9.15：专用 paged decode 内核 + `read_window_device` 物化 fallback 双路，head_dim==256 对齐约束） | 省 FP32 物化 | 低（contiguous + paged 均已完成） |
 
 **优化项进度校正（2026-11-08 代码核实）**：
 
@@ -325,7 +325,7 @@ PR 上 host-only ctest 稳定通过；A/B 脚本能给出 `IDENTICAL` / `DIFF at
 | 2 | **已滞后完成（快照滞后）**：paged decode launcher（`launch_paged_flash_attention_gqa_decode_*`）已有 `d_kv_len` 设备参数；FP32/FP16 fused decode 已有 `_dyn` 重载（dev_kvlen）；BF16 KV decode 走 FP32 authoritative store → FP32 decode（已有 dev_kvlen）。真正阻止非 FP32/F16 KV 捕获的是图侧门控 `query_layer_capture_capability()`（`graph_decode_kit.cpp:656`）→ `graph_attention_capture_capable()`（`attention_backend.cpp:116`）：当前只放行 CUDA + decode + 对称 KV + FP32/F16；其余落到 kv_len 为 host 参数的 legacy 闭包，捕获后冻结会发散。**放开需逐类型验证 decode 内核捕获安全性，并同步扩展该表**（表本身已是单一真相源，无需再改第二处硬编码）。 |
 | 3 | **已完成（2026-11-08，§9.10）**：先建 `mma-prefill-ref` prefill 参考扫测，再把生产入口扩到 head_dim 96/128（`FORGE_MMA_PREFILL_HD=1` opt-in，默认逐位不变）。内核本体 `HEAD_DIM` 泛型，改动集中在 launcher 的 HD 分派、动态共享内存与 env 门控；分发层 selector/executor 无需改。实测 hd=96 1.31–2.60x、hd=128 1.57–2.86x。过程中定位并修复两个既有内核 bug（online softmax max 未缩放、dyn-smem opt-in 失败静默吞掉）。 |
 | 4 | **未做，且已确认架构阻挡**：图路径 K/V 是占位 stub，真实 store 指针只烤进 `CPY_K` 的 op_params；注意力节点拿不到真实 store。去掉 `RING_GATHER` 需先把真实 store 指针透传给注意力节点（类 `dev_dyn` 机制），属 KV 输入绑定重构，不是 kernel 小改。`RING_GATHER` 仍在 `graph_decode_kit.cpp` / `op_kernels.cpp`。 |
-| 5 | **未做**：`attention_selector.cpp:110-120` 非对称 KV 仍在 FP32 物化并打印一次性 warn；paged 非对称另有 hard-error 分支（`:81-101`）。 |
+| 5 | **已闭环（2026-11-12，§9.15）**：paged 直索引覆盖 f16/q4_0/q8_0 对称与 `PagedMixed` 非对称（decode 单一 kernel + prefill 6 种 K/V 组合，M5），`Q4_K` 的 contiguous 侧（`FUSED_Q4_K_DECODE`，§9.13）与 **paged 侧**（`PagedQ4_K` 专用内核 + `read_window_device` 物化 fallback，§9.15）均已打通。`PagedQ4_K` / `FusedQ4_K` 均门控到 `head_dim==256`（Q4_K 256 元素超级块对齐约束）。paged Q4_K 内核与 contiguous fused 在 hd256 下 bit-identical（`attention-backends` 627/627 含该断言），写入侧逐字节一致（hd256 与 hd160 双几何）。Spark-X2.6（hd160）正确回落物化、A/B 发散为 1-ulp 噪声，非 feature bug。 |
 
 ### 测试与验收
 
@@ -600,6 +600,63 @@ M5 的后端抽象接线完成后，补上两层独立验证：
 
 该缺陷影响**所有** CPU 并发多轮请求（session 与否都一样），但此前 `test_batch_on_off_text_identical` 只测单消息 prefill、从未覆盖多轮，因而漏网。修复后 `session_id`/`delta_messages` 多轮路径可放心保持放开，**2b-2 门控无需回退**。
 
+### 9.13 Q4_K KV 量化编码根因与 `fused_q4_k` 端到端闭环（2026-11-11）
+
+**起因**：M5（§9.8）接线的 `FusedQ4_K` 后端要求 **KV 缓存本身为 Q4_K**（不是权重 Q4_K_M）。按用户原始命令「默认 vs `FORGE_ATTN_BACKEND=fused_q4_k`」做真实 Spark2_5 A/B，文本逐字一致、decode 持平（~29 t/s），但插桩证明 **decode 走 `FP32_DECODE`，fused 一次都没被选中** —— 默认 KV 为 f16，能力守卫按设计静默忽略不 capable 的 override → **假绿**。
+
+**为让 fused 生效而逐层暴露的三个既有缺陷**：
+
+1. **量化器与解码器编码不配对（根因）**：`launch_quantize_q4_k_matrix`（`cuda_quant.cu`）与 `quantize_q4_k_cpu`（`kv_cache.cpp`）写的是简化编码 —— `+8.5` 零点、`sc=1/m=0/dmin=0`、`qs` 按 `i/i+128` 交织；而**所有** Q4_K 解码器（`dequantize_q4_k_row` 供 GGUF 权重、CUDA `dequant_q4_k_matrix`、CPU `dequantize_q4_k_cpu`、fused 内核）都按标准 GGUF `block_q4_K` 读 `d*sc*q - dmin*m` + 64 组交织 → 解出 `x + 8.5d` 的巨大直流偏移。真实模型输出乱码 `vero yor yor...`，且 AUTO / forced fused / forced `fp32_materialize` 三路**一致乱码**（ring 层物化与非 ring 层 fused 是两条独立解码路径，共同点只有写入侧字节）。**不能改解码器**（GGUF 权重共用，改了会炸 Q4_K 模型本身），只能修量化器。
+2. **旧测试为何全绿**：`q4k-decode-poc` / `attention-backends` 都用**同一份量化字节的反量化结果**当参考，只验证「fused == materialize」；量化器与解码器一起错也能自洽。缺一个**独立 FP32 golden**。
+3. **spark2_5 `--kv-cache-dtype` 完全失效**：`Spark25Engine::init_kv_cache` 重写基类且调 `init_per_layer` 不传 `kv_cache_type_config`，默认 `{}`=FP32，显式 flag 被忽略；而 paged 分支委托基类却生效 —— 两条路径不一致。另非 FP32 KV 下 SWA ring 层物化前缺 `dequantize_layer()`，`get_key_filled()` 返回空指针直接 SIGSEGV。
+
+**修复**：
+- 两个量化器改为产出严格标准 `block_q4_K`（`d=(max+offset)/15`、`dmin=offset=max(0,-min)`、`q=clamp(round((x+offset)/d),0,15)`、`sc=m=1` 标准 6-bit 打包、qs 按 64 组交织、用 fp16 舍入后的 `d/dmin` 量化以与解码器逐位对齐）。**解码器一行未动**。这是「整块单 scale」的合法标准编码，不做 llama.cpp `make_qkx2_quants` 的逐子块 RMSE 优化（见 §10.1 后续项）。
+- spark2_5 `init_per_layer` 传 `kv_cache_type_config_`、ring 层物化前补 `dequantize_layer()`。**默认行为决策：对齐全局默认 f16** —— 隐式 FP32 是该 bug 的意外产物而非设计、f16 省一半 KV 显存、单一路径与基类一致；`--kv-cache-dtype fp32` 是现成的旧行为回退。实测默认(f16) 与 `--cuda-graph` 图路径**逐字一致**，与显式 fp32 是既有的 1-ulp 贪心分叉（两条均为合理文本，非乱码）。
+- 新增 env 门控诊断 `FORGE_ATTN_DEBUG`（打印实际选中的 path / KV dtype，默认零开销），作为长期防「forced override 假绿」的可观测性。
+
+**验证**：
+- 新增 ctest `q4k-quant-abs`（34/34）：**独立实现**的 GGUF `block_q4_K` 解码器（不复用 Forge 任何解码器）+ 独立 FP32 golden，6 组数据（混合/全正/全负/outlier/全零/小量级）覆盖 CUDA/CPU 编码器、生产反量化、`dequantize_row`、端到端 fused attention；含**判别力自检**（喂旧 `+8.5` 编码必须被拒绝）。修复后 DC 偏移 ~1e-3（旧编码 +2.28）、端到端加权偏差 6.8%（4-bit 固有误差）、CUDA/CPU 字节完全一致。
+- 真实 Spark-X2.6-4B-Q4_K_M `-n 96 --temp 0` 交替 2 轮：AUTO 与 forced `fused_q4_k` 均 `CUDA_FUSED_Q4_K_DECODE`、forced `fp32_materialize` 为 `CUDA_FP32_DECODE`；三者文本逐字一致（fused 与物化数值等价），4 次运行全一致，decode 28.4–29.4 t/s（噪声内）。默认 f16 KV 下 override 仍被守卫忽略走 `CUDA_FUSED_F16_DECODE`，无回归。
+- 注意 spark2_5 仅 5/36 个非 ring 层走能力表，31 个 SWA ring 层必须物化（fused 内核不旋转），故 fused 的 decode 提速在噪声内 —— 架构约束，非回归。
+
+**方法论沉淀**：量化/编码类验收必须区分「**自洽**」与「**绝对正确**」—— 同字节往返、fused==materialize 都属前者；只有独立 golden 能抓到「编码器和解码器一起错」。此结论补强 §11 决策点 4 的双重门槛。
+
+### 9.14 fp16 subnormal 既有失败修复（2026-11-11）
+
+**症状**：全量 ctest 长期有 1 项 `paged-kv-numerics` 失败（228/232，4 个 `f16 writer: device bytes == CPU bytes for a head-sized row`）。经 `git stash` 精确还原到接手前状态复现同样失败，确认与当时的 Q4_K 改动无关。
+
+**根因**：`kv_cache.cpp` 的 CPU **标量** `fp32_to_fp16()` / `fp16_to_fp32()` 各有 subnormal 分支 off-by-one —— 编码 `shift = 28+e`（正确 `-e-1`）使每个 `|x| < 2^-14` 编码成 **2 倍**，解码指数 `127+e-14`（正确 `113-shift`）使每个 subnormal 解出 **一半**。两者互为镜像，CPU 内部「写→读」自洽掩盖了 bug；device writer 用 `__float2half`（正确）于是字节不等。`USE_AVX2` 只挂部分 target，`forge_infer`（拥有 `KVCache`）未定义 → 走标量路径；F16C SIMD 路径由硬件保证正确（独立 `-mavx2 -mf16c` 验证 0 mismatch）。仅当 RNG 数据恰好落进 subnormal 区间才暴露，故 3 组几何里只有 `hd=128 nkv=16` 触发。
+
+**修复**：两处对称修正（编码 `m = mant24 >> (-e-1)` RNE、边界扩到 `e=-25` 让半个最小 subnormal 正确舍入、`m==0x400` 天然是最小正规数编码无需特判；解码归一化后指数 `113-shift`）。
+
+**验证**：`paged-kv-numerics` 228/232 → **232/232**；新增 ctest `f16-subnormal`（42/42，纯 CPU 无 GPU）：20 个边界 case 的独立 IEEE-754 golden（Python `struct.pack('<e')` 校准）、独立 `golden_decode()` 精确比对、**全部 1023 个 subnormal 编码逐位往返**、有符号反对称性；判别力自检（临时还原旧算法）下 13 项失败 + 1023/1023 全错。全量 ctest **72/73 → 74/74**。已加入 PR host-only 白名单（21→22）。
+
+### 9.15 paged `Q4_K` 直索引 decode 闭环（2026-11-12）
+
+**目标**：把 §9.13 已打通的 contiguous `FUSED_Q4_K_DECODE` 的对称能力补到 **paged** 路径——让 paged Q4_K KV 缓存不再经 `read_window_device` 物化成 FP32 窗口，而是由专用 paged Q4_K decode 内核直索引页表解码。
+
+**实现（与 `FusedQ4_K` 严格对称）**：
+- `cuda_paged_kv.cu` 新增 `launch_paged_flash_attention_gqa_decode_q4_k`（单序列）与 `launch_paged_flash_attention_gqa_decode_rows_q4_k`（行批），门控 `head_dim==256`；新增设备 `quantize_row_q4_k`（必须逐字节匹配 `quantize_q4_k_matrix_kernel`，头部注释明示同编码约束）+ `RowFnQ4_K`，并在两处 scatter 分发补 `type_k==type_v==Q4_K` 分支。
+- `kv_storage.cpp` `read_window_device` 扩 Q4_K：`k_q4k/v_q4k` 命中时调 `launch_dequant_q4_k_matrix` 直解（这条是 paged Q4_K 在**非 256 对齐 head_dim** 时的物化 fallback，保证逐位正确）。
+- `attention_backend.cpp`：`PagedQ4_K` 加入能力表（gate = `paged && K/V 均 Q4_K && head_dim==256`，与 `FusedQ4_K` 同一 256-对齐约束）；`choose_attention_backend` 在 paged 分支加 `PagedQ4_K`；`backend_to_path` 映射 decode→`CUDA_PAGED_Q4_K_DECODE`、prefill→`CUDA_FP32_PREFILL`（无 paged Q4_K prefill 内核，回退物化）。
+- `attention_executor.cpp` 加 `CUDA_PAGED_Q4_K_DECODE` case（调 `launch_paged_flash_attention_gqa_decode_q4_k`，非 CUDA 构建回退物化）；`paged_decode_batch.cpp` 加 Q4_K 白名单 + `FORGE_PAGED_DECODE_ROWS` 行批分发。
+
+**对齐约束（关键，决定验证模型选型）**：Q4_K 的 256 元素超级块只在 `head_dim` 为 256 倍数时与每个 kv-head 边界对齐；`head_dim<256` 时连续 store 把两个 kv-head 塞进一个超级块，fused/paged 内核会错位。`FusedQ4_K` 与 `PagedQ4_K` 因此都**门控到 `head_dim==256`**。
+
+**端到端选型教训（重要）**：此前 Spark-X2.6-4B（`forge-inspect` 实测 `hidden_size=2560 / heads=16` → **`head_dim=160`**、kv_dim=640）的真实模型 A/B 走 paged Q4_K 时，**内核根本没被选中**——`PagedQ4_K` 因 `head_dim!=256` 被守卫拒绝，A（连续）与 B（paged）都回落到 `CUDA_FP32_DECODE`（均经 `launch_dequant_q4_k_matrix`，字节与内核同）；观察到的 A≠B 发散是 1-ulp 布局噪声 / 测量假象，**不是 feature bug**。要真验证 paged Q4_K 内核，必须用 **head_dim==256** 的模型（Spark-X2.5：`head_dim=256`、`num_kv_heads=4` → kv_dim=1024=4×256，对齐），而 Spark-X2.6（hd160）只能验证「paged 物化 fallback」路径。
+
+**验证（全部绿）**：
+- `test_paged_q4_k_decode`：paged 内核 == contiguous `FUSED_Q4_K_DECODE`，**0.00e+00**（bit-identical），几何 `{4,8,64}/{1,8,64}/{4,4,128}`，hd256。
+- `test_paged_q4_k_write_matches_contig`：paged `launch_kv_scatter`（→ `quantize_row_q4_k`）== contiguous `launch_quantize_q4_k_matrix`，**字节 diffs=0**，覆盖 **hd256（6912B）与 hd160（6912B，kv_dim=640 含尾部非整超级块）**——证明非 256 对齐 dim 下写入也逐字节一致。
+- `test_attention_backend_selector`：PagedQ4_K 能力守卫（hd256 capable、hd128 不 capable、连续不 capable）回归通过。
+- 关联 ctest 11/11 全过（`attention-backends` 627/627、`attn-backend-selector` 87、`attn-backend-parity`、`paged-kv-numerics`、`mixed-attn`、`q4-0-encoding`、`kv-quant-segment`、`kv-sizing`、`kv-offload`、`attn-rot`、`dequant-reference`）。
+
+**端到端真实模型 A/B（2026-11-12，已闭环）**：`Sharp-Spark-X2.5-4B-Q6_K_XL.gguf`（arch=spark2_5，**`head_dim=256` 经引擎源码 `cfg.head_dim` 证实**，kv_dim=1024=4×256 对齐）跑 `The capital of France is` / `-n 64 --temp 0 -c 512 --kv-cache-dtype q4_k -ngl 99`（**不加 `--cuda-graph`**，走命令式 `AttentionExecutor` 路径，正是 `PagedQ4_K` 所在）。
+- **A（连续，无 `--paged-kv`）**：非 ring 层 → `CUDA_FUSED_Q4_K_DECODE`（debug 打印 layer 3/7/11/15/19/23/27/31），ring(SWA) 层 → 物化（连续路径 ring buffer 旋转，fused 内核不旋转，故必须物化，与 §0 既有结论一致）。
+- **B（paged，`--paged-kv`）**：**全部 36 层 → `CUDA_PAGED_Q4_K_DECODE`**（debug 前 8 层全为 paged_q4_k；paged 存储的 SWA 由页驱逐而非物理旋转处理，故 ring 层也能直索引 paged Q4_K 内核，与连续路径的 ring 物化不同）。
+- **结果**：两路 `EXIT=0`，抽取生成区段（Startup total 行之后、计时行之前）`diff` **为空 → 78 字节逐字一致**（`\n Paris.\nující` + 相同后缀换行）。证明 paged Q4_K 解码内核端到端正确：既与连续 fused Q4_K 内核逐位等价（非 ring 层），又与 ring 层物化路径产出一致（paged 存储经页驱逐 + `launch_dequant_q4_k_matrix` 与连续物化同一反量化内核）。`FORGE_ATTN_DEBUG` 路由打印（attn_executor.cpp:723，仅前 8 层、seq_len==1）是验收该路由的可靠观测点。
+
 ---
 
 ## 10. 执行顺序与里程碑
@@ -611,15 +668,15 @@ M5 的后端抽象接线完成后，补上两层独立验证：
 | M2（已完成） | WP1 阶段 2：共享调度线程 + per-request 队列 + SSE/abort | 4–6 人日 | 已达成：4 并发 SSE 与基线逐字一致、ON/OFF 文本一致、断开可恢复；HTTP 用例 3/3 |
 | M3（已完成） | WP1 阶段 3 + 优化 1/2：批量图档位稳定化与可观测 | 2–3 人日 | 已达成：host 单测 + GPU `flat`/`1` 逐字一致、一次性预留、`over_cap=0`、ctest 73/73；M3b 完成 LRU 硬上限与 nightly 占位 |
 | M4（**已完成**） | WP4 低成本项：拒因可诊断 + kit 模板化 | 3–5 人日 | **已达成**（2026-11-07）：`is_compatible` 改返回结构化 `GraphCompatResult`（首个坏节点 + 拒因 + 带层号 `L{layer}:` 节点名）；kit 新增 `CaptureCapability` / `query_layer_capture_capability()` / `emit_decode_layer()` 全层模板 + `DecodeLayerHooks`；**旧 `FORGE_KIT_LAYER=1` opt-in 门控已删，改为 `FORGE_NO_KIT_LAYER=1` 全局回退、kit 默认 ON，llama/lfm2/lfm3/spark25/qwen35 全架构默认接入**，逐架构 A/B 文本逐位一致。`graph-fp16/bf16/attn/e2e` 全过；`FORGE_GRAPH_DEBUG` 下每层未捕获原因可诊断 |
-| M5（**已完成**） | WP3：caps 表统一 + `FORGE_ATTN_BACKEND` 抽象 + 多后端验证层 | 3–5 人日 | **已达成（2026-11-08）**：`attention_backend.{h,cpp}` 实现 `CudaAttnBackend` 枚举 + 能力表 + `choose_attention_backend()` + `FORGE_ATTN_BACKEND` 覆盖 + `backend_to_path()` + `graph_attention_capture_capable()`；`choose_attention_path()` 的 GQA-FP32-q KV 选择块已委托给该表（sinks/CPU/non-GQA/FP16/BF16-q 结构判断保留），`query_layer_capture_capability()` 也已委托 —— 图侧捕获门控与命令侧选择共享同一份 caps 真相源。**验证层补齐**：`attn-backend-selector`（能力表 + 逐枚举等价护栏 + 图侧门控守卫）、`attention-backends`（CPU FP32 参考扫测）、`attention-oracle`（FlashInfer 外部 oracle + `gen_oracle.py` 自检回退，549/549、0 CUDA-ERR）。attn/graph ctest 全过、全量 76 项仅 1 个已知 flake。详见 §9.8。**剩余不属于 M5**：paged 非对称直索引、ring 路径入表、新后端扩面（见 §10.1 WP3）；MMA prefill 扩面已由 M8 单独完成（§9.10） |
-| M6（**未启动**） | WP2：manifest 收编 + 加载侧格式转换 | 3–5 人日 | 新格式可加载且 `dtype-contract` 通过。当前 `kernel_selector.cpp:69` 仍有 `idx >= 20` 硬编码截断；§9.2 用例 5 未做 |
+| M5（**已完成**） | WP3：caps 表统一 + `FORGE_ATTN_BACKEND` 抽象 + 多后端验证层 | 3–5 人日 | **已达成（2026-11-08）**：`attention_backend.{h,cpp}` 实现 `CudaAttnBackend` 枚举 + 能力表 + `choose_attention_backend()` + `FORGE_ATTN_BACKEND` 覆盖 + `backend_to_path()` + `graph_attention_capture_capable()`；`choose_attention_path()` 的 GQA-FP32-q KV 选择块已委托给该表（sinks/CPU/non-GQA/FP16/BF16-q 结构判断保留），`query_layer_capture_capability()` 也已委托 —— 图侧捕获门控与命令侧选择共享同一份 caps 真相源。**验证层补齐**：`attn-backend-selector`（能力表 + 逐枚举等价护栏 + 图侧门控守卫）、`attention-backends`（CPU FP32 参考扫测）、`attention-oracle`（FlashInfer 外部 oracle + `gen_oracle.py` 自检回退，549/549、0 CUDA-ERR）。attn/graph ctest 全过、全量 76 项仅 1 个已知 flake。详见 §9.8。**剩余不属于 M5**：`Q4_K`（K-quant）直索引扩面（paged 非对称 f16/q4_0/q8_0 已由 `PagedMixed` 顺带完成）、ring 路径入表、新后端扩面（见 §10.1 WP3）；MMA prefill 扩面已由 M8 单独完成（§9.10） |
+| M6（**主体完成，剩 1 项**） | WP2：manifest 收编 + 加载侧格式转换 | 3–5 人日 | 前置重构已完成（`kernel_selector.cpp:69` 现为 `mmq_dispatch_size`，`idx >= 20` 截断已消除）；加载侧 `requant_tensor` 已覆盖 Q2_K/Q3_K/Q4_K/Q5_K/Q6_K 目标，`dtype-contract` 通过，Q4_K/Q5_K/Q6_K 编码器布局 bug 已修（§10.1 WP2）。**仅剩 §9.2 用例 5 `test_quant_format_gemv_parity`**（本次补齐后关闭） |
 | M8（**已完成**） | WP3 优化项 3：MMA prefill 扩到 hd 96/128 | 1–2 人日 | **已达成（2026-11-08，§9.10）**：先建 `mma-prefill-ref` prefill 参考网（默认 207/207、扩展 225/225），再 env opt-in 扩面并修复两个既有内核 bug；默认逐位不变、全量 ctest 77/77、文本 IDENTICAL、性能 hd=96 1.31–2.60x / hd=128 1.57–2.86x（3 轮交替）。**默认开关是否切换见 §11 决策点 6** |
 | M9（**已完成**） | WP1 阶段 2b-1：批处理回退原因可观测 | 0.5–1 人日 | **已达成（2026-11-08，§9.11）**：七条门控结构化（枚举 + 稳定 token + 原因串）、`/api/metrics` 按原因计数、INFO 日志；零行为改动（唯一调用点一字未改）。`batch-fallback` 66/66 + 端到端 HTTP 4/4（ON/OFF 文本逐字一致）；全量 ctest 78/78、CI 白名单 19/19 |
 | M7（可选，**部分完成**） | WP4 方案 B 按层降级 / WP2 FP8 block-wise / 新后端扩面（MMA/FP8/FP4） | 各 5–10 人日 | WP4 方案 B 已实施（2026-11-10，`execute_range` + `compute_capture_segments` + 拓扑缓存修复），默认 OFF、spark25 q4_0 无回归；其余（WP2 FP8 block-wise / 新后端扩面）未启动，单独立项逐项 A/B。注意 MMA prefill 扩面已由 M8 完成，不再属于 M7 |
 
-依赖关系：`M0 → M1 → M2 → M3`；`M4/M5/M6` 可在 M0 之后并行（**M4、M5、M8 已完成**，M6 未启动）；M7 各自独立评估。M8 的前置是 M5 验证层（但新建了独立的 prefill 参考网，见 §9.10）；M9 紧接 M2，是 2b-2/2b-3 的可观测性前置。
+依赖关系：`M0 → M1 → M2 → M3`；`M4/M5/M6` 可在 M0 之后并行（**M4、M5、M8 已完成，M6 主体完成、仅剩 §9.2 用例 5**）；M7 各自独立评估。M8 的前置是 M5 验证层（但新建了独立的 prefill 参考网，见 §9.10）；M9 紧接 M2，是 2b-2/2b-3 的可观测性前置。
 
-### 10.1 未完成清单（2026-11-09 代码核实）
+### 10.1 未完成清单（2026-11-11 代码核实）
 
 按 WP 分组，`[ ]` = 未启动 / 未完成，`[~]` = 部分完成，`[x]` = 已达成（或已决策不做）；§9.2 用例 5/6 在多个 WP 下重复出现是因其分别服务不同工作包：
 
@@ -628,7 +685,8 @@ M5 的后端抽象接线完成后，补上两层独立验证：
 - `[x]` **nightly 层（代码就位）**：独立 `.github/workflows/gpu-nightly.yml` 带真正的 `schedule:` + `workflow_dispatch`；删除 `build.yml` 里无触发器、`if: false` 的死占位 `nightly-gpu-batch-graph`。`gpu-ctest` job 含 GPU 预检、单次 CUDA 构建、golden stage + 二次校验、**显式 oracle replay 并断言不出现 `SKIP`**（C++ 测试无 golden 时返回 0 属假绿）、全量 ctest（新 GPU 测试自动覆盖）、`--rerun-failed` 处理已知 flake、可选 M3b A/B、失败日志上传。
 - `[ ]` **仅剩一次性运维**：注册 `[self-hosted, gpu]` runner + 设 `FORGE_GPU_NIGHTLY_ENABLED=1`（默认关闭时 job skipped 而非排队，无 GPU runner 的仓库不会变红/挂起）；`workflow_dispatch` 可在 runner 就绪后立即验收。可用 `FORGE_GPU_CUDA_ARCH` / `FORGE_M3_MODEL` 覆盖架构与 M3b 模型。启用步骤写在 `gpu-nightly.yml` 文件头。
 - `[ ]` §9.2 用例 5 `test_quant_format_gemv_parity`（随 M6）；`[x]` 用例 6 `test_attention_backend_selector_parity` 已随 M5 完成（host-only，驱动真实 `choose_attention_path` 跑 legacy KV 矩阵断言逐枚举一致 + 能力表回归）。
-- `[x]` 已达成：80 个 ctest（host-only 白名单 20 项，M8 新增 `mma-prefill-ref`、2b-1 新增 `batch-fallback`、2b-3 新增 `prefix-cache-seq-collision`）、两个 A/B 脚本、HTTP 并发 SSE 用例、M5 三个后端验证测试、GPU CI 两层、2b-1 端到端回退可观测用例。
+- `[x]` 已达成：本机 `FORGE_BUILD_CROSS_TESTS=OFF` 下 76 个 ctest / 76 全绿（host-only 白名单 24 项，M8 新增 `mma-prefill-ref`、2b-1 新增 `batch-fallback`、2b-3 新增 `prefix-cache-seq-collision`、WP2 新增 `q2k-q3k-requant` 与 `q5k-q6k-quant-abs`）、两个 A/B 脚本、HTTP 并发 SSE 用例、M5 三个后端验证测试、GPU CI 两层、2b-1 端到端回退可观测用例。
+- `[x]` **2026-11-11 新增两张绝对精度防回归网（§9.13 / §9.14）**：`q4k-quant-abs`（CUDA-only，独立 GGUF 解码器 + 独立 FP32 golden + 判别力自检，34/34，归 GPU nightly 全量覆盖）、`f16-subnormal`（纯 CPU 无模型、1023 个 subnormal 编码逐位往返、42/42，**已加入 PR host-only 白名单，21→22 项**）。两者都针对「测试自洽但全错」的假绿：前者抓量化器/解码器一起错，后者抓 CPU 标量 fp16 subnormal 的编解码互为镜像错误。`paged-kv-numerics` 由 228/232 既有失败转 232/232；本机全量 ctest **74/74**。
 
 **WP1（连续批处理）**
 - `[x]` **阶段 2b-1（已完成，§9.11）**：批处理回退原因可观测。七条门控改为结构化结果（枚举 + 稳定 token + 原因串），接入 `/api/metrics` 按原因计数与 `FORGE_LOG_LEVEL=info` 日志；`batch-fallback` host-only ctest 66/66（穷举 7 类；**2026-11-09 2b-2 退役两条门控后收敛为 53/53 / 穷举 5 类**）+ 端到端 HTTP 4/4（含 ON/OFF 文本逐字一致）。**零行为改动**：唯一调用点靠 `explicit operator bool` 保持一字未改。
@@ -644,9 +702,10 @@ M5 的后端抽象接线完成后，补上两层独立验证：
 - `[x]` **SWA 页池修复跨架构验证 + 显存边界（2026-11-10，零构建实验）**：修复改的是通用 `PagedKVStorage::init()` / `resize_to_budget()`，需确认没把别的架构或大 context 推爆。① **跨架构**：`LFM3-1.7B-Q6_K`（5/24 SWA，窗口 256）、`Gemma-4-E2B-Q4_K_M`（28/35 SWA）、`Nemotron-3.5-Bolt-E4B-Q4_K_M`（35/42 SWA，5.9 GB 最重）各跑 4 并发 × `max_tokens=128` × 3 轮，**全部 0 告警**（`page pool exhausted` / `forward_batch failed` / OOM / 完成通知丢弃皆 0），48/48 请求满额生成。② **显存边界**：Spark25 扫 `-c 512/1024/2048` × 并发 4/8（修正探测脚本后确认 8 并发真的发 8 个不同 prompt），池 864 / 725 / 614 MB，`headroom` 470 / 542 / 650 MB 均 > `safety=256 MB`，**未找到 OOM 边界**；`-c` 增大反而池变小（`max_num_seqs` 随 `per_seq_bytes` 下降）。③ **正确性受控对照**：LFM3 server 输出空串、Gemma4 输出 `<turn|>` 重复，在 `--paged-kv` 与 contiguous **两版完全一致**（答案 "Paris" 正确）→ 属既有 chat template / 特殊 token 问题，与页池修复无关。④ **修复前后 A/B**：新增 `FORGE_NO_SWA_PAGE_SCALING=1` 否决开关（回到旧 `min(swa_pages+1,page_cap)`），供 A/B 与显存吃紧时紧急回退；`init()` 与 `resize_to_budget()` 的两处公式收敛到文件内 `swa_pool_pages()` helper 避免漂移。实测 LFM3 旧 1707 MB / headroom 1064 → 新 1970 MB / headroom 786（+15%，两版都 0 告警、4×128 满额，因 Full 层池本就很大）；Spark25 旧 271 MB / `exhausted=4` + 输出截断成 17–65 tok → 新 864 MB / `exhausted=0` + 4×128 满额。⑤ **过度分配（已量化，暂不修）**：`swa_layer_page_cap` 用的 `max_num_seqs_` 由 `auto_size_kv` 按 `budget/per_seq_bytes` 推导（LFM3 为 `2154/21=100`），**与 `--max-inflight` 无关**（实测 2 与 8 得到同样的 1970 MB 池），而实际并发上限只有 8；按真实并发 8 计算可省 ~244 MB。根因是页表按绝对位置不 wrap、而 `per_seq_bytes` 按窗口算的固有不一致；根治需让 paged 页表按窗口 wrap（内核级重构，风险高）。当前所有架构 `headroom > safety` 均安全，故不擅自改并发上限。⑥ A/B 脚本曾出现一次 `sp_NEW` 请求失败，经单独重跑（新进程 PID + listening 双重就绪检测）确认是**测试脚本就绪检测竞态**（旧 server 未完全退出）而非回归：3 轮 × 4×128 满额、0 告警、进程存活。全量 ctest **81/81** + PR host-only 白名单 **21/21**。
 - `[x]` 已达成：阶段 0/1/2/3、采样器隔离、动态 bs 图档位、`FORGE_BATCH_GRAPH` 三态与 LRU 硬上限。
 
-**WP2（量化格式扩展，整体未启动）**
-- `[ ]` 加载侧格式转换（`select_quant_type` / `requant_tensor` 已存在，但未接入任何新格式）。
-- `[ ]` 前置重构：`cuda_mmq.cu` 的 `mmq_dispatch[20]` + `kernel_selector.cpp:69` 的 `idx >= 20` 收编进 `kernel_manifest.yaml` 单一真相源。
+**WP2（量化格式扩展；前置重构、加载侧 Q2_K/Q3_K 转换、Q4_K/Q5_K/Q6_K 编码器修复均已于 2026-11-12 完成）**
+- `[x]` **加载侧格式转换（已完成，2026-11-12）**：`select_quant_type` / `requant_tensor` 已接入 Q2_K / Q3_K 作为 requant 目标；`QuantPolicy::q3_k_m()` 预设（ffn_down→Q2_K、output→Q4_K、其余→Q3_K）经 `model.cpp:488-491` 的加载路径生效——Q4_K 模型加载时按 tensor 名模式 requant 成 Q2_K/Q3_K。**推理侧早已具备**：Q2_K/Q3_K 的 GEMV decode（`launch_gemv_q2_k_q8_1` / `launch_gemv_q3_k_smem`）、MMQ prefill（`launch_mmq_q2_k` / `launch_mmq_q3_k`）、整矩阵反量化（`launch_dequant_q2_k_matrix` / `launch_dequant_q3_k_matrix`，见 `kernel_manifest.yaml` / `cuda_quant.cu` / `matmul_cuda.cpp`）均已存在，故 requant 后的模型可真正跑通，无需新增 CUDA 内核。验收网：`tests/test_q2k_q3k_requant.cpp`（`q2k-q3k-requant`，host-only）覆盖 (a) 独立 GGUF block 规范解码器往返、(b) Forge 解码器与规范解码器逐位一致护栏、(c) `select_quant_type` 路由 + `QuantPolicy::enabled()` 单测、(d) **加载路径镜像**：按 `model.cpp` 同样的 `select_quant_type→requant_tensor` 两行，对 Q4_K 源张量按各 tensor 名 requant 到目标 dtype 并断言字节可解码且满足有界误差、(e) 检测器幂自检（scale 损坏块必被拒）。**剩余**：FP8 block-wise、FP4 KV / NVFP4（高投入高风险，见 §10.1 下方 `[ ]`）、§9.2 用例 5。
+- `[x]` **requant 目标 Q4_K/Q5_K/Q6_K 全量乱码已修复（2026-11-12）**：`q4_k_m` 预设（attn_v/ffn_down→Q5_K、output→Q6_K、其余→Q4_K）在真实 Q4_K_M 模型上输出乱码；上一轮已修 `requant_tensor` 的逐行 dst 偏移 bug，但 `q4_k_m` 仍旧乱码，说明另有独立根因。**定位方法**：新增 `tests/test_q5k_q6k_quant_abs.cpp`（`q5k-q6k-quant-abs`，host-only）——用独立 GGUF block 规范解码器对生产 `requant_tensor` 产出的**字节**做有界误差往返，并以「已可信的 `KVCache::quantize_row(Q4_K)` 编码器 + 同一规范解码器」作解码器自检（否则自洽但布局错的编解码器会假绿）。FP32 源用例隔离编码器（避开 `src->dtype()==target` 直接返回的空操作），Q4_K 源用例镜像真实加载路径，两类均含**多行**张量。**三个真实根因（都在 `src/model/quant_policy.cpp` 的 CPU 编码器，非 CUDA 内核）**：① `quantize_q4_k_cpu` 用 q4_0 式的 `qs[j*16+l]` 分组（低/高 nibble 是 `j*32+l`/`j*32+16+l`），与 K-quant 的 64 元素分组（低 nibble=`g*64+l`、高 nibble=`g*64+32+l`）不符 → 误差≈满量程；该编码器在 `q4_k_m` 上被 `q8_0/q5_k/q6_k → q4_k` 命中 **97 次**，`q3_k_m` 只命中 1 次（故此前只是退化、仍连贯）。② `quantize_q5_k_cpu` 的 `m_arr[j]=round(-sub_min[j]/dm)` 在全正子块为负、`uint8_t` 转换溢出；且 `d=max_sc/63` 使小权重落入 fp16 次正规/零。③ `quantize_q6_k_cpu` 的 `k=0..16` 内层把 16 个不同元素 OR 进同一个 `ql/qh` 字节，并把 `sc_g[is+{0,2,4,6}]` 每组重算 32 次 → 纯噪声。**修复**：三个编码器统一改成与 `kv_cache.cpp` 已验证 Q4_K 编码器相同的「单一超块 scale」方案（`sc_j=m_j=1`、`d=(max+offset)/(2^b-1)`、`dmin=offset`、`q=clamp(round((v+offset)/d))`，并用 fp16 舍入后的 `d/dmin` 量化），Q5_K 的第 5 bit 写入 `qh[l]` 的 `2*g / 2*g+1` 位、Q6_K 全 16 个 int8 子块 scale=1 且 `q-32` 有符号；二者布局逐位对齐 `dequantize_q5_k_row` / `dequantize_q6_k_row` 及 CUDA GEMV `dot_block`。**验证**：新测试 230/230（含 Q4_K 编码器自检、6 类输入 × 单/多行 × FP32/Q4_K 源、Forge 解码器一致性、scale 损坏检测器幂）；`none/q3_k_m/q4_k_m` 两个 prompt 贪心 A/B 均输出连贯文本且首 token 均为 " Paris."（量化版与基线晚期分叉属有损 requant 预期）；全量 ctest **76/76**；PR host-only 白名单补 `q5k-q6k-quant-abs`（24 项）。**权衡**：单一 256 元素 scale 比 llama.cpp 逐子块拟合精度略低，但换来与全部解码器的字节级确定性一致；如需提升精度应移植 `make_qkx2_quants` 并配套扩展本测试。
+- `[x]` **前置重构（已完成，2026-11-12）**：`cuda_mmq.cu` 的 `mmq_dispatch[20]` + `kernel_selector.cpp:69` 的 `idx >= 20` 已收编进 `kernel_manifest.yaml` 单一真相源。manifest 每个 `dispatch` 条目新增 `mmq` 字段（对齐旧 `mmq_dispatch[20]` 的 0–19；20–25 填 null），`tools/generate_gemv_instances.py` 一并产出 `mmq_dispatch[26]` 与导出的 `mmq_dispatch_size` 常量；`cuda_kernels.h` 的 `mmq_dispatch` 改无尺寸 `extern` 声明、补 `launch_mmq_q8_0` 声明；`lookup_mmq` 改用 `mmq_dispatch_size` 上界；`cuda_mmq.cu` 删除手写数组（仅保留 `launch_mmq_*` 内核定义）。**零行为变化**（0–19 函数指针逐位不变，20–25 原就返回 null）；构建 `forge_ops` 通过、`--check` 通过。
 - `[ ]` FP8 block-wise（128×128 tile / E8M0）、FP4 KV / NVFP4。
 - `[ ]` §9.2 用例 5。
 - 备注：`kernel_manifest.yaml:87` 已含 IQ3_XXS 条目，其 tensor-core prefill 已单独验证，但**不属于**本 WP 的「新增格式 / manifest 收编」，不计为 M6 进度。
@@ -658,7 +717,9 @@ M5 的后端抽象接线完成后，补上两层独立验证：
 - `[x]` §9.2 用例 6（见 WP0）；`[x]` M5 验证层（`attention-backends` + `attention-oracle`，§9.8）。
 - `[x]` **优化项 3（已完成，§9.10 / M8）**：MMA prefill 扩到 hd 96/128。先建 `mma-prefill-ref` prefill 参考扫测（两个 M5 扫测均 decode-only 的缺口），再 env opt-in 扩面；修复两个既有内核 bug（softmax running max 未缩放、dyn-smem opt-in 失败静默吞掉）。默认逐位不变，77/77 ctest，1.31–2.86x（内核级）。**`FORGE_MMA_PREFILL_HD` 保持默认关闭（opt-in）**：2026-11-11 真实 FP16 端到端 A/B（LFM3-1.7B-F16，hd=128，4 轮交替）显示 ON/OFF 无统计显著差异，按 §0 原则 4 不翻默认，决策点 6 已收口。
 - `[ ]` 优化项 4 去掉 `RING_GATHER`：**已确认架构阻挡**（K/V 是占位 stub，真实 store 指针只烤进 `CPY_K` 参数），需先重构 KV 输入绑定，不宜按「kernel 小改」立项。
-- `[ ]` 优化项 5 paged 非对称 KV 直索引：`attention_selector.cpp:110-120` 仍在 FP32 物化并 warn，`:81-101` 另有 paged 非对称 hard-error 分支。
+- `[x]` 优化项 5 paged 直索引：**已闭环（2026-11-12，§9.15）**——paged 路径覆盖 f16/q4_0/q8_0 对称 + `PagedMixed` 非对称（M5），加上 **`Q4_K` 的 paged 专用 decode 内核**（与 `FusedQ4_K` 对称，head_dim==256 对齐约束）+ `read_window_device` 物化 fallback（非 256 对齐 dim 也逐位正确）。paged Q4_K 内核与 contiguous fused 在 hd256 下 bit-identical（`attention-backends` 627/627 含该断言），写入侧逐字节一致（hd256 与 hd160 双几何）。Spark-X2.6（hd160）正确回落物化、A/B 发散为 1-ulp 噪声，**非 feature bug**。**端到端真实模型 A/B 已于 2026-11-12 跑通**（Sharp-Spark-X2.5-4B-Q6_K_XL，hd256）：A（连续）→ 非 ring 层 `CUDA_FUSED_Q4_K_DECODE` + ring 层物化；B（paged）→ 全 36 层 `CUDA_PAGED_Q4_K_DECODE`（paged 存储 SWA 由页驱逐处理）；两路生成区段 `diff` 为空（78 字节逐字一致）。`FORGE_ATTN_DEBUG` 路由打印为验收点。防回归网：`test_paged_q4_k_decode` / `test_paged_q4_k_write_matches_contig`（已扩 hd160）/ `attn-backend-selector` 守卫。
+- `[x]` **Q4_K 端到端闭环 + spark2_5 `--kv-cache-dtype` 修复（2026-11-11，§9.13）**：`fused_q4_k` 后端此前虽已接线，但真实模型 A/B 是**假绿**（默认 f16 KV → 能力守卫忽略 override）。逐层定位并修复：① CUDA/CPU 两个 Q4_K 量化器改为产出标准 GGUF `block_q4_K`（解码器一字未动，因 GGUF 权重共用）；② 补 `q4k-quant-abs` 独立 golden 绝对精度网（34/34，含旧编码判别力自检）；③ `Spark25Engine::init_kv_cache` 传 `kv_cache_type_config_` + ring 层补 `dequantize_layer()`，修掉 `--kv-cache-dtype` 完全失效与非 FP32 KV 的 SIGSEGV，**默认行为决策：对齐全局 f16**（`--kv-cache-dtype fp32` 回退，实测图路径逐字一致）。真实 Spark2_5 `-n 96` 交替 2 轮：AUTO 与 forced 均 `FUSED_Q4_K_DECODE`、forced `fp32_materialize` 为 `CUDA_FP32_DECODE`，三者文本逐字一致、4 次运行全一致。新增 `FORGE_ATTN_DEBUG` 防 override 假绿。**遗留**：量化器为整块单 scale（端到端加权偏差 6.8%），逐子块 RMSE 优化待立项；spark2_5 31/36 个 SWA ring 层必须物化，故 decode 提速在噪声内。
+- `[x]` **fp16 subnormal 既有失败修复（2026-11-11，§9.14）**：`paged-kv-numerics` 长期 228/232（4 个 f16 writer FAIL），经 stash 还原确认为接手前既有。根因是 `kv_cache.cpp` CPU 标量 FP32↔FP16 的 subnormal 分支各差一位（编码 2 倍、解码一半，互为镜像而自洽），device `__float2half` 正确 → 字节不等。两处对称修正 + `f16-subnormal` 确定性回归网（42/42、1023 编码逐位往返、PR 白名单 21→22）。全量 ctest 74/74。
 - `[ ]` 新后端扩面（FP8 block-wise / FP4）与 ring 路径纳入能力表；`AttentionBackend::TensorCore` 死占位仍在 `attention_selector.h:104-110`。注意 MMA prefill 扩面已完成，**不在此项**。
 
 **WP4（CUDA Graph 稳健化）**
@@ -669,7 +730,7 @@ M5 的后端抽象接线完成后，补上两层独立验证：
 - `[ ]` Q2_K/Q2_K FFN up 融合仍为 `FORGE_Q2K_FFN_FUSED=1` opt-in：需先做数值 A/B 确认能否默认开启（其融合点积与拆分 GEMV 不同）。
 - `[x]` 已达成：拒因可诊断 + kit 全架构模板化（M4）。
 
-**§11 未决决策点**：2（WP4 A/B，**已选定 B 并实施完成**，2026-11-10）、3（HF safetensors，仍未决）仍开放；**1 / 4 / 5 / 6 / 7 已于 2026-11-11 收口**——1（contiguous 回退已由 M2 落地，正式关闭）、4（量化验收双重门槛已决议固化）、5（GPU CI 决策已做、代码全部落地，仅剩 self-hosted runner 一次性运维）、6（MMA prefill hd>64 扩面端到端 A/B 无可见收益，保持 opt-in、不翻默认）、7（LPM + prefill 预算实测结论为保持 opt-in，正式关闭、不翻默认）。
+**§11 未决决策点**：2（WP4 A/B，**已选定 B 并实施完成**，2026-11-10）、3（HF safetensors，仍未决）仍开放；**1 / 4 / 5 / 6 / 7 已于 2026-11-11 收口**——1（contiguous 回退已由 M2 落地，正式关闭）、4（量化验收双重门槛已决议固化，**2026-11-11 再补第三道独立 golden 门槛，见 §9.13 / §9.14**）、5（GPU CI 决策已做、代码全部落地，仅剩 self-hosted runner 一次性运维）、6（MMA prefill hd>64 扩面端到端 A/B 无可见收益，保持 opt-in、不翻默认）、7（LPM + prefill 预算实测结论为保持 opt-in，正式关闭、不翻默认）。
 
 ---
 
@@ -678,7 +739,7 @@ M5 的后端抽象接线完成后，补上两层独立验证：
 1. **WP1 是否要保持 `--paged-kv` 之外的 contiguous 路径**？`BatchGraphRunner` 与 `batched_decode_gate` 都要求 paged；若保留 contiguous 请求，需要两条互斥执行路径，建议接线期对 contiguous 回退到原 `Generator`。（**2026-11-07**：M2 的 `batch_request_supported()` 已按此建议对不满足 paged 的请求自动回退原串行路径，行为已落地；**2026-11-11 正式签字关闭**——contiguous 请求走原串行 `Generator`，批处理仅服务 paged 路径，决策点 1 收口。）
 2. **WP4 选方案 A 还是 B**？已选 **B** 并**实施完成**（2026-11-10）。倾向 B（改动面小、复用闭包 builder）；`FORGE_ISLAND_PROFILE` 实测确认"每层 island 边界同步"**不吃掉收益**：受阻架构的闭包（量化 KV 触发的 get_k/get_v/cache_cpy）全部 sync-free，方案 B 边际 host ≈ N_island×launch（数十 µs），sync 开销 = 0；f16/FP32 KV + 全 GPU 的架构本就整图可捕获，all-or-nothing 无触发，方案 B 对量化 KV / CPU 卸载场景纯收益。实现：`ComputeGraph::execute_range()` + `compute_capture_segments()` + `CudaGraphRunner::try_replay_or_capture_segments`（per-island capture/replay、gap eager），`FORGE_CUDA_GRAPH_ISLANDS` 默认 OFF；**补拓扑规划惰性缓存**消除多段 `execute_range` 重算开销（修复 q4_0 实测 ≈19% 回归）。spark25 q4_0 6 轮交替 islands=ON（32.0）≈ 默认整图捕获（31.7）t/s，无回归。见 §10.1 WP4 行。
 3. **WP2 是否值得支持 HF safetensors**？若要，需先立项新 loader（不在本文工作包内）；若否，明确定位为"GGUF 生态引擎"并把文档写清楚。（**仍未决**。）
-4. **量化数值分歧的验收基线**：量化模型在图路径/命令式之间已有 1-ulp 级晚期分歧（贪心下会分叉）。新格式验收应统一采用首步 logits 逐位一致 + N token 文本一致的双重门槛，避免把良性分歧误判为 bug。（**2026-11-07 更新**：默认 **FP16 KV** 的分歧已由 §9.6 的 FP16 store 直读彻底消除，图/命令式逐位 IDENTICAL；**量化权重模型**（Q8_0/Q6_K/Q5_K_M、Q4_K 等）的晚期分歧仍存在，双重门槛依然必要。**2026-11-11 决议收口**：新格式 / 量化模型验收统一采用「首步 logits 逐位一致 + N-token 文本一致」双重门槛，避免把良性 1-ulp 晚期分歧误判为 bug；fp16 路径已无需该门槛（已 IDENTICAL），量化路径强制双重门槛。）
+4. **量化数值分歧的验收基线**：量化模型在图路径/命令式之间已有 1-ulp 级晚期分歧（贪心下会分叉）。新格式验收应统一采用首步 logits 逐位一致 + N token 文本一致的双重门槛，避免把良性分歧误判为 bug。（**2026-11-07 更新**：默认 **FP16 KV** 的分歧已由 §9.6 的 FP16 store 直读彻底消除，图/命令式逐位 IDENTICAL；**量化权重模型**（Q8_0/Q6_K/Q5_K_M、Q4_K 等）的晚期分歧仍存在，双重门槛依然必要。**2026-11-11 决议收口**：新格式 / 量化模型验收统一采用「首步 logits 逐位一致 + N-token 文本一致」双重门槛，避免把良性 1-ulp 晚期分歧误判为 bug；fp16 路径已无需该门槛（已 IDENTICAL），量化路径强制双重门槛。**2026-11-11 再补强（§9.13 / §9.14）**：上述双重门槛只验证「两条路径彼此一致」，仍挡不住「编码器与解码器一起错」—— 实测 Q4_K 量化器与所有解码器不配对、CPU fp16 编解码互为镜像错误，两者都让既有测试全绿却产出乱码/错误字节。故量化/编码类验收**追加第三道独立门槛**：必须有一个不复用被测实现的独立 golden（外部标准格式解码器 / IEEE-754 位模式），并含判别力自检（旧错误编码必须被拒绝）。）
 5. **GPU CI runner**：host-only ctest 只能覆盖 CPU 与纯逻辑路径；捕获/量化/attention 的 GPU 回归需要 self-hosted runner 或 nightly，需确定基础设施。（**2026-11-07**：M3b 已加 `nightly-gpu-batch-graph` 占位但 `if: false`，基础设施仍未定。**2026-11-08 升级为 P0**：§9.8 实测证实两个已修 bug（hd96 坏 golden、量化 host 指针非法访问）完全不在原有 CI 覆盖内、会静默回归。**代码侧已按 §9.9 全部落地**：PR 层 golden 自检已生效；nightly workflow 带真实 `schedule:`、默认由 `FORGE_GPU_NIGHTLY_ENABLED` 门控关闭、含全量 GPU ctest 与防静默 SKIP 断言。**决策已从「要不要做 GPU CI」收窄为「何时注册 self-hosted GPU runner 并启用变量」**，属一次性运维动作，不再阻塞后续工作；`workflow_dispatch` 可随时验收。**2026-11-11 决议收口**：GPU CI 的「做不做」决策早已做出且代码全部落地（§9.9 两层），本决策点关闭；仅剩的一次性运维（注册 `[self-hosted, gpu]` runner + 设 `FORGE_GPU_NIGHTLY_ENABLED=1`）保留为 §10.1 WP0 的 `[ ]` 工单，不阻塞任何后续工作。）
 6. **MMA prefill 的 hd>64 扩面是否切换为默认**？`FORGE_MMA_PREFILL_HD=1` 已 opt-in 实现，数值对齐（3.1e-4，与 hd=64 同量级）、默认逐位不变、性能 1.31–2.86x（§9.10，内核级 CUDA event 基准）。但 native FP16 prefill 要求 all-FP16 QKV，而 CLI 常规模化模型（Q 反量化为 FP32）不触及该路径，故此前缺真实 FP16 端到端 A/B。**2026-11-11 实测补齐**：用 `LFM3-1.7B-F16.gguf`（hd=128，权重 FP16 → Q/K/V 全 FP16，走 `CUDA_F16_PREFILL`）经 `forge-cli --bench` 做 `FORGE_MMA_PREFILL_HD=0/1` 交替 4 轮（prefill 32/128/512 + decode 128）；**ON 与 OFF 的 tok/s 在 ±3% 噪声带内无系统性差异**（prefill 512 均值 OFF 2976 / ON 3027 tok/s，+1.7%；prefill 128 / decode 128 同样噪声内）。内核级 1.5–2.8x 在端到端被 embedding/FFN 稀释，且 wmma 优势随序列增长衰减（§9.10：q=64→2.44x、q=1024→1.45x），长 prompt 下更不显著。**结论**：按 §0 原则 4，翻默认无端到端依据，**保持 opt-in（不翻默认）**；候选的「按 hd 自动启用 / 并入 `CudaAttnBackend` 能力表」暂无收益驱动，均不采。（**已决议并收口，2026-11-11**：端到端 A/B 已补齐，结论为保持 opt-in。）
 7. **调度策略（LPM + 单步 prefill 预算）是否切换为默认**？两者已 opt-in 实现（`FORGE_SCHED_LPM` / `FORGE_SCHED_PREFILL_BUDGET`），默认全 OFF 使历史 FIFO / 无限额行为逐位不变——这是保住 `test_chunked_prefill.py` 精确 chunk 数与 `test_scheduler_m1.py` 同批 prefill 时序的安全网（§10.1）。收益来自 B.2 单树后的跨路径前缀共享与长 prompt 不饿死 decode，但当前只有 CPU 小模型 fixture 的功能测试（`test_scheduler_policy.py` 6/6），缺真实并发负载的交替多轮吞吐/TTFT A/B 与预算取值标定。**2026-11-10 实测补充**：`forge-server` 原 429 准入上限与 scheduler 活跃上限耦合（`=max_inflight`），导致 LPM 在 server 路径下中性化（waiting 积压最多 1 个、无可挑候选）；已做**上限解耦**（`FORGE_SCHED_BACKLOG`，见 §B），LPM=1 时 `admission_cap=2×max_num_seqs`，spark25 实测积压形成、LPM 可挑最长前缀，但「4 冷全 prefill 主导」小模型负载下排序对墙时/尾延迟无可见收益（LPM vs FIFO 积压 ≈14.8s vs 15.4s，噪声内）。**结论**：LPM 现可生效但翻默认仍不具吞吐依据，保持 opt-in；prefill 预算 A/B（2026-11-10，3×长+3×短 6 并发）**未达可校准结论**——batch 路径并发吞吐塌陷（≈1 tok/s/请求，短请求 24-tok 解码 TTFT ~12s）与偶发挂起/丢请求是主导干扰项，且单请求 prefill 已被 `prefill_chunk_size` 默认分块 256 使预算成二级旋钮；其收益须在「batch 并发塌陷 + 偶发挂起」修复后才能干净测量（该修复优先级高于预算标定）。**按 §0 原则 1 + 原则 4，补齐端到端 A/B 之前保持默认关闭**；候选决策：保持 opt-in / LPM 默认 ON 而预算保持 opt-in / 两者默认 ON 并按 `max_inflight` 自动推导预算。（**已决议并收口，2026-11-11**：实测结论为 LPM 与 prefill 预算均保持 opt-in、不翻默认，不再列为待办；2026-11-09 新增，2026-11-10 补实测。）**2026-11-10 阻塞项进展**：上文两个主导干扰项现已都消除——「batch 并发吞吐量塌陷」由 Spark25 批式 decode 打通解决（§10.1 [x]，A/B +25~40%），「偶发挂起/丢请求」已定位为 `batch_requests_` 的 rid 复用竞态并修复（§10.1 [x]，110 轮长时验证 + host-only 回归网）。因此 prefill 预算标定已具备重测条件；SWA 层页池 sizing 随后也修复。**2026-11-10 重测已完成并有结论**（详见 §10.1 对应条目）：3×~643 token 长 + 3×短 6 并发，OFF / B=512 / B=256 两轮交替共 18 轮，每轮唯一 salt 保证 prefix cache miss —— OFF 墙钟 10.49±2.32s / 短 TTFT 5.19±2.00s，B=512 墙钟 +24% / 短 TTFT +68%，B=256 +54% / +76%，**预算越紧越慢，与保护短请求的预期相反**（拆成更多 step、每步仍要跑整个 batch）。**本决策点结论：prefill 预算保持 opt-in、不建议翻默认；LPM 保持 opt-in**；两者均不具收益依据，不再列为待办。剩余中长期可选项：paged SWA 页表按窗口 wrap 以省回显存（内核级重构）。
@@ -721,6 +782,8 @@ M5 的后端抽象接线完成后，补上两层独立验证：
 - **M5 验证层**：`tests/test_attention_backend_selector.cpp`（ctest `attn-backend-selector`）、`tests/test_attention_backends.cpp`（`attention-backends`）、`tests/test_attention_oracle.cpp`（`attention-oracle`）、`tests/oracle/gen_oracle.py`（golden 生成 + CPU FP32 自检 + FlashInfer 不支持维度回退 torch FP16 SDPA）。详见 §9.8。
 - **§9.9 GPU CI**：`tests/oracle/golden/attn_oracle_*.bin`（72 个**版本化** golden，16 MB；`build/` 被 gitignore，故不落在 `build/oracle/`）、`tests/oracle/verify_oracle_golden.py`（纯 numpy 自检 CLI）、`.github/workflows/build.yml` 的 `attention-oracle-golden` job（PR 必跑）、`.github/workflows/gpu-nightly.yml`（独立 `schedule:` + `workflow_dispatch`，`gpu-ctest` job 默认由 `FORGE_GPU_NIGHTLY_ENABLED` 门控）。ctest 消费的仍是 `${CMAKE_BINARY_DIR}/oracle`，nightly 里 stage 过去。
 - **§9.10 MMA prefill 扩面**：`tests/test_mma_prefill_ref.cpp`（ctest `mma-prefill-ref`，prefill CPU FP32 参考 + 路由逐位断言 + stream A/B）、`tests/bench_mma_prefill_hd.cpp`（性能 A/B bench，**不注册 ctest**）、`src/operators/cuda/cuda_flash_attn.cu` 的 `mma_prefill_hd_supported()` / `mma_prefill_hd_widening_enabled()` / `launch_mma_prefill_winner()` 与 `launch_flash_attention_gqa_prefill_fp16()` 生产门控；`mma_prefill_body` 是 `HEAD_DIM` 泛型模板（要求 `%16==0`）。契约声明在 `include/forge/cuda_kernels.h:488-538`。
+- **§9.13 Q4_K 标准编码**：`src/operators/cuda/cuda_quant.cu` 的 `quantize_q4_k_matrix_kernel`（标准 `block_q4_K` 编码，`sc=m=1` 6-bit 打包 + 64 组 qs 交织）、`src/inference/kv_cache.cpp` 的 `quantize_q4_k_cpu`（CPU 同算法镜像）；**解码器全部未改**（`dequantize_q4_k_row` 供 GGUF 权重、`dequant_q4_k_matrix`、`dequantize_q4_k_cpu`、`cuda_fused_attn.cu` 的 `fused_attn_q4_k_decode_kernel`）。`src/inference/engines/spark25_engine.cpp` 的 `init_kv_cache`（传 `kv_cache_type_config_`）与 `graph_attention_block`（ring 层 `dequantize_layer`、非 ring 层走 `AttnExecutor::attend`）；`src/inference/layers/attention_executor.cpp` 的 `FORGE_ATTN_DEBUG` 诊断。测试：`tests/test_q4k_quant_abs.cpp`（ctest `q4k-quant-abs`，独立 GGUF 解码器 + FP32 golden + 判别力自检）、`tests/test_q4k_decode_poc.cpp`（`q4k-decode-poc`）。
+- **§9.14 fp16 subnormal**：`src/inference/kv_cache.cpp` 的 `fp32_to_fp16()` / `fp16_to_fp32()` 标量 subnormal 分支（SIMD/F16C 路径未改）；测试 `tests/test_f16_subnormal.cpp`（ctest `f16-subnormal`，独立 IEEE-754 golden + 1023 编码逐位往返）。
 
 ## 附录 B：env 开关（当前树实际名称）
 
@@ -739,7 +802,8 @@ M5 的后端抽象接线完成后，补上两层独立验证：
 | `FORGE_LOGITS_DUMP` | `generator.cpp:316` | top-8 logits 转储 |
 | `FORGE_LOG_LEVEL` | `src/server/server_main.cpp:272` | 日志级别 |
 | `FORGE_BATCH_GRAPH=1 / =flat` | `batch_graph_runner.cpp:36`、`transformer_engine.cpp:757` | 批量 decode 图 / 无图基线 |
-| `FORGE_ATTN_BACKEND=<name>` | `attention_backend.cpp:133` | **M5**：强制后端（`fp32_materialize` / `fused_fp16` / `fused_q4_0` / `fused_q8_0` / `fused_mixed` / `paged_*`）；能力表拒绝或未知 token 时**忽略**回退自动选择。非原计划的 `auto/scalar/mma` |
+| `FORGE_ATTN_BACKEND=<name>` | `attention_backend.cpp:133` | **M5**：强制后端（`fp32_materialize` / `fused_fp16` / `fused_q4_0` / `fused_q8_0` / `fused_q4_k` / `fused_mixed` / `paged_*`）；能力表拒绝或未知 token 时**忽略**回退自动选择（**A/B 假绿源头**：不 capable 的 override 被静默忽略，两条命令走同一路径，见 §9.13）。非原计划的 `auto/scalar/mma`。`fused_q4_k` 要求 **KV 缓存为 Q4_K**（`--kv-cache-dtype q4_k`）+ `head_dim==256` + 非 paged |
+| `FORGE_ATTN_DEBUG=1` | `attention_executor.cpp`（`attend`，decode 步前 8 条） | **§9.13**：打印实际选中的 `AttentionPath` / KV dtype / quantized / paged，用于证明 forced override 是否真生效、防假绿。默认关闭（热路径仅一次 `getenv` 分支），不改行为 |
 | `FORGE_MMA_PREFILL_HD=1` | `cuda_flash_attn.cu`（`mma_prefill_hd_widening_enabled`） | **M8 / §9.10**：让 FP16 prefill 的 head_dim 96/128 也走 wmma winner(64,16,4)；默认关闭（hd=64 始终走 MMA，hd>64 逐位走 vectorized）。仅对 native FP16 QKV 路径生效 |
 | `FORGE_NO_ATTN_DST` | `compute_graph.cpp:446` | 关闭注意力 dst 内核 |
 | `FORGE_ORACLE_DIR` | `tests/test_attention_oracle.cpp`（`main`） | 指定 `attn_oracle_*.bin` 目录；默认 `${CMAKE_BINARY_DIR}/oracle`（见 §9.8） |
@@ -774,7 +838,7 @@ cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DFORGE_BUILD_TESTS=ON
 cmake --build build -j
 ctest --test-dir build -N
 ctest --test-dir build \
-  -R '^(args|scheduler-context|batch-graph-tiers|server-session|metrics|f16-gemv|kvmem-working-set|kv-sizing|kv-offload|kv-defrag|qwen35-recurrent|gdn-reference|conv1d-reference|dequant-reference|generic-kernels|dtype-contract|tool-dialects|tool-registry)$' \
+  -R '^(args|scheduler-context|batch-graph-tiers|batch-fallback|batch-request-lifecycle|prefix-cache-seq-collision|server-session|metrics|f16-gemv|kvmem-working-set|kv-sizing|kv-offload|kv-defrag|qwen35-recurrent|gdn-reference|conv1d-reference|dequant-reference|generic-kernels|dtype-contract|tool-dialects|tool-registry|f16-subnormal)$' \
   --output-on-failure --no-tests=error
 python -m pytest tests/ -v -k "not tinyllama and not gpu"
 
@@ -810,6 +874,19 @@ python tools/generate_gemv_instances.py --check    # manifest 漂移检查（CI 
 
 # WP3：后端一致性
 ctest --test-dir build -R 'attn-|mixed-attn|paged-kv|mma-prefill' --output-on-failure
+
+# §9.13：Q4_K 绝对精度网（独立 GGUF 解码器 + 独立 FP32 golden；CUDA）
+ctest --test-dir build -R '^(q4k-quant-abs|q4k-decode-poc|attention-backends)$' --output-on-failure
+# 真实 Spark2_5 A/B：默认(AUTO) vs forced fused，必须有 q4_k KV 才 capable；
+# 用 FORGE_ATTN_DEBUG=1 取证实际选中的 path（不设则看不到，易假绿）
+M=/path/Spark-X2.6-4B-Q4_K_M.gguf; P="The capital of France is"
+FORGE_ATTN_DEBUG=1 ./build/forge-cli -m "$M" --kv-cache-dtype q4_k -p "$P" -n 96 --temp 0 -c 2048
+FORGE_ATTN_DEBUG=1 FORGE_ATTN_BACKEND=fused_q4_k ./build/forge-cli -m "$M" --kv-cache-dtype q4_k -p "$P" -n 96 --temp 0 -c 2048
+FORGE_ATTN_DEBUG=1 FORGE_ATTN_BACKEND=fp32_materialize ./build/forge-cli -m "$M" --kv-cache-dtype q4_k -p "$P" -n 96 --temp 0 -c 2048
+# 文本比对：提取 "Startup total:" 之后、计时行 "[" 之前；计时行取 decode t/s
+
+# §9.14：fp16 subnormal 回归网（纯 CPU、无模型、无 GPU）
+ctest --test-dir build -R '^(f16-subnormal|paged-kv-numerics)$' --output-on-failure
 
 # M8 / §9.10：MMA prefill 扩面两臂 A/B（默认 arm 必须逐位不变）
 ctest --test-dir build -R '^(mma-prefill-ref|attn-fp16)$' --output-on-failure
