@@ -330,6 +330,16 @@ target_include_directories(
                                         ${PROJECT_SOURCE_DIR})
 add_test(NAME q5k-q6k-quant-abs COMMAND forge-q5k-q6k-quant-abs-test)
 
+# WP2 / §9.2 case 5: quant-format GEMV & prefill parity against an independent
+# FP32 golden. Drives the production requant_tensor + CPU matmul_transB /
+# dequantize_weight, with detector-power self-checks. Host-only.
+add_executable(forge-quant-format-gemv-parity-test test_quant_format_gemv_parity.cpp)
+forge_link_native(forge-quant-format-gemv-parity-test)
+target_include_directories(
+  forge-quant-format-gemv-parity-test PRIVATE ${PROJECT_SOURCE_DIR}/include
+                                               ${PROJECT_SOURCE_DIR})
+add_test(NAME quant-format-gemv-parity COMMAND forge-quant-format-gemv-parity-test)
+
 # Agent module: tool-call dialect parsing (forge_text / xml_function /
 # qwen_json + auto-detect) and <think> reasoning separation. Pure host logic —
 # compiles the forge_agent sources directly so the executable stays fast to
