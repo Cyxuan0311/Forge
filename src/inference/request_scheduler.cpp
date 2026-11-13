@@ -414,6 +414,7 @@ int RequestScheduler::submit(const std::vector<int32_t>& prompt_tokens,
     req.stop_token_ids = options.stop_token_ids;
     req.abort_flag = options.abort_flag;
     req.callback = options.callback;
+    req.input_embeddings = options.input_embeddings;
     req.status = SchedulerRequestStatus::Waiting;
     req.current_pos = 0;
 
@@ -559,6 +560,10 @@ bool RequestScheduler::step() {
                 begin = req.prefix_len;
             if (begin > prompt_len)
                 begin = prompt_len;
+            // A fully-cached prompt (begin >= prompt_len) needs only a single
+            // synthetic token to sample the first output below; it carries no
+            // new embeddings to forward.
+            const bool fully_cached = (begin >= prompt_len);
 
             int len = prompt_len - begin;
             if (chunking_enabled)
@@ -591,6 +596,20 @@ bool RequestScheduler::step() {
             item.positions.resize(len);
             for (int j = 0; j < len; j++)
                 item.positions[j] = static_cast<int64_t>(begin + j);
+
+            // WP1 ②-a (multimodal / vision): if this request carries precomputed
+            // embeddings, slice the [begin, begin+len) rows for THIS chunk. The
+            // matrix is [prompt_len, H] and aligns 1:1 with prompt_tokens (the
+            // server expanded the image placeholders into the same number of
+            // rows in build_mm_embeddings), so chunked prefill advances through
+            // both together. We attach it only when the chunk covers real prompt
+            // tokens: a fully-cached prompt (fully_cached) samples from its
+            // cached prefix with a synthetic token and carries no new embeddings,
+            // and the decode phase never enters this branch.
+            if (req.input_embeddings && !fully_cached && begin + len <= prompt_len) {
+                item.embeddings =
+                    std::make_shared<Tensor>(req.input_embeddings->slice(0, begin, begin + len));
+            }
 
             // Only the final chunk yields a token; intermediate chunks just
             // advance the prompt cursor.

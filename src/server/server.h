@@ -409,6 +409,17 @@ private:
         const std::function<bool(const std::string& delta)>& on_token,
         const std::function<bool(const std::string& reasoning_delta)>& on_reasoning,
         MetricsRegistry::RequestScope* scope);
+
+    // WP1 ②-a (multimodal / vision): build the precomputed [prompt_len, H]
+    // embedding matrix -- text token embeddings with each image's vision features
+    // spliced over its <|image_pad|> placeholder. Expands `prompt_ids` in place
+    // (one placeholder -> nfeat feature rows) so it stays 1:1 with the returned
+    // matrix. The serial path passes the matrix to Generator::generate(); the
+    // batch path hands it to the scheduler as SubmitOptions::input_embeddings
+    // (which slices it per prefill chunk). Throws on a malformed request
+    // (missing placeholder token, projection/hidden mismatch, decode failure).
+    TensorPtr build_mm_embeddings(std::vector<int32_t>& prompt_ids,
+                                  const std::vector<std::vector<uint8_t>>& images);
 };
 
 // CORS + OPTIONS preflight + optional Bearer api-key auth (server_routes.cpp).

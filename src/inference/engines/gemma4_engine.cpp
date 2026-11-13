@@ -390,6 +390,20 @@ TensorPtr Gemma4Engine::forward_request(const ForwardRequest& req) {
     init_kv_cache(cfg);
 
     DeviceType first_dev = layer_device(0);
+
+    // WP1 ②-a (multimodal / vision): caller built the full [nt, H] embedding
+    // matrix (text + vision spliced). Skip Gemma4's per-layer embedding scaling
+    // and use the provided hidden directly, mirroring ForwardRequest::
+    // from_embedding on the other engines.
+    if (req.input_embeddings) {
+        TensorPtr hidden = req.input_embeddings;
+        if (hidden->device() != first_dev)
+            hidden = transfer_hidden(hidden, first_dev);
+        TensorPtr logits = forward_layers(hidden, req);
+        apply_logit_postprocess(logits, cfg);
+        return logits;
+    }
+
     auto ids_on_dev = transfer_hidden(req.input_ids, first_dev);
     auto token_emb = model_.weights().get("token_embedding");
 

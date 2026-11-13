@@ -26,6 +26,7 @@
 #include "forge/dashboard.h"
 #include "forge/logger.h"
 #include "forge/metrics.h"
+#include "forge/tensor.h"
 
 using namespace forge;
 
@@ -53,7 +54,6 @@ static BatchSupportFlags trip(BatchFallbackReason r) {
         case BatchFallbackReason::SchedulerNotReady: f.scheduler_ready = false; break;
         case BatchFallbackReason::KvNotPaged:        f.kv_paged = false;        break;
         case BatchFallbackReason::TieredKvActive:    f.tiered_kv_active = true; break;
-        case BatchFallbackReason::VisionActive:      f.has_vision = true;       break;
         case BatchFallbackReason::None:
         case BatchFallbackReason::Count: break;
     }
@@ -64,7 +64,7 @@ static void test_classifier() {
     std::printf("\n--- remaining fallback reasons ---\n");
     const BatchFallbackReason reasons[] = {
         BatchFallbackReason::SchedulerNotReady, BatchFallbackReason::KvNotPaged,
-        BatchFallbackReason::TieredKvActive,    BatchFallbackReason::VisionActive,
+        BatchFallbackReason::TieredKvActive,
     };
     for (auto r : reasons) {
         const BatchSupportResult res = evaluate_batch_support(trip(r));
@@ -89,7 +89,6 @@ static void test_classifier() {
     all.scheduler_ready = false;
     all.kv_paged = false;
     all.tiered_kv_active = true;
-    all.has_vision = true;
     CHECK(evaluate_batch_support(all).reason == BatchFallbackReason::SchedulerNotReady,
           "all gates trip -> scheduler_not_ready (first gate wins)");
     // Remove the first gate, the next one must win, and so on.
@@ -100,12 +99,10 @@ static void test_classifier() {
     CHECK(evaluate_batch_support(all).reason == BatchFallbackReason::TieredKvActive,
           "next gate -> tiered_kv_active");
     all.tiered_kv_active = false;
-    CHECK(evaluate_batch_support(all).reason == BatchFallbackReason::VisionActive,
-          "next gate -> vision_active");
-    all.has_vision = false;
-    // WP1 2b-2 tools wiring: the tools_requested gate is retired -- a request
-    // carrying tools[] / tool_choice is eligible for batching now.
-    CHECK(evaluate_batch_support(all).ok, "all gates cleared -> eligible (tools retired)");
+    // WP1 ②-a (2026-11-13): the vision_active gate is retired -- a request
+    // carrying images is eligible for batching now that the multimodal batch
+    // path is wired.
+    CHECK(evaluate_batch_support(all).ok, "all gates cleared -> eligible (vision retired)");
 
     std::printf("\n--- stable reason tokens (JSON keys) ---\n");
     for (int i = 0; i < static_cast<int>(kBatchFallbackReasonCount); ++i) {
@@ -125,26 +122,26 @@ static void test_metrics_and_json() {
     reg.record_batch_decision(true, BatchFallbackReason::None);
     reg.record_batch_decision(true, BatchFallbackReason::None);
     reg.record_batch_decision(false, BatchFallbackReason::KvNotPaged);
-    reg.record_batch_decision(false, BatchFallbackReason::VisionActive);
-    reg.record_batch_decision(false, BatchFallbackReason::VisionActive);
+    reg.record_batch_decision(false, BatchFallbackReason::TieredKvActive);
+    reg.record_batch_decision(false, BatchFallbackReason::TieredKvActive);
 
     MetricsSnapshot s = reg.snapshot();
     CHECK(s.batch_decisions[static_cast<int>(BatchFallbackReason::None)] == 2,
           "2 batched decisions counted");
     CHECK(s.batch_decisions[static_cast<int>(BatchFallbackReason::KvNotPaged)] == 1,
           "1 kv_not_paged counted");
-    CHECK(s.batch_decisions[static_cast<int>(BatchFallbackReason::VisionActive)] == 2,
-          "2 vision_active counted");
-    CHECK(s.batch_decisions[static_cast<int>(BatchFallbackReason::TieredKvActive)] == 0,
+    CHECK(s.batch_decisions[static_cast<int>(BatchFallbackReason::TieredKvActive)] == 2,
+          "2 tiered_kv_active counted");
+    CHECK(s.batch_decisions[static_cast<int>(BatchFallbackReason::SchedulerNotReady)] == 0,
           "untouched reason stays 0");
     CHECK(s.n_rejected == 0 && s.requests.empty(),
           "batch decisions do NOT pollute n_rejected or the requests ring");
 
     // Defensive guard: a batched decision with a non-None reason is impossible
     // and must not inflate a fallback bucket.
-    reg.record_batch_decision(true, BatchFallbackReason::VisionActive);
+    reg.record_batch_decision(true, BatchFallbackReason::TieredKvActive);
     s = reg.snapshot();
-    CHECK(s.batch_decisions[static_cast<int>(BatchFallbackReason::VisionActive)] == 2,
+    CHECK(s.batch_decisions[static_cast<int>(BatchFallbackReason::TieredKvActive)] == 2,
           "inconsistent (batched, reason=X) is ignored");
 
     std::printf("\n--- /api/metrics JSON ---\n");
@@ -153,12 +150,15 @@ static void test_metrics_and_json() {
     CHECK(j["batch"]["batched"] == 2, "batch.batched == 2");
     CHECK(j["batch"]["fallback"] == 3, "batch.fallback == 3 (sum of fallback reasons)");
     CHECK(j["batch"]["by_reason"].contains("kv_not_paged"), "by_reason has stable token");
-    CHECK(j["batch"]["by_reason"]["vision_active"] == 2, "by_reason.vision_active == 2");
+    CHECK(j["batch"]["by_reason"]["tiered_kv_active"] == 2, "by_reason.tiered_kv_active == 2");
     CHECK(j["batch"]["by_reason"]["none"] == 2, "by_reason.none == 2");
-    // WP1 2b-2 tools wiring: the retired request-level gate is gone from the
-    // metrics schema (same rule as session_semantics / profiling_active).
+    // WP1 2b-2 tools wiring + WP1 ②-a vision: the retired request-level gates
+    // are gone from the metrics schema (same rule as session_semantics /
+    // profiling_active).
     CHECK(!j["batch"]["by_reason"].contains("tools_requested"),
           "retired tools_requested token removed from by_reason");
+    CHECK(!j["batch"]["by_reason"].contains("vision_active"),
+          "retired vision_active token removed from by_reason");
     CHECK(j["totals"]["rejected"] == 0, "totals.rejected still 0");
 
     std::printf("\n--- reset() clears decisions ---\n");
@@ -175,7 +175,7 @@ static void test_info_logging() {
     // Assert the assembled message carries both, and that no side effect occurs
     // at the default WARN level (the macro does not evaluate its argument).
     const BatchSupportResult res =
-        evaluate_batch_support(trip(BatchFallbackReason::VisionActive));
+        evaluate_batch_support(trip(BatchFallbackReason::TieredKvActive));
     int evaluated = 0;
     auto build = [&]() {
         ++evaluated;
@@ -192,10 +192,58 @@ static void test_info_logging() {
     Logger::instance().reset_sink();
     Logger::instance().set_level(LogLevel::WARN);
     CHECK(evaluated == 1, "LOG_INFO argument evaluated at INFO level");
-    CHECK(captured.find("vision_active") != std::string::npos,
+    CHECK(captured.find("tiered_kv_active") != std::string::npos,
           "INFO log contains stable reason token");
-    CHECK(captured.find("multimodal embedding") != std::string::npos,
+    CHECK(captured.find("single-conversation") != std::string::npos,
           "INFO log contains human-readable detail");
+
+    // WP1 ②-a: the vision_active gate is retired -- its token must no longer be
+    // produced by the enum (clients see exactly the gates that can still fire).
+    bool saw_vision = false;
+    for (int i = 0; i < static_cast<int>(kBatchFallbackReasonCount); ++i) {
+        if (std::string(batch_fallback_reason_name(static_cast<BatchFallbackReason>(i))) ==
+            "vision_active")
+            saw_vision = true;
+    }
+    CHECK(!saw_vision, "vision_active token retired from enum");
+}
+
+static void test_embedding_chunk_slicing() {
+    // WP1 ②-a (multimodal / vision): the scheduler's step() slices
+    // req.input_embeddings per prefill chunk as
+    //   item.embeddings = emb->slice(0, begin, begin + len)
+    // and forward_batch_fallback concatenates each sequence's slice back into a
+    // flat [total_tokens, H] hidden. Verify that, across chunk sizes (including
+    // >= prompt_len, i.e. no chunking), the slices tile [0, prompt_len) exactly
+    // once and in order -- the invariant chunked prefill depends on. Model-free:
+    // a synthetic [N, H] matrix.
+    std::printf("\n--- WP1 ②-a: multimodal embedding chunk slicing ---\n");
+    const int N = 17, H = 4;
+    auto emb = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{N, H},
+                                        DeviceType::CPU);
+    float* d = static_cast<float*>(emb->data());
+    for (int i = 0; i < N * H; ++i) d[i] = static_cast<float>(i);
+
+    const int chunk_sizes[] = {1, 3, 5, 8, 16, 64};  // 64 > N => single chunk
+    for (int cs : chunk_sizes) {
+        std::vector<float> recon(static_cast<size_t>(N) * H, -1.0f);
+        int begin = 0;
+        while (begin < N) {
+            int len = N - begin;
+            if (cs > 0) len = std::min(len, cs);
+            TensorPtr slice = std::make_shared<Tensor>(emb->slice(0, begin, begin + len));
+            const float* s = static_cast<const float*>(slice->data());
+            std::memcpy(recon.data() + static_cast<size_t>(begin) * H, s,
+                        static_cast<size_t>(len) * H * sizeof(float));
+            begin += len;
+        }
+        int mism = 0;
+        for (int i = 0; i < N * H; ++i)
+            if (recon[i] != d[i]) ++mism;
+        char msg[128];
+        std::snprintf(msg, sizeof(msg), "chunk=%d tiles [0,%d) in order", cs, N);
+        CHECK(mism == 0, msg);
+    }
 }
 
 int main() {
@@ -203,6 +251,7 @@ int main() {
     test_classifier();
     test_metrics_and_json();
     test_info_logging();
+    test_embedding_chunk_slicing();
     std::printf("\n=== %d/%d checks passed ===\n", g_checks - g_fail, g_checks);
     return g_fail == 0 ? 0 : 1;
 }

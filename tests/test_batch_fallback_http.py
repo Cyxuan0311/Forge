@@ -199,12 +199,14 @@ def test_fallback_reasons_in_log_and_metrics():
         assert j["totals"]["rejected"] == 0, "fallbacks must not count as rejections"
         # Untouched reasons stay explicit zeros (dashboard can render all keys).
         assert by_reason["kv_not_paged"] == 0
-        assert by_reason["vision_active"] == 0
         assert by_reason["tiered_kv_active"] == 0
-        # Retired gates are gone from the metrics schema (2b-2 follow-ups).
+        # Retired gates are gone from the metrics schema (2b-2 follow-ups + ②-a).
         assert "session_semantics" not in by_reason
         assert "profiling_active" not in by_reason
         assert "tools_requested" not in by_reason
+        # WP1 ②-a (2026-11-13): vision_active retired -- the multimodal batch
+        # path is now wired, so a request carrying images is eligible.
+        assert "vision_active" not in by_reason
         assert "[batch] fallback reason=" not in logs, "unexpected fallback: " + logs[-1500:]
 
         # reset_session now reaches the batch path: batched rises, no fallback.

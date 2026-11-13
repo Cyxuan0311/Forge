@@ -569,7 +569,11 @@ BatchSupportResult ServerState::batch_request_supported(const ChatCompletionRequ
     // overwrite each other's rows (documented as R10).
     f.kv_paged = ctx_ && ctx_->params().kv_storage_mode == KVStorageMode::Paged;
     f.tiered_kv_active = tiered_kv_active();  // KVMem working set is one-conversation-only
-    f.has_vision = has_vision();              // multimodal embedding injection not wired yet
+    // WP1 ②-a (2026-11-13): the vision_active gate is retired -- the multimodal
+    // batch path is now wired, so a request carrying images is eligible for
+    // continuous batching (see SubmitOptions::input_embeddings). The
+    // image-rejection check in server_routes.cpp still applies when no vision
+    // encoder is loaded.
     // WP1 2b-2 tools wiring (2026-11-12): tools[] / tool_choice no longer force
     // the serial path. chat_completion_batched() renders the tool catalogue and
     // runs the same AgentPipeline::finalize, so a tools request is eligible.
@@ -709,6 +713,23 @@ ChatCompletionResult ServerState::chat_completion_batched(
         }
     }
 
+    // WP1 ②-a (multimodal / vision): if a vision encoder is loaded and the
+    // request carries images, build the precomputed [prompt_len, H] embedding
+    // matrix and hand it to the scheduler as input_embeddings. The scheduler
+    // slices it per prefill chunk and the engine consumes it via
+    // ForwardRequest::from_embedding; the normal token path is used otherwise.
+    // Runs OUTSIDE the lock: image decode/encode is CPU-bound and must not block
+    // concurrent inference. build_mm_embeddings() expands prompt_ids in place so
+    // it stays 1:1 with the returned matrix.
+    TensorPtr mm_embeddings;
+    {
+        std::vector<std::vector<uint8_t>> all_images;
+        for (const auto& m : assembled_history)
+            for (const auto& im : m.images) all_images.push_back(im);
+        if (vision_ && !all_images.empty())
+            mm_embeddings = build_mm_embeddings(prompt_ids, all_images);
+    }
+
     // ---- Submit to the shared scheduler ----
     auto br = std::make_shared<BatchRequest>();
     br->start = t_start;
@@ -717,6 +738,7 @@ ChatCompletionResult ServerState::chat_completion_batched(
     options.eos_token_id = eos_id;
     options.stop_token_ids = stop_ids;
     options.sampler_config = sampler_cfg;
+    options.input_embeddings = mm_embeddings;
     options.abort_flag = &br->abort_flag;
     options.callback = [br](int /*rid*/, int32_t tok, int /*step*/,
                             SchedulerRequestStatus /*status*/) {
@@ -1019,6 +1041,116 @@ ChatCompletionResult ServerState::chat_completion_batched(
     return out;
 }
 
+TensorPtr ServerState::build_mm_embeddings(std::vector<int32_t>& prompt_ids,
+                                          const std::vector<std::vector<uint8_t>>& images) {
+    // Shared by the serial and batch paths (WP1 ②-a): decode + encode each image
+    // and splice the vision embeddings into a [prompt_len, H] matrix built from
+    // the text token embeddings. prompt_ids is expanded in place (one
+    // <|image_pad|> -> nfeat feature rows) so it stays 1:1 with the matrix.
+    // The tiered working set (--kvmem) plans window slots from the UNexpanded
+    // ids, so the two paths cannot be combined yet -- reject explicitly.
+    if (tiered_kv_active())
+        throw std::runtime_error("multimodal (image) requests are not supported with --kvmem yet");
+
+    static const char* kPadCandidates[] = {"<|image_pad|>", "<|IMAGE_PLACEHOLDER|>", "<image>",
+                                           "<|vision_pad|>", "<|img_pad|>", "<|IMAGE_TOKEN|>"};
+    int pad_id = -1;
+    for (const char* c : kPadCandidates) {
+        const int id = tokenizer_->token_to_id(c);
+        if (id >= 0) {
+            pad_id = id;
+            break;
+        }
+    }
+    if (pad_id < 0)
+        throw std::runtime_error(
+            "multimodal: vision encoder loaded but the tokenizer has no image "
+            "placeholder token (e.g. <|image_pad|>); cannot inject image "
+            "embeddings. The model's chat template must emit image placeholders.");
+    const int H = model_->config().hidden_dim;
+    const int proj = vision_->config().projection_dim;
+    if (proj != H)
+        throw std::runtime_error("multimodal: vision projection_dim (" + std::to_string(proj) +
+                                ") != model hidden_dim (" + std::to_string(H) + ")");
+
+    std::vector<std::vector<float>> img_embs;
+    std::vector<size_t> vis_counts;
+    size_t total_vis = 0;
+    for (const auto& img : images) {
+        int w = 0, h = 0;
+        std::vector<float> rgb;
+        if (!decode_image_rgb(img, w, h, rgb))
+            throw std::runtime_error(
+                "multimodal: failed to decode image (" + std::to_string(img.size()) +
+                " bytes); the server decodes PNG/JPEG/BMP/TGA/GIF.");
+        std::vector<float> emb = vision_->encode(rgb.data(), w, h, 3);
+        const size_t nfeat = emb.size() / static_cast<size_t>(proj);
+        if (emb.size() != nfeat * static_cast<size_t>(proj))
+            throw std::runtime_error(
+                "multimodal: vision encoder produced an unexpected output size.");
+        img_embs.push_back(std::move(emb));
+        vis_counts.push_back(nfeat);
+        total_vis += nfeat;
+    }
+
+    size_t pad_count = 0;
+    for (int t : prompt_ids)
+        if (t == pad_id) ++pad_count;
+    if (pad_count != images.size())
+        throw std::runtime_error(
+            "multimodal: prompt has " + std::to_string(pad_count) +
+            " image placeholder tokens for " + std::to_string(images.size()) +
+            " image(s); expected exactly one <|image_pad|> per image "
+            "(the chat template must emit the vision placeholder).");
+
+    // Expand placeholders: the template emits ONE <|image_pad|> per image
+    // (Qwen-VL convention), while the encoder produces nfeat feature rows per
+    // image. Expand each placeholder into nfeat pad tokens (llama.cpp-style) so
+    // the splice below fills every row and prompt_ids stays aligned with the
+    // returned embedding matrix the prefill consumes.
+    {
+        std::vector<int32_t> expanded;
+        expanded.reserve(prompt_ids.size() + total_vis - pad_count);
+        size_t img_idx = 0;
+        for (int t : prompt_ids) {
+            if (t == pad_id) {
+                for (size_t f = 0; f < vis_counts[img_idx]; ++f)
+                    expanded.push_back(pad_id);
+                ++img_idx;
+            } else {
+                expanded.push_back(t);
+            }
+        }
+        prompt_ids = std::move(expanded);
+    }
+
+    auto token_emb = model_->weights().get("token_embedding");
+    if (!token_emb)
+        throw std::runtime_error("multimodal: token_embedding weight not found");
+    const int nt = static_cast<int>(prompt_ids.size());
+    auto ids_tensor = std::make_shared<Tensor>(DataType::INT32, std::vector<int64_t>{nt},
+                                               DeviceType::CPU);
+    std::memcpy(ids_tensor->data(), prompt_ids.data(),
+                static_cast<size_t>(nt) * sizeof(int32_t));
+    TensorPtr text_emb = ops::embedding(token_emb, ids_tensor);
+    text_emb->to_device(DeviceType::CPU);
+
+    float* out = static_cast<float*>(text_emb->data());
+    size_t img_idx = 0, feat_idx = 0;
+    for (int t : prompt_ids) {
+        if (t == pad_id) {
+            const float* src = img_embs[img_idx].data() + feat_idx * static_cast<size_t>(H);
+            std::memcpy(out, src, static_cast<size_t>(H) * sizeof(float));
+            if (++feat_idx >= vis_counts[img_idx]) {
+                feat_idx = 0;
+                ++img_idx;
+            }
+        }
+        out += H;
+    }
+    return text_emb;
+}
+
 ChatCompletionResult ServerState::chat_completion(
     const ChatCompletionRequest& req, const std::function<bool(const std::string& delta)>& on_token,
     const std::function<bool(const std::string& reasoning_delta)>& on_reasoning,
@@ -1252,124 +1384,7 @@ ChatCompletionResult ServerState::chat_completion(
         for (const auto& m : tooled_messages)
             for (const auto& im : m.images) all_images.push_back(im);
         if (vision_ && !all_images.empty()) {
-            // build_mm expands each image placeholder into the encoder's full
-            // feature run, so prompt_ids (and thus the prefill token count)
-            // grows to match the returned embedding matrix. The tiered working
-            // set plans window slots from the UNexpanded ids, so the two paths
-            // cannot be combined yet — reject explicitly instead of desyncing.
-            if (tiered)
-                throw std::runtime_error(
-                    "multimodal (image) requests are not supported with --kvmem yet");
-            // Build [prompt_len, H] embeddings = text token embeddings with each
-            // image's vision embeddings spliced over its placeholder tokens.
-            auto build_mm = [this](std::vector<int32_t>& pids,
-                                   const std::vector<std::vector<uint8_t>>& imgs)
-                                  -> TensorPtr {
-                static const char* kPadCandidates[] = {
-                    "<|image_pad|>", "<|IMAGE_PLACEHOLDER|>", "<image>",
-                    "<|vision_pad|>", "<|img_pad|>", "<|IMAGE_TOKEN|>"};
-                int pad_id = -1;
-                for (const char* c : kPadCandidates) {
-                    const int id = tokenizer_->token_to_id(c);
-                    if (id >= 0) {
-                        pad_id = id;
-                        break;
-                    }
-                }
-                if (pad_id < 0)
-                    throw std::runtime_error(
-                        "multimodal: vision encoder loaded but the tokenizer has no image "
-                        "placeholder token (e.g. <|image_pad|>); cannot inject image "
-                        "embeddings. The model's chat template must emit image placeholders.");
-                const int H = model_->config().hidden_dim;
-                const int proj = vision_->config().projection_dim;
-                if (proj != H)
-                    throw std::runtime_error(
-                        "multimodal: vision projection_dim (" + std::to_string(proj) +
-                        ") != model hidden_dim (" + std::to_string(H) + ")");
-
-                std::vector<std::vector<float>> img_embs;
-                std::vector<size_t> vis_counts;
-                size_t total_vis = 0;
-                for (const auto& img : imgs) {
-                    int w = 0, h = 0;
-                    std::vector<float> rgb;
-                    if (!decode_image_rgb(img, w, h, rgb))
-                        throw std::runtime_error(
-                            "multimodal: failed to decode image (" +
-                            std::to_string(img.size()) +
-                            " bytes); the server decodes PNG/JPEG/BMP/TGA/GIF.");
-                    std::vector<float> emb = vision_->encode(rgb.data(), w, h, 3);
-                    const size_t nfeat = emb.size() / static_cast<size_t>(proj);
-                    if (emb.size() != nfeat * static_cast<size_t>(proj))
-                        throw std::runtime_error(
-                            "multimodal: vision encoder produced an unexpected output size.");
-                    img_embs.push_back(std::move(emb));
-                    vis_counts.push_back(nfeat);
-                    total_vis += nfeat;
-                }
-
-                size_t pad_count = 0;
-                for (int t : pids)
-                    if (t == pad_id) ++pad_count;
-                if (pad_count != imgs.size())
-                    throw std::runtime_error(
-                        "multimodal: prompt has " + std::to_string(pad_count) +
-                        " image placeholder tokens for " + std::to_string(imgs.size()) +
-                        " image(s); expected exactly one <|image_pad|> per image "
-                        "(the chat template must emit the vision placeholder).");
-
-                // Expand placeholders: the template emits ONE <|image_pad|> per
-                // image (Qwen-VL convention), while the encoder produces nfeat
-                // feature rows per image. Expand each placeholder into nfeat
-                // pad tokens (llama.cpp-style) so the splice below fills every
-                // row and prompt_ids stays aligned with the returned embedding
-                // matrix the prefill consumes. Must happen BEFORE the token
-                // embedding lookup, whose row count follows pids.size().
-                {
-                    std::vector<int32_t> expanded;
-                    expanded.reserve(pids.size() + total_vis - pad_count);
-                    size_t img_idx = 0;
-                    for (int t : pids) {
-                        if (t == pad_id) {
-                            for (size_t f = 0; f < vis_counts[img_idx]; ++f)
-                                expanded.push_back(pad_id);
-                            ++img_idx;
-                        } else {
-                            expanded.push_back(t);
-                        }
-                    }
-                    pids = std::move(expanded);
-                }
-
-                auto token_emb = model_->weights().get("token_embedding");
-                if (!token_emb)
-                    throw std::runtime_error("multimodal: token_embedding weight not found");
-                const int nt = static_cast<int>(pids.size());
-                auto ids_tensor = std::make_shared<Tensor>(
-                    DataType::INT32, std::vector<int64_t>{nt}, DeviceType::CPU);
-                std::memcpy(ids_tensor->data(), pids.data(),
-                            static_cast<size_t>(nt) * sizeof(int32_t));
-                TensorPtr text_emb = ops::embedding(token_emb, ids_tensor);
-                text_emb->to_device(DeviceType::CPU);
-
-                float* out = static_cast<float*>(text_emb->data());
-                size_t img_idx = 0, feat_idx = 0;
-                for (int t : pids) {
-                    if (t == pad_id) {
-                        const float* src =
-                            img_embs[img_idx].data() + feat_idx * static_cast<size_t>(H);
-                        std::memcpy(out, src, static_cast<size_t>(H) * sizeof(float));
-                        if (++feat_idx >= vis_counts[img_idx]) {
-                            feat_idx = 0;
-                            ++img_idx;
-                        }
-                    }
-                    out += H;
-                }
-                return text_emb;
-            };
-            mm_embeddings = build_mm(prompt_ids, all_images);
+            mm_embeddings = build_mm_embeddings(prompt_ids, all_images);
             multimodal = true;
             std::cout << "[server] multimodal: injected " << all_images.size()
                       << " image(s) through the vision encoder\n";

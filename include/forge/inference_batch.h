@@ -3,6 +3,8 @@
 #include <cstdint>
 #include <vector>
 
+#include "forge/tensor.h"
+
 namespace forge {
 
 // A single sequence within an inference batch.
@@ -13,6 +15,16 @@ struct InferenceBatchItem {
     int64_t start_pos = 0;          // starting position in KV cache
     int seq_id = 0;                 // sequence ID for KV cache isolation
     bool logits = true;             // whether this sequence needs logits output
+
+    // WP1 ②-a (multimodal / vision): precomputed [seq_len, H] hidden states that
+    // REPLACE the token-embedding lookup for this item (ForwardRequest::
+    // from_embedding). Null for the normal text/decode path. The scheduler's
+    // step() slices the request-level embedding matrix per chunk into this field,
+    // so the engine's batch forward conditions on the spliced vision embeddings
+    // instead of looking up token ids. `tokens` still carries the (expanded)
+    // token ids for length / offset bookkeeping; when `embeddings` is non-null
+    // the engine ignores `tokens` for the embedding step.
+    TensorPtr embeddings;
 };
 
 // A batch of sequences for parallel inference.

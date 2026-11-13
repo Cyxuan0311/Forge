@@ -54,6 +54,15 @@ struct GenerateRequest {
     std::vector<int32_t> stop_token_ids;
     const std::atomic<bool>* abort_flag = nullptr;
 
+    // WP1 ②-a (multimodal / vision): precomputed [prompt_len, H] hidden states
+    // that replace the token-embedding lookup during prefill (ForwardRequest::
+    // from_embedding). Null = normal text path. chat_completion_batched() builds
+    // this via the shared build_mm_embeddings() helper (text token embeddings
+    // with the vision features spliced in). step() slices it per chunk into the
+    // InferenceBatchItem fed to the engine. Only the prefill phase uses it; the
+    // decode phase always runs from token ids, so this is ignored there.
+    TensorPtr input_embeddings;
+
     SchedulerRequestStatus status = SchedulerRequestStatus::Waiting;
     std::vector<int32_t> output_tokens;
     int num_generated = 0;
@@ -99,6 +108,9 @@ struct SubmitOptions {
     std::vector<int32_t> stop_token_ids;
     const std::atomic<bool>* abort_flag = nullptr;
     GenerateRequest::Callback callback;
+    // WP1 ②-a: precomputed embeddings (see GenerateRequest::input_embeddings).
+    // Null = normal text path; non-null engages the multimodal prefill path.
+    TensorPtr input_embeddings;
 };
 
 class RequestScheduler {

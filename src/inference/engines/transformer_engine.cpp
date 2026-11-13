@@ -890,42 +890,113 @@ TensorPtr TransformerEngine::forward_batch_fallback(const InferenceBatch& batch)
             cudaSetDevice(first_dev.device_id);
 #endif
 
-        // Build flat [total_tokens] token ID tensor
-        auto flat_ids = std::make_shared<Tensor>(
-            DataType::INT32, std::vector<int64_t>{total_tokens}, DeviceType::CPU);
-        int32_t* ids_ptr = static_cast<int32_t*>(flat_ids->data());
-        for (const auto& item : ubatch.items) {
-            std::memcpy(ids_ptr, item.tokens.data(), item.tokens.size() * sizeof(int32_t));
-            ids_ptr += item.tokens.size();
-        }
-
-        auto ids_on_dev = transfer_hidden(flat_ids, first_dev);
         auto token_emb = model_.weights().get("token_embedding");
         if (!token_emb) {
             LOG_ERROR("forward_batch: token_embedding is NULL");
             return nullptr;
         }
+        const int hidden_dim = static_cast<int>(token_emb->shape().back());
 
-        // When token_embedding is intentionally on CPU (offload_embedding=false),
-        // run embedding on CPU then transfer result to the first layer's device.
-        DeviceType emb_dev = token_emb->device();
-        TensorPtr ids_for_embed = ids_on_dev;
-        if (emb_dev != first_dev.type && emb_dev == DeviceType::CPU) {
-            ids_for_embed = transfer_hidden(flat_ids, DeviceTarget::cpu());
+        // WP1 ②-a (multimodal / vision): a sequence may carry precomputed
+        // embeddings (ForwardRequest::from_embedding) instead of token ids. The
+        // normal text / decode path never sets item.embeddings, so the legacy
+        // flat token-embedding branch below stays byte-for-byte unchanged when no
+        // sequence supplies embeddings -- the multimodal branch is opt-in only.
+        bool any_emb = false;
+        for (const auto& item : ubatch.items) {
+            if (item.embeddings) { any_emb = true; break; }
         }
 
         TensorPtr hidden;
-        {
-            PERF_SCOPE("forward_batch/embedding");
-            hidden = ops::embedding(token_emb, ids_for_embed, weights_.token_embedding_fp32);
-        }
-        if (!hidden) {
-            LOG_ERROR("forward_batch: embedding returned NULL");
-            return nullptr;
-        }
+        if (!any_emb) {
+            // Build flat [total_tokens] token ID tensor
+            auto flat_ids = std::make_shared<Tensor>(
+                DataType::INT32, std::vector<int64_t>{total_tokens}, DeviceType::CPU);
+            int32_t* ids_ptr = static_cast<int32_t*>(flat_ids->data());
+            for (const auto& item : ubatch.items) {
+                std::memcpy(ids_ptr, item.tokens.data(), item.tokens.size() * sizeof(int32_t));
+                ids_ptr += item.tokens.size();
+            }
 
-        if (emb_dev != first_dev.type) {
-            hidden = transfer_hidden(hidden, first_dev);
+            auto ids_on_dev = transfer_hidden(flat_ids, first_dev);
+
+            // When token_embedding is intentionally on CPU (offload_embedding=false),
+            // run embedding on CPU then transfer result to the first layer's device.
+            DeviceType emb_dev = token_emb->device();
+            TensorPtr ids_for_embed = ids_on_dev;
+            if (emb_dev != first_dev.type && emb_dev == DeviceType::CPU) {
+                ids_for_embed = transfer_hidden(flat_ids, DeviceTarget::cpu());
+            }
+
+            {
+                PERF_SCOPE("forward_batch/embedding");
+                hidden = ops::embedding(token_emb, ids_for_embed, weights_.token_embedding_fp32);
+            }
+            if (!hidden) {
+                LOG_ERROR("forward_batch: embedding returned NULL");
+                return nullptr;
+            }
+
+            if (emb_dev != first_dev.type) {
+                hidden = transfer_hidden(hidden, first_dev);
+            }
+        } else {
+            // Mixed path: assemble the flat [total_tokens, hidden_dim] hidden on
+            // CPU by concatenating each sequence's embedding-derived hidden, then
+            // transfer to the first layer's device once. Sequences WITHOUT
+            // embeddings go through the normal token lookup; sequences WITH them
+            // contribute their provided rows directly. The scheduler guarantees
+            // item.embeddings is [seq_len, H] (already chunk-sliced), so a
+            // per-sequence memcpy keeps the per-sequence offsets used below
+            // intact. This is the only path that touches vision; the common text
+            // path never enters it.
+            PERF_SCOPE("forward_batch/embedding_mixed");
+            auto hidden_cpu = std::make_shared<Tensor>(
+                DataType::FP32, std::vector<int64_t>{total_tokens, hidden_dim}, DeviceType::CPU);
+            float* hd = static_cast<float*>(hidden_cpu->data());
+            const auto offsets = ubatch.token_offsets();
+            const size_t row_bytes = static_cast<size_t>(hidden_dim) * sizeof(float);
+            for (int i = 0; i < ubatch.size(); ++i) {
+                const auto& item = ubatch.items[i];
+                const int seq_len = static_cast<int>(item.tokens.size());
+                const int off = offsets[i];
+                if (item.embeddings) {
+                    TensorPtr rows = item.embeddings;
+                    if (static_cast<int>(rows->shape()[0]) > seq_len)
+                        rows = std::make_shared<Tensor>(rows->slice(0, 0, seq_len));  // safety
+                    if (rows->device() != DeviceType::CPU) {
+                        auto rows_cpu = std::make_shared<Tensor>(
+                            DataType::FP32, rows->shape(), DeviceType::CPU);
+                        rows_cpu->copy_from(*rows);
+                        rows = rows_cpu;
+                    }
+                    std::memcpy(hd + static_cast<size_t>(off) * hidden_dim, rows->data(),
+                                static_cast<size_t>(seq_len) * row_bytes);
+                } else {
+                    auto ids = std::make_shared<Tensor>(
+                        DataType::INT32, std::vector<int64_t>{seq_len}, DeviceType::CPU);
+                    std::memcpy(ids->data(), item.tokens.data(), seq_len * sizeof(int32_t));
+                    TensorPtr ids_dev = (token_emb->device() == DeviceType::CPU)
+                                           ? ids
+                                           : transfer_hidden(ids, first_dev);
+                    TensorPtr seq_hidden =
+                        ops::embedding(token_emb, ids_dev, weights_.token_embedding_fp32);
+                    if (!seq_hidden) {
+                        LOG_ERROR("forward_batch: embedding returned NULL");
+                        return nullptr;
+                    }
+                    // Assemble the flat hidden on CPU: bring this sequence's
+                    // embedding rows down to the host before memcpy.
+                    if (seq_hidden->device() != DeviceType::CPU)
+                        seq_hidden = transfer_hidden(seq_hidden, DeviceTarget::cpu());
+                    std::memcpy(hd + static_cast<size_t>(off) * hidden_dim, seq_hidden->data(),
+                                static_cast<size_t>(seq_len) * row_bytes);
+                }
+            }
+            if (first_dev.type != DeviceType::CPU)
+                hidden = transfer_hidden(hidden_cpu, first_dev);
+            else
+                hidden = hidden_cpu;
         }
         // hidden shape: [total_tokens, hidden_dim]
 

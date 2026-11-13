@@ -801,15 +801,25 @@ TensorPtr PhimoeEngine::forward_request(const ForwardRequest& req) {
     init_kv_cache(cfg);
 
     DeviceType first_dev = layer_device(0);
-    auto ids_on_dev = transfer_hidden(req.input_ids, first_dev);
-    auto token_emb = model_.weights().get("token_embedding");
 
+    // WP1 ②-a (multimodal / vision): caller built the [nt, H] embedding matrix
+    // (ForwardRequest::from_embedding). Skip the token-embedding lookup and use
+    // it directly; the rest of this routine (graph gate, layer loop, custom head)
+    // is shared with the text path.
     TensorPtr hidden;
-    {
-        PERF_SCOPE("forward/embedding");
-        hidden = ops::embedding(token_emb, ids_on_dev, weights_.token_embedding_fp32);
+    if (req.input_embeddings) {
+        hidden = req.input_embeddings;
+        if (hidden->device() != first_dev)
+            hidden = transfer_hidden(hidden, first_dev);
+    } else {
+        auto ids_on_dev = transfer_hidden(req.input_ids, first_dev);
+        auto token_emb = model_.weights().get("token_embedding");
+        {
+            PERF_SCOPE("forward/embedding");
+            hidden = ops::embedding(token_emb, ids_on_dev, weights_.token_embedding_fp32);
+        }
+        if (!hidden) return nullptr;
     }
-    if (!hidden) return nullptr;
 
     // Graph path: route through graph_runtime when a device builder is available.
     // The phimoe builder's build_output applies output_norm_bias / output_bias and
