@@ -197,6 +197,13 @@ public:
     virtual int num_free_slots() const = 0;
     virtual int page_size() const = 0;
     virtual int num_free_pages() const = 0;
+    // SWA ring: number of slots in the layer's fixed-size ring page table, or 0
+    // for the legacy absolute-indexed table. Contiguous storages have no page
+    // table at all, so the default is 0. Overridden by PagedKVStorage.
+    virtual int ring_pages(int layer) const {
+        (void)layer;
+        return 0;
+    }
 
     // ---- Roadmap 1.1: host offload (swap) ----
     // Evict/bring back a single page between primary memory and the host swap
@@ -736,7 +743,7 @@ public:
     // SWA ring: returns the ring size (in pages) for `layer`, or 0 when the
     // layer is not a ring/SWA layer (legacy absolute page table). Gated behind
     // FORGE_SWA_RING at init time; see kv_storage.cpp.
-    int ring_pages(int layer) const;
+    int ring_pages(int layer) const override;
 
     // Phase 6: configure per-layer policies and pool sizes.
     // SWA layers get max_pages = window_size/page_size; Full layers get

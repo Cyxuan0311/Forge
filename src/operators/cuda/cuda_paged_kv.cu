@@ -1151,7 +1151,11 @@ __global__ void paged_attn_fp32_decode_kernel(const float* __restrict__ Q,
     // a batched launch it is sized from the longest row, because each block
     // resolves its own row's table and the row lengths may differ.
     const int npages = (kv_len + page_size - 1) / page_size;
-    const bool staged = smem_npages > 0 && npages <= smem_npages;
+    // SWA ring: the staged bases are indexed by ABSOLUTE page number, but the
+    // ring page table only has `ring_pages` entries. The launcher already
+    // disables staging for ring layers; guard here too so the two can never
+    // disagree, and resolve rows per-iteration instead.
+    const bool staged = smem_npages > 0 && ring_pages == 0 && npages <= smem_npages;
     uint8_t** s_kbase = nullptr;
     uint8_t** s_vbase = nullptr;
     if (staged) {
@@ -1182,8 +1186,17 @@ __global__ void paged_attn_fp32_decode_kernel(const float* __restrict__ Q,
         if (mask_row != nullptr && mask_row[j] < -1e20f)
             continue;
 
-        const int page_idx = j / page_size;
-        const int offset = j - page_idx * page_size;
+        const int abs_page_idx = j / page_size;
+        const int offset = j - abs_page_idx * page_size;
+        // SWA ring: only the page-table index wraps; `offset` stays relative
+        // to the absolute page. This matches paged_kv_row() and the scatter
+        // write side.
+        int page_idx = abs_page_idx;
+        if (ring_pages > 0) {
+            page_idx %= ring_pages;
+            if (page_idx < 0)
+                page_idx += ring_pages;
+        }
         const uint8_t* k_base =
             staged ? s_kbase[page_idx]
                    : reinterpret_cast<const uint8_t*>(k_page_ptrs[page_ids[page_idx]]);
@@ -1479,7 +1492,7 @@ void launch_paged_flash_attention_gqa_decode_fp32(const float* Q, void* const* k
     void NAME(const float* Q, void* const* k_page_ptrs, void* const* v_page_ptrs,                 \
               const int32_t* const* page_ids_by_row, float* O, int rows, const int* d_kv_len,     \
               const int* d_kv_start, int num_heads, int num_kv_heads, int head_dim,               \
-              int page_size, size_t q_row_size, int max_kv_len, int ring_pages = 0,                \
+              int page_size, size_t q_row_size, int max_kv_len, int ring_pages,                   \
               cudaStream_t stream) {                                                              \
         stream = ::forge::cuda::route(stream);  /* CUDA Graph capture routing */                  \
         const int blocks = rows * num_heads;                                                      \
@@ -1501,14 +1514,20 @@ void launch_paged_flash_attention_gqa_decode_fp32(const float* Q, void* const* k
     Q, k_page_ptrs, v_page_ptrs, nullptr, O, 0, num_heads, num_kv_heads, page_size, q_row_size,   \
         nullptr, 0, q_row_elems, page_ids_by_row, d_kv_len, d_kv_start, ring_pages
 
+// The Q8_0 kernel carries an extra `sinks` parameter before ring_pages.
+#define FORGE_ROWS_ARGS_SINK                                                                      \
+    Q, k_page_ptrs, v_page_ptrs, nullptr, O, 0, num_heads, num_kv_heads, page_size, q_row_size,   \
+        nullptr, 0, q_row_elems, page_ids_by_row, d_kv_len, d_kv_start, nullptr, ring_pages
+
 FORGE_ROWS_LAUNCH(launch_paged_flash_attention_gqa_decode_rows_q4_0, paged_attn_q4_0_decode_kernel,
                   FORGE_ROWS_ARGS)
 FORGE_ROWS_LAUNCH(launch_paged_flash_attention_gqa_decode_rows_f16, paged_attn_f16_decode_kernel,
                   FORGE_ROWS_ARGS)
 FORGE_ROWS_LAUNCH(launch_paged_flash_attention_gqa_decode_rows_q8_0, paged_attn_q8_0_decode_kernel,
-                  FORGE_ROWS_ARGS)
+                  FORGE_ROWS_ARGS_SINK)
 
 #undef FORGE_ROWS_ARGS
+#undef FORGE_ROWS_ARGS_SINK
 #undef FORGE_ROWS_LAUNCH
 
 void launch_paged_flash_attention_gqa_decode_rows_fp32_sinks(
@@ -1516,7 +1535,7 @@ void launch_paged_flash_attention_gqa_decode_rows_fp32_sinks(
     const int32_t* const* page_ids_by_row, float* O, int rows, const int* d_kv_len,
     const int* d_kv_start, int num_heads, int num_kv_heads, int head_dim, int page_size,
     size_t q_row_size, int max_kv_len, cudaStream_t stream, const float* sinks,
-    int ring_pages = 0) {
+    int ring_pages) {
     stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     const int blocks = rows * num_heads;
     const int q_row_elems = num_heads * head_dim;
@@ -1572,7 +1591,7 @@ void launch_paged_flash_attention_gqa_decode_rows_q8_0_sinks(
     const int32_t* const* page_ids_by_row, float* O, int rows, const int* d_kv_len,
     const int* d_kv_start, int num_heads, int num_kv_heads, int head_dim, int page_size,
     size_t q_row_size, int max_kv_len, cudaStream_t stream, const float* sinks,
-    int ring_pages = 0) {
+    int ring_pages) {
     stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     const int blocks = rows * num_heads;
     const int q_row_elems = num_heads * head_dim;
