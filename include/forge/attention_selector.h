@@ -110,13 +110,13 @@ enum class AttentionPath {
 // AttentionPath (which selects the dtype/dispatch family). The pipeline intent:
 //   - Scalar     : thread-centric kernel (Q re-read from global per KV position)
 //   - Vectorized : Q loaded once into shared memory (Q tile) + float4 K/V loads
-//   - TensorCore : reserved for a future MMA-tiled backend
-// Phase 2-C introduces Vectorized for the CUDA FP32 prefill path.
+// (The MMA-tiled "TensorCore" style was never implemented as an AttentionBackend;
+// the real TensorCore lever for this repo lives in the quantized-prefill matmul
+// policy, QuantMatmulPolicy::TensorCore. Removed to avoid a dead placeholder.)
 
 enum class AttentionBackend {
     Scalar,      // thread-centric kernel (Q re-read from global per KV position)
     Vectorized,  // Q tile in shared mem + float4 K/V loads
-    TensorCore,  // reserved for a future MMA-tiled backend
 };
 
 // ---- Problem descriptor ----

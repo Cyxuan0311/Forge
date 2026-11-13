@@ -132,14 +132,17 @@ bool backend_capable(CudaAttnBackend b, const AttnProblem& p) {
 
 bool graph_attention_capture_capable(const AttnProblem& p) {
     // Single source of truth for graph_decode_kit's query_layer_capture_capability.
-    // Mirrors that gate's contract: CUDA + single-token decode + a KV dtype the
-    // graph attention node (OpType::FLASH_ATTN_GQA / flash_attn_gqa_kernel_dst)
-    // can serve capture-safely. The node only has capture-safe fast lanes for
-    // FP32 and FP16 KV; every other KV dtype falls through to the legacy closure
-    // whose kv_len is a host param, which freezes under CUDA Graph replay and
-    // diverges. (Extend this predicate — matching the node's actual lanes, e.g.
-    // head_dim sets and optionally paged storage — when the node's
-    // capture-safe support is widened.)
+    // A layer is capture-safe iff the graph attention node can serve its KV dtype
+    // capture-safely. Today that means CUDA + single-token decode + a symmetric
+    // (non-asymmetric) KV dtype in {FP32, FP16}.
+    //
+    // p.ring is orthogonal to this gate: a ring / SWA layer is served capture-
+    // safely via a RING_GATHER node that re-orders the rotated physical store into
+    // logical-window order, and the attention node reads its kv_len from a device
+    // scalar (dev_dyn[2], window-clamped) rather than a host-patched param. So a
+    // ring layer with FP32/FP16 KV stays capture-capable, while a ring layer with
+    // any other KV dtype falls through to the legacy closure exactly as a non-ring
+    // layer would. No separate ring branch is needed.
     if (p.device != DeviceType::CUDA) return false;
     if (p.is_prefill) return false;                  // capture is decode-only
     if (p.kv_type_k != p.kv_type_v) return false;     // asymmetric not capture-safe

@@ -131,8 +131,6 @@ const char* attention_backend_name(AttentionBackend backend) {
         return "Scalar";
     case AttentionBackend::Vectorized:
         return "Vectorized";
-    case AttentionBackend::TensorCore:
-        return "TensorCore";
     default:
         return "UNKNOWN";
     }

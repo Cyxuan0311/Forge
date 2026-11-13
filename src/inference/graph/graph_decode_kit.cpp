@@ -667,6 +667,7 @@ CaptureCapability query_layer_capture_capability(const GraphBuildContext& bctx) 
                       // graph_attention_capture_capable() when widened
     p.is_prefill = (bctx.seq_len != 1);
     p.paged = false;
+    p.ring = bctx.kv_cache.use_ring_buffer(bctx.layer_idx);
     if (forge::graph_attention_capture_capable(p))
         return CaptureCapability::Ok;
     return CaptureCapability::KvDtypeUnsupported;
