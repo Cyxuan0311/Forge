@@ -314,9 +314,88 @@ static void decoder_sanity() {
     }
 }
 
+// Guard the per-sub-block scale fitting. A block whose sub-blocks have wildly
+// different magnitudes must encode DIFFERENT sub-block scales (not the legacy
+// all-ones), and the tiny sub-blocks must NOT be quantized at the coarse global
+// scale. Under the all-ones encoder every sub-block shares the global range, so
+// the tiny sub-blocks carry ~0.2 abs error; the fitted encoder must do far
+// better (each sub-block gets its own near-optimal scale).
+static void per_subblock_fitting() {
+    for (DataType dt : {DataType::Q4_K, DataType::Q5_K, DataType::Q6_K}) {
+        const int SUB = (dt == DataType::Q6_K) ? 16 : 32;
+        const int QK = 256;
+        const int rows = 4;
+        const int n = rows * QK;
+        const int bpb = (dt == DataType::Q4_K) ? 144
+                      : (dt == DataType::Q5_K) ? 176 : 210;
+        std::vector<float> golden(n);
+        // Deterministic, RNG-free fill: even sub-blocks clearly large [4,8],
+        // odd sub-blocks clearly small [0,0.2]. <random> is not needed and the
+        // contrast guarantees the encoder must pick different sub-block scales.
+        for (int b = 0; b < rows; ++b) {
+            for (int j = 0; j < QK / SUB; ++j) {
+                const bool large = (j % 2 == 0);
+                for (int l = 0; l < SUB; ++l) {
+                    const float h = 0.5f + 0.5f * std::sin(
+                        static_cast<float>(b * 1000 + j * 100 + l + 1));
+                    golden[b * QK + j * SUB + l] =
+                        large ? (4.0f + 4.0f * h) : (0.2f * h);
+                }
+            }
+        }
+        auto src = std::make_shared<Tensor>(DataType::FP32,
+                                            std::vector<int64_t>{rows, QK}, DeviceType::CPU);
+        std::memcpy(src->data(), golden.data(), n * sizeof(float));
+        auto q = requant_tensor(src, dt);
+        CHECK(q && q->dtype() == dt, "per-subblock: requant produced tensor");
+        std::vector<uint8_t> q_out(reinterpret_cast<const uint8_t*>(q->data()),
+                                   reinterpret_cast<const uint8_t*>(q->data()) + q->nbytes());
+
+        // Sub-block scales must vary across the block (proves fitting, not all-ones).
+        int minSc = 1000, maxSc = -1000;
+        for (int b = 0; b < rows; ++b) {
+            const uint8_t* blk = q_out.data() + b * bpb;
+            if (dt == DataType::Q6_K) {
+                const int8_t* sb = reinterpret_cast<const int8_t*>(blk + 128 + 64);
+                for (int j = 0; j < 16; ++j) {
+                    minSc = std::min(minSc, (int)sb[j]);
+                    maxSc = std::max(maxSc, (int)sb[j]);
+                }
+            } else {
+                uint8_t d_, m_;
+                for (int j = 0; j < 8; ++j) {
+                    scale_min_k4(j, blk + 4, &d_, &m_);
+                    minSc = std::min(minSc, (int)d_);
+                    maxSc = std::max(maxSc, (int)d_);
+                }
+            }
+        }
+        char msg[256];
+        std::snprintf(msg, sizeof(msg), "%s: per-sub-block scales vary (min=%d max=%d)",
+                      dt_name(dt), minSc, maxSc);
+        CHECK(minSc < maxSc, msg);
+
+        // Tiny sub-blocks must not be quantized at the global coarse scale.
+        std::vector<float> back(n, 0.0f);
+        standalone_decode(dt, q_out.data(), n, back);
+        float maxSmall = 0.0f;
+        for (int b = 0; b < rows; ++b)
+            for (int j = 1; j < QK / SUB; j += 2)  // odd sub-blocks = small
+                for (int l = 0; l < SUB; ++l) {
+                    const int idx = b * QK + j * SUB + l;
+                    maxSmall = std::max(maxSmall, std::fabs(back[idx] - golden[idx]));
+                }
+        std::snprintf(msg, sizeof(msg),
+                      "%s: small sub-block abs error %.4e < 0.1 (not global coarse)",
+                      dt_name(dt), maxSmall);
+        CHECK(maxSmall < 0.1f, msg);
+    }
+}
+
 int main() {
     std::printf("== Q4_K / Q5_K / Q6_K load-side requant: spec-decoder round-trip ==\n");
     decoder_sanity();
+    per_subblock_fitting();
     for (int src_kind = 0; src_kind < 2; ++src_kind) {
         for (DataType dt : {DataType::Q4_K, DataType::Q5_K, DataType::Q6_K}) {
             cases(dt, 1, src_kind);   // single row (baseline)

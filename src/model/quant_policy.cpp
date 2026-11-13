@@ -134,25 +134,32 @@ static void quantize_q4_0_cpu(const float* data, uint8_t* q_data, int n) {
 
 // Q4_K: 144 bytes / 256 elements.
 //
-// Single super-block scale: sc_j = m_j = 1 for all 8 sub-blocks, so EVERY
-// decoder (dequantize_q4_k_row, CUDA GEMV/MMQ, KV materialize, fused attn)
-// reads y = d*q - dmin with q in [0,15]. This is exactly the scheme of the
-// validated KV-cache encoder in kv_cache.cpp; one scale per 256 elements is a
-// little lossier than llama.cpp's per-sub-block fit but is exact up to 4-bit
-// rounding and, crucially, matches all decoders byte-for-byte.
-//
-// The previous implementation used a q4_0-style qs grouping (low/high nibble
-// of qs[j*16+l] holding elements j*32+l / j*32+16+l), which does NOT match the
-// K-quant 64-element grouping (low nibble of qs[g*32+l] = element g*64+l,
-// high nibble = g*64+32+l). It also divided d by 63, pushing small weights into
-// fp16 subnormal/zero. Both made requantized weights pure garbage.
+// Per-sub-block scale fitting against the Forge byte contract. Every decoder
+// (dequantize_q4_k_row, CUDA GEMV/MMQ dot_block, fused attn, KV materialize)
+// computes y = (d * sc) * q - (dmin * m) where sc/m are 6-bit UNSIGNED integer
+// multipliers of the super-block d/dmin -- NOT llama.cpp's (s-32)/16. A single
+// super-block scale (sc=m=1 for every 32-element sub-block) forces all sub-blocks
+// to share the global range and coarsens the small ones. To let the 6-bit
+// integer multiplier express FRACTIONAL-of-global sub-block scales we shrink
+// d/dmin by SCALE_DIV (63) so each sub-block picks
+//     sc = round(local_scale   / d_ref)     in [0,63]
+//     m  = round(local_offset / dmin_ref)   in [0,63]
+// and the decoder's (d * sc) then reproduces ~local_scale per sub-block. Byte
+// layout is unchanged: only the super-block scale magnitude and the per-sub-block
+// multiplier bytes differ, so every existing decoder reads it identically. This
+// is strictly better than the all-ones scheme and needs no decoder change.
 static void quantize_q4_k_cpu(const float* data, uint8_t* q_data, int n) {
     constexpr int QK = 256;
+    constexpr int NMAX = 15;
+    constexpr int NB_SUB = 8;
+    constexpr int SUB = QK / NB_SUB;     // 32 elements per sub-block
+    constexpr int SCALE_DIV = 63;        // 6-bit unsigned multiplier range
     const int nb = (n + QK - 1) / QK;
-    const uint8_t ones[8] = {1, 1, 1, 1, 1, 1, 1, 1};
     for (int b = 0; b < nb; ++b) {
         const int bs = b * QK;
         uint8_t* block = q_data + static_cast<size_t>(b) * 144;
+
+        // Global range over the whole 256-element super-block -> reference unit.
         float lo = 0.0f, hi = 0.0f;
         for (int i = 0; i < QK; ++i) {
             const int idx = bs + i;
@@ -161,25 +168,71 @@ static void quantize_q4_k_cpu(const float* data, uint8_t* q_data, int n) {
             hi = std::max(hi, v);
         }
         const float offset = std::max(0.0f, -lo);
-        float d = (hi + offset) / 15.0f;
+        float d = (hi + offset) / float(NMAX);    // global super-block scale
         if (!(d > 0.0f)) d = 1.0f;
-        const uint16_t df = fp32_to_fp16(d);
-        const uint16_t dminf = fp32_to_fp16(offset);
+        // Per-sub-block fitting needs a reference unit d/SCALE_DIV so the 6-bit
+        // integer multiplier can express fractional-of-global sub-block scales.
+        // If d/SCALE_DIV is too small it lands in fp16 subnormal territory and
+        // fp32_to_fp16 coarsely rounds it to something >> d/SCALE_DIV, which would
+        // make (d_ref_r * SCALE_DIV) overshoot d and saturate every sub-block to
+        // q=0. Detect that distortion and fall back to the single super-block
+        // scale (sc=m=1, which is exactly the previous behaviour) for safety.
+        const float d_ref = d / float(SCALE_DIV);
+        const uint16_t df_cand = fp32_to_fp16(d_ref);
+        const float d_ref_r = fp16_to_fp32(df_cand);
+        const float d_ref_scaled = d_ref_r * float(SCALE_DIV);
+        const bool subblock = (d_ref_r > 0.0f) && (0.5f * d <= d_ref_scaled) &&
+                              (d_ref_scaled <= 2.0f * d);
+        const float scale_unit = subblock ? d_ref_r : d;
+        const float off_unit = subblock ? (offset / float(SCALE_DIV)) : offset;
+        const uint16_t df = subblock ? df_cand : fp32_to_fp16(d);
+        const uint16_t dminf = fp32_to_fp16(off_unit);
         std::memcpy(block, &df, 2);
         std::memcpy(block + 2, &dminf, 2);
-        encode_scales_k4(ones, ones, block + 4);
 
-        // Quantize with the fp16-rounded values the decoders actually use.
-        float d_r = fp16_to_fp32(df);
-        if (!(d_r > 0.0f)) d_r = 1.0f;  // fp16 underflow guard
-        const float off_r = fp16_to_fp32(dminf);
+        const float off_unit_r = fp16_to_fp32(dminf);
+
+        uint8_t sc[NB_SUB], m[NB_SUB];
         uint8_t L[QK];
-        for (int i = 0; i < QK; ++i) {
-            const int idx = bs + i;
-            const float v = (idx < n) ? data[idx] : 0.0f;
-            int q = static_cast<int>(std::round((v + off_r) / d_r));
-            L[i] = static_cast<uint8_t>(std::max(0, std::min(15, q)));
+        for (int j = 0; j < NB_SUB; ++j) {
+            float slo = 0.0f, shi = 0.0f;
+            for (int l = 0; l < SUB; ++l) {
+                const int idx = bs + j * SUB + l;
+                const float v = (idx < n) ? data[idx] : 0.0f;
+                slo = std::min(slo, v);
+                shi = std::max(shi, v);
+            }
+            const float soffset = std::max(0.0f, -slo);
+            if (!subblock) {
+                sc[j] = 1;
+                m[j] = 1;
+            } else {
+                const float sd = (shi + soffset) / float(NMAX);  // optimal sub-block scale
+                int s = static_cast<int>(std::round(sd / scale_unit));
+                int mm = (off_unit_r > 0.0f)
+                             ? static_cast<int>(std::round(soffset / off_unit_r))
+                             : 0;
+                s = std::max(0, std::min(SCALE_DIV, s));
+                mm = std::max(0, std::min(SCALE_DIV, mm));
+                sc[j] = static_cast<uint8_t>(s);
+                m[j] = static_cast<uint8_t>(mm);
+            }
+            // Quantize with the EXACT scale the decoder will apply (scale_unit * s),
+            // so the encoded bytes decode to exactly what we quantized.
+            const float scale_j = scale_unit * static_cast<float>(sc[j]);
+            const float off_j = off_unit_r * static_cast<float>(m[j]);
+            for (int l = 0; l < SUB; ++l) {
+                const int idx = bs + j * SUB + l;
+                const float v = (idx < n) ? data[idx] : 0.0f;
+                int q = (scale_j > 0.0f)
+                            ? static_cast<int>(std::round((v + off_j) / scale_j))
+                            : 0;
+                L[j * SUB + l] = static_cast<uint8_t>(std::max(0, std::min(NMAX, q)));
+            }
         }
+
+        encode_scales_k4(sc, m, block + 4);
+
         uint8_t* qs = block + 16;
         for (int g = 0; g < 4; ++g)
             for (int l = 0; l < 32; ++l)
@@ -188,16 +241,21 @@ static void quantize_q4_k_cpu(const float* data, uint8_t* q_data, int n) {
     }
 }
 
-// Q5_K: 176 bytes / 256 elements. Same single-super-block-scale scheme as
-// Q4_K, but 5-bit quants: low 4 bits in ql, 5th bit in qh. Every decoder reads
-// y = d*(ql_nibble + 16*qh_bit) - dmin, q in [0,31].
+// Q5_K: 176 bytes / 256 elements. Same per-sub-block contract as Q4_K (5-bit
+// quants: low 4 bits in ql, 5th bit in qh; decoder y = (d*sc)*q - (dmin*m),
+// q = ql_nibble + 16*qh_bit in [0,31]). Only the super-block scale magnitude
+// and the per-sub-block multiplier bytes change; layout is identical.
 static void quantize_q5_k_cpu(const float* data, uint8_t* q_data, int n) {
     constexpr int QK = 256;
+    constexpr int NMAX = 31;
+    constexpr int NB_SUB = 8;
+    constexpr int SUB = QK / NB_SUB;     // 32 elements per sub-block
+    constexpr int SCALE_DIV = 63;        // 6-bit unsigned multiplier range
     const int nb = (n + QK - 1) / QK;
-    const uint8_t ones[8] = {1, 1, 1, 1, 1, 1, 1, 1};
     for (int b = 0; b < nb; ++b) {
         const int bs = b * QK;
         uint8_t* block = q_data + static_cast<size_t>(b) * 176;
+
         float lo = 0.0f, hi = 0.0f;
         for (int i = 0; i < QK; ++i) {
             const int idx = bs + i;
@@ -206,24 +264,62 @@ static void quantize_q5_k_cpu(const float* data, uint8_t* q_data, int n) {
             hi = std::max(hi, v);
         }
         const float offset = std::max(0.0f, -lo);
-        float d = (hi + offset) / 31.0f;
+        float d = (hi + offset) / float(NMAX);
         if (!(d > 0.0f)) d = 1.0f;
-        const uint16_t df = fp32_to_fp16(d);
-        const uint16_t dminf = fp32_to_fp16(offset);
+        const float d_ref = d / float(SCALE_DIV);
+        const uint16_t df_cand = fp32_to_fp16(d_ref);
+        const float d_ref_r = fp16_to_fp32(df_cand);
+        const float d_ref_scaled = d_ref_r * float(SCALE_DIV);
+        const bool subblock = (d_ref_r > 0.0f) && (0.5f * d <= d_ref_scaled) &&
+                              (d_ref_scaled <= 2.0f * d);
+        const float scale_unit = subblock ? d_ref_r : d;
+        const float off_unit = subblock ? (offset / float(SCALE_DIV)) : offset;
+        const uint16_t df = subblock ? df_cand : fp32_to_fp16(d);
+        const uint16_t dminf = fp32_to_fp16(off_unit);
         std::memcpy(block, &df, 2);
         std::memcpy(block + 2, &dminf, 2);
-        encode_scales_k4(ones, ones, block + 4);
 
-        float d_r = fp16_to_fp32(df);
-        if (!(d_r > 0.0f)) d_r = 1.0f;
-        const float off_r = fp16_to_fp32(dminf);
+        const float off_unit_r = fp16_to_fp32(dminf);
+
+        uint8_t sc[NB_SUB], m[NB_SUB];
         uint8_t L[QK];
-        for (int i = 0; i < QK; ++i) {
-            const int idx = bs + i;
-            const float v = (idx < n) ? data[idx] : 0.0f;
-            int q = static_cast<int>(std::round((v + off_r) / d_r));
-            L[i] = static_cast<uint8_t>(std::max(0, std::min(31, q)));
+        for (int j = 0; j < NB_SUB; ++j) {
+            float slo = 0.0f, shi = 0.0f;
+            for (int l = 0; l < SUB; ++l) {
+                const int idx = bs + j * SUB + l;
+                const float v = (idx < n) ? data[idx] : 0.0f;
+                slo = std::min(slo, v);
+                shi = std::max(shi, v);
+            }
+            const float soffset = std::max(0.0f, -slo);
+            if (!subblock) {
+                sc[j] = 1;
+                m[j] = 1;
+            } else {
+                const float sd = (shi + soffset) / float(NMAX);
+                int s = static_cast<int>(std::round(sd / scale_unit));
+                int mm = (off_unit_r > 0.0f)
+                             ? static_cast<int>(std::round(soffset / off_unit_r))
+                             : 0;
+                s = std::max(0, std::min(SCALE_DIV, s));
+                mm = std::max(0, std::min(SCALE_DIV, mm));
+                sc[j] = static_cast<uint8_t>(s);
+                m[j] = static_cast<uint8_t>(mm);
+            }
+            const float scale_j = scale_unit * static_cast<float>(sc[j]);
+            const float off_j = off_unit_r * static_cast<float>(m[j]);
+            for (int l = 0; l < SUB; ++l) {
+                const int idx = bs + j * SUB + l;
+                const float v = (idx < n) ? data[idx] : 0.0f;
+                int q = (scale_j > 0.0f)
+                            ? static_cast<int>(std::round((v + off_j) / scale_j))
+                            : 0;
+                L[j * SUB + l] = static_cast<uint8_t>(std::max(0, std::min(NMAX, q)));
+            }
         }
+
+        encode_scales_k4(sc, m, block + 4);
+
         uint8_t* qh = block + 16;
         uint8_t* ql = block + 48;
         std::memset(qh, 0, 32);
@@ -242,12 +338,19 @@ static void quantize_q5_k_cpu(const float* data, uint8_t* q_data, int n) {
 }
 
 // Q6_K: 210 bytes / 256 elements. Layout ql[128] + qh[64] + sc[16] + d[2].
-// Single super-block scale: all int8 sub-block scales = 1, so every decoder
-// reads y = d * (q - 32), q in [0,63]. The previous implementation looped
-// k=0..16 and OR'd 16 different elements into the SAME ql/qh byte, producing
-// pure noise; it also recomputed sc_g[is+{0,2,4,6}] 32 times per group.
+// Symmetric (no offset): every decoder computes y = (d * sb) * q with q in
+// [-32,31] and sb a signed 8-bit multiplier (only 0..127 used) of the
+// super-block d. Same per-sub-block fitting as Q4_K/Q5_K: shrink d by
+// SCALE_DIV (127) and let each 16-element sub-block pick
+//     sb = round(local_scale / d_ref)   in [0,127]
+// so the decoder's (d * sb) reproduces the sub-block's own scale. Layout and
+// ql/qh packing are unchanged.
 static void quantize_q6_k_cpu(const float* data, uint8_t* q_data, int n) {
     constexpr int QK = 256;
+    constexpr int NMAX = 31;
+    constexpr int NB_SUB = 16;
+    constexpr int SUB = QK / NB_SUB;     // 16 elements per sub-block
+    constexpr int SCALE_DIV = 127;       // int8 positive multiplier range
     const int nb = (n + QK - 1) / QK;
     for (int b = 0; b < nb; ++b) {
         const int bs = b * QK;
@@ -261,20 +364,42 @@ static void quantize_q6_k_cpu(const float* data, uint8_t* q_data, int n) {
             const int idx = bs + i;
             if (idx < n) max_abs = std::max(max_abs, std::fabs(data[idx]));
         }
-        // q-32 spans [-32, 31]; use 31 so the positive side is exact.
-        float d = max_abs / 31.0f;
+        float d = max_abs / float(NMAX);    // global super-block scale
         if (!(d > 0.0f)) d = 1.0f;
-        const uint16_t df = fp32_to_fp16(d);
-        float d_r = fp16_to_fp32(df);
-        if (!(d_r > 0.0f)) d_r = 1.0f;  // fp16 underflow guard
+        // Per-sub-block fitting needs d/SCALE_DIV as reference unit. If that is
+        // too small for fp16 (it would come back grossly distorted, overshooting
+        // d), fall back to the single super-block scale (sb=1) for safety.
+        const float d_ref = d / float(SCALE_DIV);
+        const uint16_t df_cand = fp32_to_fp16(d_ref);
+        const float d_ref_r = fp16_to_fp32(df_cand);
+        const float d_ref_scaled = d_ref_r * float(SCALE_DIV);
+        const bool subblock = (d_ref_r > 0.0f) && (0.5f * d <= d_ref_scaled) &&
+                              (d_ref_scaled <= 2.0f * d);
+        const float scale_unit = subblock ? d_ref_r : d;
+        const uint16_t df = subblock ? df_cand : fp32_to_fp16(d);
 
-        for (int i = 0; i < 16; ++i) sc[i] = 1;
         uint8_t L[QK];
-        for (int i = 0; i < QK; ++i) {
-            const int idx = bs + i;
-            const float v = (idx < n) ? data[idx] : 0.0f;
-            int q = static_cast<int>(std::round(v / d_r)) + 32;
-            L[i] = static_cast<uint8_t>(std::max(0, std::min(63, q)));
+        for (int j = 0; j < NB_SUB; ++j) {
+            float smax = 0.0f;
+            for (int l = 0; l < SUB; ++l) {
+                const int idx = bs + j * SUB + l;
+                if (idx < n) smax = std::max(smax, std::fabs(data[idx]));
+            }
+            const float sd = smax / float(NMAX);    // optimal sub-block scale
+            int s = subblock ? static_cast<int>(std::round(sd / scale_unit)) : 1;
+            s = std::max(0, std::min(SCALE_DIV, s));
+            sc[j] = static_cast<int8_t>(s);
+            const float scale_j = scale_unit * static_cast<float>(s);
+            // Decoder extracts a 6-bit value and subtracts 32, so store the
+            // symmetric zero at q=32.
+            for (int l = 0; l < SUB; ++l) {
+                const int idx = bs + j * SUB + l;
+                const float v = (idx < n) ? data[idx] : 0.0f;
+                int q = (scale_j > 0.0f)
+                            ? static_cast<int>(std::round(v / scale_j)) + 32
+                            : 32;
+                L[j * SUB + l] = static_cast<uint8_t>(std::max(0, std::min(63, q)));
+            }
         }
         // 2 groups of 128 elements; ql low/high nibble and qh 2-bit high parts
         // exactly mirror dequantize_q6_k_row's q1/q2/q3/q4 extraction.
