@@ -1265,13 +1265,14 @@ void launch_paged_flash_attention_gqa_decode_q4_0(const float* Q, void* const* k
                                                   float* O, int kv_len, int num_heads,
                                                   int num_kv_heads, int head_dim, int page_size,
                                                   size_t q_row_size, const float* mask_row, int kv_start,
-                                                  cudaStream_t stream) {
+                                                  cudaStream_t stream, int ring_pages) {
     int blocks = num_heads;
 
 #define LAUNCH(HD)                                                                                \
     paged_attn_q4_0_decode_kernel<HD, 4>                                                          \
         <<<blocks, 128, 0, stream>>>(Q, k_page_ptrs, v_page_ptrs, page_ids, O, kv_len, num_heads, \
-                                     num_kv_heads, page_size, q_row_size, mask_row, kv_start)
+                                     num_kv_heads, page_size, q_row_size, mask_row, kv_start, 0,   \
+                                     nullptr, nullptr, nullptr, ring_pages)
 
     switch (head_dim) {
     case 64:
@@ -1301,13 +1302,14 @@ void launch_paged_flash_attention_gqa_decode_f16(const float* Q, void* const* k_
                                                  float* O, int kv_len, int num_heads,
                                                  int num_kv_heads, int head_dim, int page_size,
                                                  size_t q_row_size, const float* mask_row, int kv_start,
-                                                 cudaStream_t stream) {
+                                                 cudaStream_t stream, int ring_pages) {
     int blocks = num_heads;
 
 #define LAUNCH(HD)                                                                                \
     paged_attn_f16_decode_kernel<HD, 4>                                                           \
         <<<blocks, 128, 0, stream>>>(Q, k_page_ptrs, v_page_ptrs, page_ids, O, kv_len, num_heads, \
-                                     num_kv_heads, page_size, q_row_size, mask_row, kv_start)
+                                     num_kv_heads, page_size, q_row_size, mask_row, kv_start, 0,    \
+                                     nullptr, nullptr, nullptr, ring_pages)
 
     switch (head_dim) {
     case 64:
@@ -1337,13 +1339,14 @@ void launch_paged_flash_attention_gqa_decode_q8_0(const float* Q, void* const* k
                                                   float* O, int kv_len, int num_heads,
                                                   int num_kv_heads, int head_dim, int page_size,
                                                   size_t q_row_size, const float* mask_row, int kv_start,
-                                                  cudaStream_t stream) {
+                                                  cudaStream_t stream, int ring_pages) {
     int blocks = num_heads;
 
 #define LAUNCH(HD)                                                                                \
     paged_attn_q8_0_decode_kernel<HD, 4>                                                          \
         <<<blocks, 128, 0, stream>>>(Q, k_page_ptrs, v_page_ptrs, page_ids, O, kv_len, num_heads, \
-                                     num_kv_heads, page_size, q_row_size, mask_row, kv_start)
+                                     num_kv_heads, page_size, q_row_size, mask_row, kv_start, 0,   \
+                                     nullptr, nullptr, nullptr, nullptr, ring_pages)
 
     switch (head_dim) {
     case 64:
@@ -1373,7 +1376,7 @@ void launch_paged_flash_attention_gqa_decode_q4_k(const float* Q, void* const* k
                                                   float* O, int kv_len, int num_heads,
                                                   int num_kv_heads, int head_dim, int page_size,
                                                   size_t q_row_size, const float* mask_row, int kv_start,
-                                                  cudaStream_t stream) {
+                                                  cudaStream_t stream, int ring_pages) {
     int blocks = num_heads;
     // Q4_K requires HEAD_DIM a multiple of 256 (one super-block per kv-head).
     if (head_dim != 256) {
@@ -1387,7 +1390,8 @@ void launch_paged_flash_attention_gqa_decode_q4_k(const float* Q, void* const* k
 #define LAUNCH_Q4_K_PAGED(HD)                                                                     \
     paged_attn_q4_k_decode_kernel<HD, 4>                                                           \
         <<<blocks, 128, 0, stream>>>(Q, k_page_ptrs, v_page_ptrs, page_ids, O, kv_len, num_heads, \
-                                     num_kv_heads, page_size, q_row_size, mask_row, kv_start)
+                                     num_kv_heads, page_size, q_row_size, mask_row, kv_start, 0,   \
+                                     nullptr, nullptr, nullptr, ring_pages)
 
     switch (head_dim) {
     case 256:
@@ -1439,15 +1443,16 @@ void launch_paged_flash_attention_gqa_decode_fp32(const float* Q, void* const* k
                                                   float* O, int kv_len, int num_heads,
                                                   int num_kv_heads, int head_dim, int page_size,
                                                   size_t q_row_size, const float* mask_row, int kv_start,
-                                                  cudaStream_t stream) {
+                                                  cudaStream_t stream, int ring_pages) {
     int blocks = num_heads;
     // Shared-memory stage of the resolved page bases inside the kernel. Must
     // match the kernel-side predicate: when the table would overflow the 48KB
     // default dynamic shared budget, pass 0 and the kernel resolves rows
-    // per-iteration instead.
+    // per-iteration instead. SWA ring indexes the stage by absolute page, so it
+    // must be disabled whenever ring_pages > 0 (the kernel guards this too).
     const int npages = (kv_len + page_size - 1) / page_size;
     const size_t smem = 2 * (size_t)npages * sizeof(void*);
-    const int smem_npages = (smem <= 48 * 1024) ? npages : 0;
+    const int smem_npages = (ring_pages == 0 && smem <= 48 * 1024) ? npages : 0;
     const int smem_arg = (int)(2 * (size_t)smem_npages * sizeof(void*));
 
 #define LAUNCH(HD)                                                                                    \
@@ -1455,7 +1460,7 @@ void launch_paged_flash_attention_gqa_decode_fp32(const float* Q, void* const* k
         <<<blocks, 128, smem_arg, stream>>>(Q, k_page_ptrs, v_page_ptrs, page_ids, O, kv_len,         \
                                             num_heads, num_kv_heads, page_size, q_row_size,           \
                                             mask_row, kv_start, 0, nullptr, nullptr, nullptr,         \
-                                            smem_npages, nullptr)
+                                            smem_npages, nullptr, ring_pages)
 
     switch (head_dim) {
     case 64:
@@ -1751,7 +1756,8 @@ __global__ void paged_attn_fp8_decode_kernel(const float* __restrict__ Q,
 #define LAUNCH_PAGED_FP8(FMT, HD)                                                                 \
     paged_attn_fp8_decode_kernel<FMT, HD, 4>                                                      \
         <<<blocks, 128, 0, stream>>>(Q, k_page_ptrs, v_page_ptrs, page_ids, O, kv_len, num_heads, \
-                                     num_kv_heads, page_size, q_row_size, mask_row, kv_start)
+                                     num_kv_heads, page_size, q_row_size, mask_row, kv_start, 0,   \
+                                     nullptr, nullptr, nullptr, ring_pages)
 
 void launch_paged_flash_attention_gqa_decode_fp8_e4m3(const float* Q, void* const* k_page_ptrs,
                                                       void* const* v_page_ptrs,
@@ -1759,7 +1765,7 @@ void launch_paged_flash_attention_gqa_decode_fp8_e4m3(const float* Q, void* cons
                                                       int num_heads, int num_kv_heads, int head_dim,
                                                       int page_size, size_t q_row_size,
                                                       const float* mask_row, int kv_start,
-                                                      cudaStream_t stream) {
+                                                      cudaStream_t stream, int ring_pages) {
     int blocks = num_heads;
     switch (head_dim) {
     case 64:
@@ -1789,7 +1795,7 @@ void launch_paged_flash_attention_gqa_decode_fp8_e5m2(const float* Q, void* cons
                                                       int num_heads, int num_kv_heads, int head_dim,
                                                       int page_size, size_t q_row_size,
                                                       const float* mask_row, int kv_start,
-                                                      cudaStream_t stream) {
+                                                      cudaStream_t stream, int ring_pages) {
     int blocks = num_heads;
     switch (head_dim) {
     case 64:

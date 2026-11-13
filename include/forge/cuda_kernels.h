@@ -1050,41 +1050,45 @@ void launch_kv_scatter_rows(const float* k_src, const float* v_src, void* const*
                             size_t k_row_bytes, size_t v_row_bytes, KVCacheDType type_k,
                             KVCacheDType type_v, cudaStream_t stream = 0, int ring_pages = 0);
 
+// Single-sequence paged decode. `ring_pages` (>0) selects the SWA ring
+// page-table slot resolution (j/page_size)%ring_pages; 0 = legacy absolute
+// page indexing. Must be passed by the host for any SWA ring layer, otherwise
+// j >= window reads past the end of the ring-sized table (illegal access).
 void launch_paged_flash_attention_gqa_decode_q4_0(
     const float* Q, void* const* k_page_ptrs, void* const* v_page_ptrs, const int32_t* page_ids,
     float* O, int kv_len, int num_heads, int num_kv_heads, int head_dim, int page_size,
-    size_t q_row_size, const float* mask_row = nullptr, int kv_start = 0, cudaStream_t stream = 0);
+    size_t q_row_size, const float* mask_row = nullptr, int kv_start = 0, cudaStream_t stream = 0, int ring_pages = 0);
 
 void launch_paged_flash_attention_gqa_decode_f16(const float* Q, void* const* k_page_ptrs,
                                                  void* const* v_page_ptrs, const int32_t* page_ids,
                                                  float* O, int kv_len, int num_heads,
                                                  int num_kv_heads, int head_dim, int page_size,
                                                  size_t q_row_size, const float* mask_row = nullptr,
-                                                 int kv_start = 0, cudaStream_t stream = 0);
+                                                 int kv_start = 0, cudaStream_t stream = 0, int ring_pages = 0);
 
 void launch_paged_flash_attention_gqa_decode_q8_0(
     const float* Q, void* const* k_page_ptrs, void* const* v_page_ptrs, const int32_t* page_ids,
     float* O, int kv_len, int num_heads, int num_kv_heads, int head_dim, int page_size,
-    size_t q_row_size, const float* mask_row = nullptr, int kv_start = 0, cudaStream_t stream = 0);
+    size_t q_row_size, const float* mask_row = nullptr, int kv_start = 0, cudaStream_t stream = 0, int ring_pages = 0);
 
 void launch_paged_flash_attention_gqa_decode_q4_k(
     const float* Q, void* const* k_page_ptrs, void* const* v_page_ptrs, const int32_t* page_ids,
     float* O, int kv_len, int num_heads, int num_kv_heads, int head_dim, int page_size,
-    size_t q_row_size, const float* mask_row = nullptr, int kv_start = 0, cudaStream_t stream = 0);
+    size_t q_row_size, const float* mask_row = nullptr, int kv_start = 0, cudaStream_t stream = 0, int ring_pages = 0);
 
 void launch_paged_flash_attention_gqa_decode_fp32(
     const float* Q, void* const* k_page_ptrs, void* const* v_page_ptrs, const int32_t* page_ids,
     float* O, int kv_len, int num_heads, int num_kv_heads, int head_dim, int page_size,
-    size_t q_row_size, const float* mask_row = nullptr, int kv_start = 0, cudaStream_t stream = 0);
+    size_t q_row_size, const float* mask_row = nullptr, int kv_start = 0, cudaStream_t stream = 0, int ring_pages = 0);
 
 void launch_paged_flash_attention_gqa_decode_fp8_e4m3(
     const float* Q, void* const* k_page_ptrs, void* const* v_page_ptrs, const int32_t* page_ids,
     float* O, int kv_len, int num_heads, int num_kv_heads, int head_dim, int page_size,
-    size_t q_row_size, const float* mask_row = nullptr, int kv_start = 0, cudaStream_t stream = 0);
+    size_t q_row_size, const float* mask_row = nullptr, int kv_start = 0, cudaStream_t stream = 0, int ring_pages = 0);
 void launch_paged_flash_attention_gqa_decode_fp8_e5m2(
     const float* Q, void* const* k_page_ptrs, void* const* v_page_ptrs, const int32_t* page_ids,
     float* O, int kv_len, int num_heads, int num_kv_heads, int head_dim, int page_size,
-    size_t q_row_size, const float* mask_row = nullptr, int kv_start = 0, cudaStream_t stream = 0);
+    size_t q_row_size, const float* mask_row = nullptr, int kv_start = 0, cudaStream_t stream = 0, int ring_pages = 0);
 
 // ---- Row-batched paged decode ----
 // One launch for the whole batch: grid = rows * num_heads. Q/O are flat
