@@ -509,6 +509,7 @@ int emit_ffn(const GraphBuildContext& bctx, int after_attn_idx, bool gelu) {
         // the two separate GEMVs, so switching it changes the greedy token
         // trajectory. Keep it opt-in to honor the "default bit-identical" rule.
         const bool allow_q2k_fused = (std::getenv("FORGE_Q2K_FFN_FUSED") != nullptr) &&
+                                     (std::getenv("FORGE_NO_Q2K_FFN_FUSED") == nullptr) &&
                                      dt1 == DataType::Q2_K && dt3 == DataType::Q2_K;
         bool use_ffn_up_fused =
             (dev == DeviceType::CUDA && seq_len == 1 &&
