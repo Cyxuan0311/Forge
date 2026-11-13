@@ -426,12 +426,30 @@ bool ServerState::load(const ServerOptions& opt, std::string& error) {
     // minimal-closure feature set.
     if (const char* env = std::getenv("FORGE_SERVER_BATCH");
         env && std::string(env) == "1" && ctx_ && ctx_->engine()) {
-        if (ctx_->params().kv_storage_mode == KVStorageMode::Paged &&
-            ctx_->engine()->prefix_cache_supported() && !tiered_kv_active()) {
+        // ②-b (2026-11-13): KVMem tiered KV is a SINGLE-CONVERSATION policy
+        // object (logical_hist_ / segment table / archived_chunks_ are
+        // per-instance, not per-seq, and the class documents itself as "not
+        // thread-safe: one conversation at a time"). It is therefore mutually
+        // exclusive with continuous batching BY DESIGN, not a bug to fix: keep
+        // the batch driver off and serve such requests on the serial Generator
+        // path (cap=1 via try_acquire_slot). Say so explicitly rather than with
+        // the generic "paged KV without KVMem" text, which is misleading when
+        // KVMem is exactly what is present.
+        const bool paged = ctx_->params().kv_storage_mode == KVStorageMode::Paged;
+        const bool prefix_ok = ctx_->engine()->prefix_cache_supported();
+        const bool tiered = tiered_kv_active();
+        if (paged && prefix_ok && !tiered) {
             start_batch_driver();
+        } else if (tiered) {
+            LOG_WARN("[batch] FORGE_SERVER_BATCH=1 ignored: --kvmem tiered KV is "
+                     "mutually exclusive with continuous batching by design "
+                     "(single-conversation working set); requests run on the serial "
+                     "path. Drop --kvmem to enable concurrent batching.");
+        } else if (!prefix_ok) {
+            LOG_WARN("[batch] FORGE_SERVER_BATCH=1 ignored: a prefix-cache-capable "
+                     "engine is required");
         } else {
-            LOG_WARN("[batch] FORGE_SERVER_BATCH=1 ignored: paged KV without KVMem "
-                     "and a prefix-cache-capable engine is required");
+            LOG_WARN("[batch] FORGE_SERVER_BATCH=1 ignored: paged KV is required");
         }
     }
     return true;
@@ -568,7 +586,15 @@ BatchSupportResult ServerState::batch_request_supported(const ChatCompletionRequ
     // Contiguous KV has a single sequence slot: two concurrent requests would
     // overwrite each other's rows (documented as R10).
     f.kv_paged = ctx_ && ctx_->params().kv_storage_mode == KVStorageMode::Paged;
-    f.tiered_kv_active = tiered_kv_active();  // KVMem working set is one-conversation-only
+    // ②-b (2026-11-13): tiered_kv_active is a DELIBERATE gate, not a pending
+    // feature. KVMem's working set (logical_hist_ / segment table /
+    // archived_chunks_) is a single-conversation object, so --kvmem and
+    // continuous batching are mutually exclusive by design: such requests are
+    // routed to the serial Generator path. The driver is never started when
+    // tiered is active (see load()), and try_acquire_slot() pins cap=1, so this
+    // fallback is only reachable at runtime if the driver somehow is up -- kept
+    // for defence in depth and observability.
+    f.tiered_kv_active = tiered_kv_active();
     // WP1 ②-a (2026-11-13): the vision_active gate is retired -- the multimodal
     // batch path is now wired, so a request carrying images is eligible for
     // continuous batching (see SubmitOptions::input_embeddings). The
