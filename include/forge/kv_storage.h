@@ -592,6 +592,10 @@ struct LayerPoolInfo {
     int max_pages = 0;
     KVLayerPolicy policy = KVLayerPolicy::Full;
     int window_size = 0;  // for SlidingWindow policy
+    // SWA ring: when >0 the layer's page table is a fixed-size ring of
+    // `ring_pages` entries (slot = abs_page % ring_pages). Set only for CUDA
+    // SWA layers when FORGE_SWA_RING is enabled; 0 = legacy absolute indexing.
+    int ring_pages = 0;
 };
 
 class PagedKVStorage : public KVStorage {
@@ -728,6 +732,11 @@ public:
 
     // Phase 6: per-layer page pool max sizes
     std::vector<int> layer_pool_max_pages() const override;
+
+    // SWA ring: returns the ring size (in pages) for `layer`, or 0 when the
+    // layer is not a ring/SWA layer (legacy absolute page table). Gated behind
+    // FORGE_SWA_RING at init time; see kv_storage.cpp.
+    int ring_pages(int layer) const;
 
     // Phase 6: configure per-layer policies and pool sizes.
     // SWA layers get max_pages = window_size/page_size; Full layers get

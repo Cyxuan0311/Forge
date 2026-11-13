@@ -23,6 +23,15 @@ bool swa_page_scaling_disabled() {
     return disabled;
 }
 
+// FORGE_SWA_RING=1: 让 CUDA SWA 层使用固定大小的环形页表(slot = abs_page %
+// ring_pages), 物理页原地复用, 页表元数据 d_mirror 不再随 logical_len 增长,
+// 并根治长序列饿死 SWA 页池。默认关闭(legacy 绝对索引, 等价旧行为)。
+// 仅在 CUDA + SWA 层生效; CPU 路径保持绝对索引(零改动)。
+bool swa_ring_enabled() {
+    static const bool enabled = std::getenv("FORGE_SWA_RING") != nullptr;
+    return enabled;
+}
+
 // 单个 SWA 层的页池页数: init() 与 resize_to_budget() 共用, 避免两份公式漂移。
 int swa_pool_pages(int window_size, int max_seq_len, int page_size, int max_num_seqs,
                    int page_cap) {
@@ -343,6 +352,13 @@ bool PagedKVStorage::init(int num_layers, const std::vector<int>& kv_dims, int m
             // covered only ONE sequence's window and exhausted under batching.
             pool.max_pages = swa_pool_pages(pool.window_size, max_seq_len_, page_size_,
                                             max_num_seqs_, page_cap);
+            // SWA ring (FORGE_SWA_RING, CUDA only): the page table becomes a
+            // fixed-size ring of ring_pages = ceil(window/page_size) entries.
+            // ring_pages does NOT change max_pages (the pool is already sized
+            // for the window); it only changes how each sequence maps logical
+            // positions to physical pages (slot = abs_page % ring_pages).
+            if (device_ == DeviceType::CUDA && swa_ring_enabled())
+                pool.ring_pages = (pool.window_size + page_size_ - 1) / page_size_;
         } else {
             pool.max_pages = page_cap;
         }
@@ -648,6 +664,12 @@ int PagedKVStorage::layer_max_pages(int layer) const {
     return layer_pools_[layer].max_pages;
 }
 
+int PagedKVStorage::ring_pages(int layer) const {
+    if (layer < 0 || layer >= (int)layer_pools_.size())
+        return 0;
+    return layer_pools_[layer].ring_pages;
+}
+
 void PagedKVStorage::set_layer_policies(const std::vector<KVLayerPolicy>& policies,
                                         int swa_window) {
     layer_pools_.assign(num_layers_ > 0 ? num_layers_ : (int)policies.size(), LayerPoolInfo{});
@@ -684,6 +706,39 @@ void PagedKVStorage::init_seq(int seq_id) {
 bool PagedKVStorage::ensure_seq_capacity(int seq_id, int layer, int needed_slots) {
     init_seq(seq_id);
     auto& table = seq_tables_[seq_id][layer];
+
+    // SWA ring: the page table is a fixed-size ring of `ring` entries; physical
+    // pages are reused by slot = abs_page % ring and the table never grows
+    // beyond `ring`. Only the first `ring` absolute pages ever need physical
+    // pages (later absolute pages reuse those slots), so a long sequence does
+    // not exhaust the pool and the d_mirror metadata stays ring-sized.
+    const int ring = (layer >= 0 && layer < (int)layer_pools_.size())
+                         ? layer_pools_[layer].ring_pages
+                         : 0;
+    if (ring > 0) {
+        if ((int)table.page_ids.size() != ring)
+            table.page_ids.assign(ring, -1);
+        int needed_abs_pages = (needed_slots + page_size_ - 1) / page_size_;
+        int upto = std::min(needed_abs_pages, ring);  // beyond `ring` slots already exist
+        std::vector<int> newly_allocated;
+        for (int a = 0; a < upto; ++a) {
+            int slot = a % ring;
+            if (table.page_ids[slot] < 0) {
+                int pid = alloc_page(layer);
+                if (pid < 0) {
+                    for (int p : newly_allocated)
+                        free_page(layer, p);
+                    LOG_ERROR("PagedKVStorage: ring page allocation failed for seq=" +
+                              std::to_string(seq_id) + " layer=" + std::to_string(layer) +
+                              " (ring=" + std::to_string(ring) + ")");
+                    return false;
+                }
+                newly_allocated.push_back(pid);
+                table.page_ids[slot] = pid;
+            }
+        }
+        return true;
+    }
 
     int current_capacity = (int)table.page_ids.size() * page_size_;
     if (current_capacity >= needed_slots)
@@ -752,9 +807,10 @@ bool PagedKVStorage::write_kv_seq(int layer, int seq_id, int64_t pos, int seq_le
         }
         size_t k_row_bytes = KVCache::block_nbytes(kv_config_.type_k, kv_dim);
         size_t v_row_bytes = KVCache::block_nbytes(kv_config_.type_v, kv_dim);
+        const int ring_pages = layer_pools_[layer].ring_pages;
         cuda::launch_kv_scatter(k_data, v_data, d_key_page_ptrs_[layer], d_value_page_ptrs_[layer],
                                 d_page_ids, seq_len, pos, page_size_, kv_dim, k_row_bytes,
-                                v_row_bytes, kv_config_.type_k, kv_config_.type_v, 0);
+                                v_row_bytes, kv_config_.type_k, kv_config_.type_v, 0, ring_pages);
 
         // Per-page filled cursor + logical_len advance (shared with the CUDA
         // Graph decode path, see commit_decode_write).
@@ -839,12 +895,20 @@ bool PagedKVStorage::prepare_decode_write_unlocked(int layer, int seq_id, int64_
     // bring the page's storage back first -- writing through the mapping would
     // otherwise dereference released memory. The restored bytes are immediately
     // overwritten; this only re-arms the allocation the row writes go through.
+    const int ring = (layer >= 0 && layer < (int)layer_pools_.size())
+                         ? layer_pools_[layer].ring_pages
+                         : 0;
     const int64_t first_page = pos / page_size_;
     const int64_t last_page = (pos + n_tokens - 1) / page_size_;
     for (int64_t p = first_page; p <= last_page; ++p) {
-        if (p >= static_cast<int64_t>(table.page_ids.size()))
-            break;
-        const int page_id = table.page_ids[p];
+        // SWA ring: positions map to slot = p % ring, so consult the slot, not
+        // the absolute index. For a long sequence this revisits the same slots,
+        // which is correct -- those are exactly the pages that may have been
+        // evicted and must be brought back before the write.
+        int64_t slot = (ring > 0) ? (p % ring) : p;
+        if (slot >= static_cast<int64_t>(table.page_ids.size()))
+            break;  // only reached when ring==0 and p is past the table
+        const int page_id = table.page_ids[slot];
         if (page_id >= 0 && layer_pages_[layer][page_id].evicted &&
             !bring_back_unlocked(layer, page_id)) {
             LOG_ERROR("PagedKVStorage::prepare_decode_write: failed to bring back "

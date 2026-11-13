@@ -1032,7 +1032,8 @@ FORGE_DECL_PAGED_PREFILL(launch_paged_flash_attention_gqa_prefill_fp8_e5m2);
 void launch_kv_scatter(const float* k_src, const float* v_src, void* const* k_page_ptrs,
                        void* const* v_page_ptrs, const int32_t* page_ids, int n_tokens, int64_t pos,
                        int page_size, int kv_dim, size_t k_row_bytes, size_t v_row_bytes,
-                       KVCacheDType type_k, KVCacheDType type_v, cudaStream_t stream = 0);
+                       KVCacheDType type_k, KVCacheDType type_v, cudaStream_t stream = 0,
+                       int ring_pages = 0);
 
 // Row-batched scatter for real multi-sequence decode (CUDA Graph capture path):
 // one launch serves `rows` sequences, each writing its single K/V token at
@@ -1044,7 +1045,7 @@ void launch_kv_scatter_rows(const float* k_src, const float* v_src, void* const*
                             void* const* v_page_ptrs, const int32_t* const* page_ids_by_row,
                             const int64_t* d_pos, int rows, int page_size, int kv_dim,
                             size_t k_row_bytes, size_t v_row_bytes, KVCacheDType type_k,
-                            KVCacheDType type_v, cudaStream_t stream = 0);
+                            KVCacheDType type_v, cudaStream_t stream = 0, int ring_pages = 0);
 
 void launch_paged_flash_attention_gqa_decode_q4_0(
     const float* Q, void* const* k_page_ptrs, void* const* v_page_ptrs, const int32_t* page_ids,
@@ -1094,7 +1095,7 @@ void launch_paged_flash_attention_gqa_decode_fp8_e5m2(
     void NAME(const float* Q, void* const* k_page_ptrs, void* const* v_page_ptrs,                 \
               const int32_t* const* page_ids_by_row, float* O, int rows, const int* d_kv_len,       \
               const int* d_kv_start, int num_heads, int num_kv_heads, int head_dim, int page_size,  \
-              size_t q_row_size, int max_kv_len, cudaStream_t stream = 0)
+              size_t q_row_size, int max_kv_len, int ring_pages = 0, cudaStream_t stream = 0)
 
 FORGE_DECL_PAGED_DECODE_ROWS(launch_paged_flash_attention_gqa_decode_rows_fp32);
 // FP32 row-batched paged decode with attention sinks (flint-style): math
@@ -1105,12 +1106,14 @@ void launch_paged_flash_attention_gqa_decode_rows_fp32_sinks(
     const float* Q, void* const* k_page_ptrs, void* const* v_page_ptrs,
     const int32_t* const* page_ids_by_row, float* O, int rows, const int* d_kv_len,
     const int* d_kv_start, int num_heads, int num_kv_heads, int head_dim, int page_size,
-    size_t q_row_size, int max_kv_len, cudaStream_t stream, const float* sinks);
+    size_t q_row_size, int max_kv_len, cudaStream_t stream, const float* sinks,
+    int ring_pages = 0);
 void launch_paged_flash_attention_gqa_decode_rows_q8_0_sinks(
     const float* Q, void* const* k_page_ptrs, void* const* v_page_ptrs,
     const int32_t* const* page_ids_by_row, float* O, int rows, const int* d_kv_len,
     const int* d_kv_start, int num_heads, int num_kv_heads, int head_dim, int page_size,
-    size_t q_row_size, int max_kv_len, cudaStream_t stream, const float* sinks);
+    size_t q_row_size, int max_kv_len, cudaStream_t stream, const float* sinks,
+    int ring_pages = 0);
 FORGE_DECL_PAGED_DECODE_ROWS(launch_paged_flash_attention_gqa_decode_rows_f16);
 FORGE_DECL_PAGED_DECODE_ROWS(launch_paged_flash_attention_gqa_decode_rows_q8_0);
 FORGE_DECL_PAGED_DECODE_ROWS(launch_paged_flash_attention_gqa_decode_rows_q4_0);

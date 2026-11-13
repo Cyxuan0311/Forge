@@ -52,6 +52,10 @@ TensorPtr paged_kv_write_and_attend_rows(KVMemory* kv_mem, KVStorage& st, int la
     const int kv_dim = num_kv_heads * head_dim;
     const int page_size = st.page_size();
     const size_t row_bytes = KVCache::block_nbytes(tk, kv_dim);
+    // SWA ring: the layer's page table is a fixed-size ring of `ring_pages`
+    // entries. 0 means a legacy (absolute-indexed) page table. Gated behind
+    // FORGE_SWA_RING at the storage layer (see kv_storage.cpp).
+    const int ring_pages = st.ring_pages(layer_idx);
 
     // ---- 逐行位置 ----
     const int64_t* d_positions = nullptr;
@@ -89,8 +93,8 @@ TensorPtr paged_kv_write_and_attend_rows(KVMemory* kv_mem, KVStorage& st, int la
             static_cast<const float*>(k_rope->data()), static_cast<const float*>(v->data()),
             st.d_key_page_ptrs(layer_idx), st.d_value_page_ptrs(layer_idx),
             gb->d_tables_write + static_cast<size_t>(layer_idx) * rows, gb->d_pos, rows,
-            page_size, kv_dim, KVCache::block_nbytes(st.kv_type_k(), kv_dim),
-            KVCache::block_nbytes(st.kv_type_v(), kv_dim), tk, tv, 0);
+            page_size, kv_dim,             KVCache::block_nbytes(st.kv_type_k(), kv_dim),
+            KVCache::block_nbytes(st.kv_type_v(), kv_dim), tk, tv, 0, ring_pages);
     } else {
         if (!kv_mem)
             return nullptr;
@@ -173,11 +177,11 @@ TensorPtr paged_kv_write_and_attend_rows(KVMemory* kv_mem, KVStorage& st, int la
         return nullptr;
 #define FORGE_PAGED_DECODE_ROWS(LAUNCH_FN)                                                    \
     LAUNCH_FN(Q, k_pages, v_pages, d_tables, O, rows, d_len, d_start, num_heads,              \
-              num_kv_heads, head_dim, page_size, row_bytes, max_len, 0)
+              num_kv_heads, head_dim, page_size, row_bytes, max_len, ring_pages, 0)
 #define FORGE_PAGED_DECODE_ROWS_SINKS(LAUNCH_FN)                                              \
     LAUNCH_FN(Q, k_pages, v_pages, d_tables, O, rows, d_len, d_start, num_heads,              \
               num_kv_heads, head_dim, page_size, row_bytes, max_len, 0,                       \
-              window ? window->sinks : nullptr)
+              window ? window->sinks : nullptr, ring_pages)
 
     switch (tk) {
     case KVCacheDType::FP32:
