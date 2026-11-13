@@ -365,6 +365,31 @@ bool PagedKVStorage::init(int num_layers, const std::vector<int>& kv_dims, int m
         if (unchanged && pool.max_pages != layer_pages_[l].size())
             unchanged = false;
     }
+    // SWA ring observability: there is otherwise no way for an end-to-end
+    // FORGE_SWA_RING A/B to prove the wrapped page table was actually used
+    // (a short prompt never wraps, so a text-only comparison would be a false
+    // green). INFO level: not emitted under the default WARN level.
+    {
+        int swa_layers = 0;
+        int ring_layers = 0;
+        int ring_pages_value = 0;
+        int window_value = 0;
+        for (const auto& info : layer_pools_) {
+            if (info.policy == KVLayerPolicy::SlidingWindow && info.window_size > 0) {
+                ++swa_layers;
+                window_value = info.window_size;
+                if (info.ring_pages > 0) {
+                    ++ring_layers;
+                    ring_pages_value = info.ring_pages;
+                }
+            }
+        }
+        LOG_INFO("PagedKVStorage SWA: window=" + std::to_string(window_value) +
+                 ", swa_layers=" + std::to_string(swa_layers) +
+                 ", ring=" + (ring_layers > 0 ? "enabled" : "disabled") +
+                 ", ring_pages=" + std::to_string(ring_pages_value) +
+                 ", ring_layers=" + std::to_string(ring_layers));
+    }
     if (unchanged) {
         // Same geometry and same per-layer pool sizes: the pages are still
         // allocated and reset() has returned them all to the free lists —
@@ -737,6 +762,13 @@ bool PagedKVStorage::ensure_seq_capacity(int seq_id, int layer, int needed_slots
                 table.page_ids[slot] = pid;
             }
         }
+        // The table has a FIXED length (ring), so filling a previously -1 slot
+        // mutates an index BELOW d_synced. The incremental upload path only
+        // appends [d_synced, n), which would leave stale -1 entries in the
+        // device mirror -> page_ids[slot] == -1 -> k_page_ptrs[-1] in the CUDA
+        // kernels. Force a full re-upload whenever any slot was (re)assigned.
+        if (!newly_allocated.empty())
+            table.d_dirty = true;
         return true;
     }
 

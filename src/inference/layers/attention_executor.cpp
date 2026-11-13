@@ -1345,7 +1345,8 @@ TensorPtr AttentionExecutor::attend(const TensorPtr& q, const ModelConfig& cfg, 
                 static_cast<const float*>(q->data()), storage_->d_key_page_ptrs(layer_idx),
                 storage_->d_value_page_ptrs(layer_idx), d_page_ids,
                 static_cast<float*>(attn_out->data()), total_len, num_heads, num_kv_heads, head_dim,
-                storage_->page_size(), q_row_size, mask_row, 0);
+                storage_->page_size(), q_row_size, mask_row, /*kv_start=*/0, /*stream=*/0,
+                ring_pages);
         }
 #else
     {
@@ -1368,7 +1369,8 @@ TensorPtr AttentionExecutor::attend(const TensorPtr& q, const ModelConfig& cfg, 
                 static_cast<const float*>(q->data()), storage_->d_key_page_ptrs(layer_idx),
                 storage_->d_value_page_ptrs(layer_idx), d_page_ids,
                 static_cast<float*>(attn_out->data()), total_len, num_heads, num_kv_heads, head_dim,
-                storage_->page_size(), q_row_size, mask_row, 0);
+                storage_->page_size(), q_row_size, mask_row, /*kv_start=*/0, /*stream=*/0,
+                ring_pages);
         }
 #else
     {
@@ -1391,7 +1393,8 @@ TensorPtr AttentionExecutor::attend(const TensorPtr& q, const ModelConfig& cfg, 
                 static_cast<const float*>(q->data()), storage_->d_key_page_ptrs(layer_idx),
                 storage_->d_value_page_ptrs(layer_idx), d_page_ids,
                 static_cast<float*>(attn_out->data()), total_len, num_heads, num_kv_heads, head_dim,
-                storage_->page_size(), q_row_size, mask_row, 0);
+                storage_->page_size(), q_row_size, mask_row, /*kv_start=*/0, /*stream=*/0,
+                ring_pages);
         }
 #else
     {
@@ -1414,7 +1417,8 @@ TensorPtr AttentionExecutor::attend(const TensorPtr& q, const ModelConfig& cfg, 
                 static_cast<const float*>(q->data()), storage_->d_key_page_ptrs(layer_idx),
                 storage_->d_value_page_ptrs(layer_idx), d_page_ids,
                 static_cast<float*>(attn_out->data()), total_len, num_heads, num_kv_heads, head_dim,
-                storage_->page_size(), q_row_size, mask_row, 0);
+                storage_->page_size(), q_row_size, mask_row, /*kv_start=*/0, /*stream=*/0,
+                ring_pages);
         }
 #else
     {
@@ -1438,7 +1442,8 @@ TensorPtr AttentionExecutor::attend(const TensorPtr& q, const ModelConfig& cfg, 
                 static_cast<const float*>(q->data()), storage_->d_key_page_ptrs(layer_idx),
                 storage_->d_value_page_ptrs(layer_idx), d_page_ids,
                 static_cast<float*>(attn_out->data()), total_len, num_heads, num_kv_heads, head_dim,
-                storage_->page_size(), q_row_size, mask_row, 0);
+                storage_->page_size(), q_row_size, mask_row, /*kv_start=*/0, /*stream=*/0,
+                ring_pages);
         }
 #else
     {
@@ -1462,7 +1467,8 @@ TensorPtr AttentionExecutor::attend(const TensorPtr& q, const ModelConfig& cfg, 
                 static_cast<const float*>(q->data()), storage_->d_key_page_ptrs(layer_idx),
                 storage_->d_value_page_ptrs(layer_idx), d_page_ids,
                 static_cast<float*>(attn_out->data()), total_len, num_heads, num_kv_heads, head_dim,
-                storage_->page_size(), q_row_size, mask_row, 0);
+                storage_->page_size(), q_row_size, mask_row, /*kv_start=*/0, /*stream=*/0,
+                ring_pages);
         }
 #else
     {
@@ -1485,7 +1491,8 @@ TensorPtr AttentionExecutor::attend(const TensorPtr& q, const ModelConfig& cfg, 
                 static_cast<const float*>(q->data()), storage_->d_key_page_ptrs(layer_idx),
                 storage_->d_value_page_ptrs(layer_idx), d_page_ids,
                 static_cast<float*>(attn_out->data()), total_len, num_heads, num_kv_heads, head_dim,
-                storage_->page_size(), q_row_size, mask_row, 0);
+                storage_->page_size(), q_row_size, mask_row, /*kv_start=*/0, /*stream=*/0,
+                ring_pages);
         }
 #else
     {
