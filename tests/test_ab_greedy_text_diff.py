@@ -72,6 +72,11 @@ DEFAULT_PROMPT = "The capital of France is"
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 DECODE_MS_RE = re.compile(r"\bdecode\s+(\d+)\s+ms\b", re.I)
+# One-shot mode unconditionally prints a startup banner whose last line is
+# "Startup total: 10658.6 ms (...)" -- every timing in it differs between two
+# launches, so it must be dropped before diffing. Interactive mode instead ends
+# its chrome at "Commands:", handled below.
+STARTUP_BANNER_END_RE = re.compile(r"^\s*Startup total:")
 FATAL_RE = re.compile(
     r"illegal memory access|CUDA malloc failed|terminate called|"
     r"cudaStream(?:Begin|End)Capture failed|std::bad_alloc",
@@ -174,6 +179,14 @@ def extract_generated_text(stdout: str) -> str:
         if "Commands:" in line:
             lines = lines[i + 1 :]
             break
+    else:
+        # One-shot mode: drop everything through the "Startup total:" line.
+        # Those lines carry per-run timings (model/tokenizer load, warmup) and
+        # would otherwise make every A/B comparison a false DIFF.
+        for i, line in enumerate(lines):
+            if STARTUP_BANNER_END_RE.match(line):
+                lines = lines[i + 1 :]
+                break
 
     while lines and not lines[0].strip():
         lines.pop(0)
