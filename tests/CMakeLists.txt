@@ -122,6 +122,12 @@ forge_link_native(forge-batch-fallback-test)
 target_link_libraries(forge-batch-fallback-test PRIVATE forge_dashboard)
 add_test(NAME batch-fallback COMMAND forge-batch-fallback-test)
 
+# WP1 2b-2: shared finish_reason semantics for tool-call tails (pure header,
+# no model / no link deps). Exhaustive truth table + detector-power check.
+add_executable(forge-chat-tools-tail-test test_chat_tools_tail.cpp)
+target_include_directories(forge-chat-tools-tail-test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+add_test(NAME chat-tools-tail COMMAND forge-chat-tools-tail-test)
+
 # Mixed-dtype fused attention (-ctk/-ctv): every (K,V) format pair the selector
 # can route to the mixed kernel, checked against a CPU FP32 reference computed
 # from the dequantized rows. Guards the per-head byte offsets (the two sides

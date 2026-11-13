@@ -16,7 +16,10 @@
 #include <sstream>
 #include <stdexcept>
 
+#include "forge/agent/agent_pipeline.h"
 #include "forge/agent/tool_dialect.h"
+#include "forge/batch_fallback.h"
+#include "forge/chat_tools_tail.h"
 #include "forge/agent/tool_registry.h"
 #include "forge/batch_request_lifecycle.h"
 #include "forge/arch_registry.h"
@@ -567,7 +570,9 @@ BatchSupportResult ServerState::batch_request_supported(const ChatCompletionRequ
     f.kv_paged = ctx_ && ctx_->params().kv_storage_mode == KVStorageMode::Paged;
     f.tiered_kv_active = tiered_kv_active();  // KVMem working set is one-conversation-only
     f.has_vision = has_vision();              // multimodal embedding injection not wired yet
-    f.tools_requested = !req.tools.empty() || req.tool_choice != "auto";
+    // WP1 2b-2 tools wiring (2026-11-12): tools[] / tool_choice no longer force
+    // the serial path. chat_completion_batched() renders the tool catalogue and
+    // runs the same AgentPipeline::finalize, so a tools request is eligible.
 
     const BatchSupportResult res = evaluate_batch_support(f);
     // Observability is process-level (atomic counters + opt-in INFO log), so
@@ -604,6 +609,13 @@ ChatCompletionResult ServerState::chat_completion_batched(
     std::vector<ChatTemplateMessage> assembled_history;
     const bool session_relevant =
         !req.session_id.empty() || !req.delta_messages.empty() || req.reset_session;
+    // WP1 2b-2 tools wiring: the pipeline is built up-front (cheap: a dialect
+    // pointer + a filter) so the prompt render below can inject the tool
+    // catalogue and the tail below can run the same AgentPipeline::finalize the
+    // serial path uses. One instance per request, exactly like chat_completion().
+    AgentPipeline pipeline(agent_cfg_);
+    bool tools_active = false;
+    std::string tools_json;
     {
         std::lock_guard<std::mutex> lock(inference_mutex_);
         // Conversation assembly mirrors chat_completion()'s serial path.
@@ -647,9 +659,35 @@ ChatCompletionResult ServerState::chat_completion_batched(
         }
         assembled_history = history;
 
+        // ---- Tool injection (OpenAI function calling) ----
+        // Mirrors chat_completion()'s serial rendering byte-for-byte: the
+        // jinja template renders the catalogue natively (tools_json feeds the
+        // template's `tools` variable), or the configured dialect splices a
+        // text protocol block into the system message. Without this the model
+        // never sees the catalogue and could not emit a call.
+        if (agent_cfg_.native_template_tools && !req.tools.empty() &&
+            req.tool_choice != "none") {
+            nlohmann::json arr = nlohmann::json::array();
+            for (const auto& t : req.tools) {
+                nlohmann::json params = nlohmann::json::parse(t.parameters_json, nullptr, false);
+                if (params.is_discarded())
+                    params = nlohmann::json::object();
+                arr.push_back({{"name", t.name},
+                               {"description", t.description},
+                               {"parameters", std::move(params)}});
+            }
+            tools_json = arr.dump();
+            tools_active = true;
+        }
+        const std::vector<ChatTemplateMessage> tooled_messages =
+            tools_json.empty()
+                ? pipeline.inject_tools(history, req.tools, req.tool_choice, &tools_active)
+                : history;
+
         ChatTemplateInput input;
-        input.messages = history;
+        input.messages = tooled_messages;
         input.add_generation_prompt = true;
+        input.tools_json = tools_json;
         prompt_ids = chat_template_->apply(input);
         eos_id = tokenizer_->eos_token_id();
         if (int32_t turn_end = tokenizer_->token_to_id("<|im_end|>");
@@ -712,8 +750,7 @@ ChatCompletionResult ServerState::chat_completion_batched(
     // ---- Drain tokens on THIS worker thread ----
     // on_token/on_reasoning ultimately call httplib's DataSink::write(), whose
     // provider lambda captures worker-stack state. It must never run on the
-    // scheduler thread.
-    AgentPipeline pipeline(agent_cfg_);
+    // scheduler thread. (pipeline was built up-front for the tool injection.)
     size_t max_stop = 0;
     for (const auto& s : req.stop)
         max_stop = std::max(max_stop, s.size());
@@ -850,19 +887,31 @@ ChatCompletionResult ServerState::chat_completion_batched(
             stop_hit = true;
         }
     }
+    // ---- Agent post-processing: reasoning separation + tool-call extraction ----
+    // Same finalize contract as the serial tail: when tools were offered, the
+    // dialect's call blocks are parsed into OpenAI-shaped tool_calls and
+    // stripped from the assistant text.
     {
-        auto fin = pipeline.finalize(out.text, nullptr);
+        std::vector<std::string> tool_names;
+        if (tools_active) {
+            tool_names.reserve(req.tools.size());
+            for (const auto& t : req.tools)
+                tool_names.push_back(t.name);
+        }
+        auto fin = pipeline.finalize(out.text, tools_active ? &tool_names : nullptr);
         out.text = std::move(fin.text);
         out.reasoning = std::move(fin.reasoning);
+        if (tools_active)
+            out.tool_calls = std::move(fin.tool_calls);
     }
     out.prompt_tokens = result.num_prompt_tokens;
     out.completion_tokens = result.num_generated_tokens;
     out.prefill_ms = result.prefill_ms;
     out.decode_ms = result.decode_ms;
-    if (stop_hit || result.finish_reason != "length")
-        out.finish_reason = "stop";
-    else
-        out.finish_reason = "length";
+    // Shared tail semantics with the serial path: parsed tool calls win over
+    // stop/length (include/forge/chat_tools_tail.h).
+    out.finish_reason = chat_finish_reason(!out.tool_calls.empty(), stop_hit,
+                                           result.finish_reason.c_str());
 
     {
         std::lock_guard<std::mutex> engine_lock(inference_mutex_);
@@ -926,9 +975,10 @@ ChatCompletionResult ServerState::chat_completion_batched(
         // WP1 phase 2b-2: persist the conversation so a later delta request can
         // be assembled in full context. Guarded by inference_mutex_ (engine_lock),
         // which is also what the serial path uses for sessions_. The scheduler owns
-        // KV reuse, so we only mirror messages + last_reply; last_reply_tool_calls
-        // and kv_tokens are left untouched (the batch path never emits tool calls,
-        // and the per-session KV mirror is unused under the scheduler's radix cache).
+        // KV reuse, so we only mirror messages + last_reply; kv_tokens is left
+        // untouched (the per-session KV mirror is unused under the scheduler's
+        // radix cache). The parsed tool calls are recorded for the next delta
+        // turn's assistant replay, exactly like the serial tail.
         if (session_relevant) {
             const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
                                     std::chrono::steady_clock::now().time_since_epoch())
@@ -936,6 +986,10 @@ ChatCompletionResult ServerState::chat_completion_batched(
             auto& s = sessions_[req.session_id];
             s.messages = assembled_history;
             s.last_reply = result.text;
+            s.last_reply_tool_calls.clear();
+            for (const auto& tc : out.tool_calls)
+                s.last_reply_tool_calls.push_back(
+                    ChatTemplateToolCall{tc.id, tc.name, tc.arguments});
             s.last_active_ms = now;
             // Bound the table. Unlike acquire_session() we do NOT call
             // mem->release(seq_id): the batch scheduler owns its KV sequences per
@@ -1928,21 +1982,11 @@ ChatCompletionResult ServerState::chat_completion(
     out.prefill_ms = result.prefill_ms;
     out.decode_ms = result.decode_ms;
 
-    if (stop_hit) {
-        out.finish_reason = "stop";
-    } else if (result.finish_reason == "length") {
-        out.finish_reason = "length";
-    } else if (result.finish_reason == "aborted") {
-        // Client disconnected mid-stream: reason is irrelevant (response is
-        // dropped), report "stop" for consistency.
-        out.finish_reason = "stop";
-    } else {
-        out.finish_reason = "stop";  // eos / stop token
-    }
-
-    if (!out.tool_calls.empty()) {
-        out.finish_reason = "tool_calls";
-    }
+    // Shared tail semantics with the batched path (include/forge/chat_tools_tail.h):
+    // tool_calls > stop > length; aborted maps to "stop". Byte-identical to the
+    // previous inline chain.
+    out.finish_reason = chat_finish_reason(!out.tool_calls.empty(), stop_hit,
+                                           result.finish_reason.c_str());
 
     // ---- PerfProfiler window: close it EXACTLY ONCE per request ----
     //

@@ -54,7 +54,6 @@ static BatchSupportFlags trip(BatchFallbackReason r) {
         case BatchFallbackReason::KvNotPaged:        f.kv_paged = false;        break;
         case BatchFallbackReason::TieredKvActive:    f.tiered_kv_active = true; break;
         case BatchFallbackReason::VisionActive:      f.has_vision = true;       break;
-        case BatchFallbackReason::ToolsRequested:    f.tools_requested = true;  break;
         case BatchFallbackReason::None:
         case BatchFallbackReason::Count: break;
     }
@@ -66,7 +65,6 @@ static void test_classifier() {
     const BatchFallbackReason reasons[] = {
         BatchFallbackReason::SchedulerNotReady, BatchFallbackReason::KvNotPaged,
         BatchFallbackReason::TieredKvActive,    BatchFallbackReason::VisionActive,
-        BatchFallbackReason::ToolsRequested,
     };
     for (auto r : reasons) {
         const BatchSupportResult res = evaluate_batch_support(trip(r));
@@ -92,7 +90,6 @@ static void test_classifier() {
     all.kv_paged = false;
     all.tiered_kv_active = true;
     all.has_vision = true;
-    all.tools_requested = true;
     CHECK(evaluate_batch_support(all).reason == BatchFallbackReason::SchedulerNotReady,
           "all gates trip -> scheduler_not_ready (first gate wins)");
     // Remove the first gate, the next one must win, and so on.
@@ -106,10 +103,9 @@ static void test_classifier() {
     CHECK(evaluate_batch_support(all).reason == BatchFallbackReason::VisionActive,
           "next gate -> vision_active");
     all.has_vision = false;
-    CHECK(evaluate_batch_support(all).reason == BatchFallbackReason::ToolsRequested,
-          "next gate -> tools_requested");
-    all.tools_requested = false;
-    CHECK(evaluate_batch_support(all).ok, "all gates cleared -> eligible");
+    // WP1 2b-2 tools wiring: the tools_requested gate is retired -- a request
+    // carrying tools[] / tool_choice is eligible for batching now.
+    CHECK(evaluate_batch_support(all).ok, "all gates cleared -> eligible (tools retired)");
 
     std::printf("\n--- stable reason tokens (JSON keys) ---\n");
     for (int i = 0; i < static_cast<int>(kBatchFallbackReasonCount); ++i) {
@@ -129,26 +125,26 @@ static void test_metrics_and_json() {
     reg.record_batch_decision(true, BatchFallbackReason::None);
     reg.record_batch_decision(true, BatchFallbackReason::None);
     reg.record_batch_decision(false, BatchFallbackReason::KvNotPaged);
-    reg.record_batch_decision(false, BatchFallbackReason::ToolsRequested);
-    reg.record_batch_decision(false, BatchFallbackReason::ToolsRequested);
+    reg.record_batch_decision(false, BatchFallbackReason::VisionActive);
+    reg.record_batch_decision(false, BatchFallbackReason::VisionActive);
 
     MetricsSnapshot s = reg.snapshot();
     CHECK(s.batch_decisions[static_cast<int>(BatchFallbackReason::None)] == 2,
           "2 batched decisions counted");
     CHECK(s.batch_decisions[static_cast<int>(BatchFallbackReason::KvNotPaged)] == 1,
           "1 kv_not_paged counted");
-    CHECK(s.batch_decisions[static_cast<int>(BatchFallbackReason::ToolsRequested)] == 2,
-          "2 tools_requested counted");
-    CHECK(s.batch_decisions[static_cast<int>(BatchFallbackReason::VisionActive)] == 0,
+    CHECK(s.batch_decisions[static_cast<int>(BatchFallbackReason::VisionActive)] == 2,
+          "2 vision_active counted");
+    CHECK(s.batch_decisions[static_cast<int>(BatchFallbackReason::TieredKvActive)] == 0,
           "untouched reason stays 0");
     CHECK(s.n_rejected == 0 && s.requests.empty(),
           "batch decisions do NOT pollute n_rejected or the requests ring");
 
     // Defensive guard: a batched decision with a non-None reason is impossible
     // and must not inflate a fallback bucket.
-    reg.record_batch_decision(true, BatchFallbackReason::ToolsRequested);
+    reg.record_batch_decision(true, BatchFallbackReason::VisionActive);
     s = reg.snapshot();
-    CHECK(s.batch_decisions[static_cast<int>(BatchFallbackReason::ToolsRequested)] == 2,
+    CHECK(s.batch_decisions[static_cast<int>(BatchFallbackReason::VisionActive)] == 2,
           "inconsistent (batched, reason=X) is ignored");
 
     std::printf("\n--- /api/metrics JSON ---\n");
@@ -157,8 +153,12 @@ static void test_metrics_and_json() {
     CHECK(j["batch"]["batched"] == 2, "batch.batched == 2");
     CHECK(j["batch"]["fallback"] == 3, "batch.fallback == 3 (sum of fallback reasons)");
     CHECK(j["batch"]["by_reason"].contains("kv_not_paged"), "by_reason has stable token");
-    CHECK(j["batch"]["by_reason"]["tools_requested"] == 2, "by_reason.tools_requested == 2");
+    CHECK(j["batch"]["by_reason"]["vision_active"] == 2, "by_reason.vision_active == 2");
     CHECK(j["batch"]["by_reason"]["none"] == 2, "by_reason.none == 2");
+    // WP1 2b-2 tools wiring: the retired request-level gate is gone from the
+    // metrics schema (same rule as session_semantics / profiling_active).
+    CHECK(!j["batch"]["by_reason"].contains("tools_requested"),
+          "retired tools_requested token removed from by_reason");
     CHECK(j["totals"]["rejected"] == 0, "totals.rejected still 0");
 
     std::printf("\n--- reset() clears decisions ---\n");
@@ -175,7 +175,7 @@ static void test_info_logging() {
     // Assert the assembled message carries both, and that no side effect occurs
     // at the default WARN level (the macro does not evaluate its argument).
     const BatchSupportResult res =
-        evaluate_batch_support(trip(BatchFallbackReason::ToolsRequested));
+        evaluate_batch_support(trip(BatchFallbackReason::VisionActive));
     int evaluated = 0;
     auto build = [&]() {
         ++evaluated;
@@ -192,9 +192,9 @@ static void test_info_logging() {
     Logger::instance().reset_sink();
     Logger::instance().set_level(LogLevel::WARN);
     CHECK(evaluated == 1, "LOG_INFO argument evaluated at INFO level");
-    CHECK(captured.find("tools_requested") != std::string::npos,
+    CHECK(captured.find("vision_active") != std::string::npos,
           "INFO log contains stable reason token");
-    CHECK(captured.find("serial agent pipeline") != std::string::npos,
+    CHECK(captured.find("multimodal embedding") != std::string::npos,
           "INFO log contains human-readable detail");
 }
 
