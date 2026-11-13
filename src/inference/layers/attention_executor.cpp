@@ -424,7 +424,7 @@ AttentionExecutor::QKVResult AttentionExecutor::project_qkv(const TensorPtr& x,
                 storage_->d_value_page_ptrs(layer_idx), d_page_ids,                            \
                 static_cast<float*>(attn_out->data()), seq_len, total_len, num_heads,           \
                 num_kv_heads, head_dim, storage_->page_size(), k_row_size, v_row_size,          \
-                mask_data, causal, nullptr, nullptr, 0);                                       \
+                mask_data, causal, nullptr, nullptr, 0, ring_pages);                             \
         }                                                                                      \
         break;                                                                                 \
     }
@@ -442,7 +442,7 @@ AttentionExecutor::QKVResult AttentionExecutor::project_qkv(const TensorPtr& x,
                             storage_->d_value_page_ptrs(layer_idx), d_page_ids,                \
                             static_cast<float*>(attn_out->data()), seq_len, total_len,         \
                             num_heads, num_kv_heads, head_dim, storage_->page_size(),          \
-                            q_row_size, mask_data, causal, nullptr, nullptr, 0);               \
+                            q_row_size, mask_data, causal, nullptr, nullptr, 0, ring_pages);    \
         }                                                                                      \
         break;                                                                                 \
     }
@@ -467,6 +467,10 @@ TensorPtr AttentionExecutor::attend(const TensorPtr& q, const ModelConfig& cfg, 
 
     // Paged mode: read K/V from PagedKVStorage instead of KVCache
     bool paged = (storage_ != nullptr && storage_->is_paged());
+    // SWA ring: number of fixed page-table slots for this layer (0 = legacy
+    // absolute-indexed table). Only the paged CUDA kernels consume it; the
+    // contiguous and CPU paths keep 0. Queried once per layer/step.
+    [[maybe_unused]] const int ring_pages = paged ? storage_->ring_pages(layer_idx) : 0;
 
     // Paged mode attends only to the current sequence's pages (per-seq).
     // This is critical when pages are shared across sequences (prefix cache),
@@ -837,7 +841,7 @@ TensorPtr AttentionExecutor::attend(const TensorPtr& q, const ModelConfig& cfg, 
                    storage_->d_value_page_ptrs(layer_idx), d_page_ids,
                    static_cast<float*>(attn_out->data()), seq_len, total_len, num_heads,
                    num_kv_heads, head_dim, storage_->page_size(), k_row_size, v_row_size,
-                   mask_data, causal, nullptr, nullptr, 0);
+                   mask_data, causal, nullptr, nullptr, 0, ring_pages);
             };
             if (tk == KVCacheDType::Q8_0 && tv == KVCacheDType::Q4_0)
                 run(cuda::launch_paged_flash_attention_gqa_prefill_q8_0_q4_0);
@@ -1317,7 +1321,7 @@ TensorPtr AttentionExecutor::attend(const TensorPtr& q, const ModelConfig& cfg, 
                 storage_->d_value_page_ptrs(layer_idx), d_page_ids,
                 static_cast<float*>(attn_out->data()), total_len, num_heads, num_kv_heads,
                 head_dim, storage_->page_size(), k_row_size, v_row_size, fmt(tk), fmt(tv),
-                mask_row, 0);
+                mask_row, 0, ring_pages);
             // The selector gated on coverage, so false here means the two
             // disagree. Fail loudly rather than emit an uninitialised output.
             if (!ok) {

@@ -418,7 +418,7 @@ static void run_dtype(KVCacheDType dt, const char* name, int head_dim, int num_k
             const auto run = [&](auto fn) {
                 fn(d_qp, pool.d_k_ptrs, pool.d_v_ptrs, pool.d_page_ids, d_op, q_len, kv_len,
                    num_heads, num_kv_heads, head_dim, page_size, k_row_bytes, v_row_bytes, nullptr,
-                   true, nullptr, nullptr, 0);
+                   true, nullptr, nullptr, 0, 0);  // ring_pages=0: absolute page table
             };
             if (dt == KVCacheDType::Q8_0 && tv == KVCacheDType::Q4_0)
                 run(cuda::launch_paged_flash_attention_gqa_prefill_q8_0_q4_0);

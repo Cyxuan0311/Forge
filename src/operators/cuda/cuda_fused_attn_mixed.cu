@@ -140,13 +140,22 @@ struct FmtF16 {
 // Page-table row resolution. Duplicated here as it already is in
 // cuda_paged_kv.cu and cuda_tiled_prefill.cu; when PAGED is false no paged
 // instantiation exists and this is never reached.
+// `ring_pages` (>0) marks a SWA layer whose page table is a fixed-size ring
+// of ring_pages entries: a logical position j maps to slot
+// (j/page_size)%ring_pages. 0 = legacy absolute-indexed page table.
 __device__ __forceinline__ const uint8_t* paged_kv_row(const uint8_t* base,
                                                        const int32_t* __restrict__ page_ids,
                                                        void* const* __restrict__ page_ptrs,
-                                                       int page_size, size_t row_bytes, int j) {
+                                                       int page_size, size_t row_bytes, int j,
+                                                       int ring_pages = 0) {
     if (page_ids == nullptr) return base + (size_t)j * row_bytes;
-    const int page_idx = j / page_size;
-    const int offset = j - page_idx * page_size;
+    int page_idx = j / page_size;
+    if (ring_pages > 0) {
+        page_idx %= ring_pages;
+        if (page_idx < 0)
+            page_idx += ring_pages;
+    }
+    const int offset = j - (j / page_size) * page_size;
     const uint8_t* page_base = static_cast<const uint8_t*>(page_ptrs[page_ids[page_idx]]);
     return page_base + (size_t)offset * row_bytes;
 }
@@ -167,7 +176,7 @@ __global__ void fused_attn_mixed_decode_kernel(const float* __restrict__ Q,
                                                void* const* k_pages = nullptr,
                                                void* const* v_pages = nullptr,
                                                const int32_t* page_ids = nullptr,
-                                               int page_size = 0) {
+                                               int page_size = 0, int ring_pages = 0) {
     const int h = blockIdx.x;
     if (h >= num_heads)
         return;
@@ -204,10 +213,12 @@ __global__ void fused_attn_mixed_decode_kernel(const float* __restrict__ Q,
         if (mask_row != nullptr && mask_row[j] < -1e20f) continue;
 
         const uint8_t* k_row =
-            PAGED ? paged_kv_row(nullptr, page_ids, k_pages, page_size, k_row_size, j) + k_head_off
+            PAGED ? paged_kv_row(nullptr, page_ids, k_pages, page_size, k_row_size, j,
+                                 ring_pages) + k_head_off
                   : q_K + (size_t)j * k_row_size + k_head_off;
         const uint8_t* v_row =
-            PAGED ? paged_kv_row(nullptr, page_ids, v_pages, page_size, v_row_size, j) + v_head_off
+            PAGED ? paged_kv_row(nullptr, page_ids, v_pages, page_size, v_row_size, j,
+                                 ring_pages) + v_head_off
                   : q_V + (size_t)j * v_row_size + v_head_off;
 
         float dot = 0.0f;
@@ -264,13 +275,13 @@ bool launch_paged_flash_attention_gqa_decode_mixed(const float* Q, void* const* 
                                                    int num_kv_heads, int head_dim, int page_size,
                                                    size_t k_row_size, size_t v_row_size, int k_fmt,
                                                    int v_fmt, const float* mask_row,
-                                                   cudaStream_t stream) {
+                                                   cudaStream_t stream, int ring_pages) {
     const int blocks = num_heads;
 
 #define LAUNCH_PAGED(HD, KF, VF)                                                              \
     fused_attn_mixed_decode_kernel<HD, 4, KF, VF, true><<<blocks, 128, 0, stream>>>(           \
         Q, nullptr, nullptr, O, kv_len, num_heads, num_kv_heads, k_row_size, v_row_size,       \
-        mask_row, k_pages, v_pages, page_ids, page_size)
+        mask_row, k_pages, v_pages, page_ids, page_size, ring_pages)
 
 #define LAUNCH_PAGED_HD(KF, VF)                     \
     do {                                            \

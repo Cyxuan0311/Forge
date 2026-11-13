@@ -942,7 +942,7 @@ bool launch_paged_flash_attention_gqa_decode_mixed(const float* Q, void* const* 
                                                    int num_kv_heads, int head_dim, int page_size,
                                                    size_t k_row_size, size_t v_row_size, int k_fmt,
                                                    int v_fmt, const float* mask_row = nullptr,
-                                                   cudaStream_t stream = 0);
+                                                   cudaStream_t stream = 0, int ring_pages = 0);
 
 // FP8 fused GQA decode (online dequant). q_K/q_V point at the quantized cache.
 void launch_fused_flash_attention_gqa_decode_fp8_e4m3(
@@ -985,12 +985,15 @@ FORGE_DECL_QUANT_PREFILL(launch_fused_flash_attention_gqa_prefill_fp8_e4m3);
 FORGE_DECL_QUANT_PREFILL(launch_fused_flash_attention_gqa_prefill_fp8_e5m2);
 
 // Paged quantized KV: rows resolve through page_ptrs[page_ids[j / page_size]].
+// `ring_pages` (>0) marks a SWA layer whose page table is a fixed-size ring of
+// ring_pages entries; a logical KV position j maps to slot
+// (j/page_size)%ring_pages. 0 (default) = legacy absolute page indexing.
 #define FORGE_DECL_PAGED_PREFILL(NAME)                                                             \
     void NAME(const float* Q, void* const* k_pages, void* const* v_pages, const int32_t* page_ids, \
               float* O, int q_len, int kv_len, int num_heads, int num_kv_heads, int head_dim,      \
               int page_size, size_t q_row_size, const float* mask = nullptr, bool causal = true,   \
               const float* k_scales = nullptr, const float* v_scales = nullptr,                    \
-              cudaStream_t stream = 0)
+              cudaStream_t stream = 0, int ring_pages = 0)
 
 FORGE_DECL_PAGED_PREFILL(launch_paged_flash_attention_gqa_prefill_fp32);
 FORGE_DECL_PAGED_PREFILL(launch_paged_flash_attention_gqa_prefill_q4_0);
@@ -1268,11 +1271,14 @@ void launch_lfm2_bcx_split(const float* bcx, float* bx, float* gate, int seq_len
 // -ctk/-ctv can give K and V different dtypes, so the row strides AND the
 // per-head byte offsets differ per side. Each entry point names its pair; there
 // is no monomorphic entry because there is no single row size to pass.
+// `ring_pages` (>0) selects SWA ring page-table slot resolution, exactly as
+// in FORGE_DECL_PAGED_PREFILL; 0 = legacy absolute indexing.
 #define FORGE_DECLARE_PAGED_MIXED_PREFILL(name)                                                    \
     void name(const float* Q, void* const* k_pages, void* const* v_pages, const int32_t* page_ids, \
               float* O, int q_len, int kv_len, int num_heads, int num_kv_heads, int head_dim,      \
               int page_size, size_t k_row_bytes, size_t v_row_bytes, const float* mask,            \
-              bool causal, const float* k_scales, const float* v_scales, cudaStream_t stream = 0);
+              bool causal, const float* k_scales, const float* v_scales, cudaStream_t stream = 0,  \
+              int ring_pages = 0);
 
 FORGE_DECLARE_PAGED_MIXED_PREFILL(launch_paged_flash_attention_gqa_prefill_q8_0_q4_0)
 FORGE_DECLARE_PAGED_MIXED_PREFILL(launch_paged_flash_attention_gqa_prefill_q4_0_q8_0)

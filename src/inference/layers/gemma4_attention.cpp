@@ -623,6 +623,10 @@ TensorPtr Gemma4Attention::attend_paged_prefill(const TensorPtr& q_rope, const M
     }
 
     const int page_size = st.page_size();
+    // SWA ring: this layer's page table is a fixed-size ring of ring_pages
+    // entries (0 = legacy absolute-indexed table). The paged prefill kernels
+    // wrap the page-table index into [0, ring_pages); see kv_storage.cpp.
+    const int ring_pages = st.ring_pages(read_layer);
     const size_t row_bytes = KVCache::block_nbytes(tk, attn_num_kv_heads * attn_head_dim);
 
     auto out = std::make_shared<Tensor>(DataType::FP32,
@@ -634,7 +638,7 @@ TensorPtr Gemma4Attention::attend_paged_prefill(const TensorPtr& q_rope, const M
 #define FORGE_GEMMA4_PAGED_PREFILL(LAUNCH_FN)                                               \
     LAUNCH_FN(Q, k_pages, v_pages, d_page_ids, O, q_len, total_len, num_heads,              \
               attn_num_kv_heads, attn_head_dim, page_size, row_bytes, d_mask,               \
-              /*causal=*/!swa_clamped, nullptr, nullptr, 0)
+              /*causal=*/!swa_clamped, nullptr, nullptr, 0, ring_pages)
 
     switch (tk) {
     case KVCacheDType::FP32:
