@@ -160,19 +160,31 @@ def _text(payload):
 
 
 def test_fallback_reasons_in_log_and_metrics():
-    """Every reachable gate reports a stable token in INFO logs + /api/metrics."""
+    """No reachable request-level gate remains; every request is batched.
+
+    WP1 2b-2 follow-ups retired ALL request-level gates:
+      * reset_session and --perf-detail (2026-11-09) -- B.2 unified seq ids +
+        R5 per-request profiling;
+      * tools[] / tool_choice (2026-11-12) -- chat_completion_batched() now
+        renders the tool catalogue and runs the same AgentPipeline::finalize
+        (see include/forge/chat_tools_tail.h for the shared tail semantics).
+
+    The process-level gates (scheduler_not_ready / kv_not_paged /
+    tiered_kv_active) are guarded earlier in ServerState::load(), so none of
+    them can fire over HTTP; they stay covered by the model-free ctest.
+    """
     with Server(batch=True) as srv:
-        # WP1 2b-2 follow-up: reset_session and --perf-detail are now served by
-        # the batch path, so tools_requested is the only request-level gate left.
         cases = [
-            ("tools_requested", {"tool_choice": "none"}),
-            ("tools_requested", {"tools": [{
+            {"tool_choice": "none"},
+            {"tools": [{
                 "type": "function",
                 "function": {"name": "dummy", "description": "x",
                              "parameters": {"type": "object", "properties": {}}},
-            }]}),
+            }]},
+            TOOLS_PAYLOAD,
         ]
-        for _label, extra in cases:
+        before = srv.metrics()["batch"]["batched"]
+        for extra in cases:
             srv.chat(extra=extra)
 
         logs = srv.logs()
@@ -181,34 +193,33 @@ def test_fallback_reasons_in_log_and_metrics():
 
         assert "by_reason" in j["batch"]
         assert "batched" in j["batch"] and "fallback" in j["batch"]
-        label = "tools_requested"
-        assert label in by_reason, "missing stable token in /api/metrics: " + label
-        assert by_reason[label] >= len(cases), "no count for " + label
-        assert re.search(r"\[batch\] fallback reason=" + label, logs), (
-            "INFO log missing reason=" + label + "; logs:\n" + logs[-3000:]
-        )
-        assert j["batch"]["fallback"] >= len(cases), "fallback total too small"
+        assert j["batch"]["batched"] >= before + len(cases), \
+            "tools requests were not batched"
+        assert j["batch"]["fallback"] == 0, "a request-level gate fired over HTTP"
         assert j["totals"]["rejected"] == 0, "fallbacks must not count as rejections"
         # Untouched reasons stay explicit zeros (dashboard can render all keys).
         assert by_reason["kv_not_paged"] == 0
         assert by_reason["vision_active"] == 0
-        # Retired gates are gone from the metrics schema (2b-2 follow-up).
+        assert by_reason["tiered_kv_active"] == 0
+        # Retired gates are gone from the metrics schema (2b-2 follow-ups).
         assert "session_semantics" not in by_reason
         assert "profiling_active" not in by_reason
+        assert "tools_requested" not in by_reason
+        assert "[batch] fallback reason=" not in logs, "unexpected fallback: " + logs[-1500:]
 
         # reset_session now reaches the batch path: batched rises, no fallback.
-        before = j["batch"]["batched"]
+        before2 = j["batch"]["batched"]
         srv.chat(extra={"reset_session": True, "session_id": "obs-reset"})
         j2 = srv.metrics()
-        assert j2["batch"]["batched"] >= before + 1, "reset_session request not batched"
+        assert j2["batch"]["batched"] >= before2 + 1, "reset_session request not batched"
         assert j2["batch"]["fallback"] == j["batch"]["fallback"], \
             "reset_session tripped a fallback"
 
         # Plain session_id must also be served by the batch path.
-        before2 = j2["batch"]["batched"]
+        before3 = j2["batch"]["batched"]
         srv.chat(extra={"session_id": "obs-batched-session"})
         j3 = srv.metrics()
-        assert j3["batch"]["batched"] >= before2 + 1, "session_id request not batched"
+        assert j3["batch"]["batched"] >= before3 + 1, "session_id request not batched"
 
 
 def test_session_delta_routed_to_batch_path():
@@ -292,3 +303,62 @@ def test_batch_on_off_text_identical():
     with Server(batch=True) as on:
         text_on = _text(on.chat())
     assert text_on == text_off
+
+
+TOOLS_PAYLOAD = {
+    "tools": [{
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": "Return the weather for a city",
+            "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+            },
+        },
+    }],
+    "tool_choice": "auto",
+}
+
+
+def _message(payload):
+    """Full assistant message (content / tool_calls), not just text."""
+    return payload["choices"][0]["message"]
+
+
+def _finish(payload):
+    return payload["choices"][0]["finish_reason"]
+
+
+def test_tools_served_by_batch_path():
+    """WP1 2b-2 tools wiring: tools[] no longer forces the serial path.
+
+    Acceptance:
+      * a tools request reaches continuous batching (batched rises, no
+        tools_requested fallback, token retired from /api/metrics);
+      * the assistant message and finish_reason are IDENTICAL to the serial
+        path under --temp 0 (§0 principle 1). The batch tail must run the
+        same AgentPipeline::finalize + finish_reason normalization.
+    """
+    with Server(batch=False) as off:
+        r_off = off.chat(extra=TOOLS_PAYLOAD)
+    with Server(batch=True) as on:
+        r_on = on.chat(extra=TOOLS_PAYLOAD)
+        j = on.metrics()
+        logs = on.logs()
+
+    assert j["batch"]["batched"] >= 1, \
+        "tools request fell back to serial instead of using batching"
+    assert "tools_requested" not in j["batch"]["by_reason"], \
+        "retired tools_requested gate still present in /api/metrics"
+    assert "[batch] fallback reason=tools_requested" not in logs, \
+        "tools request logged a fallback: " + logs[-1500:]
+
+    assert _message(r_on) == _message(r_off), \
+        "assistant message differs between batch and serial tool paths"
+    assert _finish(r_on) == _finish(r_off), \
+        "finish_reason differs between batch and serial tool paths"
+    # OpenAI contract: a parsed tool call must override stop/length.
+    if _message(r_on).get("tool_calls"):
+        assert _finish(r_on) == "tool_calls"
