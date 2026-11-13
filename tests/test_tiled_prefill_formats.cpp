@@ -587,6 +587,200 @@ bool run_paged(Fmt fmt, int hd, int q_len, int kv_len, int nh, int nkv, int page
     return ok;
 }
 
+// ---- SWA ring page-table prefill -------------------------------------------
+//
+// A SWA layer uses a fixed-size ring of `ring_pages` page-table entries: a
+// logical KV position j resolves to slot (j/page_size) % ring_pages, and the
+// physical pages are reused in place. After kv_len writes only the last
+// `window = ring_pages*page_size` rows survive; earlier rows were overwritten.
+//
+// This net builds that final physical state and drives the paged prefill kernels
+// with the matching SWA band mask, checking:
+//   1. ring prefill (ring_pages>0) == absolute prefill (ring_pages=0) over the
+//      same mask. Both read byte-identical surviving rows, so they must agree
+//      bit-for-bit. Without the wrap, page_ids[j/page_size] walks off the
+//      ring-sized table for j >= window -> OOB / garbage (the exact bug this
+//      feature fixes).
+//   2. both == a CPU FP32 GQA reference over the surviving window rows.
+//
+// Both paged prefill kernels are exercised: hd % 32 == 0 takes the query-tiled
+// v2 path (which stages ALL j including masked ones, so the ring index must be
+// valid for every j), hd % 32 != 0 falls back to the per-(query,head) kernel.
+bool run_paged_ring(Fmt fmt, int hd, int nh, int nkv, int page_size, int ring_pages,
+                    int kv_len, std::mt19937& rng) {
+    const int q_len = kv_len;  // full-sequence prefill
+    const int window = ring_pages * page_size;
+    const int win_start = kv_len - window;
+    const size_t q_elems = (size_t)q_len * nh * hd;
+    const size_t kv_dim = (size_t)nkv * hd;
+    const size_t rb = fmt_row_bytes(fmt, nkv, hd);
+    const size_t page_bytes = (size_t)page_size * rb;
+    const int n_pages = (kv_len + page_size - 1) / page_size;
+
+    std::vector<float> Q(q_elems), K((size_t)kv_len * kv_dim), V((size_t)kv_len * kv_dim);
+    std::uniform_real_distribution<float> ur(-1.0f, 1.0f);
+    for (auto& v : Q) v = ur(rng);
+    for (auto& v : K) v = ur(rng);
+    for (auto& v : V) v = ur(rng);
+
+    std::vector<uint8_t> qK, qV;
+    std::vector<float> ks, vs, unused;
+    quantize(fmt, K, kv_len, nkv, hd, qK, ks, unused);
+    quantize(fmt, V, kv_len, nkv, hd, qV, vs, unused);
+
+    // SWA band mask: hide j < win_start (evicted from the ring) and j > qi.
+    std::vector<float> h_mask((size_t)q_len * kv_len, -1e30f);
+    for (int i = 0; i < q_len; ++i)
+        for (int j = win_start; j <= i; ++j) h_mask[(size_t)i * kv_len + j] = 0.0f;
+
+    // CPU reference over the surviving window rows. Paged FP8 KV is read
+    // unscaled by the kernel, so its reference uses unit scales (same as
+    // run_paged above).
+    const bool fp8 = (fmt == Fmt::Fp8E4M3 || fmt == Fmt::Fp8E5M2);
+    std::vector<float> ones((size_t)kv_len * nkv, 1.0f);
+    std::vector<float> Kd_full, Vd_full;
+    dequantize(fmt, qK, kv_len, nkv, hd, fp8 ? ones : ks, Kd_full);
+    dequantize(fmt, qV, kv_len, nkv, hd, fp8 ? ones : vs, Vd_full);
+    std::vector<float> Kd_win((size_t)window * kv_dim), Vd_win((size_t)window * kv_dim);
+    std::memcpy(Kd_win.data(), Kd_full.data() + (size_t)win_start * kv_dim,
+                Kd_win.size() * sizeof(float));
+    std::memcpy(Vd_win.data(), Vd_full.data() + (size_t)win_start * kv_dim,
+                Vd_win.size() * sizeof(float));
+    std::vector<float> o_ref;
+    ref_gqa(Q, Kd_win, Vd_win, q_len, window, nh, nkv, hd, true, o_ref);
+
+    // ---- (A) absolute page table: one physical page per logical page ----
+    std::vector<void*> h_kabs(n_pages), h_vabs(n_pages);
+    std::vector<int32_t> ids_abs(n_pages);
+    for (int p = 0; p < n_pages; ++p) {
+        ids_abs[p] = p;
+        cudaMalloc(&h_kabs[p], page_bytes);
+        cudaMalloc(&h_vabs[p], page_bytes);
+        cudaMemset(h_kabs[p], 0, page_bytes);
+        cudaMemset(h_vabs[p], 0, page_bytes);
+        const int rows = std::min(page_size, kv_len - p * page_size);
+        cudaMemcpy(h_kabs[p], qK.data() + (size_t)p * page_size * rb, (size_t)rows * rb,
+                   cudaMemcpyHostToDevice);
+        cudaMemcpy(h_vabs[p], qV.data() + (size_t)p * page_size * rb, (size_t)rows * rb,
+                   cudaMemcpyHostToDevice);
+    }
+
+    // ---- (B) ring page table: ring_pages physical pages, reused in place ----
+    // Replay the scatter writes in order so a later row overwrites an earlier
+    // row at the same (slot, offset) -- exactly what the device writer does.
+    // A non-identity slot->page permutation also proves the table is consulted.
+    std::vector<void*> h_kring(ring_pages), h_vring(ring_pages);
+    std::vector<int32_t> ids_ring(ring_pages);
+    for (int s = 0; s < ring_pages; ++s) {
+        ids_ring[s] = (s + 1) % ring_pages;
+        cudaMalloc(&h_kring[s], page_bytes);
+        cudaMalloc(&h_vring[s], page_bytes);
+        cudaMemset(h_kring[s], 0, page_bytes);
+        cudaMemset(h_vring[s], 0, page_bytes);
+    }
+    for (int j = 0; j < kv_len; ++j) {
+        const int slot = (j / page_size) % ring_pages;
+        const int off = j - (j / page_size) * page_size;
+        const int pid = ids_ring[slot];
+        cudaMemcpy((uint8_t*)h_kring[pid] + (size_t)off * rb, qK.data() + (size_t)j * rb, rb,
+                   cudaMemcpyHostToDevice);
+        cudaMemcpy((uint8_t*)h_vring[pid] + (size_t)off * rb, qV.data() + (size_t)j * rb, rb,
+                   cudaMemcpyHostToDevice);
+    }
+
+    void **d_kabs = nullptr, **d_vabs = nullptr, **d_kring = nullptr, **d_vring = nullptr;
+    int32_t *d_ids_abs = nullptr, *d_ids_ring = nullptr;
+    cudaMalloc(&d_kabs, n_pages * sizeof(void*));
+    cudaMalloc(&d_vabs, n_pages * sizeof(void*));
+    cudaMalloc(&d_ids_abs, n_pages * sizeof(int32_t));
+    cudaMalloc(&d_kring, ring_pages * sizeof(void*));
+    cudaMalloc(&d_vring, ring_pages * sizeof(void*));
+    cudaMalloc(&d_ids_ring, ring_pages * sizeof(int32_t));
+    cudaMemcpy(d_kabs, h_kabs.data(), n_pages * sizeof(void*), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_vabs, h_vabs.data(), n_pages * sizeof(void*), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_ids_abs, ids_abs.data(), n_pages * sizeof(int32_t), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_kring, h_kring.data(), ring_pages * sizeof(void*), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_vring, h_vring.data(), ring_pages * sizeof(void*), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_ids_ring, ids_ring.data(), ring_pages * sizeof(int32_t), cudaMemcpyHostToDevice);
+
+    float *d_Q = nullptr, *d_mask = nullptr, *d_oabs = nullptr, *d_oring = nullptr;
+    cudaMalloc(&d_Q, Q.size() * 4);
+    cudaMalloc(&d_mask, h_mask.size() * 4);
+    cudaMalloc(&d_oabs, q_elems * 4);
+    cudaMalloc(&d_oring, q_elems * 4);
+    cudaMemcpy(d_Q, Q.data(), Q.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_mask, h_mask.data(), h_mask.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemset(d_oabs, 0, q_elems * 4);
+    cudaMemset(d_oring, 0, q_elems * 4);
+
+    auto launch = [&](void* const* kpg, void* const* vpg, const int32_t* ids, float* out,
+                      int ring) {
+        switch (fmt) {
+        case Fmt::Fp32:
+            launch_paged_flash_attention_gqa_prefill_fp32(
+                d_Q, kpg, vpg, ids, out, q_len, kv_len, nh, nkv, hd, page_size, rb, d_mask, false,
+                nullptr, nullptr, 0, ring);
+            break;
+        case Fmt::Q4_0:
+            launch_paged_flash_attention_gqa_prefill_q4_0(
+                d_Q, kpg, vpg, ids, out, q_len, kv_len, nh, nkv, hd, page_size, rb, d_mask, false,
+                nullptr, nullptr, 0, ring);
+            break;
+        case Fmt::F16:
+            launch_paged_flash_attention_gqa_prefill_f16(
+                d_Q, kpg, vpg, ids, out, q_len, kv_len, nh, nkv, hd, page_size, rb, d_mask, false,
+                nullptr, nullptr, 0, ring);
+            break;
+        case Fmt::Q8_0:
+            launch_paged_flash_attention_gqa_prefill_q8_0(
+                d_Q, kpg, vpg, ids, out, q_len, kv_len, nh, nkv, hd, page_size, rb, d_mask, false,
+                nullptr, nullptr, 0, ring);
+            break;
+        case Fmt::Fp8E4M3:
+            launch_paged_flash_attention_gqa_prefill_fp8_e4m3(
+                d_Q, kpg, vpg, ids, out, q_len, kv_len, nh, nkv, hd, page_size, rb, d_mask, false,
+                nullptr, nullptr, 0, ring);
+            break;
+        case Fmt::Fp8E5M2:
+            launch_paged_flash_attention_gqa_prefill_fp8_e5m2(
+                d_Q, kpg, vpg, ids, out, q_len, kv_len, nh, nkv, hd, page_size, rb, d_mask, false,
+                nullptr, nullptr, 0, ring);
+            break;
+        }
+    };
+
+    launch(d_kabs, d_vabs, d_ids_abs, d_oabs, 0);            // legacy absolute table
+    launch(d_kring, d_vring, d_ids_ring, d_oring, ring_pages);  // SWA ring table
+    cudaDeviceSynchronize();
+    const cudaError_t err = cudaGetLastError();
+
+    std::vector<float> o_abs(q_elems), o_ring(q_elems);
+    cudaMemcpy(o_abs.data(), d_oabs, q_elems * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(o_ring.data(), d_oring, q_elems * 4, cudaMemcpyDeviceToHost);
+
+    const double m_ab = max_abs(o_abs, o_ring);
+    const double c_ref = cosine(o_ring, o_ref);
+    const double m_ref = max_abs(o_ring, o_ref);
+    // m_ab is the ring-correctness gate: the two launches use DIFFERENT page
+    // tables (absolute vs wrapped) over the SAME surviving rows, so wrapping
+    // errors surface as a non-zero difference (or an OOB CUDA error). The CPU
+    // reference is the absolute-correctness anchor; quantized formats carry
+    // their usual dequant/softmax accumulation error (see run_contiguous, which
+    // likewise gates on cosine rather than max_abs), so m_ref is diagnostic.
+    const bool ok = err == cudaSuccess && m_ab <= 1e-6 && c_ref >= 0.999;
+    printf("  %-5s HD=%-3d ring q=%d kv=%d page=%d ring_pages=%d  |abs-ring|=%.3e "
+           "cos(cpu)=%.6f |cpu|=%.3e  %s\n",
+           fmt_name(fmt), hd, q_len, kv_len, page_size, ring_pages, m_ab, c_ref, m_ref,
+           ok ? "ok" : "FAIL");
+
+    for (int p = 0; p < n_pages; ++p) { cudaFree(h_kabs[p]); cudaFree(h_vabs[p]); }
+    for (int s = 0; s < ring_pages; ++s) { cudaFree(h_kring[s]); cudaFree(h_vring[s]); }
+    cudaFree(d_kabs); cudaFree(d_vabs); cudaFree(d_ids_abs);
+    cudaFree(d_kring); cudaFree(d_vring); cudaFree(d_ids_ring);
+    cudaFree(d_Q); cudaFree(d_mask); cudaFree(d_oabs); cudaFree(d_oring);
+    return ok;
+}
+
 // ---- Tiled DECODE (q_len == 1) ----------------------------------------------
 //
 // Decoding reuses the same tiled kernel with q_len == 1 (Q/O layouts coincide,
@@ -729,6 +923,19 @@ int main() {
         }
         // Multi-page with a page size that does not divide kv_len evenly.
         all_ok &= run_paged(f, 64, 16, 200, 8, 2, 64, true, rng);
+    }
+
+    // SWA ring page table: prefill over a wrapped table must match the legacy
+    // absolute table and the CPU reference. hd=64 takes the query-tiled v2
+    // kernel; hd=72 takes the per-(query,head) fallback.
+    printf("[SWA ring paged prefill]\n");
+    for (Fmt f : {Fmt::Fp32, Fmt::Q4_0, Fmt::F16, Fmt::Q8_0, Fmt::Fp8E4M3, Fmt::Fp8E5M2}) {
+        for (int hd : {64, 72}) {
+            if (hd < fmt_min_hd(f)) continue;
+            // Q4_0/Q8_0 quantize in 32-element blocks: hd must be a multiple of 32.
+            if ((f == Fmt::Q4_0 || f == Fmt::Q8_0) && hd % 32 != 0) continue;
+            all_ok &= run_paged_ring(f, hd, 8, 2, 4, 3, 20, rng);
+        }
     }
 
     printf("[tiled decode vs legacy decode kernel]\n");
