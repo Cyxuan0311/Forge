@@ -469,7 +469,52 @@ static __device__ __forceinline__ float vec_dot_q2_K_q8_1(
     return d * sumf_d - dmin * sumf_m;
 }
 
-// Q2_K × Q8_1 GEMV kernel: one warp per output row
+// ---- Q2_K × Q8_1 dot product for a whole 256-element block ----
+// d / dmin are constant across a Q2_K block, so hoisting them out of the iqs
+// loop removes 32 redundant __half2float conversions (and 64 redundant byte
+// loads) per block that vec_dot_q2_K_q8_1 pays per iqs position.
+static __device__ __forceinline__ float vec_dot_q2_K_block_q8_1(
+    const uint8_t* __restrict__ blk, const block_q8_1_gemv* __restrict__ bq8_1)
+{
+    // Q2_K block layout: scales[16] + qs[64] + d[2] + dmin[2] = 84 bytes
+    uint16_t d_bits, dmin_bits;
+    memcpy(&d_bits, blk + 80, 2);
+    memcpy(&dmin_bits, blk + 82, 2);
+    const float d = __half2float(reinterpret_cast<const __half&>(d_bits));
+    const float dmin = __half2float(reinterpret_cast<const __half&>(dmin_bits));
+
+    float sumf_d = 0.0f;
+    float sumf_m = 0.0f;
+
+#pragma unroll
+    for (int iqs = 0; iqs < GEMV_QI2_K; ++iqs) {
+        const int vq = get_int_b2(blk + 16, iqs);
+        const int bq8_offset = GEMV_QR2_K * (iqs / (GEMV_QI2_K / 2));  // 4 * (iqs / 8)
+        const int sc_base = (iqs & 8) + ((iqs & 4) >> 2);              // {0, 1, 8, 9}
+
+#pragma unroll
+        for (int i = 0; i < GEMV_QR2_K; ++i) {
+            const int u = get_int_b4(bq8_1[bq8_offset + i].qs, iqs % GEMV_QI8_1);
+            const float d8 = bq8_1[bq8_offset + i].ds.x;
+            // 4 x 2-bit values from this shift, replicated to 4 bytes
+            const int vqi = (vq >> (2 * i)) & 0x03030303;
+            const uint8_t sc = blk[sc_base + i * 2];  // lo = d_scale, hi = min_scale
+            sumf_d += d8 * (forge_dp4a(vqi, u, 0) * (sc & 0xF));
+            sumf_m += d8 * (forge_dp4a(0x01010101, u, 0) * ((sc >> 4) & 0xF));
+        }
+    }
+    return d * sumf_d - dmin * sumf_m;
+}
+
+// Q2_K × Q8_1 GEMV kernel: one warp handles TWO output rows (16 lanes each).
+//
+// A warp-per-row mapping was the main throughput limiter: K = 3072 is 12 Q2_K
+// blocks, so only 12 of 32 lanes did work (37.5%) while the whole warp paid for
+// the block loop and the reduction. Splitting the warp in half retires twice the
+// rows per issued instruction (12/16 lanes busy), and the strided block loop
+// keeps the mapping generic: at K = 4096 / 8192 the halves are 100% busy.
+constexpr int kQ2KRowsPerWarp = 2;
+
 __global__ void gemv_q2_k_q8_1_kernel(
     const block_q8_1_gemv* __restrict__ x_q8,
     const uint8_t* __restrict__ q_weight,
@@ -477,41 +522,35 @@ __global__ void gemv_q2_k_q8_1_kernel(
 {
     constexpr int Q2K_BE = 256;
     constexpr int Q2K_BS = 84;
-    int num_blocks_row = (K + Q2K_BE - 1) / Q2K_BE;
+    constexpr int kRowsPerWarp = 2;                    // keep in sync with launcher
+    constexpr int kLanesPerRow = 32 / kRowsPerWarp;
+    const int num_blocks_row = (K + Q2K_BE - 1) / Q2K_BE;
 
-    int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
-    int lane = threadIdx.x % 32;
+    const int lane = threadIdx.x % 32;
+    const int row_in_warp = lane / kLanesPerRow;    // which half of the warp
+    const int lane_in_row = lane % kLanesPerRow;    // lane inside that half
+    const int warp = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    const int row = warp * kRowsPerWarp + row_in_warp;
+    if (row >= N) return;
 
-    if (warp_id >= N) return;
-
-    const uint8_t* row_ptr = q_weight + (size_t)warp_id * num_blocks_row * Q2K_BS;
-
-    // Q8_1 blocks: each Q2_K block (256 elems) maps to QR2_K * QI2_K / QI8_1 = 8 Q8_1 blocks
+    const uint8_t* row_ptr = q_weight + (size_t)row * num_blocks_row * Q2K_BS;
+    // Each Q2_K block (256 elems) maps to QR2_K * QI2_K / QI8_1 = 8 Q8_1 blocks.
     const int q8_stride_per_q2k = GEMV_QR2_K * GEMV_QI2_K / GEMV_QI8_1;  // = 8
 
     float sum = 0.0f;
-    int blocks_per_thread = (num_blocks_row + 31) / 32;
-
-    for (int b = 0; b < blocks_per_thread; ++b) {
-        int bi = b * 32 + lane;
-        if (bi >= num_blocks_row) break;
-
-        const block_q8_1_gemv* row_q8 = x_q8 + (size_t)bi * q8_stride_per_q2k;
-
-#pragma unroll
-        for (int iqs = 0; iqs < GEMV_QI2_K; ++iqs) {
-            sum += vec_dot_q2_K_q8_1(row_ptr, row_q8, bi, iqs);
-        }
+    for (int bi = lane_in_row; bi < num_blocks_row; bi += kLanesPerRow) {
+        sum += vec_dot_q2_K_block_q8_1(row_ptr + (size_t)bi * Q2K_BS,
+                                       x_q8 + (size_t)bi * q8_stride_per_q2k);
     }
 
-    // Warp reduce
-    sum += __shfl_down_sync(0xFFFFFFFF, sum, 16);
-    sum += __shfl_down_sync(0xFFFFFFFF, sum, 8);
-    sum += __shfl_down_sync(0xFFFFFFFF, sum, 4);
-    sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
-    sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
+    // Reduce inside this row's half only (width confines the shuffle).
+    const unsigned mask = 0xFFFFu << (row_in_warp * kLanesPerRow);
+    sum += __shfl_down_sync(mask, sum, 8, kLanesPerRow);
+    sum += __shfl_down_sync(mask, sum, 4, kLanesPerRow);
+    sum += __shfl_down_sync(mask, sum, 2, kLanesPerRow);
+    sum += __shfl_down_sync(mask, sum, 1, kLanesPerRow);
 
-    if (lane == 0) out[warp_id] = sum;
+    if (lane_in_row == 0) out[row] = sum;
 }
 
 void launch_gemv_q2_k_q8_1(const float* x, const void* q_weight, float* out,
@@ -519,10 +558,11 @@ void launch_gemv_q2_k_q8_1(const float* x, const void* q_weight, float* out,
     // Step 1: Quantize x to Q8_1 (shared-x slot aware; self-quantizes on miss)
     auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
 
-    // Step 2: Launch Q2_K × Q8_1 GEMV kernel
+    // Step 2: Launch Q2_K × Q8_1 GEMV kernel (kQ2KRowsPerWarp rows per warp)
     int warps_per_block = 8;
     int threads = warps_per_block * 32;
-    int grid_blocks = (N + warps_per_block - 1) / warps_per_block;
+    const int rows_per_block = warps_per_block * kQ2KRowsPerWarp;
+    int grid_blocks = (N + rows_per_block - 1) / rows_per_block;
     gemv_q2_k_q8_1_kernel<<<grid_blocks, threads, 0, stream>>>(
         x_q8, static_cast<const uint8_t*>(q_weight), out, K, N);
 }
