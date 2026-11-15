@@ -350,6 +350,28 @@ public:
         (void)insert_idx;
         return -1;
     }
+
+    // ---- Mean-K (semantic) recall support ----
+    // Archive a window page AND return its dequantized per-token Mean-K (length
+    // kv_dim), averaged over the page's tokens. Returns the tokens moved, or <0 on
+    // error. Default: unsupported (non-paged storage). PagedKVStorage overrides.
+    virtual int64_t seq_window_archive_page_mean_k(int seq_id, int layer, int idx,
+                                                  int kv_dim, std::vector<float>* mean_k) {
+        (void)seq_id;
+        (void)layer;
+        (void)idx;
+        (void)kv_dim;
+        (void)mean_k;
+        return -1;
+    }
+    // Compute a query Mean-K from the currently resident window KV (averaged over
+    // tokens and layers). Returns false when unsupported. PagedKVStorage overrides.
+    virtual bool get_window_mean_k(int seq_id, int kv_dim, std::vector<float>* out) {
+        (void)seq_id;
+        (void)kv_dim;
+        (void)out;
+        return false;
+    }
     virtual int64_t seq_window_tokens(int seq_id, int layer) const {
         (void)seq_id;
         (void)layer;
@@ -447,6 +469,10 @@ public:
     virtual void set_defer_device_writes(bool /*on*/) {}
     virtual KVCacheDType kv_type_k() const { return KVCacheDType::FP32; }
     virtual KVCacheDType kv_type_v() const { return KVCacheDType::FP32; }
+    // Per-layer KV dim (num_kv_heads * head_dim). Empty for backends that do not
+    // expose it. Used by KVMem to size the Mean-K embedding; PagedKVStorage
+    // overrides with the geometry passed to init().
+    virtual std::vector<int> kv_dims() const { return {}; }
 
     // Phase 6: per-layer page pool max sizes (for SWA pool isolation verification).
     // Returns empty vector for non-paged storage; PagedKVStorage overrides.
@@ -534,9 +560,16 @@ struct SequencePageTable {
     // evicted to the host swap pool (or dropped) are recorded in archived_pages
     // (chronological). Attention/write/table-upload paths need no changes: they
     // already index page_ids from position 0.
+    // KVMem window archive record. An archived page's data lives ONLY in the
+    // host swap pool under a stable negative `swap_key` -- never on device
+    // (the physical page was released to the free list at archive time).
+    // page_ids[slot] is -1 while the page is archived; recall allocates a
+    // fresh physical page and copies the host blob into its slab slice.
     struct ArchivedPage {
-        int32_t page_id;
-        int32_t tokens;  // filled rows at archive time
+        int32_t page_id;   // physical page that held the data at archive time
+        int32_t swap_key;  // negative KVBlockSwapper key of the host copy
+        int32_t tokens;    // filled rows at archive time
+        int32_t row_bytes; // K row bytes at archive time (Mean-K dequant)
     };
     bool window_active = false;
     std::vector<ArchivedPage> archived_pages;
@@ -685,6 +718,9 @@ public:
     int64_t seq_window_drop_page(int seq_id, int layer, int idx) override;
     int64_t seq_window_restore_page(int seq_id, int layer, int archive_idx,
                                     int insert_idx) override;
+    int64_t seq_window_archive_page_mean_k(int seq_id, int layer, int idx, int kv_dim,
+                                          std::vector<float>* mean_k) override;
+    bool get_window_mean_k(int seq_id, int kv_dim, std::vector<float>* out) override;
     int64_t seq_window_tokens(int seq_id, int layer) const override;
     int64_t seq_archived_tokens(int seq_id, int layer) const override;
     int seq_archived_count(int seq_id, int layer) const override;
@@ -712,6 +748,18 @@ public:
     // Lock-free internals (mutex_ must be held by the caller).
     bool offload_to_host_unlocked(int layer, int page_id);
     bool bring_back_unlocked(int layer, int page_id);
+    // KVMem window archive internals (mutex_ held):
+    // - alloc_archived_key_unlocked: hands out the next negative swap key.
+    // - archive_page_to_host_unlocked: copies the page's KV bytes into the
+    //   host swap pool under `swap_key` (re-keying an existing host copy when
+    //   the page is already evicted) WITHOUT releasing the device slab slice.
+    //   The caller frees the physical page afterwards.
+    // - restore_archived_page_unlocked: allocates a fresh physical page and
+    //   copies the archived host blob into its existing slab slice in place
+    //   (never cudaMalloc), then drops the host copy.
+    int32_t alloc_archived_key_unlocked() { return next_archived_key_--; }
+    bool archive_page_to_host_unlocked(int layer, int page_id, int32_t swap_key);
+    bool restore_archived_page_unlocked(int layer, int32_t swap_key, int* out_page_id);
     void refresh_cuda_ptr_tables_unlocked(int layer);
     bool backup_prefix_pages_unlocked(int seq_id, int64_t p0, int64_t p1,
                                       std::vector<std::vector<int32_t>>* blob_keys);
@@ -736,6 +784,7 @@ public:
     const KVCacheTypeConfig& kv_config() const { return kv_config_; }
     KVCacheDType kv_type_k() const override { return kv_config_.type_k; }
     KVCacheDType kv_type_v() const override { return kv_config_.type_v; }
+    std::vector<int> kv_dims() const override { return kv_dims_; }
 
     // Phase 6: per-layer page pool max sizes
     std::vector<int> layer_pool_max_pages() const override;
@@ -811,6 +860,12 @@ private:
     KVBlockSwapper swapper_;
     int offloaded_pages_ = 0;
     int brought_back_pages_ = 0;
+    // KVMem archived-page swap keys: monotonically decreasing negative ids so
+    // they never collide with physical page ids (>= 0). Deliberately NOT reset
+    // by reset() — like next_prefix_blob_id_, a key that was handed out must
+    // never be handed out again (stale host copies in the pool must stay
+    // unreachable through fresh allocations).
+    int32_t next_archived_key_ = -1;
 
     // ---- Multi-level prefix cache: dedicated prefix blob pool ----
     // Independent from swapper_ (request-swap pool) so the two LRU domains and

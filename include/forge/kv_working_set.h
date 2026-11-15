@@ -44,6 +44,7 @@
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "forge/kv_storage.h"
@@ -79,6 +80,8 @@ struct KVemConfig {
     int sink_tokens = 256;
     int gen_reserve = 0;
     std::string retrieval = "recent";
+    int num_kv_heads = 0;  // KV heads; with head_dim sizes the Mean-K vector
+    int head_dim = 0;       // per-head KV dim; kv_dim = num_kv_heads * head_dim
 
     // Normalized budget: at least the sink, at least a page.
     int budget(int page_size, int pool_tokens) const {
@@ -214,6 +217,8 @@ public:
         int64_t window_overflow = 0;
         int64_t archived_pages = 0;
         int64_t recalled_pages = 0;
+        int64_t semantic_recall_turns = 0;  // turns scored by Mean-K cosine (vs lexical)
+        int64_t lexical_recall_turns = 0;   // turns scored by TF-IDF token overlap
     };
     const Stats& stats() const { return stats_; }
 
@@ -234,6 +239,41 @@ public:
         recall_min_score_ = min_score;
     }
 
+    // A scored recall candidate: an index into archived_chunks_ plus relevance.
+    struct Cand {
+        size_t idx = 0;
+        double score = 0.0;
+    };
+
+    // ---- Recall scoring (testable, storage-free) ----
+    // Accelerated relevance scoring of archived pages via an inverted index +
+    // cached document frequency. Returns archived pages sharing at least one token
+    // with `prompt`, TF-IDF scored, sorted by score desc. Pure read.
+    std::vector<Cand> score_recall_candidates(const std::vector<int32_t>& prompt) const;
+    // O(N_chunks * page_tokens) reference scoring — identical math, used for
+    // correctness comparison against the accelerated path.
+    std::vector<Cand> score_recall_brute_force(const std::vector<int32_t>& prompt) const;
+
+    // ---- Mean-K (semantic) recall ----
+    // When a query Mean-K is available (set via set_recall_query_mean_k, or derived
+    // from the resident window through the storage), archived pages are scored by
+    // cosine similarity of their captured Mean-K to the query instead of lexical
+    // TF-IDF. The Mean-K of each page is captured at archive time (see
+    // archive_pages / seq_window_archive_page_mean_k).
+    void set_recall_query_mean_k(const std::vector<float>& qmk) { query_mean_k_ = qmk; }
+    void set_recall_mean_k_min_score(double min_cos) { semantic_recall_min_score_ = min_cos; }
+    // Semantic scoring: cosine of each archived page's Mean-K with `qmk`, sorted by
+    // score desc. Pages with no captured Mean-K (e.g. skipped under quantized KV)
+    // are excluded. Pure read.
+    std::vector<Cand> score_recall_mean_k(const std::vector<float>& qmk) const;
+
+    // Test-only: populate the archive with pre-tokenised pages (no KV storage).
+    // The two-arg overload also supplies per-page Mean-K vectors (length kv_dim);
+    // empty mean_ks => lexical fallback for all pages.
+    void inject_archive_for_test(const std::vector<std::vector<int32_t>>& chunks);
+    void inject_archive_for_test(const std::vector<std::vector<int32_t>>& chunks,
+                                 const std::vector<std::vector<float>>& mean_ks);
+
 // Fold the tokens produced by decode back into the logical history.
     //
     // Decode writes them into seq 0 starting at the window slot just past
@@ -253,8 +293,11 @@ private:
     int64_t archive_pages(int64_t from_slot);
     // Pull up to recall_max_pages_ archived pages back into the window, choosing by
     // lexical relevance to `prompt`. Appends a WindowSeg per restored page. Returns
-    // the tokens restored.
-    int64_t recall_pages(const std::vector<int32_t>& prompt, int64_t sink_slots);
+    // the tokens restored. `new_window_slots` is the post-clip resident window
+    // length (sink + fresh tail) -- recalled pages are placed page-aligned right
+    // past it, matching seq_window_restore_page.
+    int64_t recall_pages(const std::vector<int32_t>& prompt, int64_t sink_slots,
+                         int64_t new_window_slots);
     KVemConfig cfg_;
     int page_size_ = 16;
     int budget_ = 0;
@@ -308,6 +351,12 @@ private:
     // slot_start/slot_len consistent for the survivors.
     void compact_segments();
 
+    // Recall index maintenance: build the per-chunk sorted-unique tokens + DF /
+    // inverted-index entries for one chunk, or recompute the whole index after
+    // pages are removed by recall.
+    void index_chunk_(size_t idx);
+    void rebuild_index_();
+
     // ---- Host archive + keyword recall ----
     // Storage handle, armed by attach_storage(). Null => the planner is pure
     // policy and never moves pages.
@@ -322,12 +371,36 @@ private:
         int64_t logical_start = 0;
         int64_t slot_len = 0;
         std::vector<int32_t> tokens;
+        std::vector<int32_t> uniq_sorted;  // cached sorted-unique tokens (scoring)
+        std::vector<float> mean_k;          // captured Mean-K of this page (kv_dim)
+        double mean_k_inv_norm = 0.0;       // cached 1/|mean_k| (0 => no semantic signal)
+        double lrfu_h = 0.0;                // LRFU accumulated relevance
     };
     // Archived pages, in archive order. Kept in step with the storage's own
     // archived_pages list so a page can be scored without touching its KV.
     std::vector<ArchivedChunk> archived_chunks_;
     int recall_max_pages_ = 0;  // 0 = recall disabled (the default)
     double recall_min_score_ = 1.0;
+
+    // Mean-K (semantic) recall. kv_dim_ is num_kv_heads*head_dim; 0 disables it.
+    // When 0 the manager uses lexical TF-IDF scoring. query_mean_k_ is an explicit
+    // override; otherwise recall_pages derives it from the resident window KV.
+    int kv_dim_ = 0;
+    double semantic_recall_min_score_ = 0.0;  // cosine gate for semantic recall
+    std::vector<float> query_mean_k_;          // explicit query embedding override
+    // A/B only: when true, force the lexical TF-IDF scorer even though Mean-K is
+    // available. Capture, room, restore and LRFU are unchanged, so toggling this
+    // isolates exactly one variable (the retrieval signal). Set via
+    // FORGE_KVMEM_RECALL_MODE=lexical; default keeps the semantic path.
+    bool force_lexical_recall_ = false;
+
+    // Recall acceleration: inverted index (token -> archived chunk indices) and a
+    // cached document frequency over the archive. Maintained incrementally by
+    // archive_pages and rebuilt after recall_pages removes pages.
+    std::unordered_map<int32_t, int> df_;
+    std::unordered_map<int32_t, std::vector<size_t>> token_index_;
+    double lrfu_lambda_ = 0.5;    // LRFU decay (kvmem default)
+    double lrfu_top_frac_ = 0.9;  // previewed-drop fraction (kvmem default)
 
     // Current turn's window state.
     int64_t window_len_ = 0;

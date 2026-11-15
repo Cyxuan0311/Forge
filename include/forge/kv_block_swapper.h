@@ -64,6 +64,14 @@ public:
     bool peek(int layer, int page_id, const uint8_t** k, const uint8_t** v, size_t* k_bytes,
               size_t* v_bytes) const;
 
+    // Move a host copy from one key to another, byte-for-byte and without any
+    // host re-allocation or copy. Used by the KVMem window archive: when a
+    // physical page is released back to its device free list, its host copy is
+    // re-keyed to a stable negative id so a later physical-page reuse cannot
+    // collide with (or drop) the archived data. Returns false when `from` does
+    // not exist; an existing `to` entry is replaced.
+    bool rekey(int layer, int from_page_id, int to_page_id);
+
     // Drop a single page's host copy (used when the page is freed for good).
     void drop(int layer, int page_id);
 

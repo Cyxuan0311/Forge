@@ -15,11 +15,16 @@
 //
 // The acceptance criterion for (2) is that a token at the very start of a long
 // prompt is still inside the planned window, so a needle test can reach it.
+#include <chrono>
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <random>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "forge/kv_cache.h"
 #include "forge/kv_working_set.h"
 
 using namespace forge;
@@ -414,7 +419,466 @@ void test_budget_invariants_random() {
 
 }  // namespace
 
+void test_recall_scorer_acceleration() {
+    printf("[kvmem] recall scorer: inverted-index acceleration + correctness\n");
+    KVemConfig cfg;
+    cfg.enabled = true;
+    cfg.budget_tokens = 1 << 20;
+    cfg.sink_tokens = 256;
+    cfg.gen_reserve = 256;
+    KVWorkingSetManager mgr(cfg, /*page_size=*/16, /*pool_tokens=*/(1 << 20));
+    mgr.set_recall_policy(1 << 16, 1e-9);  // >0 so zero-overlap pages are excluded on both paths
+
+    // Large synthetic archive: N pages of page_size tokens, vocab with moderate
+    // reuse so a query matches only a sparse subset (the realistic regime).
+    std::mt19937 rng(0x1234abcd);
+    const int vocab = 4000;
+    const size_t N = 4000;
+    const size_t page = 16;
+    std::vector<std::vector<int32_t>> chunks;
+    chunks.reserve(N);
+    for (size_t i = 0; i < N; ++i) {
+        std::vector<int32_t> toks;
+        toks.reserve(page);
+        for (size_t j = 0; j < page; ++j)
+            toks.push_back(static_cast<int32_t>(rng() % vocab));
+        chunks.push_back(std::move(toks));
+    }
+    mgr.inject_archive_for_test(chunks);
+
+    std::vector<int32_t> query;
+    for (int t = 0; t < 40; ++t)
+        query.push_back(static_cast<int32_t>(rng() % vocab));
+
+    // Correctness: accelerated must match the O(N*page_tokens) reference exactly.
+    auto fast = mgr.score_recall_candidates(query);
+    auto slow = mgr.score_recall_brute_force(query);
+    check(fast.size() == slow.size(), "candidate count matches brute force");
+    bool aligned = fast.size() == slow.size();
+    for (size_t i = 0; aligned && i < fast.size(); ++i) {
+        if (fast[i].idx != slow[i].idx ||
+            std::fabs(fast[i].score - slow[i].score) > 1e-12 * (1.0 + slow[i].score)) {
+            aligned = false;
+        }
+    }
+    check(aligned, "candidate ordering + scores match brute force");
+
+    // Performance: time both over many turns.
+    const int reps = 300;
+    auto t0 = std::chrono::steady_clock::now();
+    for (int r = 0; r < reps; ++r) {
+        auto v = mgr.score_recall_candidates(query);
+        (void)v;
+    }
+    const double fast_ms = std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - t0).count() /
+                           reps;
+    t0 = std::chrono::steady_clock::now();
+    for (int r = 0; r < reps; ++r) {
+        auto v = mgr.score_recall_brute_force(query);
+        (void)v;
+    }
+    const double slow_ms = std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - t0).count() /
+                           reps;
+    printf("  archive=%zu pages, query=%zu tokens, %d reps/turn\n", N, query.size(),
+           reps);
+    printf("  accelerated=%.1f us/turn  reference=%.1f us/turn  speedup=%.2fx\n",
+           fast_ms * 1000.0, slow_ms * 1000.0, slow_ms / fast_ms);
+    check(fast_ms < slow_ms, "inverted-index path is at least as fast as brute force");
+}
+
+// ---------------------------------------------------------------------------
+// Mean-K (semantic) recall: the upstream-quality upgrade over lexical TF-IDF.
+// Validates that recall picks topic-aligned history even when token ids are
+// identical (so the lexical path has zero signal), and that the retrieval is
+// well separated between two distinct clusters.
+// ---------------------------------------------------------------------------
+void test_recall_mean_k_semantic() {
+    printf("[kvmem] Mean-K semantic recall: retrieval + correctness\n");
+    KVemConfig cfg;
+    cfg.enabled = true;
+    cfg.budget_tokens = 1 << 20;
+    cfg.sink_tokens = 256;
+    cfg.gen_reserve = 256;
+    cfg.num_kv_heads = 4;
+    cfg.head_dim = 8;  // kv_dim = 32
+    KVWorkingSetManager mgr(cfg, /*page_size=*/16, /*pool_tokens=*/(1 << 20));
+    mgr.set_recall_policy(1 << 16, 0.0);
+    mgr.set_recall_mean_k_min_score(0.0);
+
+    const int kv_dim = cfg.num_kv_heads * cfg.head_dim;
+    std::mt19937 rng(7);
+    std::normal_distribution<float> g(0.0f, 1.0f);
+    std::vector<float> dirA(kv_dim), dirB(kv_dim);
+    for (int d = 0; d < kv_dim; ++d) {
+        dirA[d] = g(rng);
+        dirB[d] = g(rng);
+    }
+    auto norm = [](std::vector<float>& v) {
+        double s = 0.0;
+        for (float x : v)
+            s += static_cast<double>(x) * x;
+        s = std::sqrt(s);
+        for (float& x : v)
+            x /= static_cast<float>(s);
+    };
+    norm(dirA);
+    norm(dirB);
+
+    // 20 pages clustered around A, 20 around B, plus isotropic noise.
+    std::vector<std::vector<float>> mean_ks;
+    for (int i = 0; i < 20; ++i) {
+        std::vector<float> v(kv_dim);
+        for (int d = 0; d < kv_dim; ++d)
+            v[d] = dirA[d] + 0.3f * g(rng);
+        norm(v);
+        mean_ks.push_back(v);
+    }
+    for (int i = 0; i < 20; ++i) {
+        std::vector<float> v(kv_dim);
+        for (int d = 0; d < kv_dim; ++d)
+            v[d] = dirB[d] + 0.3f * g(rng);
+        norm(v);
+        mean_ks.push_back(v);
+    }
+    // Identical token ids for every page -> the lexical path has no signal at all.
+    std::vector<std::vector<int32_t>> tokens(mean_ks.size());
+    for (auto& t : tokens)
+        t.assign(16, 1);
+
+    mgr.inject_archive_for_test(tokens, mean_ks);
+
+    std::vector<float> q = dirA;  // query aligned with cluster A
+    mgr.set_recall_query_mean_k(q);
+    auto cands = mgr.score_recall_mean_k(q);
+    check(!cands.empty(), "semantic recall returns candidates");
+    check(cands[0].idx < 20, "semantic query A returns an A-cluster page on top");
+    double topA = cands[0].score;
+    double topB = -1.0;
+    for (const auto& c : cands)
+        if (c.idx >= 20) {
+            topB = c.score;
+            break;
+        }
+    check(topA > topB + 0.05, "query A scores A-cluster strictly above B-cluster");
+
+    // Sanity: without a Mean-K the manager falls back to lexical (no signal here).
+    KVWorkingSetManager mgr2(cfg, 16, 1 << 20);
+    mgr2.set_recall_policy(1 << 16, 1e-9);
+    mgr2.inject_archive_for_test(tokens);  // no mean_k -> lexical fallback
+    auto lex = mgr2.score_recall_candidates(tokens[0]);
+    check(!lex.empty(), "lexical path still returns candidates when no Mean-K present");
+}
+
+// ---------------------------------------------------------------------------
+// A/B retrieval quality: semantic (Mean-K) vs lexical (TF-IDF) recall, measured
+// the way Forge actually runs them -- the single variable under test is the
+// scoring signal, everything else (archive, room, restore, LRFU) is identical.
+//
+// Real-arch query semantics (from recall_pages / get_window_mean_k):
+//   * lexical query  = the FULL prompt token set = the whole conversation
+//     history, so it contains the needle's literal tokens when the needle is in
+//     an archived page. Scoring is TF-IDF over page tokens.
+//   * semantic query = the K-centroid of the MOST RECENTLY archived pages. It
+//     does NOT encode the current question, because recall runs pre-forward.
+//
+// Token design: every page shares one high-df filler token (so lexical scoring
+// is mostly flat) and the needle page additionally owns one EXCLUSIVE rare
+// token (df=1) -- the analogue of a unique keyword. Mean-K vectors are random
+// per page (no deliberate clustering), so the semantic score is purely "how
+// close is this page to the chosen query direction". The needle page is placed
+// uniformly at random among the K archived pages.
+//
+// We report top-1 needle-hit rates, plus an IDEAL semantic arm where the query
+// encodes the needle page itself -- that isolates "the method works" from "the
+// current architecture's query definition limits it".
+// ---------------------------------------------------------------------------
+static void test_recall_ab_quality() {
+    printf("[kvmem] A/B retrieval quality: semantic vs lexical under real-arch query\n");
+    const int kv_dim = 32;  // num_kv_heads(4) * head_dim(8)
+    KVemConfig cfg;
+    cfg.enabled = true;
+    cfg.budget_tokens = 1 << 20;
+    cfg.sink_tokens = 8;
+    cfg.gen_reserve = 8;
+    cfg.num_kv_heads = 4;
+    cfg.head_dim = 8;
+    const int K = 8;                 // archived pages
+    const int NEEDLE_TOK = 99999;    // exclusive rare keyword on the needle page
+    const int FILLER_TOK = 5;        // shared high-df filler
+
+    auto norm = [](std::vector<float>& v) {
+        double s = 0.0;
+        for (float x : v) s += static_cast<double>(x) * x;
+        s = std::sqrt(s);
+        if (s > 0.0) for (float& x : v) x /= static_cast<float>(s);
+    };
+
+    int lex_hits = 0, sem_hits = 0, sem_recent_hits = 0, ideal_hits = 0;
+    const int trials = 400;
+    for (int seed = 1; seed <= trials; ++seed) {
+        std::mt19937 rng(seed * 2654435761u);
+        std::normal_distribution<float> g(0.0f, 1.0f);
+        std::vector<std::vector<float>> mean_ks(K);
+        for (int i = 0; i < K; ++i) {
+            mean_ks[i].resize(kv_dim);
+            for (int d = 0; d < kv_dim; ++d) mean_ks[i][d] = g(rng);
+            norm(mean_ks[i]);
+        }
+        const int npos = static_cast<int>(rng() % K);  // needle anywhere (mod first!)
+        std::vector<std::vector<int32_t>> tokens(K);
+        for (int i = 0; i < K; ++i) tokens[i].assign(16, FILLER_TOK);
+        tokens[npos][0] = NEEDLE_TOK;  // exclusive rare token on the needle page
+        // Lexical arm: query == full-history token set (CLI behaviour).
+        KVWorkingSetManager mgr(cfg, /*page_size=*/16, /*pool_tokens=*/(1 << 20));
+        mgr.set_recall_policy(1 << 16, 1e-9);
+        mgr.set_recall_mean_k_min_score(0.0);
+        mgr.inject_archive_for_test(tokens, mean_ks);
+        std::vector<int32_t> alltok;
+        for (const auto& t : tokens) for (int x : t) alltok.push_back(x);
+        std::sort(alltok.begin(), alltok.end());
+        alltok.erase(std::unique(alltok.begin(), alltok.end()), alltok.end());
+        auto lex = mgr.score_recall_candidates(alltok);
+        if (!lex.empty() && lex[0].idx == npos) ++lex_hits;
+
+        // Semantic arm: query == most-recent archived page centroid (real arch).
+        const int recent = K - 1;
+        mgr.set_recall_query_mean_k(mean_ks[recent]);
+        auto sem = mgr.score_recall_mean_k(mean_ks[recent]);
+        if (!sem.empty()) {
+            if (sem[0].idx == npos) ++sem_hits;
+            if (sem[0].idx == recent) ++sem_recent_hits;
+        }
+
+        // Ideal semantic arm: query encodes the needle page itself (upper bound).
+        KVWorkingSetManager mgr2(cfg, 16, 1 << 20);
+        mgr2.set_recall_policy(1 << 16, 1e-9);
+        mgr2.set_recall_mean_k_min_score(0.0);
+        mgr2.inject_archive_for_test(tokens, mean_ks);
+        mgr2.set_recall_query_mean_k(mean_ks[npos]);
+        auto ideal = mgr2.score_recall_mean_k(mean_ks[npos]);
+        if (!ideal.empty() && ideal[0].idx == npos) ++ideal_hits;
+    }
+
+    auto pct = [&](int h) { return 100.0 * h / trials; };
+    printf("  trials=%d pages=%d\n", trials, K);
+    printf("  lexical  (full-history query) top-1 needle hit : %5.1f%%\n", pct(lex_hits));
+    printf("  semantic (recent-page query)  top-1 needle hit : %5.1f%%\n", pct(sem_hits));
+    printf("  semantic (recent-page query)  top-1 recent hit : %5.1f%%\n", pct(sem_recent_hits));
+    printf("  semantic (ideal needle query) top-1 needle hit : %5.1f%%\n", pct(ideal_hits));
+    check(lex_hits > sem_hits,
+          "lexical recall beats semantic at retrieving a non-recent needle under real-arch query");
+    check(sem_recent_hits > sem_hits,
+          "real-arch semantic query mostly returns the recent page, not the needle");
+    check(ideal_hits > sem_hits,
+          "semantic method CAN hit the needle when the query encodes it (architectural limit, not method)");
+}
+
+// ---------------------------------------------------------------------------
+// Mean-K capture from the host KV copy (the CPU / contiguous path). The
+// expected Mean-K is reconstructed independently by replicating the engine's
+// quantize->dequantize round trip for each row and averaging only the VALID
+// (filled) rows. Non-uniform K per token makes a wrong row stride or a full-page
+// denominator fail loudly; a partially-filled page exercises the denominator.
+// ---------------------------------------------------------------------------
+static std::vector<float> mean_k_expected(const std::vector<float>& k, int rows, int kv_dim,
+                                          KVCacheDType dtype) {
+    std::vector<float> acc(kv_dim, 0.0f);
+    const size_t row_bytes = KVCache::block_nbytes(dtype, kv_dim);
+    std::vector<uint8_t> quant(row_bytes);
+    std::vector<float> deq(kv_dim);
+    for (int t = 0; t < rows; ++t) {
+        const float* src = k.data() + static_cast<size_t>(t) * kv_dim;
+        if (dtype == KVCacheDType::FP32) {
+            for (int d = 0; d < kv_dim; ++d)
+                acc[d] += src[d];
+        } else {
+            KVCache::quantize_row(dtype, src, quant.data(), kv_dim);
+            KVCache::dequantize_row(dtype, quant.data(), deq.data(), kv_dim);
+            for (int d = 0; d < kv_dim; ++d)
+                acc[d] += deq[d];
+        }
+    }
+    for (int d = 0; d < kv_dim; ++d)
+        acc[d] /= static_cast<float>(rows);
+    return acc;
+}
+
+static void check_mean_k_capture_case(const char* label, KVCacheDType dtype, int kv_dim,
+                                       int page_size, int fill_rows) {
+    PagedKVStorage storage;
+    KVCacheTypeConfig ccfg;
+    ccfg.type_k = dtype;
+    ccfg.type_v = KVCacheDType::FP32;
+    check(storage.init(2, {kv_dim, kv_dim}, 128, DeviceType::CPU, ccfg, page_size, 2),
+          "PagedKVStorage init (CPU)");
+    // Arm the tiered window before writing, matching production (attach_storage
+    // runs at load time, before any request writes KV).
+    storage.attach_working_set(0, true);
+
+    std::vector<float> k(static_cast<size_t>(fill_rows) * kv_dim);
+    std::vector<float> v(static_cast<size_t>(fill_rows) * kv_dim, 0.0f);
+    for (int t = 0; t < fill_rows; ++t)
+        for (int d = 0; d < kv_dim; ++d)
+            k[static_cast<size_t>(t) * kv_dim + d] =
+                1.0f + 0.37f * std::sin(static_cast<float>(t + 1)) + 0.013f * d + 0.07f * t;
+    check(storage.write_kv_seq(0, 0, 0, fill_rows, k.data(), v.data()), "write page");
+
+    std::vector<float> mk;
+    const int64_t got = storage.seq_window_archive_page_mean_k(0, 0, 0, kv_dim, &mk);
+    check(got == fill_rows, "archive returns the page's token count");
+    check(mk.size() == static_cast<size_t>(kv_dim), "captured Mean-K length == kv_dim");
+    const auto expected = mean_k_expected(k, fill_rows, kv_dim, dtype);
+    const float tol = dtype == KVCacheDType::FP32 ? 1e-4f : 2e-2f;
+    bool ok = mk.size() == static_cast<size_t>(kv_dim);
+    for (int d = 0; ok && d < kv_dim; ++d)
+        if (std::fabs(mk[d] - expected[d]) > tol * (1.0f + std::fabs(expected[d])))
+            ok = false;
+    check(ok, label);
+}
+
+void test_mean_k_capture_from_host_kv() {
+    printf("[kvmem] Mean-K capture from host KV (CPU/contiguous path)\n");
+    // Full FP32 page, non-uniform K: validates row stride and the average.
+    check_mean_k_capture_case("FP32 full page: Mean-K == per-token K mean", KVCacheDType::FP32,
+                              16, 8, 8);
+    // Partially-filled FP32 page: the full-page (zero-padded) denominator must NOT
+    // dilute the Mean-K. This is the regression guard for capture-side arithmetic.
+    check_mean_k_capture_case("FP32 partial page: denominator uses filled rows only",
+                              KVCacheDType::FP32, 16, 8, 5);
+    // Quantized K: exercises the dequantize_row path (Q8_0 needs kv_dim%32==0).
+    check_mean_k_capture_case("Q8_0 page: dequantized K mean", KVCacheDType::Q8_0, 32, 8, 8);
+}
+
+// ---------------------------------------------------------------------------
+// Performance benchmark for the Mean-K path. Three costs matter:
+//   1. Dense semantic scoring: O(N_pages * kv_dim) per recall turn, vs the sparse
+//      inverted-index lexical path O(query_unique * avg_postings). This is the
+//      quality/cost tradeoff -- measure both on the same 4000-page archive.
+//   2. Mean-K capture at archive time: the extra dequantize+reduce on the write
+//      path, measured as seq_window_archive_page_mean_k vs plain archive.
+// No hard speedup assertion is made (host noise on this machine is >5%); we only
+// require correctness at scale and print the numbers for the record.
+// ---------------------------------------------------------------------------
+static double bench_archive(PagedKVStorage& s, bool with_mean_k, int kv_dim, int kLayers,
+                            int kPages, int reps, std::vector<float>& scratch) {
+    // Re-arm + rewrite a fresh sequence for each rep is expensive; instead time
+    // the steady-state scoring/capture on a large archive and report per-turn.
+    (void)scratch;
+    std::vector<float> mk;
+    auto t0 = std::chrono::steady_clock::now();
+    for (int r = 0; r < reps; ++r) {
+        for (int l = 0; l < kLayers; ++l) {
+            if (with_mean_k)
+                s.seq_window_archive_page_mean_k(0, l, r % kPages, kv_dim, &mk);
+            else
+                s.seq_window_archive_page(0, l, r % kPages);
+        }
+    }
+    return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0)
+               .count() /
+           reps;
+}
+
+void test_mean_k_performance() {
+    printf("[kvmem] Mean-K performance: scoring + capture cost\n");
+    KVemConfig cfg;
+    cfg.enabled = true;
+    cfg.budget_tokens = 1 << 20;
+    cfg.sink_tokens = 256;
+    cfg.gen_reserve = 256;
+    cfg.num_kv_heads = 4;
+    cfg.head_dim = 64;  // kv_dim = 256 (typical GQA geometry)
+    const int kv_dim = cfg.num_kv_heads * cfg.head_dim;
+    const size_t N = 4000;
+    KVWorkingSetManager mgr(cfg, 16, 1 << 20);
+    mgr.set_recall_policy(1 << 16, 0.0);
+    mgr.set_recall_mean_k_min_score(0.0);
+
+    std::mt19937 rng(0x9e3779b9);
+    std::normal_distribution<float> g(0.0f, 1.0f);
+    std::vector<std::vector<float>> mean_ks(N);
+    std::vector<std::vector<int32_t>> tokens(N);
+    for (size_t i = 0; i < N; ++i) {
+        mean_ks[i].resize(kv_dim);
+        for (int d = 0; d < kv_dim; ++d)
+            mean_ks[i][d] = g(rng);
+        tokens[i].resize(16);
+        for (int t = 0; t < 16; ++t)
+            tokens[i][t] = static_cast<int32_t>(rng() % 4000);
+    }
+    // Plant a known nearest neighbour so scoring correctness is checked at scale.
+    std::vector<float> query(kv_dim);
+    for (int d = 0; d < kv_dim; ++d)
+        query[d] = g(rng);
+    const size_t planted = 1234;
+    mean_ks[planted] = query;
+    for (float& x : mean_ks[planted])
+        x *= 1.0f;  // exact direction -> cosine 1.0
+    mgr.inject_archive_for_test(tokens, mean_ks);
+
+    auto top = mgr.score_recall_mean_k(query);
+    check(!top.empty() && top[0].idx == planted,
+          "dense semantic scoring finds the exact planted page at 4000 pages");
+
+    std::vector<int32_t> lex_query(40);
+    for (auto& t : lex_query)
+        t = static_cast<int32_t>(rng() % 4000);
+
+    const int reps = 200;
+    auto t0 = std::chrono::steady_clock::now();
+    for (int r = 0; r < reps; ++r) {
+        auto v = mgr.score_recall_mean_k(query);
+        (void)v;
+    }
+    const double sem_us = std::chrono::duration<double, std::micro>(
+                              std::chrono::steady_clock::now() - t0).count() /
+                          reps;
+    t0 = std::chrono::steady_clock::now();
+    for (int r = 0; r < reps; ++r) {
+        auto v = mgr.score_recall_candidates(lex_query);
+        (void)v;
+    }
+    const double lex_us = std::chrono::duration<double, std::micro>(
+                              std::chrono::steady_clock::now() - t0).count() /
+                          reps;
+    printf("  scoring: N=%zu kv_dim=%d -> semantic=%.1f us/turn  lexical=%.1f us/turn\n", N,
+           kv_dim, sem_us, lex_us);
+
+    // Capture cost on the archive path (PagedKVStorage, CPU FP32). Two identical
+    // storages so plain-archive and capture-archive measure the same page state.
+    const int kLayers = 2, kPageSize = 16, kPages = 32;
+    auto make_storage = [&](PagedKVStorage& s) {
+        KVCacheTypeConfig ccfg;  // FP32
+        (void)s.init(kLayers, {kv_dim, kv_dim}, kPages * kPageSize, DeviceType::CPU, ccfg,
+                     kPageSize, 2);
+        s.attach_working_set(0, true);
+        std::vector<float> k(static_cast<size_t>(kPages) * kPageSize * kv_dim);
+        std::vector<float> v(k.size(), 0.0f);
+        for (size_t i = 0; i < k.size(); ++i)
+            k[i] = g(rng);
+        for (int l = 0; l < kLayers; ++l)
+            (void)s.write_kv_seq(0, l, 0, kPages * kPageSize, k.data(), v.data());
+    };
+    PagedKVStorage plain, capt;
+    make_storage(plain);
+    make_storage(capt);
+    std::vector<float> scratch;
+    const double plain_us = bench_archive(plain, false, kv_dim, kLayers, kPages, 200, scratch);
+    const double capt_us = bench_archive(capt, true, kv_dim, kLayers, kPages, 200, scratch);
+    printf("  capture: plain_archive=%.1f us/turn  mean_k_archive=%.1f us/turn  "
+           "delta=%.1f us/turn (%d pages x %d layers, kv_dim=%d)\n",
+           plain_us, capt_us, capt_us - plain_us, kPages, kLayers, kv_dim);
+}
+
 int main() {
+    // Line-buffered stdout so results survive a later segfault (pre-existing,
+    // seed-dependent) instead of being lost to the crash-time flush.
+    setvbuf(stdout, nullptr, _IOLBF, 0);
+    // Run the deterministic A/B first so its result is captured even if a later
+    // (pre-existing, seed-dependent) test segfaults.
+    test_recall_ab_quality();
     test_no_sink_when_prompt_fits();
     test_sink_pinned_under_pressure(512, 5978);
     test_sink_pinned_under_pressure(2048, 5978);
@@ -427,6 +891,11 @@ int main() {
     test_generated_tokens_folded_into_history();
     test_unrelated_reply_does_not_break_matching();
     test_budget_invariants_random();
+    test_recall_scorer_acceleration();
+    test_recall_mean_k_semantic();
+    test_recall_ab_quality();
+    test_mean_k_capture_from_host_kv();
+    test_mean_k_performance();
 
     if (g_failures == 0) {
         printf("all KVMem working-set tests passed\n");

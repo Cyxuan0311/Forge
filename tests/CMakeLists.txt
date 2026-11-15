@@ -727,6 +727,13 @@ if(CUDAToolkit_FOUND)
   forge_link_native(forge-kv-paged-mirror-test)
   add_test(NAME kv-paged-mirror COMMAND forge-kv-paged-mirror-test)
 
+  # KVMem stage 2: Mean-K semantic recall query side on a real CUDA-backed
+  # paged pool (capture via synchronous D2H host copies, query reduction,
+  # end-to-end activation, perf). Skips gracefully with no CUDA device.
+  add_executable(forge-kvmem-cuda-query-test test_kvmem_cuda_query.cpp)
+  forge_link_native(forge-kvmem-cuda-query-test)
+  add_test(NAME kvmem-cuda-query COMMAND forge-kvmem-cuda-query-test)
+
   # Phase 2-B + 2-C: throughput micro-benchmark (tiled vs legacy decode/prefill).
   # Built like a test but NOT registered with CTest (long-running; run manually):
   #   ./build/tests/forge-bench-tiled-attn

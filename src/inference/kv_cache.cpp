@@ -693,7 +693,13 @@ void KVCache::dequantize_row(KVCacheDType dtype, const uint8_t* src, float* dst,
 KVCacheStorage::~KVCacheStorage() {
 #ifdef USE_CUDA
     if (d_data) {
-        cudaFree(d_data);
+        // Slab-adopted pages (owns_buffer_ == false) point into a caller-owned
+        // slab and are freed by PagedKVStorage::free_layer_slabs_(). Freeing
+        // that interior pointer here returns cudaErrorInvalidValue and leaves a
+        // sticky error that poisons later CUDA calls. Match free(): release
+        // only what this storage allocated itself.
+        if (owns_buffer_)
+            cudaFree(d_data);
         d_data = nullptr;
     }
 #endif
@@ -707,7 +713,8 @@ KVCacheStorage::KVCacheStorage(KVCacheStorage&& o) noexcept
       d_data(o.d_data),
       d_bytes(o.d_bytes),
       max_rows(o.max_rows),
-      row_bytes(o.row_bytes) {
+      row_bytes(o.row_bytes),
+      owns_buffer_(o.owns_buffer_) {
     o.d_data = nullptr;
     o.d_bytes = 0;
 }
@@ -715,7 +722,9 @@ KVCacheStorage::KVCacheStorage(KVCacheStorage&& o) noexcept
 KVCacheStorage& KVCacheStorage::operator=(KVCacheStorage&& o) noexcept {
     if (this != &o) {
 #ifdef USE_CUDA
-        if (d_data)
+        // Same owns_buffer_ rule as free()/~KVCacheStorage: a slab-adopted page
+        // does not own its interior pointer and must not cudaFree it here.
+        if (d_data && owns_buffer_)
             cudaFree(d_data);
 #endif
         dtype = o.dtype;
@@ -726,6 +735,7 @@ KVCacheStorage& KVCacheStorage::operator=(KVCacheStorage&& o) noexcept {
         d_bytes = o.d_bytes;
         max_rows = o.max_rows;
         row_bytes = o.row_bytes;
+        owns_buffer_ = o.owns_buffer_;
         o.d_data = nullptr;
         o.d_bytes = 0;
     }
@@ -752,10 +762,14 @@ void KVCacheStorage::alloc(KVCacheDType dt, DeviceType dev, int rows, size_t rby
             h_data.resize(total, 0);
         } else {
 #ifdef USE_CUDA
-            if (d_data)
+            if (d_data && owns_buffer_)
                 cudaFree(d_data);
             d_bytes = total;
             cudaMalloc(&d_data, total);
+            // alloc() owns this fresh cudaMalloc buffer (even if the page
+            // previously pointed into a caller-owned slab). Without this,
+            // restore/bring_back would leak each re-allocated page.
+            owns_buffer_ = true;
             cudaMemset(d_data, 0, total);
 #endif
         }

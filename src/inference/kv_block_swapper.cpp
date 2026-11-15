@@ -232,6 +232,36 @@ bool KVBlockSwapper::peek(int layer, int page_id, const uint8_t** k, const uint8
     return true;
 }
 
+bool KVBlockSwapper::rekey(int layer, int from_page_id, int to_page_id) {
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (from_page_id == to_page_id)
+        return pool_.find(PageKey{layer, from_page_id}) != pool_.end();
+    PageKey from{layer, from_page_id};
+    auto it = pool_.find(from);
+    if (it == pool_.end())
+        return false;
+
+    PageKey to{layer, to_page_id};
+    auto dst = pool_.find(to);
+    if (dst != pool_.end()) {
+        // Replace any stale entry already living at the destination key.
+        lru_.erase(dst->second.lru_it);
+        total_bytes_ -= (dst->second.k_size + dst->second.v_size);
+        if (dst->second.k)
+            free_host(dst->second.k);
+        if (dst->second.v)
+            free_host(dst->second.v);
+        pool_.erase(dst);
+    }
+
+    // Retain the same host buffers and LRU node; only the key changes.
+    *it->second.lru_it = to;
+    HostBlob blob = std::move(it->second);
+    pool_.erase(it);
+    pool_.emplace(to, std::move(blob));
+    return true;
+}
+
 void KVBlockSwapper::drop(int layer, int page_id) {
     std::lock_guard<std::mutex> lock(mtx_);
     auto it = pool_.find(PageKey{layer, page_id});

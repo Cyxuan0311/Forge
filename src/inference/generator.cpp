@@ -210,10 +210,15 @@ GenerationResult Generator::generate(const std::vector<int32_t>& prompt_tokens,
         // Shrinking never drops pages, so a subsequent head-clip that needs the
         // room can still grow again.
         const int64_t cur = kv_mem->storage().seq_window_len(0, 0);
-        if (cur > prefix_len &&
-            !kv_mem->storage().seq_set_logical_len(0, prefix_len)) {
+        // Shrink to the full planned window (sink + tail + recalled), not just the
+        // resident prefix: recalled pages sit past the tail and seq_set_logical_len
+        // can only shrink, so dropping below new_window_len would hide the recalled
+        // KV from attention (restore becomes a no-op again).
+        const int64_t target_len = static_cast<int64_t>(ws_plan.new_window_len);
+        if (cur > target_len &&
+            !kv_mem->storage().seq_set_logical_len(0, target_len)) {
             LOG_WARN("KVMem: could not shrink seq 0 logical length to " +
-                     std::to_string(prefix_len) +
+                     std::to_string(target_len) +
                      " -- stale KV rows from the previous turn stay visible to "
                      "decode until this prefill overwrites them");
         }
