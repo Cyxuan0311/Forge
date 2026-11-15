@@ -13,6 +13,7 @@ ModelConfig parse_mistral_config(ModelLoader& loader, const std::string& arch);
 ModelConfig parse_qwen_config(ModelLoader& loader, const std::string& arch);
 ModelConfig parse_qwen2_config(ModelLoader& loader, const std::string& arch);
 ModelConfig parse_qwen3vl_config(ModelLoader& loader, const std::string& arch);
+ModelConfig parse_qwen3tts_config(ModelLoader& loader, const std::string& arch);
 ModelConfig parse_yi_config(ModelLoader& loader, const std::string& arch);
 ModelConfig parse_deepseek_config(ModelLoader& loader, const std::string& arch);
 ModelConfig parse_deepseek_v2_config(ModelLoader& loader, const std::string& arch);

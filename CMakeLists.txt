@@ -401,6 +401,58 @@ if(CUDAToolkit_FOUND)
                CUDA_ARCHITECTURES "${FORGE_CUDA_ARCH}")
 endif()
 
+# ---- TTS (engine abstraction + codec/decoder families) ----
+# Shared layer: tts_types (value types), tts_engine (registry), tts_backbone
+# (model/context/engine plumbing). Families: qwen3tts (backbone + mmproj codec),
+# orpheus (llama + SNAC decoder).
+add_library(forge_tts STATIC src/tts/tts_codec.cpp src/tts/tts_engine.cpp
+                                src/tts/tts_backbone.cpp src/tts/qwen3tts_engine.cpp
+                                src/tts/orpheus_engine.cpp src/tts/snac_decoder.cpp)
+target_include_directories(forge_tts PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+if(CUDAToolkit_FOUND)
+  # Codec GPU path: small device kernels (norm/rope/snake/attention/depthwise
+  # conv) alongside the GEMMs that already dispatch through forge_ops.
+  target_sources(forge_tts PRIVATE src/tts/tts_cuda_kernels.cu)
+  target_compile_definitions(forge_tts PUBLIC USE_CUDA)
+  target_include_directories(forge_tts PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
+  set_target_properties(
+    forge_tts
+    PROPERTIES CUDA_SEPARABLE_COMPILATION ON
+               CUDA_RESOLVE_DEVICE_SYMBOLS ON
+               CUDA_ARCHITECTURES "${FORGE_CUDA_ARCH}")
+  target_link_libraries(forge_tts PUBLIC CUDA::cudart
+                                         $<$<BOOL:${USE_CUBLAS}>:CUDA::cublas>)
+endif()
+target_link_libraries(forge_tts PUBLIC forge_infer forge_model forge_ops forge_core
+                                       forge_tokenizer)
+
+add_executable(forge-tts src/cli/forge_tts.cpp)
+target_include_directories(forge-tts PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                             ${CUDAToolkit_INCLUDE_DIRS})
+if(CUDAToolkit_FOUND)
+  target_compile_definitions(forge-tts PRIVATE USE_CUDA)
+endif()
+# forge_model's engine_factory and forge_infer's execution_plan reference each
+# other; wrap the libs in a linker group so a single-pass ld resolves the cycle.
+target_link_libraries(
+  forge-tts
+  PRIVATE -Wl,--start-group
+          forge_tts
+          forge_infer
+          forge_model
+          forge_ops
+          forge_core
+          forge_tokenizer
+          -Wl,--end-group
+          $<$<BOOL:${USE_OPENBLAS}>:${OPENBLAS_LIBRARIES}>)
+if(CUDAToolkit_FOUND)
+  target_link_libraries(forge-tts PRIVATE CUDA::cudart
+                                          $<$<BOOL:${USE_CUBLAS}>:CUDA::cublas>)
+  set_target_properties(forge-tts PROPERTIES CUDA_SEPARABLE_COMPILATION ON
+                                             CUDA_RESOLVE_DEVICE_SYMBOLS ON
+                                             CUDA_ARCHITECTURES "${FORGE_CUDA_ARCH}")
+endif()
+
 # ---- forge-server (OpenAI-compatible HTTP API server) ----
 add_library(forge_httplib STATIC third_party/cpp-httplib/httplib.cpp
                                  third_party/cpp-httplib/httplib.h)

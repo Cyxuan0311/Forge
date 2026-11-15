@@ -114,6 +114,16 @@ static ArchCapabilityAutoRegister _cap_qwen3vl("qwen3vl", ArchCapability{.use_gq
                                                                          .use_mrope = true,
                                                                          .use_qk_norm = true});
 
+// --- Qwen3-TTS (GQA + MRoPE(1D) + QK-Norm; emits codec tokens) ---
+// Same decoder stack as qwen3vl. The imperative GenericEngine path serves every
+// request (no graph builder needed: generation is one token per frame).
+static EngineAutoRegister _eng_qwen3tts("qwen3tts", make_generic);
+static ConfigParserAutoRegister _cfg_qwen3tts("qwen3tts", parse_qwen3tts_config);
+static WeightInitAutoRegister _winit_qwen3tts("qwen3tts", init_gqa_layer_weights);
+static ArchCapabilityAutoRegister _cap_qwen3tts("qwen3tts", ArchCapability{.use_gqa = true,
+                                                                           .use_mrope = true,
+                                                                           .use_qk_norm = true});
+
 // --- Hunyuan-dense (Tencent HunYuanDenseV1, e.g. Hy-MT2-7B: GQA + per-head
 // QK-Norm applied AFTER RoPE + tied embeddings) ---
 static EngineAutoRegister _eng_hunyuan_dense("hunyuan-dense", make_generic);

@@ -283,6 +283,42 @@ ModelConfig parse_qwen3vl_config(ModelLoader& loader, const std::string& arch) {
     return cfg;
 }
 
+ModelConfig parse_qwen3tts_config(ModelLoader& loader, const std::string& arch) {
+    // Qwen3-TTS text decoder: a qwen3-shaped GQA stack (per-head QK-norm +
+    // MRoPE + SiLU-gated FFN) that emits codec tokens instead of text. Same
+    // graph family as qwen3vl, with three differences handled here:
+    //   1. output.weight is a real tensor in the file (not tied embeddings) --
+    //      its logits select the first codec token (codec_0 region).
+    //   2. MRoPE sections [24,20,20,0] are counted in *pairs* (128/2), so the
+    //      full 128-dim head is rotated; rope_dimension_count is head_dim.
+    //      Measured against llama.cpp: rotating only the 64-dim section sum
+    //      leaves the last-token hidden state at cos 0.9905 vs 0.999997.
+    //   3. tokenizer.ggml.suppress_tokens masks everything outside the codec
+    //      region so plain sampling can only emit codec tokens.
+    auto cfg = parse_common_gguf_config(loader, arch);
+    cfg.use_mrope = true;
+    cfg.rope_type = RopeType::MRoPE;
+    cfg.use_qk_norm = true;
+    cfg.ffn_type = FFNType::SiLUGated;
+    cfg.tie_embeddings = false;  // output.weight present in the GGUF
+
+    cfg.rope_dimension_count = static_cast<int>(
+        loader.get_metadata_int(arch + ".rope.dimension_count", 0));
+    if (cfg.rope_dimension_count <= 0) {
+        cfg.rope_dimension_count = cfg.head_dim;
+    }
+    auto sections = loader.get_metadata_int_array(arch + ".rope.dimension_sections", {});
+    if (!sections.empty()) {
+        for (size_t i = 0; i < sections.size() && i < 4; ++i) {
+            cfg.rope_dimension_sections[i] = sections[i];
+        }
+    }
+    // Suppression list lives under the tokenizer key; ids are vocab-absolute
+    // (the engine's full-vocab logits use the same space).
+    cfg.suppress_tokens = loader.get_metadata_int_array("tokenizer.ggml.suppress_tokens", {});
+    return cfg;
+}
+
 ModelConfig parse_yi_config(ModelLoader& loader, const std::string& arch) {
     auto cfg = parse_common_gguf_config(loader, arch);
     cfg.use_neox_rope = true;
