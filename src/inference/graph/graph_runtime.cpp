@@ -9,6 +9,7 @@
 
 #include "forge/backend_scheduler.h"
 #include "forge/cuda_graph_runner.h"
+#include "forge/engines/transformer_engine.h"
 #include "forge/logger.h"
 #include "forge/op_enum.h"
 #include "forge/inference/layers/qwen35_recurrent_memory.h"
@@ -228,7 +229,29 @@ void GraphRuntime::build(const TensorPtr& hidden, const ModelConfig& cfg, ModelW
     DeviceType out_dev = (!layer_devices.empty())
                              ? layer_devices.back().type
                              : default_device;
-    int output_idx = builder_->build_output(*graph_, cur_idx, weights, cfg, out_dev);
+    // LM head row window: the graph's OUTPUT_PROJ node must project the same
+    // vocab slice as the imperative path, otherwise capture/replay would emit
+    // full-vocab logits while the sampler indexes a window-relative row (a
+    // silent out-of-range token). Only the output segment sees the sliced
+    // weights; layers above were already built from the original `weights`.
+    ModelWeights graph_weights = weights;
+    if (engine_ && engine_->lm_head_rows() > 0) {
+        const int start_req = engine_->lm_head_start();
+        const int rows_req = engine_->lm_head_rows();
+        auto slice_head = [start_req, rows_req](const TensorPtr& w) -> TensorPtr {
+            if (!w || w->shape().size() < 2) return w;
+            const int total = static_cast<int>(w->shape()[0]);
+            const int start = std::min(start_req, total);
+            const int rows = std::min(rows_req, total - start);
+            if (rows <= 0 || rows >= total) return w;
+            return std::make_shared<Tensor>(w->slice(0, start, start + rows));
+        };
+        graph_weights.output_weight = slice_head(graph_weights.output_weight);
+        // Tied heads have no output_weight: builders fall back to the embedding.
+        if (!graph_weights.output_weight)
+            graph_weights.token_embedding = slice_head(graph_weights.token_embedding);
+    }
+    int output_idx = builder_->build_output(*graph_, cur_idx, graph_weights, cfg, out_dev);
     (void)output_idx;
 
     BackendScheduler scheduler;

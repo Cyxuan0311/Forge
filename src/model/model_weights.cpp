@@ -117,6 +117,12 @@ bool ModelWeights::init(const WeightStore& store, const ModelConfig& config) {
 
     if (config.tie_embeddings && !output_weight) {
         output_weight = token_embedding;
+    } else if (!output_weight && token_embedding) {
+        // llama.cpp semantics: a file without output.weight uses the (identical)
+        // token embedding as the LM head. Metadata has no flag for it, so fall
+        // back to the tied table instead of dereferencing a null head.
+        LOG_INFO("ModelWeights::init: no output.weight, tying the LM head to token_embedding");
+        output_weight = token_embedding;
     }
 
     // Gemma4 per-layer embedding weights
@@ -224,7 +230,12 @@ bool ModelWeights::init(const WeightStore& store, const ModelConfig& config) {
             (output_weight->dtype() == DataType::Q4_0 || output_weight->dtype() == DataType::Q8_0 ||
              output_weight->dtype() == DataType::Q4_1 || output_weight->dtype() == DataType::Q4_K ||
              output_weight->dtype() == DataType::Q6_K);
-        if (has_fused_kernel) {
+        // Native 2-byte dtypes keep their dedicated f16like GEMV kernel (already
+        // the fastest CPU path) and must NOT be re-quantized: quantize_q8_0_weight
+        // reads the source as FP32, so feeding a BF16/FP16 tensor corrupts it.
+        bool is_f16like = (output_weight->dtype() == DataType::FP16 ||
+                           output_weight->dtype() == DataType::BF16);
+        if (has_fused_kernel || is_f16like) {
             LOG_INFO("Output_weight is " +
                      std::to_string(static_cast<int>(output_weight->dtype())) + " (" +
                      std::to_string(output_weight->shape()[0]) + "x" +

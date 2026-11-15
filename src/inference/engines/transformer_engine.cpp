@@ -1876,15 +1876,19 @@ TensorPtr TransformerEngine::forward_layers(const TensorPtr& hidden, const Forwa
     if (std::getenv("FORGE_HEAD_DUMP")) {
         auto te = model_.weights().get("token_embedding");
         fprintf(stderr,
-                "[head] ow=%p dt=%d shape=%lldx%lld te=%p dt=%d same=%d tie=%d norm=%p\n",
+                "[head] ow=%p dt=%d dev=%d shape=%lldx%lld te=%p dt=%d dev=%d same=%d tie=%d "
+                "norm=%p hdev=%d\n",
                 output_weight ? (void*)output_weight->data() : nullptr,
                 output_weight ? (int)output_weight->dtype() : -1,
+                output_weight ? (int)output_weight->device() : -1,
                 output_weight && output_weight->shape().size() > 1 ? output_weight->shape()[0] : 0,
                 output_weight && output_weight->shape().size() > 1 ? output_weight->shape()[1] : 0,
                 te ? (void*)te->data() : nullptr, te ? (int)te->dtype() : -1,
+                te ? (int)te->device() : -1,
                 (output_weight && te && output_weight->data() == te->data()) ? 1 : 0,
                 (int)cfg.tie_embeddings,
-                weights_.output_norm ? (void*)weights_.output_norm->data() : nullptr);
+                weights_.output_norm ? (void*)weights_.output_norm->data() : nullptr,
+                (int)cur_hidden->device());
         TensorPtr hc = cur_hidden;
         if (hc->device() == DeviceType::CUDA) {
             auto cpu = std::make_shared<Tensor>(DataType::FP32, hc->shape(), DeviceType::CPU);
@@ -1910,36 +1914,50 @@ TensorPtr TransformerEngine::forward_layers(const TensorPtr& hidden, const Forwa
     {
         PERF_SCOPE("forward/output_proj");
         SyncScopeTimer t_outproj("out/2_output_proj");
+        // Optional LM head row window (set_lm_head_window). The slice is a
+        // zero-copy view: a quantized row is a whole number of blocks, so the
+        // row offset is byte-exact and the kernels just see a shifted weight
+        // pointer with N = rows. Skips both the weight traffic and the logits
+        // D2H for every vocab row outside the window.
+        TensorPtr head_w = output_weight;
+        if (output_weight && lm_head_rows_ > 0) {
+            const int total = static_cast<int>(output_weight->shape()[0]);
+            const int start = std::min(lm_head_start_, total);
+            const int rows = std::min(lm_head_rows_, total - start);
+            if (rows > 0 && rows < total) {
+                head_w = std::make_shared<Tensor>(output_weight->slice(0, start, start + rows));
+            }
+        }
         // Specialized output_proj kernel for decode (M=1, large N).
         // M > 1 deliberately stays on the generic path: the split-K
         // output_proj kernel measured ~10x slower than the MMQ dp4a kernel that
         // matmul_transB picks for small M (A/B: 3.9 vs 5.3 tok/s end-to-end on
         // MiniCPM5-2B + DSpark), so it is only worth it for M == 1.
-        if (output_weight && output_weight->device() == DeviceType::CUDA && seq_len == 1) {
-            int K = static_cast<int>(output_weight->shape()[1]);
-            int N = static_cast<int>(output_weight->shape()[0]);
+        if (head_w && head_w->device() == DeviceType::CUDA && seq_len == 1) {
+            int K = static_cast<int>(head_w->shape()[1]);
+            int N = static_cast<int>(head_w->shape()[0]);
             logits = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, N},
                                               DeviceType::CUDA);
 #ifdef USE_CUDA
-            auto dtype = output_weight->dtype();
+            auto dtype = head_w->dtype();
             if (dtype == DataType::Q4_0) {
                 cuda::launch_output_proj_q4_0(static_cast<const float*>(cur_hidden->data()),
-                                              output_weight->data(),
+                                              head_w->data(),
                                               static_cast<float*>(logits->data()), K, N);
             } else if (dtype == DataType::Q4_K) {
                 cuda::launch_output_proj_q4_k(static_cast<const float*>(cur_hidden->data()),
-                                              output_weight->data(),
+                                              head_w->data(),
                                               static_cast<float*>(logits->data()), K, N);
             } else if (dtype == DataType::Q5_K) {
                 cuda::launch_output_proj_q5_k(static_cast<const float*>(cur_hidden->data()),
-                                              output_weight->data(),
+                                              head_w->data(),
                                               static_cast<float*>(logits->data()), K, N);
             } else if (dtype == DataType::Q6_K) {
                 cuda::launch_output_proj_q6_k(static_cast<const float*>(cur_hidden->data()),
-                                              output_weight->data(),
+                                              head_w->data(),
                                               static_cast<float*>(logits->data()), K, N);
             } else {
-                logits = ops::matmul_transB(cur_hidden, output_weight);
+                logits = ops::matmul_transB(cur_hidden, head_w);
             }
 #endif
         } else if (!req.return_all_logits && seq_len > 1 && !sparse_logits_disabled()) {
@@ -1950,9 +1968,9 @@ TensorPtr TransformerEngine::forward_layers(const TensorPtr& hidden, const Forwa
             // every row (spec-decode verify, Python surface) set
             // return_all_logits explicitly.
             auto last_row = gather_rows(cur_hidden, {static_cast<int64_t>(seq_len) - 1});
-            logits = ops::matmul_transB(last_row, output_weight);
+            logits = ops::matmul_transB(last_row, head_w);
         } else {
-            logits = ops::matmul_transB(cur_hidden, output_weight);
+            logits = ops::matmul_transB(cur_hidden, head_w);
         }
     }
 

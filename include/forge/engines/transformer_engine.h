@@ -69,6 +69,18 @@ public:
     // keep more history; the CUDA free-memory check still shrinks if needed.
     void set_kv_cache_max_seq_len(int n) { kv_cache_max_seq_len_ = n; }
 
+    // LM head row window: project only output_weight rows [start, start+rows)
+    // and return a logits row of `rows` entries relative to `start`. 0 rows =
+    // the full vocab (default). Callers whose sampler can only ever reach a
+    // contiguous vocab slice (e.g. a TTS audio-token range) use this to skip
+    // both the weight traffic and the logits D2H for everything outside it.
+    void set_lm_head_window(int start, int rows) {
+        lm_head_start_ = start > 0 ? start : 0;
+        lm_head_rows_ = rows > 0 ? rows : 0;
+    }
+    int lm_head_start() const { return lm_head_start_; }
+    int lm_head_rows() const { return lm_head_rows_; }
+
     // M3: the shared RequestScheduler tells the batch-decode CUDA Graph runner
     // its concurrency ceiling (max_num_seqs). The runner then allocates all
     // stable row buffers once, instead of destroying and re-capturing every
@@ -234,6 +246,8 @@ protected:
     KVCacheTypeConfig kv_cache_type_config_{KVCacheDType::Q8_0, KVCacheDType::Q8_0};
     bool rope_k_quant_ = false;
     int kv_cache_max_seq_len_ = 0;  // 0 = auto cap
+    int lm_head_start_ = 0;         // LM head row window start
+    int lm_head_rows_ = 0;          // 0 = project the whole vocab
     int gpu_layers_ = -1;
     std::vector<DeviceTarget> layer_devices_;  // per-layer (device_type, device_id) assignment
     // Per-(layer, expert) device assignment for MoE partial activation.
