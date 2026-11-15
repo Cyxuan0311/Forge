@@ -1,3 +1,4 @@
+#include <cstdint>
 #include <mutex>
 #include <unordered_map>
 
@@ -13,7 +14,8 @@ struct RepackEntry {
     size_t size = 0;
     int64_t K = 0;
     int64_t N = 0;
-    int kind = 0;  // 0 = Q4_0, 1 = Q4_K, 2 = Q6_K
+    int kind = 0;         // 0 = Q4_0, 1 = Q4_K, 2 = Q6_K, 3 = Q4_0 8x8
+    uint64_t fingerprint = 0;
 };
 
 static std::unordered_map<const void*, RepackEntry>& repack_cache() {
@@ -33,6 +35,58 @@ static std::mutex& repack_mutex() {
     return mtx;
 }
 
+// The cache is keyed by the source pointer, but a tensor freed after one call
+// can have its address reused by a *different* tensor on the next call. A
+// pointer-only match would then return the previous tensor's repacked bytes --
+// exactly what happened in quant-format-gemv-parity (Q6_K M=1: all six cases
+// shared one address, so cases 1..5 silently used case 0's weights).
+//
+// Fingerprint the source bytes so a reused address never aliases a stale
+// entry. Sample at most 8 KiB uniformly across the buffer: a few hundred
+// loads per call, negligible next to a repack, and enough to distinguish any
+// real weight change. Length is mixed in so two buffers with the same sample
+// but different sizes cannot collide.
+static uint64_t repack_fingerprint(const void* data, size_t bytes) {
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    uint64_t h = 1469598103934665603ull;  // FNV-1a 64 offset basis
+    const size_t step = bytes > 8192 ? bytes / 8192 : 1;
+    for (size_t i = 0; i < bytes; i += step) {
+        h = (h ^ p[i]) * 1099511628211ull;  // FNV-1a 64 prime
+    }
+    return h ^ (static_cast<uint64_t>(bytes) << 1);
+}
+
+static const RepackEntry* cache_lookup(const std::unordered_map<const void*, RepackEntry>& cache,
+                                       const void* orig_data, int64_t K, int64_t N,
+                                       int kind, uint64_t fp) {
+    auto it = cache.find(orig_data);
+    if (it == cache.end())
+        return nullptr;
+    const RepackEntry& e = it->second;
+    return (e.K == K && e.N == N && e.kind == kind && e.fingerprint == fp) ? &e : nullptr;
+}
+
+static void cache_invalidate(std::unordered_map<const void*, RepackEntry>& cache,
+                             const void* orig_data) {
+    auto it = cache.find(orig_data);
+    if (it != cache.end()) {
+        delete[] it->second.data;
+        cache.erase(it);
+    }
+}
+
+static RepackEntry make_entry(uint8_t* data, size_t size, int64_t K, int64_t N,
+                              int kind, uint64_t fp) {
+    RepackEntry e;
+    e.data = data;
+    e.size = size;
+    e.K = K;
+    e.N = N;
+    e.kind = kind;
+    e.fingerprint = fp;
+    return e;
+}
+
 }  // namespace
 
 namespace forge {
@@ -40,126 +94,86 @@ namespace ops {
 
 const uint8_t* get_repacked_q4_0(const void* orig_data, int64_t K, int64_t N) {
     if (N < 4) return nullptr;  // too small for RM=4 tile
+    constexpr int64_t BE = 32, BS = 18;
+    const uint64_t fp = repack_fingerprint(
+        orig_data, static_cast<size_t>(N) * ((K + BE - 1) / BE) * BS);
 
     std::lock_guard<std::mutex> lock(repack_mutex());
     auto& cache = repack_cache();
-    auto it = cache.find(orig_data);
-    if (it != cache.end()) {
-        // Validate dimensions match
-        if (it->second.K == K && it->second.N == N && it->second.kind == 0) {
-            return it->second.data;
-        }
-        // Dimensions changed (shouldn't happen for same tensor, but handle it)
-        delete[] it->second.data;
-        cache.erase(it);
-    }
+    if (const RepackEntry* e = cache_lookup(cache, orig_data, K, N, 0, fp))
+        return e->data;
+    cache_invalidate(cache, orig_data);
 
     // Repack — forge::cpu::repack_q4_0_weights is in gemm_microkernel.h
     auto result = forge::cpu::repack_q4_0_weights(
         static_cast<const uint8_t*>(orig_data), K, N);
     if (!result.first) return nullptr;
 
-    RepackEntry entry;
-    entry.data = result.first;
-    entry.size = result.second;
-    entry.K = K;
-    entry.N = N;
-    entry.kind = 0;
-    cache[orig_data] = entry;
-    return entry.data;
+    cache[orig_data] = make_entry(result.first, result.second, K, N, 0, fp);
+    return result.first;
 }
 
 const uint8_t* get_repacked_q4_K(const void* orig_data, int64_t K, int64_t N) {
     if (N % 8 != 0 || K % 256 != 0) return nullptr;  // must fit 8x8 tile
+    constexpr int64_t BE = 256, BS = 144;
+    const uint64_t fp = repack_fingerprint(
+        orig_data, static_cast<size_t>(N) * ((K + BE - 1) / BE) * BS);
 
     std::lock_guard<std::mutex> lock(repack_mutex());
     auto& cache = repack_cache();
-    auto it = cache.find(orig_data);
-    if (it != cache.end()) {
-        // Validate dimensions match
-        if (it->second.K == K && it->second.N == N && it->second.kind == 1) {
-            return it->second.data;
-        }
-        // Dimensions changed (shouldn't happen for same tensor, but handle it)
-        delete[] it->second.data;
-        cache.erase(it);
-    }
+    if (const RepackEntry* e = cache_lookup(cache, orig_data, K, N, 1, fp))
+        return e->data;
+    cache_invalidate(cache, orig_data);
 
     // Repack — forge::cpu::repack_q4_K_weights is in gemm_microkernel.h
     auto result = forge::cpu::repack_q4_K_weights(
         static_cast<const uint8_t*>(orig_data), K, N);
     if (!result.first) return nullptr;
 
-    RepackEntry entry;
-    entry.data = result.first;
-    entry.size = result.second;
-    entry.K = K;
-    entry.N = N;
-    entry.kind = 1;
-    cache[orig_data] = entry;
-    return entry.data;
+    cache[orig_data] = make_entry(result.first, result.second, K, N, 1, fp);
+    return result.first;
 }
 
 const uint8_t* get_repacked_q6_K(const void* orig_data, int64_t K, int64_t N) {
     if (N % 8 != 0 || K % 256 != 0) return nullptr;  // must fit 8x8 tile
+    constexpr int64_t BE = 256, BS = 210;
+    const uint64_t fp = repack_fingerprint(
+        orig_data, static_cast<size_t>(N) * ((K + BE - 1) / BE) * BS);
 
     std::lock_guard<std::mutex> lock(repack_mutex());
     auto& cache = repack_cache();
-    auto it = cache.find(orig_data);
-    if (it != cache.end()) {
-        // Validate dimensions match
-        if (it->second.K == K && it->second.N == N && it->second.kind == 2) {
-            return it->second.data;
-        }
-        // Dimensions changed (shouldn't happen for same tensor, but handle it)
-        delete[] it->second.data;
-        cache.erase(it);
-    }
+    if (const RepackEntry* e = cache_lookup(cache, orig_data, K, N, 2, fp))
+        return e->data;
+    cache_invalidate(cache, orig_data);
 
     // Repack — forge::cpu::repack_q6_K_weights is in gemm_microkernel.h
     auto result = forge::cpu::repack_q6_K_weights(
         static_cast<const uint8_t*>(orig_data), K, N);
     if (!result.first) return nullptr;
 
-    RepackEntry entry;
-    entry.data = result.first;
-    entry.size = result.second;
-    entry.K = K;
-    entry.N = N;
-    entry.kind = 2;
-    cache[orig_data] = entry;
-    return entry.data;
+    cache[orig_data] = make_entry(result.first, result.second, K, N, 2, fp);
+    return result.first;
 }
 
 const uint8_t* get_repacked_q4_0_8x8(const void* orig_data, int64_t K, int64_t N) {
     if (N % 8 != 0 || K % 32 != 0) return nullptr;  // must fit 8x8 tile
+    constexpr int64_t BE = 32, BS = 18;
+    const uint64_t fp = repack_fingerprint(
+        orig_data, static_cast<size_t>(N) * ((K + BE - 1) / BE) * BS);
 
     std::lock_guard<std::mutex> lock(repack_mutex());
     auto& cache = repack_cache_8x8();
-    auto it = cache.find(orig_data);
-    if (it != cache.end()) {
-        // Validate dimensions match
-        if (it->second.K == K && it->second.N == N) {
-            return it->second.data;
-        }
-        // Dimensions changed (shouldn't happen for same tensor, but handle it)
-        delete[] it->second.data;
-        cache.erase(it);
-    }
+    if (const RepackEntry* e = cache_lookup(cache, orig_data, K, N, 3, fp))
+        return e->data;
+    cache_invalidate(cache, orig_data);
 
     // Repack — forge::cpu::repack_q4_0_weights_8x8 is in gemm_microkernel.h
     auto result = forge::cpu::repack_q4_0_weights_8x8(
         static_cast<const uint8_t*>(orig_data), K, N);
     if (!result.first) return nullptr;
 
-    RepackEntry entry;
-    entry.data = result.first;
-    entry.size = result.second;
-    entry.K = K;
-    entry.N = N;
-    entry.kind = 3;
-    cache[orig_data] = entry;
-    return entry.data;
+    cache[orig_data] = make_entry(result.first, result.second, K, N, 3, fp);
+    return result.first;
 }
 
 }  // namespace ops
