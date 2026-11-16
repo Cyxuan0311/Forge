@@ -13,7 +13,11 @@
 // ============================================================================
 
 #include <cstddef>
+#include <string>
+#include <unordered_map>
 #include <vector>
+
+#include "forge/tensor.h"
 
 namespace forge {
 namespace tts {
@@ -88,6 +92,18 @@ void silu_inplace(float* x, size_t n);
 
 // GLU gate: input [2*C, T] -> out [C,T], out[c,t] = a * sigmoid(b).
 void glu_1d(const float* x, int C, int T, float* out);
+
+// Dequantize a GGUF tensor to a FP32 vector in PyTorch layout [out,in].
+// Handles FP32/FP16/BF16/Q8_0 (the dtypes present in the IndexTTS GGUF).
+std::vector<float> load_weight_f32(const forge::TensorPtr& t);
+
+// y[r,o] = sum_i x[r,i]*w[o,i] + b[o]; W is [out,in] (PyTorch Linear layout).
+void linear_rows(const float* x, int rows, int in, const float* w, const float* b,
+                 int out, float* y);
+
+// Look up a weight in a name->buffer map; returns nullptr if absent.
+const std::vector<float>* find_weight(
+    const std::unordered_map<std::string, std::vector<float>>& w, const std::string& key);
 
 }  // namespace indextts
 }  // namespace tts

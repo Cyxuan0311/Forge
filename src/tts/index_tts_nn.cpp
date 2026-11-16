@@ -3,10 +3,77 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 
 namespace forge {
 namespace tts {
 namespace indextts {
+
+namespace {
+
+inline float half_to_float_shared(uint16_t h) {
+    const uint32_t sign = (h >> 15) & 1;
+    const uint32_t exp = (h >> 10) & 0x1f;
+    const uint32_t mant = h & 0x3ff;
+    float f;
+    if (exp == 0) f = mant == 0 ? 0.0f : std::ldexp(static_cast<float>(mant), -24);
+    else if (exp == 31) f = std::numeric_limits<float>::infinity();
+    else f = std::ldexp(static_cast<float>(mant + 1024), static_cast<int>(exp) - 25);
+    return sign ? -f : f;
+}
+
+}  // namespace
+
+std::vector<float> load_weight_f32(const TensorPtr& t) {
+    if (!t) return {};
+    if (t->dtype() == DataType::FP32) {
+        const float* p = static_cast<const float*>(t->data());
+        return std::vector<float>(p, p + t->numel());
+    }
+    if (t->dtype() == DataType::FP16 || t->dtype() == DataType::BF16) {
+        const uint16_t* p = static_cast<const uint16_t*>(t->data());
+        std::vector<float> out(t->numel());
+        for (size_t i = 0; i < out.size(); ++i) out[i] = half_to_float_shared(p[i]);
+        return out;
+    }
+    if (t->dtype() != DataType::Q8_0 || t->shape().size() < 1) return {};
+    const int64_t in = t->shape()[t->shape().size() - 1];
+    const int64_t out_n = t->numel() / in;
+    const int64_t blocks = in / 32;
+    const uint8_t* data = static_cast<const uint8_t*>(t->data());
+    std::vector<float> result(static_cast<size_t>(in) * out_n);
+    for (int64_t n = 0; n < out_n; ++n) {
+        const uint8_t* row = data + n * blocks * 34;
+        float* dst = &result[static_cast<size_t>(n) * in];
+        for (int64_t b = 0; b < blocks; ++b) {
+            const uint8_t* blk = row + b * 34;
+            const float scale = half_to_float_shared(static_cast<uint16_t>(blk[0] | (blk[1] << 8)));
+            for (int i = 0; i < 32; ++i)
+                dst[b * 32 + i] = scale * static_cast<float>(static_cast<int8_t>(blk[2 + i]));
+        }
+    }
+    return result;
+}
+
+void linear_rows(const float* x, int rows, int in, const float* w, const float* b,
+                 int out, float* y) {
+    for (int r = 0; r < rows; ++r) {
+        const float* xr = x + static_cast<size_t>(r) * in;
+        float* yr = y + static_cast<size_t>(r) * out;
+        for (int o = 0; o < out; ++o) {
+            const float* wr = w + static_cast<size_t>(o) * in;
+            float s = 0.0f;
+            for (int i = 0; i < in; ++i) s += xr[i] * wr[i];
+            yr[o] = s + (b ? b[o] : 0.0f);
+        }
+    }
+}
+
+const std::vector<float>* find_weight(
+    const std::unordered_map<std::string, std::vector<float>>& w, const std::string& key) {
+    auto it = w.find(key);
+    return it == w.end() ? nullptr : &it->second;
+}
 
 void relu_inplace(float* x, size_t n) {
     for (size_t i = 0; i < n; ++i) x[i] = std::max(0.0f, x[i]);

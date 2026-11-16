@@ -412,7 +412,8 @@ add_library(forge_tts STATIC src/tts/tts_codec.cpp src/tts/tts_engine.cpp
                                 # operators + GPT backbone + sampler + encoder)
                                 src/tts/index_tts_audio.cpp src/tts/index_tts_nn.cpp
                                 src/tts/index_tts_gpt.cpp src/tts/index_tts_sampler.cpp
-                                src/tts/index_tts_campplus.cpp src/tts/index_tts_w2v.cpp)
+                                src/tts/index_tts_campplus.cpp src/tts/index_tts_w2v.cpp
+                                src/tts/index_tts_codec.cpp)
 target_include_directories(forge_tts PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 if(CUDAToolkit_FOUND)
   # Codec GPU path: small device kernels (norm/rope/snake/attention/depthwise
