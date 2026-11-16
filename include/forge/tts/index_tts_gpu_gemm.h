@@ -39,6 +39,15 @@ public:
     // Upload every vector in a module weight map.
     void register_all(const std::unordered_map<std::string, std::vector<float>>& w);
 
+    // Device pointer of a registered weight (nullptr if not uploaded).
+    const float* device_weight(const std::string& name) const;
+    // Register an arbitrary host buffer and return its device pointer.
+    const float* upload(const std::string& name, const std::vector<float>& host);
+
+#ifdef USE_CUDA
+    cublasHandle_t cublas() const { return handle_; }
+#endif
+
     // y[r,o] = sum_i x[r,i] * W[o,i] + b[o]  (host FP32, PyTorch Linear layout).
     // W must have been registered; b may be null. Falls back to the CPU
     // implementation when CUDA is unavailable.

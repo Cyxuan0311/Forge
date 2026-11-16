@@ -106,12 +106,21 @@ bool IndexTtsDiT::load(GgufModel& gguf, std::string* err) {
     auto& gpu = GpuGemm::get();
     gpu.register_all(w_);
     gpu.register_all(wn_w_);
+
+    // Try the fully device-resident forward. If CUDA is unavailable it simply
+    // stays disabled and the CPU path below handles the call.
+    auto dev = std::make_unique<IndexTtsDiTGpu>();
+    if (dev->init(w_, wn_w_)) gpu_ = std::move(dev);
     return true;
 }
 
 bool IndexTtsDiT::forward(const float* x, const float* prompt_x, int T,
                           float t, const float* style, const float* cond,
                           std::vector<float>& out, std::string* err) {
+    if (gpu_ && gpu_->supported()) {
+        out.resize(static_cast<size_t>(T) * MEL);
+        if (gpu_->forward(x, prompt_x, T, t, style, cond, out.data())) return true;
+    }
     auto W = [&](const std::string& k) { return find_weight(w_, k); };
     auto WN = [&](const std::string& k) { return find_weight(wn_w_, k); };
     auto& gpu = GpuGemm::get();

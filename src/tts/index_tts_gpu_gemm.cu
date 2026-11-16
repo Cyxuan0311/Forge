@@ -89,6 +89,23 @@ void GpuGemm::register_all(const std::unordered_map<std::string, std::vector<flo
     for (const auto& kv : w) register_weight(kv.first, kv.second);
 }
 
+const float* GpuGemm::device_weight(const std::string& name) const {
+#ifdef USE_CUDA
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = by_name_.find(name);
+    if (it == by_name_.end()) return nullptr;
+    auto wi = weights_.find(it->second);
+    return wi == weights_.end() ? nullptr : static_cast<const float*>(wi->second.ptr);
+#else
+    (void)name; return nullptr;
+#endif
+}
+
+const float* GpuGemm::upload(const std::string& name, const std::vector<float>& host) {
+    register_weight(name, host);
+    return device_weight(name);
+}
+
 void GpuGemm::linear(const float* x, int rows, int in, const float* W, const float* b,
                      int out, float* y) {
 #ifdef USE_CUDA

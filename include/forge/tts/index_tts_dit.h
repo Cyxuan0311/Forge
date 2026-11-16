@@ -3,11 +3,13 @@
 // IndexTTS 2.5 CFM DiT estimator: one denoiser forward
 // (x, prompt_x, t, style, cond) -> predicted velocity [B,80,T].
 
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 #include "forge/gguf_model.h"
+#include "forge/tts/index_tts_dit_gpu.h"
 
 namespace forge {
 namespace tts {
@@ -28,6 +30,7 @@ private:
     // weight_norm factors folded once at load time (previously recomputed on
     // every forward, which also produced fresh host pointers on the GPU path).
     std::unordered_map<std::string, std::vector<float>> wn_w_;
+    std::unique_ptr<IndexTtsDiTGpu> gpu_;
 };
 
 }  // namespace indextts
