@@ -9,6 +9,30 @@ namespace forge {
 namespace tts {
 namespace indextts {
 
+namespace {
+
+// SplitMix64 Gaussian RNG: deterministic, platform-independent. The official
+// path uses torch.randn; exact noise samples are not reproducible across
+// frameworks, but the flow-matching result is stable for a fixed draw.
+struct GaussianRng {
+    uint64_t s;
+    explicit GaussianRng(uint64_t seed) : s(seed) {}
+    uint32_t next_u32() {
+        s += 0x9E3779B97F4A7C15ull;
+        uint64_t z = s;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+        return static_cast<uint32_t>((z ^ (z >> 31)) >> 32);
+    }
+    float next_gauss() {
+        const float u1 = std::max((next_u32() + 0.5f) / 4294967296.0f, 1e-7f);
+        const float u2 = (next_u32() + 0.5f) / 4294967296.0f;
+        return std::sqrt(-2.0f * std::log(u1)) * std::cos(6.28318530718f * u2);
+    }
+};
+
+}  // namespace
+
 bool IndexTtsS2mel::load(GgufModel& gguf, std::string* err) {
     w_.clear();
     for (const auto& name : gguf.tensor_names()) {
@@ -89,6 +113,65 @@ bool IndexTtsS2mel::regulate(const float* sem, int T, int target_frames,
     for (int t = 0; t < target_frames; ++t)
         for (int ch = 0; ch < C; ++ch)
             out[static_cast<size_t>(t) * C + ch] = c[static_cast<size_t>(ch) * target_frames + t];
+    return true;
+}
+
+bool IndexTtsS2mel::flow_synthesize(const float* mu, int total_frames,
+                                    const float* prompt_mel, int prompt_frames,
+                                    const float* style, int steps, float cfg_rate,
+                                    uint64_t seed, std::vector<float>& mel,
+                                    std::string* err) {
+    constexpr int MEL = 80;
+    const int T = total_frames;
+    if (T <= 0) { if (err) *err = "s2mel: empty frames"; return false; }
+
+    // z ~ N(0,1) [MEL, T] channels-first (official: [B, in_channels, T]).
+    GaussianRng rng(seed);
+    std::vector<float> z(static_cast<size_t>(MEL) * T);
+    for (size_t i = 0; i < z.size(); ++i) z[i] = rng.next_gauss();
+
+    // prompt_x: reference mel in first prompt_frames, zeros elsewhere;
+    // x[..., :prompt_len] = 0 (official solve_euler).
+    std::vector<float> prompt_x(static_cast<size_t>(MEL) * T, 0.0f);
+    for (int f = 0; f < prompt_frames && f < T; ++f)
+        for (int c = 0; c < MEL; ++c)
+            prompt_x[static_cast<size_t>(c) * T + f] = prompt_mel[static_cast<size_t>(f) * MEL + c];
+    for (int f = 0; f < prompt_frames && f < T; ++f)
+        for (int c = 0; c < MEL; ++c) z[static_cast<size_t>(c) * T + f] = 0.0f;
+
+    const float dt = 1.0f / steps;
+    std::vector<float> x = z;
+    for (int step = 0; step < steps; ++step) {
+        const float t = step * dt;
+        // DiT forward expects [T,MEL] (mel frames x channels) for x/prompt_x.
+        std::vector<float> xr(static_cast<size_t>(T) * MEL), pr(static_cast<size_t>(T) * MEL);
+        for (int f = 0; f < T; ++f)
+            for (int c = 0; c < MEL; ++c) {
+                xr[static_cast<size_t>(f) * MEL + c] = x[static_cast<size_t>(c) * T + f];
+                pr[static_cast<size_t>(f) * MEL + c] = prompt_x[static_cast<size_t>(c) * T + f];
+            }
+        std::vector<float> vel;
+        if (!dit_.forward(xr.data(), pr.data(), T, t, style, mu, vel, err)) return false;
+        // CFG: velocity = (1+r)*v(cond) - r*v(null cond/style=0)
+        if (cfg_rate > 0.0f) {
+            std::vector<float> zstyle(192, 0.0f), zmu(static_cast<size_t>(T) * 512, 0.0f);
+            std::vector<float> vel_null;
+            if (!dit_.forward(xr.data(), pr.data(), T, t, zstyle.data(), zmu.data(),
+                              vel_null, err)) return false;
+            for (size_t i = 0; i < vel.size() && i < vel_null.size(); ++i)
+                vel[i] = (1.0f + cfg_rate) * vel[i] - cfg_rate * vel_null[i];
+        }
+        for (size_t i = 0; i < x.size() && i < vel.size(); ++i) x[i] += dt * vel[i];
+        // re-zero prompt region after each step
+        for (int f = 0; f < prompt_frames && f < T; ++f)
+            for (int c = 0; c < MEL; ++c) x[static_cast<size_t>(c) * T + f] = 0.0f;
+    }
+    // official: vc_target = result[..., prompt_len:] -> [T-prompt, MEL]
+    const int out_frames = T - prompt_frames;
+    mel.assign(static_cast<size_t>(out_frames) * MEL, 0.0f);
+    for (int f = 0; f < out_frames; ++f)
+        for (int c = 0; c < MEL; ++c)
+            mel[static_cast<size_t>(f) * MEL + c] = x[static_cast<size_t>(c) * T + prompt_frames + f];
     return true;
 }
 

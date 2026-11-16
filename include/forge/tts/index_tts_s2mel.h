@@ -3,11 +3,13 @@
 // IndexTTS 2.5 s2mel: length regulator + CFM flow matching.
 // Semantic features (from codec + reference) -> mel [frames, 80].
 
+#include <cstdint>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 #include "forge/gguf_model.h"
+#include "forge/tts/index_tts_dit.h"
 
 namespace forge {
 namespace tts {
@@ -21,8 +23,24 @@ public:
     bool regulate(const float* sem, int T, int target_frames,
                   std::vector<float>& out, std::string* err = nullptr);
 
+    // CFM Euler synthesis: given the conditioned semantic sequence `mu`
+    // [total_frames,512], the reference mel prompt [prompt_frames,80], and the
+    // 192-dim speaker style, run 25 denoising steps and return mel [frames,80]
+    // for the generated region (prompt frames removed).
+    bool flow_synthesize(const float* mu, int total_frames,
+                         const float* prompt_mel, int prompt_frames,
+                         const float* style, int steps, float cfg_rate,
+                         uint64_t seed, std::vector<float>& mel,
+                         std::string* err = nullptr);
+
+    // Load the DiT estimator weights (part of s2mel.cfm.estimator.*).
+    bool load_dit(GgufModel& gguf, std::string* err = nullptr) {
+        return dit_.load(gguf, err);
+    }
+
 private:
     std::unordered_map<std::string, std::vector<float>> w_;
+    IndexTtsDiT dit_;
 };
 
 }  // namespace indextts
