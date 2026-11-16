@@ -223,6 +223,50 @@ void softmax_rows(const float* x, float* out, int rows, int dim) {
     }
 }
 
+void layer_norm_rows(const float* x, float* out, int rows, int dim,
+                     const float* gamma, const float* beta, float eps) {
+    for (int r = 0; r < rows; ++r) {
+        const float* in = x + static_cast<size_t>(r) * dim;
+        float* o = out + static_cast<size_t>(r) * dim;
+        float mean = 0.0f;
+        for (int i = 0; i < dim; ++i) mean += in[i];
+        mean /= dim;
+        float var = 0.0f;
+        for (int i = 0; i < dim; ++i) var += (in[i] - mean) * (in[i] - mean);
+        var /= dim;
+        const float inv = 1.0f / std::sqrt(var + eps);
+        for (int i = 0; i < dim; ++i) {
+            float v = (in[i] - mean) * inv;
+            if (gamma) v *= gamma[i];
+            if (beta) v += beta[i];
+            o[i] = v;
+        }
+    }
+}
+
+void gelu_inplace(float* x, size_t n) {
+    // PyTorch GELU exact uses erf: 0.5*x*(1+erf(x/sqrt(2))).
+    static const float kInvSqrt2 = 0.7071067811865476f;
+    for (size_t i = 0; i < n; ++i)
+        x[i] = 0.5f * x[i] * (1.0f + std::erf(x[i] * kInvSqrt2));
+}
+
+void silu_inplace(float* x, size_t n) {
+    for (size_t i = 0; i < n; ++i)
+        x[i] = x[i] / (1.0f + std::exp(-x[i]));
+}
+
+void glu_1d(const float* x, int C, int T, float* out) {
+    // x layout [2C, T]: first C rows are gates a, next C rows are b.
+    for (int c = 0; c < C; ++c) {
+        const float* a = x + static_cast<size_t>(c) * T;
+        const float* b = x + static_cast<size_t>(C + c) * T;
+        float* o = out + static_cast<size_t>(c) * T;
+        for (int t = 0; t < T; ++t)
+            o[t] = a[t] / (1.0f + std::exp(-b[t]));
+    }
+}
+
 }  // namespace indextts
 }  // namespace tts
 }  // namespace forge

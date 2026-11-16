@@ -76,6 +76,19 @@ void global_avg_pool2d(const float* x, int C, int H, int W, float* out);
 // Softmax over the last `dim` elements of a row-major buffer of shape [rows, dim].
 void softmax_rows(const float* x, float* out, int rows, int dim);
 
+// Layer normalization over the last dimension: x/out [rows, dim], eps.
+void layer_norm_rows(const float* x, float* out, int rows, int dim,
+                     const float* gamma, const float* beta, float eps = 1e-5f);
+
+// GELU (exact, erf-based), in place.
+void gelu_inplace(float* x, size_t n);
+
+// SiLU / swish: x * sigmoid(x), in place.
+void silu_inplace(float* x, size_t n);
+
+// GLU gate: input [2*C, T] -> out [C,T], out[c,t] = a * sigmoid(b).
+void glu_1d(const float* x, int C, int T, float* out);
+
 }  // namespace indextts
 }  // namespace tts
 }  // namespace forge
