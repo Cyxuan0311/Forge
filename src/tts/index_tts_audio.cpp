@@ -349,7 +349,10 @@ void kaldi_fbank(const float* audio, size_t n, int sample_rate,
             re[i] = (src[i] - mean) - 0.97f * (src[i - 1] - mean);
         re[0] = (src[0] - mean) * (1.0f - 0.97f);
         for (int i = 0; i < win; ++i) re[i] *= window[i];
-        // zero-pad to padded_window_size
+        // Zero-pad the FFT buffers to padded_window_size. Without clearing the
+        // tail of `re`, output bins from the previous frame feed back into the
+        // next FFT and grow without bound (torchaudio's fbank zero-pads).
+        std::fill(re.begin() + win, re.end(), 0.0f);
         std::fill(im.begin(), im.end(), 0.0f);
         fft_radix2(re.data(), im.data(), padded, false);
         // power spectrum -> mel -> log with float-eps clamp
@@ -496,17 +499,27 @@ void seamless_m4t_fbank(const float* audio, size_t n, int sr,
 void stack_w2v_features(const float* feat80, int frames,
                         std::vector<float>& stacked, int& stacked_frames,
                         std::vector<int>* attention_mask) {
-    stacked_frames = frames / 2;
-    stacked.assign(static_cast<size_t>(stacked_frames) * 160, 0.0f);
+    // SeamlessM4TFeatureExtractor pads the *feature array* to
+    // pad_to_multiple_of=2 with padding_value=1.0 before the stride=2 stacking.
+    // The resulting final stack therefore has its second half filled with 1.0
+    // and carries attention_mask=0. Without this the engine produces one fewer
+    // w2v frame than the official pipeline (67 vs 68 for a 1.36 s prompt).
+    const bool needs_pad = (frames % 2) != 0;
+    stacked_frames = (frames + (needs_pad ? 1 : 0)) / 2;
+    stacked.assign(static_cast<size_t>(stacked_frames) * 160, 1.0f);
     if (attention_mask) {
         attention_mask->assign(static_cast<size_t>(stacked_frames), 1);
-        if (stacked_frames > 0 && (frames % 2) != 0) (*attention_mask)[stacked_frames - 1] = 0;
+        if (needs_pad) (*attention_mask)[stacked_frames - 1] = 0;
     }
     for (int s = 0; s < stacked_frames; ++s) {
-        std::memcpy(&stacked[static_cast<size_t>(s) * 160],
-                    &feat80[static_cast<size_t>(2 * s) * 80], 80 * sizeof(float));
-        std::memcpy(&stacked[static_cast<size_t>(s) * 160 + 80],
-                    &feat80[static_cast<size_t>(2 * s + 1) * 80], 80 * sizeof(float));
+        const int i0 = 2 * s;
+        const int i1 = i0 + 1;
+        if (i0 < frames)
+            std::memcpy(&stacked[static_cast<size_t>(s) * 160],
+                        &feat80[static_cast<size_t>(i0) * 80], 80 * sizeof(float));
+        if (i1 < frames)
+            std::memcpy(&stacked[static_cast<size_t>(s) * 160 + 80],
+                        &feat80[static_cast<size_t>(i1) * 80], 80 * sizeof(float));
     }
 }
 

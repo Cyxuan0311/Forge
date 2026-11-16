@@ -117,6 +117,7 @@ bool IndexTtsEngine::load(const TtsPaths& paths, const TtsRunConfig& cfg, std::s
         return true;
     };
     if (!load_all(w2v_.load(gguf_), "w2v")) return false;
+    if (!load_all(emo_.load(gguf_), "emo")) return false;
     if (!load_all(campplus_.load(gguf_), "campplus")) return false;
     if (!load_all(gpt_.load(gguf_), "gpt")) return false;
     if (!load_all(emb_.load(gguf_), "embeddings")) return false;
@@ -186,6 +187,18 @@ bool IndexTtsEngine::prepare_reference(std::string* err) {
         }
         if (!w2v_.encode(stacked.data(), mask.data(), sframes, spk_cond_, err)) return false;
         spk_frames_ = sframes;
+    }
+
+    // ---- emotion conditioning -----------------------------------------
+    // Official default: emo_audio_prompt = spk_audio_prompt and alpha = 1.0,
+    // so merge_emovec(spk, spk) collapses to get_emovec(spk). The resulting
+    // vector is added to the speaker-conditioning row in build_prefill().
+    {
+        std::string eerr;
+        if (!emo_.embed(spk_cond_.data(), spk_frames_, emo_vec_, &eerr)) {
+            if (err) *err = "emotion conditioning failed: " + eerr;
+            return false;
+        }
     }
 
     // ---- CAM++ global style -------------------------------------------
@@ -263,8 +276,8 @@ bool IndexTtsEngine::synthesize(const std::string& text, TtsResult* out, std::st
 
     // ---- 2. GPT prefill + autoregressive mel-code sampling -------------
     gpt_.reset_cache();
-    auto prefill = emb_.build_prefill(style_.data(), nullptr, text_tokens, lang_row,
-                                      gpt_.config());
+    auto prefill = emb_.build_prefill(style_.data(), emo_vec_.data(), text_tokens,
+                                      lang_row, gpt_.config());
     if (!prefill) {
         if (err) *err = "indextts: failed to build GPT prefill";
         return false;

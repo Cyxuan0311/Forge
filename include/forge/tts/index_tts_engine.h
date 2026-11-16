@@ -21,6 +21,7 @@
 #include "forge/tts/index_tts_bigvgan.h"
 #include "forge/tts/index_tts_campplus.h"
 #include "forge/tts/index_tts_codec.h"
+#include "forge/tts/index_tts_emo.h"
 #include "forge/tts/index_tts_gpt.h"
 #include "forge/tts/index_tts_s2mel.h"
 #include "forge/tts/index_tts_sampler.h"
@@ -48,6 +49,7 @@ private:
 
     GgufModel gguf_;
     IndexTtsW2v w2v_;
+    IndexTtsEmo emo_;
     IndexTtsCampplus campplus_;
     IndexTtsGpt gpt_;
     IndexTtsGptEmbeddings emb_;
@@ -63,6 +65,7 @@ private:
     // Cached reference conditioning.
     std::vector<float> spk_cond_;      // [spk_frames, 1024]
     int spk_frames_ = 0;
+    std::vector<float> emo_vec_;       // [1280] = get_emovec(spk_cond_)
     std::vector<float> style_;         // [192]
     std::vector<float> ref_mel_;       // [ref_mel_frames, 80]
     int ref_mel_frames_ = 0;
