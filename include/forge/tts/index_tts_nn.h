@@ -90,6 +90,9 @@ void gelu_inplace(float* x, size_t n);
 // SiLU / swish: x * sigmoid(x), in place.
 void silu_inplace(float* x, size_t n);
 
+// Mish: x * tanh(softplus(x)), in place.
+void mish_inplace(float* x, size_t n);
+
 // GLU gate: input [2*C, T] -> out [C,T], out[c,t] = a * sigmoid(b).
 void glu_1d(const float* x, int C, int T, float* out);
 

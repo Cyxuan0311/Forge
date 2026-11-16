@@ -323,6 +323,15 @@ void silu_inplace(float* x, size_t n) {
         x[i] = x[i] / (1.0f + std::exp(-x[i]));
 }
 
+void mish_inplace(float* x, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        const float v = x[i];
+        // softplus(v) = log(1+exp(v)), stable form
+        const float sp = v > 20.0f ? v : std::log(1.0f + std::exp(v));
+        x[i] = v * std::tanh(sp);
+    }
+}
+
 void glu_1d(const float* x, int C, int T, float* out) {
     // x layout [2C, T]: first C rows are gates a, next C rows are b.
     for (int c = 0; c < C; ++c) {
