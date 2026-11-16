@@ -407,7 +407,12 @@ endif()
 # orpheus (llama + SNAC decoder).
 add_library(forge_tts STATIC src/tts/tts_codec.cpp src/tts/tts_engine.cpp
                                 src/tts/tts_backbone.cpp src/tts/qwen3tts_engine.cpp
-                                src/tts/orpheus_engine.cpp src/tts/snac_decoder.cpp)
+                                src/tts/orpheus_engine.cpp src/tts/snac_decoder.cpp
+                                # IndexTTS 2.5 (independent subsystem: DSP/NN
+                                # operators + GPT backbone + sampler + encoder)
+                                src/tts/index_tts_audio.cpp src/tts/index_tts_nn.cpp
+                                src/tts/index_tts_gpt.cpp src/tts/index_tts_sampler.cpp
+                                src/tts/index_tts_campplus.cpp)
 target_include_directories(forge_tts PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 if(CUDAToolkit_FOUND)
   # Codec GPU path: small device kernels (norm/rope/snake/attention/depthwise

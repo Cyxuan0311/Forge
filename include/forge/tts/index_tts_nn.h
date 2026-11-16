@@ -1,0 +1,81 @@
+#pragma once
+
+// ============================================================================
+// Small self-contained NN operators for IndexTTS 2.5 sub-networks (CAM++,
+// w2v-bert conformer, s2mel, BigVGAN). These mirror PyTorch semantics in
+// inference (eval) mode, over row-major FP32 buffers.
+//
+// Only the operators the model actually uses are implemented, to avoid a
+// dependency on a external DNN library. Shapes use PyTorch nn convention:
+//   conv1d weight: [out_ch, in_ch/groups, k]
+//   conv2d weight: [out_ch, in_ch/groups, kh, kw]
+//   batchnorm: inference with running_mean/running_var/weight/bias
+// ============================================================================
+
+#include <cstddef>
+#include <vector>
+
+namespace forge {
+namespace tts {
+namespace indextts {
+
+// Elementwise x = max(x, 0), in place.
+void relu_inplace(float* x, size_t n);
+
+// x = x * scale + bias, in place (bias may be null).
+void scale_bias_inplace(float* x, size_t n, float scale, const float* bias);
+
+// Batch normalization (inference): y = (x - mean) / sqrt(var + eps) * gamma + beta.
+// Channels are the second dimension: x shape [C, T] row-major (channels-first).
+void batch_norm_1d(float* x, int C, int T, const float* mean, const float* var,
+                   const float* gamma, const float* beta, float eps = 1e-5f);
+
+// Batch normalization over 4D NCHW tensor: x shape [N,C,H,W].
+void batch_norm_2d(float* x, int N, int C, int H, int W, const float* mean,
+                   const float* var, const float* gamma, const float* beta,
+                   float eps = 1e-5f);
+
+// 1D convolution (channels-first). Input [C_in, T_in], weight [C_out, C_in/groups, K],
+// bias [C_out] (may be null). Output length = (T_in + 2*pad - dilation*(K-1) - 1)/stride + 1.
+// Output is written into `out` with shape [C_out, T_out].
+void conv1d(const float* x, int C_in, int T_in, const float* w, const float* b,
+            int C_out, int K, int stride, int pad, int dilation, int groups,
+            float* out, int& T_out);
+
+// 1D transposed convolution ("conv1d transpose" / ConvTranspose1d).
+// Input [C_in, T_in], weight [C_in, C_out/groups, K], bias [C_out].
+// Output length = (T_in-1)*stride - 2*pad + dilation*(K-1) + output_pad + 1.
+void conv1d_transpose(const float* x, int C_in, int T_in, const float* w, const float* b,
+                      int C_out, int K, int stride, int pad, int output_pad,
+                      int dilation, int groups, float* out, int& T_out);
+
+// 2D convolution (channels-first NCHW), no groups.
+// Input [C_in,H,W], weight [C_out,C_in,kh,kw], bias [C_out] (may be null).
+// Padding and stride apply equally to both spatial dims. Output dims returned.
+void conv2d(const float* x, int C_in, int H, int W, const float* w,
+            const float* b, int C_out, int kh, int kw, int stride_h, int stride_w,
+            int pad_h, int pad_w, float* out, int& H_out, int& W_out);
+
+// 2D transposed convolution (ConvTranspose2d), stride/pad symmetric, no groups.
+// Input [C_in,H,W], weight [C_in,C_out,kh,kw], bias [C_out].
+void conv2d_transpose(const float* x, int C_in, int H, int W, const float* w,
+                      const float* b, int C_out, int kh, int kw, int stride, int pad,
+                      int output_pad, float* out, int& H_out, int& W_out);
+
+// Convenience: conv2d with stride=1, pad=0.
+void conv2d_valid(const float* x, int C_in, int H, int W, const float* w,
+                  const float* b, int C_out, int kh, int kw, float* out,
+                  int& H_out, int& W_out);
+
+// Global average pooling over time: x [C,T] -> out [C].
+void global_avg_pool1d(const float* x, int C, int T, float* out);
+
+// Global average pooling over spatial: x [C,H,W] -> out [C].
+void global_avg_pool2d(const float* x, int C, int H, int W, float* out);
+
+// Softmax over the last `dim` elements of a row-major buffer of shape [rows, dim].
+void softmax_rows(const float* x, float* out, int rows, int dim);
+
+}  // namespace indextts
+}  // namespace tts
+}  // namespace forge
