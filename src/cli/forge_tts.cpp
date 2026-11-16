@@ -51,8 +51,15 @@ void print_usage() {
         << "\n"
         << "Utterance:\n"
         << "      --voice <name>       orpheus voice tag, e.g. tara\n"
-        << "      --tts-lang <name>    qwen3tts language hint, e.g. chinese\n"
+        << "      --tts-lang <name>    language hint (qwen3tts: chinese; indextts2.5:\n"
+        << "                           zh, en, ja, es, ar, ...)\n"
         << "      --tts-speaker <name> qwen3tts speaker token, or 'none' to disable\n"
+        << "      --ref-audio <path>   reference WAV for zero-shot cloning\n"
+        << "                           (indextts2.5)\n"
+        << "      --tokenizer <path>   tiktoken vocab (indextts2.5, e.g.\n"
+        << "                           multilingual_zh_ja_yue_char_del.tiktoken)\n"
+        << "      --text-tokens <ids>  comma-separated pre-tokenized text ids\n"
+        << "                           (skips the tokenizer)\n"
         << "  -n, --max-frames <n>     frame cap (unset = the engine's default)\n"
         << "\n"
         << "Sampling (unset = the engine's default):\n"
@@ -124,6 +131,7 @@ struct Overrides {
     std::optional<int> top_k, repeat_last_n, max_frames, n_gpu_layers, threads;
     std::optional<uint64_t> seed;
     std::string voice, language, speaker;
+    std::string ref_audio, tokenizer, text_tokens;
     bool speaker_clear = false;
 };
 
@@ -146,6 +154,19 @@ void apply_overrides(forge::TtsRunConfig* cfg, const Overrides& ov) {
         cfg->speaker.clear();
     } else if (!ov.speaker.empty()) {
         cfg->speaker = ov.speaker;
+    }
+    if (!ov.ref_audio.empty()) cfg->ref_audio = ov.ref_audio;
+    if (!ov.tokenizer.empty()) cfg->tokenizer_path = ov.tokenizer;
+    if (!ov.text_tokens.empty()) {
+        cfg->text_tokens.clear();
+        size_t i = 0;
+        while (i < ov.text_tokens.size()) {
+            size_t j = ov.text_tokens.find(',', i);
+            if (j == std::string::npos) j = ov.text_tokens.size();
+            const std::string part = trim_str(ov.text_tokens.substr(i, j - i));
+            if (!part.empty()) cfg->text_tokens.push_back(std::stoi(part));
+            i = j + 1;
+        }
     }
 }
 
@@ -198,6 +219,12 @@ int main(int argc, char** argv) {
             ov.language = next("--tts-lang");
         } else if (a == "--tts-speaker") {
             ov.speaker = next("--tts-speaker");
+        } else if (a == "--ref-audio") {
+            ov.ref_audio = next("--ref-audio");
+        } else if (a == "--tokenizer") {
+            ov.tokenizer = next("--tokenizer");
+        } else if (a == "--text-tokens") {
+            ov.text_tokens = next("--text-tokens");
         } else if (a == "--temp") {
             ov.temperature = std::stof(next("--temp"));
         } else if (a == "--top-k") {
@@ -233,8 +260,8 @@ int main(int argc, char** argv) {
         print_usage();
         return 1;
     }
-    if (codes_path.empty() && trim_str(prompt).empty()) {
-        std::cerr << "Error: -p/--prompt is required (or --codes <file>)\n";
+    if (codes_path.empty() && trim_str(prompt).empty() && ov.text_tokens.empty()) {
+        std::cerr << "Error: -p/--prompt is required (or --codes <file>, --text-tokens <ids>)\n";
         print_usage();
         return 1;
     }

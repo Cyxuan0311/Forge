@@ -54,6 +54,17 @@ struct TtsRunConfig {
     std::string language;  // qwen3tts language hint ("chinese", ...)
     std::string speaker;   // qwen3tts speaker token ("vivian", ...)
     int max_frames = 0;    // 0 = engine default
+
+    // ---- Voice-cloning / tokenizer overrides (indextts2.5) ----------------
+    // Reference audio used for zero-shot cloning. Falls back to
+    // TtsPaths::codec when empty so `--snac <wav>` also works as a generic
+    // auxiliary path.
+    std::string ref_audio;
+    // Path to the family's tokenizer vocabulary (IndexTTS multilingual
+    // .tiktoken). Optional: pre-tokenized ids may be supplied instead.
+    std::string tokenizer_path;
+    // Pre-tokenized text override; skips the tokenizer entirely.
+    std::vector<int32_t> text_tokens;
 };
 
 // ---- Output ---------------------------------------------------------------

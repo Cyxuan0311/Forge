@@ -58,11 +58,15 @@ bool IndexTtsS2mel::regulate(const float* sem, int T, int target_frames,
     // Linear(1024->512): [T,1024] -> [T,512]
     std::vector<float> h(static_cast<size_t>(T) * C);
     linear_rows(sem, T, 1024, cw->data(), cb->data(), C, h.data());
-    // nearest interpolate to target_frames: [T,512] -> [target,512]
+    // nearest interpolate to target_frames: [T,512] -> [target,512].
+    // Match torch.nn.functional.interpolate(mode='nearest'): CPU uses a
+    // float32 scale (in/out) and float32 multiply, then truncates. Integer
+    // math differs at exact boundaries (e.g. 55*64/110=32 vs floor(55*0.58)=31).
+    const float scale = static_cast<float>(T) / static_cast<float>(target_frames);
     std::vector<float> hi(static_cast<size_t>(target_frames) * C);
     for (int t = 0; t < target_frames; ++t) {
-        int src = (T > 1) ? static_cast<int>((long long)t * T / target_frames) : 0;
-        src = std::min(src, T - 1);
+        int src = static_cast<int>(static_cast<float>(t) * scale);
+        src = std::min(std::max(src, 0), T - 1);
         std::copy(&h[static_cast<size_t>(src) * C], &h[static_cast<size_t>(src) * C] + C,
                   &hi[static_cast<size_t>(t) * C]);
     }
@@ -120,15 +124,19 @@ bool IndexTtsS2mel::flow_synthesize(const float* mu, int total_frames,
                                     const float* prompt_mel, int prompt_frames,
                                     const float* style, int steps, float cfg_rate,
                                     uint64_t seed, std::vector<float>& mel,
-                                    std::string* err) {
+                                    std::string* err, const float* z0) {
     constexpr int MEL = 80;
     const int T = total_frames;
     if (T <= 0) { if (err) *err = "s2mel: empty frames"; return false; }
 
     // z ~ N(0,1) [MEL, T] channels-first (official: [B, in_channels, T]).
-    GaussianRng rng(seed);
     std::vector<float> z(static_cast<size_t>(MEL) * T);
-    for (size_t i = 0; i < z.size(); ++i) z[i] = rng.next_gauss();
+    if (z0) {
+        std::copy(z0, z0 + z.size(), z.begin());
+    } else {
+        GaussianRng rng(seed);
+        for (size_t i = 0; i < z.size(); ++i) z[i] = rng.next_gauss();
+    }
 
     // prompt_x: reference mel in first prompt_frames, zeros elsewhere;
     // x[..., :prompt_len] = 0 (official solve_euler).
@@ -152,16 +160,23 @@ bool IndexTtsS2mel::flow_synthesize(const float* mu, int total_frames,
             }
         std::vector<float> vel;
         if (!dit_.forward(xr.data(), pr.data(), T, t, style, mu, vel, err)) return false;
-        // CFG: velocity = (1+r)*v(cond) - r*v(null cond/style=0)
+        // CFG: velocity = (1+r)*v(cond) - r*v(null cond/style=0). The official
+        // null branch also zeroes prompt_x (stacked_prompt_x = [prompt, 0]).
         if (cfg_rate > 0.0f) {
             std::vector<float> zstyle(192, 0.0f), zmu(static_cast<size_t>(T) * 512, 0.0f);
+            std::vector<float> zpr(static_cast<size_t>(T) * MEL, 0.0f);
             std::vector<float> vel_null;
-            if (!dit_.forward(xr.data(), pr.data(), T, t, zstyle.data(), zmu.data(),
+            if (!dit_.forward(xr.data(), zpr.data(), T, t, zstyle.data(), zmu.data(),
                               vel_null, err)) return false;
             for (size_t i = 0; i < vel.size() && i < vel_null.size(); ++i)
                 vel[i] = (1.0f + cfg_rate) * vel[i] - cfg_rate * vel_null[i];
         }
-        for (size_t i = 0; i < x.size() && i < vel.size(); ++i) x[i] += dt * vel[i];
+        // dit_.forward returns velocity frames-first [T,MEL]; x is channels-first
+        // [MEL,T]. Transpose before the Euler update.
+        for (int f = 0; f < T; ++f)
+            for (int c = 0; c < MEL; ++c)
+                x[static_cast<size_t>(c) * T + f] +=
+                    dt * vel[static_cast<size_t>(f) * MEL + c];
         // re-zero prompt region after each step
         for (int f = 0; f < prompt_frames && f < T; ++f)
             for (int c = 0; c < MEL; ++c) x[static_cast<size_t>(c) * T + f] = 0.0f;

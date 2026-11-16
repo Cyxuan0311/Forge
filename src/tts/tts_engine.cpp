@@ -11,20 +11,22 @@
 #include <cctype>
 
 #include "forge/logger.h"
+#include "forge/tts/index_tts_engine.h"
 #include "forge/tts/orpheus_engine.h"
 #include "forge/tts/qwen3tts_engine.h"
-
 namespace forge {
 
 namespace {
 
 std::unique_ptr<TtsEngine> make_qwen3tts() { return std::make_unique<Qwen3TtsEngine>(); }
 std::unique_ptr<TtsEngine> make_orpheus() { return std::make_unique<OrpheusEngine>(); }
+std::unique_ptr<TtsEngine> make_indextts() { return std::make_unique<tts::indextts::IndexTtsEngine>(); }
 
 void register_builtins() {
     auto& reg = TtsEngineRegistry::instance();
     reg.add("qwen3tts", &make_qwen3tts);
     reg.add("orpheus", &make_orpheus);
+    reg.add("indextts2.5", &make_indextts);
 }
 
 // Built-in registration runs before main via static initialisation; the
@@ -98,6 +100,8 @@ std::unique_ptr<TtsEngine> detect_tts_engine(const TtsPaths& paths, std::string*
     // report the flag it is missing instead of "unknown model".
     if (contains(paths.model, "orpheus")) return reg.create("orpheus");
     if (contains(paths.model, "qwen")) return reg.create("qwen3tts");
+    if (contains(paths.model, "indextts") || contains(paths.model, "index-tts"))
+        return reg.create("indextts2.5");
 
     if (err) {
         std::string avail;

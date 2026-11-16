@@ -24,6 +24,7 @@
 #include "forge/tts/index_tts_gpt.h"
 #include "forge/tts/index_tts_s2mel.h"
 #include "forge/tts/index_tts_sampler.h"
+#include "forge/tts/index_tts_tokenizer.h"
 #include "forge/tts/index_tts_w2v.h"
 #include "forge/tts/tts_engine.h"
 
@@ -41,6 +42,10 @@ public:
                     std::string* err = nullptr) override;
 
 private:
+    // Encodes the reference audio once (w2v cond + campplus style + ref mel +
+    // prompt condition) so synthesize() only runs the per-utterance path.
+    bool prepare_reference(std::string* err);
+
     GgufModel gguf_;
     IndexTtsW2v w2v_;
     IndexTtsCampplus campplus_;
@@ -49,10 +54,19 @@ private:
     IndexTtsCodec codec_;
     IndexTtsS2mel s2mel_;
     IndexTtsBigVgan bigvgan_;
+    std::unique_ptr<IndexTtsTokenizer> tokenizer_;
 
     std::string ref_audio_;
     TtsRunConfig cfg_;
     bool loaded_ = false;
+
+    // Cached reference conditioning.
+    std::vector<float> spk_cond_;      // [spk_frames, 1024]
+    int spk_frames_ = 0;
+    std::vector<float> style_;         // [192]
+    std::vector<float> ref_mel_;       // [ref_mel_frames, 80]
+    int ref_mel_frames_ = 0;
+    std::vector<float> prompt_cond_;   // [ref_mel_frames, 512]
 };
 
 }  // namespace indextts

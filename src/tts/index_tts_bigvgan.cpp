@@ -16,7 +16,7 @@ namespace {
 constexpr int MEL = 80;
 constexpr int INIT = 1536;
 constexpr int N_UP = 6;
-constexpr int UP_RATES[N_UP] = {8, 8, 4, 4, 4, 4};
+constexpr int UP_RATES[N_UP] = {4, 4, 2, 2, 2, 2};
 constexpr int UP_KERNELS[N_UP] = {8, 8, 4, 4, 4, 4};
 constexpr int RES_KERNELS[3] = {3, 7, 11};
 constexpr int RES_DIL[3][3] = {{1, 3, 5}, {1, 3, 5}, {1, 3, 5}};

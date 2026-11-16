@@ -1,6 +1,6 @@
 #pragma once
 
-// IndexTTS 2.5 BigVGAN v2 vocoder: mel [T,80] -> waveform [T*16384] float.
+// IndexTTS 2.5 BigVGAN v2 vocoder: mel [T,80] -> waveform [T*256] float.
 
 #include <string>
 #include <unordered_map>

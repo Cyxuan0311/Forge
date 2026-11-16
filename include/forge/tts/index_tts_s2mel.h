@@ -25,13 +25,19 @@ public:
 
     // CFM Euler synthesis: given the conditioned semantic sequence `mu`
     // [total_frames,512], the reference mel prompt [prompt_frames,80], and the
-    // 192-dim speaker style, run 25 denoising steps and return mel [frames,80]
-    // for the generated region (prompt frames removed).
+    // 192-dim speaker style, run `steps` denoising steps and return mel
+    // [frames,80] for the generated region (prompt frames removed).
+    //
+    // `z0` (optional) is the initial noise in channels-first layout [80,T]
+    // (official `torch.randn([1, 80, T])`). When null, an internal SplitMix64
+    // Gaussian stream seeded by `seed` is used. Injecting z0 lets tests
+    // reproduce the PyTorch reference bit-for-bit.
     bool flow_synthesize(const float* mu, int total_frames,
                          const float* prompt_mel, int prompt_frames,
                          const float* style, int steps, float cfg_rate,
                          uint64_t seed, std::vector<float>& mel,
-                         std::string* err = nullptr);
+                         std::string* err = nullptr,
+                         const float* z0 = nullptr);
 
     // Load the DiT estimator weights (part of s2mel.cfm.estimator.*).
     bool load_dit(GgufModel& gguf, std::string* err = nullptr) {
