@@ -25,6 +25,9 @@ public:
 
 private:
     std::unordered_map<std::string, std::vector<float>> w_;
+    // weight_norm factors folded once at load time (previously recomputed on
+    // every forward, which also produced fresh host pointers on the GPU path).
+    std::unordered_map<std::string, std::vector<float>> wn_w_;
 };
 
 }  // namespace indextts

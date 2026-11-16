@@ -418,7 +418,11 @@ target_include_directories(forge_tts PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 if(CUDAToolkit_FOUND)
   # Codec GPU path: small device kernels (norm/rope/snake/attention/depthwise
   # conv) alongside the GEMMs that already dispatch through forge_ops.
-  target_sources(forge_tts PRIVATE src/tts/tts_cuda_kernels.cu)
+  target_sources(forge_tts PRIVATE src/tts/tts_cuda_kernels.cu
+                                   src/tts/index_tts_gpu_gemm.cu)
+else()
+  # CPU-only builds still need the GpuGemm API (no-op CPU fallback).
+  target_sources(forge_tts PRIVATE src/tts/index_tts_gpu_gemm_stub.cpp)
   target_compile_definitions(forge_tts PUBLIC USE_CUDA)
   target_include_directories(forge_tts PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
   set_target_properties(

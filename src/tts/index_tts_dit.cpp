@@ -5,6 +5,7 @@
 #include <cstring>
 #include <cstdio>
 
+#include "forge/tts/index_tts_gpu_gemm.h"
 #include "forge/tts/index_tts_nn.h"
 
 namespace forge {
@@ -49,6 +50,19 @@ void rope_rows(float* x, int T, int heads, int hd) {
     }
 }
 
+// Fold weight_norm(g,v) into a single conv/linear weight, once at load time.
+void fold_weight_norm(const std::vector<float>& g, const std::vector<float>& v,
+                      std::vector<float>& out) {
+    out.resize(v.size());
+    const size_t oc = g.size(), per = v.empty() ? 0 : v.size() / oc;
+    for (size_t o = 0; o < oc; ++o) {
+        double ss = 0.0;
+        for (size_t k = 0; k < per; ++k) ss += static_cast<double>(v[o * per + k]) * v[o * per + k];
+        const float nm = static_cast<float>(std::sqrt(ss)) + 1e-12f;
+        for (size_t k = 0; k < per; ++k) out[o * per + k] = g[o] * v[o * per + k] / nm;
+    }
+}
+
 // softmax over [rows,dim]
 void softmax2(float* x, int rows, int dim) {
     for (int r = 0; r < rows; ++r) {
@@ -76,6 +90,22 @@ bool IndexTtsDiT::load(GgufModel& gguf, std::string* err) {
         if (err) *err = "dit: incomplete tensors";
         return false;
     }
+
+    // Fold every weight_norm factor once, then upload all weights to the GPU.
+    auto fold = [&](const std::string& p) {
+        const auto* g = find_weight(w_, p + "weight_g");
+        const auto* v = find_weight(w_, p + "weight_v");
+        if (g && v) fold_weight_norm(*g, *v, wn_w_[p + "__folded"]);
+    };
+    fold("wavenet.cond_layer.conv.conv.");
+    fold("final_layer.linear.");
+    for (int i = 0; i < WN_LAYERS; ++i) {
+        fold("wavenet.in_layers." + std::to_string(i) + ".conv.conv.");
+        fold("wavenet.res_skip_layers." + std::to_string(i) + ".conv.conv.");
+    }
+    auto& gpu = GpuGemm::get();
+    gpu.register_all(w_);
+    gpu.register_all(wn_w_);
     return true;
 }
 
@@ -83,6 +113,8 @@ bool IndexTtsDiT::forward(const float* x, const float* prompt_x, int T,
                           float t, const float* style, const float* cond,
                           std::vector<float>& out, std::string* err) {
     auto W = [&](const std::string& k) { return find_weight(w_, k); };
+    auto WN = [&](const std::string& k) { return find_weight(wn_w_, k); };
+    auto& gpu = GpuGemm::get();
 
     // 1. timestep embedding t1: freqs -> MLP(256->512->SiLU->512)
     const auto* tf = W("t_embedder.freqs");
@@ -93,15 +125,15 @@ bool IndexTtsDiT::forward(const float* x, const float* prompt_x, int T,
     timestep_embed(t, *tf, te.data());
     {
         std::vector<float> h(D);
-        linear_rows(te.data(), 1, 256, t0w->data(), t0b->data(), D, h.data());
+        gpu.linear(te.data(), 1, 256, t0w->data(), t0b->data(), D, h.data());
         silu_inplace(h.data(), h.size());
-        linear_rows(h.data(), 1, D, t2w->data(), t2b->data(), D, t1.data());
+        gpu.linear(h.data(), 1, D, t2w->data(), t2b->data(), D, t1.data());
     }
 
     // 2. cond projection 512->512
     const auto* cpw = W("cond_projection.weight"); const auto* cpb = W("cond_projection.bias");
     std::vector<float> condp(static_cast<size_t>(T) * D);
-    linear_rows(cond, T, 512, cpw->data(), cpb->data(), D, condp.data());
+    gpu.linear(cond, T, 512, cpw->data(), cpb->data(), D, condp.data());
 
     // 3. x_in = cat([x(80), prompt_x(80), cond(512), style(192)]) = 864 -> 512
     const auto* mgw = W("cond_x_merge_linear.weight"); const auto* mgb = W("cond_x_merge_linear.bias");
@@ -114,7 +146,7 @@ bool IndexTtsDiT::forward(const float* x, const float* prompt_x, int T,
         for (int c = 0; c < 192; ++c) row[2 * MEL + D + c] = style[c];
     }
     std::vector<float> h(static_cast<size_t>(T) * D);
-    linear_rows(xin.data(), T, 864, mgw->data(), mgb->data(), D, h.data());
+    gpu.linear(xin.data(), T, 864, mgw->data(), mgb->data(), D, h.data());
 
     // 4. Transformer: 13 blocks with adaLN(t1), RoPE, uvit skip connections.
     std::vector<std::vector<float>> skips;  // emitted from first half
@@ -133,7 +165,7 @@ bool IndexTtsDiT::forward(const float* x, const float* prompt_x, int T,
             }
             const auto* sw = W(P + "skip_in_linear.weight");
             const auto* sb = W(P + "skip_in_linear.bias");
-            linear_rows(cat.data(), T, 2 * D, sw->data(), sb->data(), D, h.data());
+            gpu.linear(cat.data(), T, 2 * D, sw->data(), sb->data(), D, h.data());
         }
         // Adaptive LayerNorm helper: gamma,beta from project_layer(t1) split
         auto adaln = [&](const std::string& prefix, const std::vector<float>& in,
@@ -142,7 +174,7 @@ bool IndexTtsDiT::forward(const float* x, const float* prompt_x, int T,
             const auto* pb = W(prefix + "project_layer.bias");
             const auto* gw = W(prefix + "norm.weight");
             std::vector<float> proj(2 * D);
-            linear_rows(t1.data(), 1, D, pw->data(), pb->data(), 2 * D, proj.data());
+            gpu.linear(t1.data(), 1, D, pw->data(), pb->data(), 2 * D, proj.data());
             // RMSNorm
             const float* gamma = gw->data();
             const float* weight = proj.data();
@@ -163,7 +195,7 @@ bool IndexTtsDiT::forward(const float* x, const float* prompt_x, int T,
         adaln(P + "attention_norm.", h, an);
         const auto* qw = W(P + "attention.wqkv.weight");
         std::vector<float> qkv(static_cast<size_t>(T) * 3 * D);
-        linear_rows(an.data(), T, D, qw->data(), nullptr, 3 * D, qkv.data());
+        gpu.linear(an.data(), T, D, qw->data(), nullptr, 3 * D, qkv.data());
         // q,k,v [T,H,HD] (n_head=n_local_heads=8, split into 3x512)
         std::vector<float> q(static_cast<size_t>(T) * H * HD), k(static_cast<size_t>(T) * H * HD),
             v(static_cast<size_t>(T) * H * HD);
@@ -206,17 +238,17 @@ bool IndexTtsDiT::forward(const float* x, const float* prompt_x, int T,
                         outh[static_cast<size_t>(hh * T + i) * HD + d];
         const auto* ow = W(P + "attention.wo.weight");
         std::vector<float> ah(static_cast<size_t>(T) * D);
-        linear_rows(attn.data(), T, D, ow->data(), nullptr, D, ah.data());
+        gpu.linear(attn.data(), T, D, ow->data(), nullptr, D, ah.data());
         for (size_t z = 0; z < ah.size(); ++z) h[z] += ah[z];
         // FFN: adaln -> SiLU(w1)*w3 -> w2
         std::vector<float> fn(static_cast<size_t>(T) * D);
         adaln(P + "ffn_norm.", h, fn);
         std::vector<float> f1(static_cast<size_t>(T) * FF), f3(static_cast<size_t>(T) * FF);
-        linear_rows(fn.data(), T, D, W(P + "feed_forward.w1.weight")->data(), nullptr, FF, f1.data());
-        linear_rows(fn.data(), T, D, W(P + "feed_forward.w3.weight")->data(), nullptr, FF, f3.data());
+        gpu.linear(fn.data(), T, D, W(P + "feed_forward.w1.weight")->data(), nullptr, FF, f1.data());
+        gpu.linear(fn.data(), T, D, W(P + "feed_forward.w3.weight")->data(), nullptr, FF, f3.data());
         for (size_t z = 0; z < f1.size(); ++z) f1[z] = f1[z] / (1.0f + std::exp(-f1[z])) * f3[z];
         std::vector<float> f2(static_cast<size_t>(T) * D);
-        linear_rows(f1.data(), T, FF, W(P + "feed_forward.w2.weight")->data(), nullptr, D, f2.data());
+        gpu.linear(f1.data(), T, FF, W(P + "feed_forward.w2.weight")->data(), nullptr, D, f2.data());
         for (size_t z = 0; z < f2.size(); ++z) h[z] += f2[z];
         if (li < NL / 2) skips.push_back(h);
     }
@@ -226,7 +258,7 @@ bool IndexTtsDiT::forward(const float* x, const float* prompt_x, int T,
         const auto* pw = W(P + "project_layer.weight"); const auto* pb = W(P + "project_layer.bias");
         const auto* gw = W(P + "norm.weight");
         std::vector<float> proj(2 * D);
-        linear_rows(t1.data(), 1, D, pw->data(), pb->data(), 2 * D, proj.data());
+        gpu.linear(t1.data(), 1, D, pw->data(), pb->data(), 2 * D, proj.data());
         for (int i = 0; i < T; ++i) {
             float* row = &h[static_cast<size_t>(i) * D];
             float ss = 0.0f;
@@ -244,13 +276,13 @@ bool IndexTtsDiT::forward(const float* x, const float* prompt_x, int T,
             for (int c = 0; c < MEL; ++c) cat[static_cast<size_t>(i) * (D + MEL) + D + c] = x[static_cast<size_t>(i) * MEL + c];
         }
         std::vector<float> hs(static_cast<size_t>(T) * D);
-        linear_rows(cat.data(), T, D + MEL, W("skip_linear.weight")->data(),
+        gpu.linear(cat.data(), T, D + MEL, W("skip_linear.weight")->data(),
                     W("skip_linear.bias")->data(), D, hs.data());
         h.swap(hs);
     }
     // conv1: 512->512, then wavenet, res_projection, final_layer(adaLN), conv2
     std::vector<float> cw(static_cast<size_t>(T) * WN_CH);
-    linear_rows(h.data(), T, D, W("conv1.weight")->data(), W("conv1.bias")->data(), WN_CH, cw.data());
+    gpu.linear(h.data(), T, D, W("conv1.weight")->data(), W("conv1.bias")->data(), WN_CH, cw.data());
     // wavenet input channels-first [512,T]
     std::vector<float> wx(static_cast<size_t>(WN_CH) * T);
     for (int i = 0; i < T; ++i)
@@ -262,52 +294,35 @@ bool IndexTtsDiT::forward(const float* x, const float* prompt_x, int T,
     timestep_embed(t, *t2f, te2.data());
     {
         std::vector<float> hh(WN_CH);
-        linear_rows(te2.data(), 1, 256, W("t_embedder2.mlp.0.weight")->data(),
+        gpu.linear(te2.data(), 1, 256, W("t_embedder2.mlp.0.weight")->data(),
                     W("t_embedder2.mlp.0.bias")->data(), WN_CH, hh.data());
         silu_inplace(hh.data(), hh.size());
-        linear_rows(hh.data(), 1, WN_CH, W("t_embedder2.mlp.2.weight")->data(),
+        gpu.linear(hh.data(), 1, WN_CH, W("t_embedder2.mlp.2.weight")->data(),
                     W("t_embedder2.mlp.2.bias")->data(), WN_CH, t2emb.data());
     }
-    // cond_layer: WN_CH -> 2*WN_CH*8, weight_norm conv1d k1
-    const auto* cg = W("wavenet.cond_layer.conv.conv.weight_g");
-    const auto* cv = W("wavenet.cond_layer.conv.conv.weight_v");
-    if (!cg || !cv) { if (err) *err = "dit: missing wavenet cond"; return false; }
-    // weight_norm
-    std::vector<float> cwv(cv->size());
+    // cond_layer: WN_CH -> 2*WN_CH*8, weight_norm conv1d k1 (folded at load).
+    const auto* cwv_vec = WN("wavenet.cond_layer.conv.conv.__folded");
+    if (!cwv_vec) { if (err) *err = "dit: missing wavenet cond"; return false; }
+    constexpr int GCOUT = 2 * WN_CH * WN_LAYERS;
+    std::vector<float> gcond(static_cast<size_t>(GCOUT) * T);  // [C,T]
     {
-        const size_t outc = cg->size(), per = cv->size() / outc;
-        for (size_t o = 0; o < outc; ++o) {
-            double ss = 0.0;
-            for (size_t k = 0; k < per; ++k) ss += (double)(*cv)[o * per + k] * (*cv)[o * per + k];
-            const float nm = static_cast<float>(std::sqrt(ss)) + 1e-12f;
-            for (size_t k = 0; k < per; ++k) cwv[o * per + k] = (*cg)[o] * (*cv)[o * per + k] / nm;
-        }
-    }
-    std::vector<float> gcond(static_cast<size_t>(2 * WN_CH * WN_LAYERS) * T);
-    {
-        std::vector<float> t2c(static_cast<size_t>(WN_CH) * T);
+        // A K=1 conv is a GEMM; run it through cuBLAS with host transposes.
+        std::vector<float> t2c(static_cast<size_t>(T) * WN_CH);  // [T,C]
         for (int i = 0; i < T; ++i)
-            for (int c = 0; c < WN_CH; ++c) t2c[static_cast<size_t>(c) * T + i] = t2emb[c];
-        int to = 0;
-        conv1d(t2c.data(), WN_CH, T, cwv.data(), W("wavenet.cond_layer.conv.conv.bias")->data(),
-               2 * WN_CH * WN_LAYERS, 1, 1, 0, 1, 1, gcond.data(), to);
+            for (int c = 0; c < WN_CH; ++c) t2c[static_cast<size_t>(i) * WN_CH + c] = t2emb[c];
+        std::vector<float> gc(static_cast<size_t>(T) * GCOUT);
+        gpu.linear(t2c.data(), T, WN_CH, cwv_vec->data(),
+                   W("wavenet.cond_layer.conv.conv.bias")->data(), GCOUT, gc.data());
+        for (int c = 0; c < GCOUT; ++c)
+            for (int i = 0; i < T; ++i)
+                gcond[static_cast<size_t>(c) * T + i] = gc[static_cast<size_t>(i) * GCOUT + c];
     }
     // wavenet dilated conv layers (kernel=5, dilation=1^i=1)
     std::vector<float> acc(static_cast<size_t>(WN_CH) * T, 0.0f);
     std::vector<float> skip_acc(static_cast<size_t>(WN_CH) * T, 0.0f);
     for (int i = 0; i < WN_LAYERS; ++i) {
         const std::string P = "wavenet.in_layers." + std::to_string(i) + ".conv.conv.";
-        const auto* ig = W(P + "weight_g"); const auto* iv = W(P + "weight_v");
-        std::vector<float> wv(iv->size());
-        {
-            const size_t oc = ig->size(), per = iv->size() / oc;
-            for (size_t o = 0; o < oc; ++o) {
-                double ss = 0.0;
-                for (size_t k = 0; k < per; ++k) ss += (double)(*iv)[o * per + k] * (*iv)[o * per + k];
-                const float nm = static_cast<float>(std::sqrt(ss)) + 1e-12f;
-                for (size_t k = 0; k < per; ++k) wv[o * per + k] = (*ig)[o] * (*iv)[o * per + k] / nm;
-            }
-        }
+        const auto* wv_vec = WN(P + "__folded");
         int to = 0;
         std::vector<float> xi(static_cast<size_t>(2 * WN_CH) * T);
         // SConv1d uses reflect padding (left=2,right=2) on [C,T] channels-first.
@@ -319,22 +334,12 @@ bool IndexTtsDiT::forward(const float* x, const float* prompt_x, int T,
             dst[0] = src[2]; dst[1] = src[1];
             dst[T + 2] = src[T - 2]; dst[T + 3] = src[T - 3];
         }
-        conv1d(xpad.data(), WN_CH, T + 4, wv.data(), W(P + "bias")->data(), 2 * WN_CH, 5, 1, 0, 1, 1,
+        conv1d(xpad.data(), WN_CH, T + 4, wv_vec->data(), W(P + "bias")->data(), 2 * WN_CH, 5, 1, 0, 1, 1,
                xi.data(), to);
         // gated: tanh(xi[:CH]+g[:CH]) * sigmoid(xi[CH:]+g[CH:])
         const bool last = (i == WN_LAYERS - 1);
         const std::string RP = "wavenet.res_skip_layers." + std::to_string(i) + ".conv.conv.";
-        const auto* rg = W(RP + "weight_g"); const auto* rv = W(RP + "weight_v");
-        std::vector<float> rwv(rv->size());
-        {
-            const size_t oc = rg->size(), per = rv->size() / oc;
-            for (size_t o = 0; o < oc; ++o) {
-                double ss = 0.0;
-                for (size_t k = 0; k < per; ++k) ss += (double)(*rv)[o * per + k] * (*rv)[o * per + k];
-                const float nm = static_cast<float>(std::sqrt(ss)) + 1e-12f;
-                for (size_t k = 0; k < per; ++k) rwv[o * per + k] = (*rg)[o] * (*rv)[o * per + k] / nm;
-            }
-        }
+        const auto* rwv_vec = WN(RP + "__folded");
         // gated activation from in_layers (2*H) + condition (2*H) -> H channels
         std::vector<float> acts(static_cast<size_t>(WN_CH) * T);
         for (int k = 0; k < T; ++k) {
@@ -345,9 +350,20 @@ bool IndexTtsDiT::forward(const float* x, const float* prompt_x, int T,
             }
         }
         // res_skip input is `acts` (H channels), output H (last) or 2H (res+skip)
-        std::vector<float> rs(static_cast<size_t>((last ? WN_CH : 2 * WN_CH)) * T);
-        conv1d(acts.data(), WN_CH, T, rwv.data(), W(RP + "bias")->data(),
-               last ? WN_CH : 2 * WN_CH, 1, 1, 0, 1, 1, rs.data(), to);
+        const int rsout = last ? WN_CH : 2 * WN_CH;
+        std::vector<float> rs(static_cast<size_t>(rsout) * T);
+        {
+            std::vector<float> acts_f(static_cast<size_t>(T) * WN_CH);
+            for (int c = 0; c < WN_CH; ++c)
+                for (int i = 0; i < T; ++i)
+                    acts_f[static_cast<size_t>(i) * WN_CH + c] = acts[static_cast<size_t>(c) * T + i];
+            std::vector<float> rs_f(static_cast<size_t>(T) * rsout);
+            gpu.linear(acts_f.data(), T, WN_CH, rwv_vec->data(), W(RP + "bias")->data(),
+                       rsout, rs_f.data());
+            for (int c = 0; c < rsout; ++c)
+                for (int i = 0; i < T; ++i)
+                    rs[static_cast<size_t>(c) * T + i] = rs_f[static_cast<size_t>(i) * rsout + c];
+        }
         for (int c = 0; c < WN_CH; ++c) {
             for (int k = 0; k < T; ++k) {
                 const size_t idx = static_cast<size_t>(c) * T + k;
@@ -365,7 +381,7 @@ bool IndexTtsDiT::forward(const float* x, const float* prompt_x, int T,
     // res_projection from transformer -> add
     {
         std::vector<float> rp(static_cast<size_t>(WN_CH) * T);
-        linear_rows(h.data(), T, D, W("res_projection.weight")->data(), W("res_projection.bias")->data(),
+        gpu.linear(h.data(), T, D, W("res_projection.weight")->data(), W("res_projection.bias")->data(),
                     WN_CH, rp.data());
         for (int i = 0; i < T; ++i)
             for (int c = 0; c < WN_CH; ++c)
@@ -377,7 +393,7 @@ bool IndexTtsDiT::forward(const float* x, const float* prompt_x, int T,
         std::vector<float> tc(t1);
         silu_inplace(tc.data(), tc.size());
         std::vector<float> mod(2 * WN_CH);
-        linear_rows(tc.data(), 1, D, W("final_layer.adaLN_modulation.1.weight")->data(),
+        gpu.linear(tc.data(), 1, D, W("final_layer.adaLN_modulation.1.weight")->data(),
                     W("final_layer.adaLN_modulation.1.bias")->data(), 2 * WN_CH, mod.data());
         const float* shift = mod.data();
         const float* scale = mod.data() + WN_CH;
@@ -401,39 +417,21 @@ bool IndexTtsDiT::forward(const float* x, const float* prompt_x, int T,
                 wx[static_cast<size_t>(c) * T + k] =
                     outc[static_cast<size_t>(c) * T + k] * (1.0f + scale[c]) + shift[c];
     }
-    // final linear (weight_norm 512->512) then conv2 512->80
+    // final linear (weight_norm 512->512, folded at load) then conv2 512->80
     {
-        const auto* fg = W("final_layer.linear.weight_g"); const auto* fv = W("final_layer.linear.weight_v");
-        std::vector<float> fwv(fv->size());
-        {
-            const size_t oc = fg->size(), per = fv->size() / oc;
-            for (size_t o = 0; o < oc; ++o) {
-                double ss = 0.0;
-                for (size_t k = 0; k < per; ++k) ss += (double)(*fv)[o * per + k] * (*fv)[o * per + k];
-                const float nm = static_cast<float>(std::sqrt(ss)) + 1e-12f;
-                for (size_t k = 0; k < per; ++k) fwv[o * per + k] = (*fg)[o] * (*fv)[o * per + k] / nm;
-            }
-        }
+        const auto* fwv_vec = WN("final_layer.linear.__folded");
         // wx [C,T] -> linear over C per position -> [T,C]
         std::vector<float> fin(static_cast<size_t>(T) * WN_CH);
         for (int i = 0; i < T; ++i)
             for (int c = 0; c < WN_CH; ++c)
                 fin[static_cast<size_t>(i) * WN_CH + c] = wx[static_cast<size_t>(c) * T + i];
         std::vector<float> fo(static_cast<size_t>(T) * WN_CH);
-        linear_rows(fin.data(), T, WN_CH, fwv.data(), W("final_layer.linear.bias")->data(), WN_CH, fo.data());
-        // conv2 [C,T] -> [80,T]
-        std::vector<float> foc(static_cast<size_t>(WN_CH) * T);
-        for (int i = 0; i < T; ++i)
-            for (int c = 0; c < WN_CH; ++c)
-                foc[static_cast<size_t>(c) * T + i] = fo[static_cast<size_t>(i) * WN_CH + c];
-        std::vector<float> convout(static_cast<size_t>(MEL) * T);
-        int to = 0;
-        conv1d(foc.data(), WN_CH, T, W("conv2.weight")->data(), W("conv2.bias")->data(),
-               MEL, 1, 1, 0, 1, 1, convout.data(), to);
-        out.resize(static_cast<size_t>(T) * MEL);
-        for (int i = 0; i < T; ++i)
-            for (int c = 0; c < MEL; ++c)
-                out[static_cast<size_t>(i) * MEL + c] = convout[static_cast<size_t>(c) * T + i];
+        gpu.linear(fin.data(), T, WN_CH, fwv_vec->data(), W("final_layer.linear.bias")->data(), WN_CH, fo.data());
+        // conv2 is a K=1 conv == GEMM on the already frames-first `fo`.
+        std::vector<float> convout(static_cast<size_t>(T) * MEL);
+        gpu.linear(fo.data(), T, WN_CH, W("conv2.weight")->data(), W("conv2.bias")->data(),
+                   MEL, convout.data());
+        out = std::move(convout);
     }
     return true;
 }
