@@ -24,6 +24,23 @@ mmproj: `mmproj-ZONOS3-Mini-F16.gguf`.
    (text + voice + 3 condition rows), 10-codebook delay sampling, TtsEngine
    registration (`zonos3`), CLI flags. Validate full text -> wav.
 
+## Golden verification (in progress)
+- Reference built locally from llama.cpp PR #32020 @ `967726e4` (the commit
+  the GGUF was converted against). The current PR head (`c1d3bb*`, merged with
+  master) CRASHES in `build_gen_wav`, so use `967726e4`.
+- Golden artifacts produced: prompt "Hello, this is a test.", voice
+  `Imogen_en-British_F_1`, seed 1234, `-ngl 0`: WAV, 10-codebook frames, raw
+  codec audio, final spectra. Generated via patched reference with
+  `ZREF_DUMP_CODES / ZREF_DUMP_RAW / ZREF_DUMP_SPEC` env hooks.
+- **Blocker for per-layer alignment**: ggml reuses intermediate tensor
+  buffers, so `ggml_graph_get_tensor("sem_embd"/"sem_conv_N")` dumps stale
+  data. To get trustworthy intermediates they must be added as graph outputs
+  (`ggml_set_output`) in the reference, or the graph must be rebuilt per layer.
+- Observed so far (unreliable intermediates): final spectra log-magnitude
+  correlates ~0.87, phase ~0.12, decoded audio ~0. `zac_latent` diverges
+  immediately; exact first divergent layer still to be pinned down with
+  reliable dumps.
+
 ## Notes / constraints
 - No network in shell; reference fetched via GitHub API during development.
 - No reference golden available in-repo; validation uses reference-formula
