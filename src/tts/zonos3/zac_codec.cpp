@@ -53,8 +53,9 @@ bool ZacCodec::load(GgufModel& gguf, std::string* err) {
     mixer_.resize((size_t)fir_kernel_ * 2);
     if (T->dtype() == DataType::FP32) std::memcpy(mixer_.data(), T->data(), mixer_.size()*4);
     else f16_to_f32(T->data(), mixer_.data(), mixer_.size());
-    auto rs = R->shape();
-    rs_kernel_len_ = static_cast<int>(rs[0]);
+    // resample.weight is [n_phases, KL] in PyTorch order (here [735, 770]).
+    // Derive the kernel length from the element count to avoid shape-order ambiguity.
+    rs_kernel_len_ = static_cast<int>(R->numel() / C::rs_new);
     resample_.resize((size_t)rs_kernel_len_ * C::rs_new);
     if (R->dtype() == DataType::FP32) std::memcpy(resample_.data(), R->data(), resample_.size()*4);
     else f16_to_f32(R->data(), resample_.data(), resample_.size());
@@ -118,9 +119,11 @@ static void moss_layer(const float* x, int d, int N, const std::string& p,
     const float* qw=Wp("qkv.weight");
     for(int t=0;t<N;++t)for(int o=0;o<3*d;++o){float s=0;
         for(int i=0;i<d;++i)s+=qw[(size_t)o*d+i]*h[i*N+t];qkv[(size_t)o*N+t]=s;}
+    // qkv is channel-major [o, t] (flat o*N + t): adjacent channels are N apart.
     auto rope=[&](float* vec,int off,int pos){for(int i=0;i<HD;i+=2){
         float fr=1.f/std::pow(10000.f,(float)i/HD),a=(float)pos*fr,c=std::cos(a),s=std::sin(a);
-        float v0=vec[off+i],v1=vec[off+i+1];vec[off+i]=v0*c-v1*s;vec[off+i+1]=v1*c+v0*s;}};
+        float v0=vec[off+i*N],v1=vec[off+(i+1)*N];
+        vec[off+i*N]=v0*c-v1*s;vec[off+(i+1)*N]=v1*c+v0*s;}};
     for(int t=0;t<N;++t)for(int hh=0;hh<nh;++hh){
         rope(qkv.data(),(hh*HD)*N+t,base+t);
         rope(qkv.data(),(d+hh*HD)*N+t,base+t);}
@@ -269,9 +272,12 @@ bool ZacCodec::decode(const int32_t* codes, int T, std::vector<float>* out, std:
             int K=(int)w_.at(p+"dw.weight").size()/dcur2;
             convnext(cur.data(),dcur2,N,p,w_,K,head_conv[b].data(),htmp.data());cur.swap(htmp);}
          std::vector<float> hn((size_t)dcur2*N);
-         for(int t=0;t<N;++t){double ss=0;for(int i=0;i<dcur2;++i)ss+=(double)cur[i*N+t]*cur[i*N+t];
-            float inv=1.f/std::sqrt((float)(ss/dcur2)+1e-6f);
-            for(int i=0;i<dcur2;++i)hn[i*N+t]=cur[i*N+t]*inv*W("a.gen.wav.head.norm.weight")[i]+W("a.gen.wav.head.norm.bias")[i];}
+         // reference uses zonos3_layer_norm (mean-subtracted) with convnext_eps
+         for(int t=0;t<N;++t){
+            double mean=0;for(int i=0;i<dcur2;++i)mean+=cur[i*N+t];mean/=dcur2;
+            double ss=0;for(int i=0;i<dcur2;++i){double d=cur[i*N+t]-mean;ss+=d*d;}
+            float inv=1.f/std::sqrt((float)(ss/dcur2)+C::convnext_eps);
+            for(int i=0;i<dcur2;++i)hn[i*N+t]=(float)(cur[i*N+t]-mean)*inv*W("a.gen.wav.head.norm.weight")[i]+W("a.gen.wav.head.norm.bias")[i];}
          const int SPEC=C::n_fft0+C::n_fft1+4;
          std::vector<float> spec((size_t)SPEC*N);
          const float* ow=W("a.gen.wav.head.out.weight");

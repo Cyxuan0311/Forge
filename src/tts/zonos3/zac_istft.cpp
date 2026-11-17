@@ -143,10 +143,18 @@ void ZacIstft::push(const float* spec, int frames, std::vector<float>* out) {
 }
 
 void ZacIstft::flush(std::vector<float>* out) {
-    for(auto& b:br)ola_finalize(b,n_frames_*184+736/2+2208/2);
+    // Match reference mtmd_audio_zonos3_synth::flush: finalize all remaining OLA,
+    // then right-pad the mixer delay line so mix_emit drains to L = n_frames*hop.
+    const int h=(fir_-1)/2;
+    const int64_t L=(int64_t)n_frames_*184;
+    for(auto& b:br){
+        ola_finalize(b,b.ola_base+(int64_t)b.ola.size());
+        const int64_t keep=h+L-mix_base_;
+        b.mix_in.resize((size_t)std::max<int64_t>(0,keep),0.f);
+        b.mix_in.resize((size_t)std::max<int64_t>(0,keep)+h,0.f);
+        b.mix_avail=mix_base_+keep+h;
+    }
     mix_emit(out);
-    // drain resampler with zeros
-    for(int i=0;i<rs_new_*8;++i)rs_buf_.push_back(0.f);
     resample(true,out);
 }
 
