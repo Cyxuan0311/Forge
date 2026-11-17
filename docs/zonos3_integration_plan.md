@@ -61,6 +61,36 @@ mmproj: `mmproj-ZONOS3-Mini-F16.gguf`.
   trustworthy oracle). Pinned per-stage alignment of the attention internals
   is therefore still open.
 
+### ZAC codec golden alignment COMPLETE (corr 1.0000)
+The attention/stage3-4 gap and all downstream divergence were traced to four
+concrete numerical bugs, fixed in commit `1010f00`:
+- **RoPE axis bug** (the stage3/4 root cause): qkv is channel-major `[o,t]`
+  (flat `o*N+t`), so adjacent head-dim channel pairs are `N` apart, but the
+  MOSS `rope()` lambda read `vec[off+i]`/`vec[off+i+1]` (stride 1) — rotating
+  along the time axis instead of channels. Fixed to stride `N`. With this,
+  Q/K, attention scores, post-wo attention and all 5 stage outputs match
+  golden at corr 1.0000 (was stage3 ~0.89, attention ~0).
+- **resample.weight kernel length**: read from `shape()[0]` (=735 phases)
+  instead of the 770 FIR taps, truncating the weight and zeroing `rs_width`.
+  Derived from `numel()/rs_new`.
+- **iSTFT flush semantics**: reference finalizes all remaining OLA and
+  right-pads the mixer delay line to drain to `L=n_frames*hop`; the port
+  zero-padded `rs_buf_` instead (147121 samples with a +5.4 tail spike vs
+  the correct 147000). Mirrored the reference flush.
+- **head LayerNorm**: used RMS (no mean subtraction); reference uses
+  `zonos3_layer_norm` (mean-subtracted) with `convnext_eps`.
+
+Result: 5 stage outputs, final spectra (log-mag + phase), and decoded 44.1 kHz
+PCM each match golden at corr 1.0000 (max abs diff < 1e-2) on the canonical
+case. Codec status updated to golden-verified in `zac_codec.h`.
+
+Reliable reference-dump technique (for future layers): do NOT use
+`ggml_set_output` on multiple intermediates (heap corruption / stale buffers).
+Instead set a single named tensor as one graph output and read it with
+`ggml_graph_get_tensor` + `ggml_backend_tensor_get` after graph compute.
+Reference dump flat layout is row-major `[N,C]` (t-first); my C++ dumps are
+`[C,N]` — transpose before comparing.
+
 ## Notes / constraints
 - No network in shell; reference fetched via GitHub API during development.
 - No reference golden available in-repo; validation uses reference-formula
