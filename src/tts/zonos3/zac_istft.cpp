@@ -81,7 +81,8 @@ void ZacIstft::resample(bool flush, std::vector<float>* out) {
         }
     }
     const int64_t keep_from=std::min(rs_in_,std::max<int64_t>(0,(int64_t)rs_block_*rs_orig_-rs_width_));
-    if(keep_from>rs_base_){rs_buf_.erase(rs_buf_.begin(),rs_buf_.begin()+(keep_from-rs_base_));rs_base_=keep_from;rs_in_-=keep_from;}
+    if(keep_from>rs_base_){rs_buf_.erase(rs_buf_.begin(),rs_buf_.begin()+(keep_from-rs_base_));rs_base_=keep_from;}
+    // rs_in_ is the cumulative absolute input count (reference semantics), do NOT decrement it
 }
 
 void ZacIstft::mix_emit(std::vector<float>* out) {

@@ -85,16 +85,15 @@ static void convnext(const float* x, int Cc, int Tc, const std::string& p,
     std::memcpy(state,&xt[(size_t)Tc*Cc],(size_t)(K-1)*Cc*sizeof(float));
     std::vector<float> h((size_t)Cc*Tc),pw((size_t)H*Tc);
     const float* dw=W("dw.weight");
-    // ggml_ssm_conv is a causal cross-correlation: out[t,c] = sum_k dw[k,c]*xt[t+k,c]
     for(int c=0;c<Cc;++c)for(int t=0;t<Tc;++t){float s=W("dw.bias")[c];
         for(int k=0;k<K;++k)s+=dw[c*K+k]*xt[(t+k)*Cc+c];h[c*Tc+t]=s;}
-    // zonos3_layer_norm uses ggml_norm (subtract mean, biased var), not RMS norm
-
     for(int t=0;t<Tc;++t){
         double mean=0;for(int c=0;c<Cc;++c)mean+=h[c*Tc+t]; mean/=Cc;
         double ss=0;for(int c=0;c<Cc;++c){double d=h[c*Tc+t]-mean; ss+=d*d;}
         float inv=1.f/std::sqrt((float)(ss/Cc)+1e-6f);
         for(int c=0;c<Cc;++c)h[c*Tc+t]=(float)(h[c*Tc+t]-mean)*inv*W("norm.weight")[c]+W("norm.bias")[c];
+    }
+    for(int t=0;t<Tc;++t){
         const float* p1=W("pw1.weight");
         for(int o=0;o<H;++o){float s=0;for(int c=0;c<Cc;++c)s+=p1[(size_t)o*Cc+c]*h[c*Tc+t];
             float v=s+W("pw1.bias")[o];pw[(size_t)o*Tc+t]=0.5f*v*(1.f+std::erf(v*0.70710678f));}
@@ -104,7 +103,6 @@ static void convnext(const float* x, int Cc, int Tc, const std::string& p,
     }
 }
 
-// Windowed causal MOSS with cross-chunk KV state. x [d,N]; state k/v [d,W-1].
 static void moss_layer(const float* x, int d, int N, const std::string& p,
                        const std::unordered_map<std::string,std::vector<float>>& w,
                        int Wwin, int base, float* kstate, float* vstate, float* out) {
@@ -223,10 +221,12 @@ bool ZacCodec::decode(const int32_t* codes, int T, std::vector<float>* out, std:
         {const float* so=W("a.gen.wav.sem.out.weight");
          for(int t=0;t<Tc;++t)for(int o=0;o<latent;++o){float s=W("a.gen.wav.sem.out.bias")[o];
             for(int c=0;c<sem_dim;++c)s+=so[(size_t)o*sem_dim+c]*x[c*Tc+t];z[o*Tc+t]=s;}}
+
         const float* rt=W("a.gen.wav.res.table"),*rb=W("a.gen.wav.res.bias");
         for(int c=1;c<CB;++c)for(int t=0;t<Tc;++t){int q=ch[t*CB+c];if(q<0)continue;if(q>=V)q=V-1;
             int row=q+(c-1)*V;
-            for(int d=0;d<latent;++d)z[d*Tc+t]+=rt[(size_t)row*latent+d]+rb[d];}
+            for(int d=0;d<latent;++d)z[d*Tc+t]+=rt[(size_t)row*latent+d];}
+        for(int t=0;t<Tc;++t)for(int d=0;d<latent;++d)z[d*Tc+t]+=rb[d];
 
         int dcur2=latent,N=Tc,cpf=1;
         std::vector<float> cur=z;
@@ -272,7 +272,11 @@ bool ZacCodec::decode(const int32_t* codes, int T, std::vector<float>* out, std:
          const float* ow=W("a.gen.wav.head.out.weight");
          for(int t=0;t<N;++t)for(int o=0;o<SPEC;++o){float s=W("a.gen.wav.head.out.bias")[o];
             for(int i=0;i<dcur2;++i)s+=ow[(size_t)o*dcur2+i]*hn[i*N+t];spec[o*N+t]=s;}
-         istft.push(spec.data(),N,out);
+
+         // iSTFT expects frame-major [frame, row]; spec is [row, frame]
+         { std::vector<float> spec_fm((size_t)N*SPEC);
+           for(int t=0;t<N;++t)for(int o=0;o<SPEC;++o)spec_fm[(size_t)t*SPEC+o]=spec[(size_t)o*N+t];
+           istft.push(spec_fm.data(),N,out); }
         }
         pos+=Tc;
     }
