@@ -85,12 +85,16 @@ static void convnext(const float* x, int Cc, int Tc, const std::string& p,
     std::memcpy(state,&xt[(size_t)Tc*Cc],(size_t)(K-1)*Cc*sizeof(float));
     std::vector<float> h((size_t)Cc*Tc),pw((size_t)H*Tc);
     const float* dw=W("dw.weight");
+    // ggml_ssm_conv is a causal cross-correlation: out[t,c] = sum_k dw[k,c]*xt[t+k,c]
     for(int c=0;c<Cc;++c)for(int t=0;t<Tc;++t){float s=W("dw.bias")[c];
-        for(int k=0;k<K;++k)s+=dw[c*K+k]*xt[((K-1)+t-k)*Cc+c];h[c*Tc+t]=s;}
+        for(int k=0;k<K;++k)s+=dw[c*K+k]*xt[(t+k)*Cc+c];h[c*Tc+t]=s;}
+    // zonos3_layer_norm uses ggml_norm (subtract mean, biased var), not RMS norm
+
     for(int t=0;t<Tc;++t){
-        double ss=0;for(int c=0;c<Cc;++c)ss+=(double)h[c*Tc+t]*h[c*Tc+t];
+        double mean=0;for(int c=0;c<Cc;++c)mean+=h[c*Tc+t]; mean/=Cc;
+        double ss=0;for(int c=0;c<Cc;++c){double d=h[c*Tc+t]-mean; ss+=d*d;}
         float inv=1.f/std::sqrt((float)(ss/Cc)+1e-6f);
-        for(int c=0;c<Cc;++c)h[c*Tc+t]=h[c*Tc+t]*inv*W("norm.weight")[c]+W("norm.bias")[c];
+        for(int c=0;c<Cc;++c)h[c*Tc+t]=(float)(h[c*Tc+t]-mean)*inv*W("norm.weight")[c]+W("norm.bias")[c];
         const float* p1=W("pw1.weight");
         for(int o=0;o<H;++o){float s=0;for(int c=0;c<Cc;++c)s+=p1[(size_t)o*Cc+c]*h[c*Tc+t];
             float v=s+W("pw1.bias")[o];pw[(size_t)o*Tc+t]=0.5f*v*(1.f+std::erf(v*0.70710678f));}
@@ -223,6 +227,7 @@ bool ZacCodec::decode(const int32_t* codes, int T, std::vector<float>* out, std:
         for(int c=1;c<CB;++c)for(int t=0;t<Tc;++t){int q=ch[t*CB+c];if(q<0)continue;if(q>=V)q=V-1;
             int row=q+(c-1)*V;
             for(int d=0;d<latent;++d)z[d*Tc+t]+=rt[(size_t)row*latent+d]+rb[d];}
+
         int dcur2=latent,N=Tc,cpf=1;
         std::vector<float> cur=z;
         for(int s=0;s<5;++s){
@@ -252,6 +257,7 @@ bool ZacCodec::decode(const int32_t* codes, int T, std::vector<float>* out, std:
                     up[(c/2)*(2*N)+(2*t+(c&1))]=so[c*N+t];
                 so.swap(up);dcur2=dout/2;N=2*N;cpf*=2;}
             cur.swap(so);
+
         }
         {std::vector<float> htmp((size_t)dcur2*N);
          for(int b=0;b<n_head_;++b){std::string p="a.gen.wav.head."+std::to_string(b)+".";
