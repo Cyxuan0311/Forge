@@ -5,6 +5,8 @@
 #include <cstring>
 #include <limits>
 
+#include "forge/quant_traits.h"
+
 namespace forge {
 namespace tts {
 namespace indextts {
@@ -30,28 +32,34 @@ std::vector<float> load_weight_f32(const TensorPtr& t) {
         const float* p = static_cast<const float*>(t->data());
         return std::vector<float>(p, p + t->numel());
     }
-    if (t->dtype() == DataType::FP16 || t->dtype() == DataType::BF16) {
+    if (t->dtype() == DataType::FP16) {
         const uint16_t* p = static_cast<const uint16_t*>(t->data());
         std::vector<float> out(t->numel());
         for (size_t i = 0; i < out.size(); ++i) out[i] = half_to_float_shared(p[i]);
         return out;
     }
-    if (t->dtype() != DataType::Q8_0 || t->shape().size() < 1) return {};
+    if (t->dtype() == DataType::BF16) {
+        // BF16 = top 16 bits of an FP32. Converting it through the FP16 path
+        // produces garbage; reinterpret the bits directly instead.
+        const uint16_t* p = static_cast<const uint16_t*>(t->data());
+        std::vector<float> out(t->numel());
+        for (size_t i = 0; i < out.size(); ++i) {
+            uint32_t bits = static_cast<uint32_t>(p[i]) << 16;
+            std::memcpy(&out[i], &bits, sizeof(float));
+        }
+        return out;
+    }
+    // All quantized types (Q8_0, Q5_K, Q6_K, ...): dequantize row by row.
+    // The last tensor dimension is the row width in elements; K-quant
+    // super-blocks (256 elements) divide it exactly for MoE expert tensors.
+    auto deq = get_dequant_row_fn(t->dtype());
+    if (!deq || t->shape().empty()) return {};
     const int64_t in = t->shape()[t->shape().size() - 1];
     const int64_t out_n = t->numel() / in;
-    const int64_t blocks = in / 32;
     const uint8_t* data = static_cast<const uint8_t*>(t->data());
     std::vector<float> result(static_cast<size_t>(in) * out_n);
-    for (int64_t n = 0; n < out_n; ++n) {
-        const uint8_t* row = data + n * blocks * 34;
-        float* dst = &result[static_cast<size_t>(n) * in];
-        for (int64_t b = 0; b < blocks; ++b) {
-            const uint8_t* blk = row + b * 34;
-            const float scale = half_to_float_shared(static_cast<uint16_t>(blk[0] | (blk[1] << 8)));
-            for (int i = 0; i < 32; ++i)
-                dst[b * 32 + i] = scale * static_cast<float>(static_cast<int8_t>(blk[2 + i]));
-        }
-    }
+    for (int64_t n = 0; n < out_n; ++n)
+        deq(data, &result[static_cast<size_t>(n) * in], static_cast<int>(in), static_cast<int>(n));
     return result;
 }
 
