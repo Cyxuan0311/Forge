@@ -13,9 +13,11 @@ namespace forge {
 namespace tts {
 namespace indextts {
 
+class GpuGemm;
+
 class IndexTtsBigVganGpu {
 public:
-    bool init(const std::unordered_map<std::string, std::vector<float>>& w);
+    bool init(const std::unordered_map<std::string, std::vector<float>>& w, GpuGemm* gemm);
     bool supported() const { return ok_; }
     // mel: [T,80] frames-first; out: [T*256] float waveform.
     bool synthesize(const float* mel, int frames, float* out);
@@ -23,6 +25,7 @@ public:
 
 private:
     bool ok_ = false;
+    GpuGemm* gemm_ = nullptr;
 #ifdef USE_CUDA
     struct Buf { float* p = nullptr; size_t n = 0; };
     std::unordered_map<std::string, Buf> bufs_;

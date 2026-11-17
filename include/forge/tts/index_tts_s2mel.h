@@ -15,6 +15,8 @@ namespace forge {
 namespace tts {
 namespace indextts {
 
+class GpuGemm;
+
 class IndexTtsS2mel {
 public:
     bool load(GgufModel& gguf, std::string* err = nullptr);
@@ -40,8 +42,9 @@ public:
                          const float* z0 = nullptr);
 
     // Load the DiT estimator weights (part of s2mel.cfm.estimator.*).
-    bool load_dit(GgufModel& gguf, std::string* err = nullptr) {
-        return dit_.load(gguf, err);
+    // `backend` is injected into the DiT's device path (null => scalar CPU).
+    bool load_dit(GgufModel& gguf, std::string* err = nullptr, GpuGemm* backend = nullptr) {
+        return dit_.load(gguf, err, backend);
     }
 
 private:

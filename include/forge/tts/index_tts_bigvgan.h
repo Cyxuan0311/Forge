@@ -14,9 +14,11 @@ namespace forge {
 namespace tts {
 namespace indextts {
 
+class GpuGemm;
+
 class IndexTtsBigVgan {
 public:
-    bool load(GgufModel& gguf, std::string* err = nullptr);
+    bool load(GgufModel& gguf, std::string* err = nullptr, GpuGemm* backend = nullptr);
     bool synthesize(const float* mel, int frames, std::vector<float>& wav,
                     std::string* err = nullptr);
 
@@ -24,6 +26,7 @@ private:
     std::unordered_map<std::string, std::vector<float>> w_;
     std::unordered_map<std::string, std::vector<float>> wn_w_;  // folded weights
     std::unique_ptr<IndexTtsBigVganGpu> gpu_;
+    GpuGemm* backend_ = nullptr;  // injected, not owned
 };
 
 }  // namespace indextts

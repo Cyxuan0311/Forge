@@ -22,8 +22,6 @@ constexpr int kStartMelToken = 8192;
 constexpr int kNumMelCodes = 8194;
 
 // Official inference defaults (infer_v2_5.py).
-constexpr int kDiffusionSteps = 25;
-constexpr float kInferenceCfgRate = 0.7f;
 constexpr float kDurationFactor = 1.0f;  // target_len = int(S_frames * 1.72)
 constexpr int kMaxRefSeconds = 15;
 constexpr int kDefaultMaxMelTokens = 1500;
@@ -91,12 +89,10 @@ TtsRunConfig IndexTtsEngine::default_config() const {
 }
 
 bool IndexTtsEngine::load(const TtsPaths& paths, const TtsRunConfig& cfg, std::string* err) {
-    cfg_ = cfg;
-    // Reference audio: cfg.ref_audio wins; otherwise reuse paths.codec so the
-    // existing `--snac` flag also works as a generic aux path.
-    ref_audio_ = !cfg.ref_audio.empty() ? cfg.ref_audio
-                 : !paths.codec.empty() ? paths.codec
-                                        : cfg.voice;
+    // Build the family-owned config once; nothing below reads TtsPaths or
+    // the environment directly.
+    cfg_ = IndexTtsConfig::from(paths, cfg);
+    ref_audio_ = cfg_.ref_audio;
     if (paths.model.empty()) {
         if (err) *err = "indextts: --model (GGUF) required";
         return false;
@@ -116,6 +112,7 @@ bool IndexTtsEngine::load(const TtsPaths& paths, const TtsRunConfig& cfg, std::s
         }
         return true;
     };
+    backend_ = ComputeBackend(cfg_.backend);
     if (!load_all(w2v_.load(gguf_), "w2v")) return false;
     if (!load_all(emo_.load(gguf_), "emo")) return false;
     if (!load_all(campplus_.load(gguf_), "campplus")) return false;
@@ -123,8 +120,8 @@ bool IndexTtsEngine::load(const TtsPaths& paths, const TtsRunConfig& cfg, std::s
     if (!load_all(emb_.load(gguf_), "embeddings")) return false;
     if (!load_all(codec_.load(gguf_), "codec")) return false;
     if (!load_all(s2mel_.load(gguf_), "s2mel")) return false;
-    if (!load_all(s2mel_.load_dit(gguf_), "dit")) return false;
-    if (!load_all(bigvgan_.load(gguf_), "bigvgan")) return false;
+    if (!load_all(s2mel_.load_dit(gguf_, nullptr, backend_.gemm()), "dit")) return false;
+    if (!load_all(bigvgan_.load(gguf_, nullptr, backend_.gemm()), "bigvgan")) return false;
 
     // ---- Text tokenizer (optional) ------------------------------------
     // Explicit --tokenizer wins; otherwise look for the official
@@ -377,8 +374,8 @@ bool IndexTtsEngine::synthesize(const std::string& text, TtsResult* out, std::st
               mu.begin() + static_cast<size_t>(ref_mel_frames_) * 512);
     std::vector<float> mel;
     if (!s2mel_.flow_synthesize(mu.data(), ref_mel_frames_ + target, ref_mel_.data(),
-                                ref_mel_frames_, style_.data(), kDiffusionSteps,
-                                kInferenceCfgRate, cfg_.sampling.seed, mel, err))
+                                ref_mel_frames_, style_.data(), cfg_.diffusion_steps,
+                                cfg_.cfg_rate, cfg_.sampling.seed, mel, err))
         return false;
 
     // ---- 6. BigVGAN -> PCM ---------------------------------------------

@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdlib>
 #include <cstring>
 #include <cstdio>
 
@@ -73,7 +72,8 @@ void alias_activation(const std::vector<float>& in, int C, int T,
 
 }  // namespace
 
-bool IndexTtsBigVgan::load(GgufModel& gguf, std::string* err) {
+bool IndexTtsBigVgan::load(GgufModel& gguf, std::string* err, GpuGemm* backend) {
+    backend_ = backend;
     w_.clear();
     for (const auto& name : gguf.tensor_names()) {
         if (name.find("bigvgan.") != 0) continue;
@@ -144,7 +144,7 @@ bool IndexTtsBigVgan::load(GgufModel& gguf, std::string* err) {
     auto all = w_;
     all.insert(wn_w_.begin(), wn_w_.end());
     auto dev = std::make_unique<IndexTtsBigVganGpu>();
-    if (!std::getenv("FORGE_BV_CPU") && dev->init(all)) gpu_ = std::move(dev);
+    if (dev->init(all, backend_)) gpu_ = std::move(dev);
     return true;
 }
 

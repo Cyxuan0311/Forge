@@ -23,10 +23,15 @@ namespace forge {
 namespace tts {
 namespace indextts {
 
+class GpuGemm;
+
 class IndexTtsDiTGpu {
 public:
+    // `gemm` is the injected backend (must outlive this object). nullptr means
+    // disable the device path.
     bool init(const std::unordered_map<std::string, std::vector<float>>& w,
-              const std::unordered_map<std::string, std::vector<float>>& wn);
+              const std::unordered_map<std::string, std::vector<float>>& wn,
+              GpuGemm* gemm);
     bool supported() const { return ok_; }
     ~IndexTtsDiTGpu();
 
@@ -37,6 +42,7 @@ public:
 
 private:
     bool ok_ = false;
+    GpuGemm* gemm_ = nullptr;
 
 #ifdef USE_CUDA
     struct Buf { float* p = nullptr; size_t n = 0; };

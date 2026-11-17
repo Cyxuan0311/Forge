@@ -7,15 +7,15 @@ namespace forge {
 namespace tts {
 namespace indextts {
 
-GpuGemm& GpuGemm::get() {
-    static GpuGemm instance;
-    return instance;
-}
-GpuGemm::GpuGemm() = default;
+GpuGemm::GpuGemm(bool enabled) : enabled_(enabled) {}
 GpuGemm::~GpuGemm() = default;
+GpuGemm::GpuGemm(GpuGemm&&) noexcept = default;
+GpuGemm& GpuGemm::operator=(GpuGemm&&) noexcept = default;
 bool GpuGemm::ready() const { return false; }
 void GpuGemm::register_weight(const std::string&, const std::vector<float>&) {}
 void GpuGemm::register_all(const std::unordered_map<std::string, std::vector<float>>&) {}
+const float* GpuGemm::device_weight(const std::string&) const { return nullptr; }
+const float* GpuGemm::upload(const std::string&, const std::vector<float>&) { return nullptr; }
 void GpuGemm::linear(const float* x, int rows, int in, const float* W, const float* b,
                      int out, float* y) {
     linear_rows(x, rows, in, W, b, out, y);

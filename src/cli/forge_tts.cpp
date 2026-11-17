@@ -132,6 +132,8 @@ struct Overrides {
     std::optional<uint64_t> seed;
     std::string voice, language, speaker;
     std::string ref_audio, tokenizer, text_tokens;
+    std::string backend;
+    std::vector<std::string> family_opts;
     bool speaker_clear = false;
 };
 
@@ -157,6 +159,12 @@ void apply_overrides(forge::TtsRunConfig* cfg, const Overrides& ov) {
     }
     if (!ov.ref_audio.empty()) cfg->ref_audio = ov.ref_audio;
     if (!ov.tokenizer.empty()) cfg->tokenizer_path = ov.tokenizer;
+    if (!ov.backend.empty()) cfg->family_options["backend"] = ov.backend;
+    for (const auto& kv : ov.family_opts) {
+        size_t eq = kv.find('=');
+        if (eq == std::string::npos) continue;
+        cfg->family_options[kv.substr(0, eq)] = kv.substr(eq + 1);
+    }
     if (!ov.text_tokens.empty()) {
         cfg->text_tokens.clear();
         size_t i = 0;
@@ -225,6 +233,10 @@ int main(int argc, char** argv) {
             ov.tokenizer = next("--tokenizer");
         } else if (a == "--text-tokens") {
             ov.text_tokens = next("--text-tokens");
+        } else if (a == "--backend") {
+            ov.backend = next("--backend");
+        } else if (a == "--family-opt") {
+            ov.family_opts.push_back(next("--family-opt"));
         } else if (a == "--temp") {
             ov.temperature = std::stof(next("--temp"));
         } else if (a == "--top-k") {

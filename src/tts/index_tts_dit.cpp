@@ -4,7 +4,6 @@
 #include <cmath>
 #include <cstring>
 #include <cstdio>
-#include <cstdlib>
 
 #include "forge/tts/index_tts_gpu_gemm.h"
 #include "forge/tts/index_tts_nn.h"
@@ -78,7 +77,8 @@ void softmax2(float* x, int rows, int dim) {
 
 }  // namespace
 
-bool IndexTtsDiT::load(GgufModel& gguf, std::string* err) {
+bool IndexTtsDiT::load(GgufModel& gguf, std::string* err, GpuGemm* backend) {
+    backend_ = backend;
     w_.clear();
     for (const auto& name : gguf.tensor_names()) {
         if (name.find("s2mel.cfm.estimator.") != 0) continue;
@@ -104,14 +104,12 @@ bool IndexTtsDiT::load(GgufModel& gguf, std::string* err) {
         fold("wavenet.in_layers." + std::to_string(i) + ".conv.conv.");
         fold("wavenet.res_skip_layers." + std::to_string(i) + ".conv.conv.");
     }
-    auto& gpu = GpuGemm::get();
-    gpu.register_all(w_);
-    gpu.register_all(wn_w_);
+    // Stage GEMMs through the injected backend (or none => scalar CPU).
+    if (backend_) backend_->register_all(w_), backend_->register_all(wn_w_);
 
-    // Try the fully device-resident forward. If CUDA is unavailable it simply
-    // stays disabled and the CPU path below handles the call.
+    // Fully device-resident forward; stays disabled without a ready backend.
     auto dev = std::make_unique<IndexTtsDiTGpu>();
-    if (!std::getenv("FORGE_DIT_CPU") && dev->init(w_, wn_w_)) gpu_ = std::move(dev);
+    if (dev->init(w_, wn_w_, backend_)) gpu_ = std::move(dev);
     return true;
 }
 
@@ -124,7 +122,12 @@ bool IndexTtsDiT::forward(const float* x, const float* prompt_x, int T,
     }
     auto W = [&](const std::string& k) { return find_weight(w_, k); };
     auto WN = [&](const std::string& k) { return find_weight(wn_w_, k); };
-    auto& gpu = GpuGemm::get();
+    GpuGemm* gemm = backend_;
+    auto gemm_linear = [&](const float* x, int rows, int in, const float* w, const float* b,
+                           int out, float* y) {
+        if (gemm) gemm->linear(x, rows, in, w, b, out, y);
+        else linear_rows(x, rows, in, w, b, out, y);
+    };
 
     // 1. timestep embedding t1: freqs -> MLP(256->512->SiLU->512)
     const auto* tf = W("t_embedder.freqs");
@@ -135,15 +138,15 @@ bool IndexTtsDiT::forward(const float* x, const float* prompt_x, int T,
     timestep_embed(t, *tf, te.data());
     {
         std::vector<float> h(D);
-        gpu.linear(te.data(), 1, 256, t0w->data(), t0b->data(), D, h.data());
+        gemm_linear(te.data(), 1, 256, t0w->data(), t0b->data(), D, h.data());
         silu_inplace(h.data(), h.size());
-        gpu.linear(h.data(), 1, D, t2w->data(), t2b->data(), D, t1.data());
+        gemm_linear(h.data(), 1, D, t2w->data(), t2b->data(), D, t1.data());
     }
 
     // 2. cond projection 512->512
     const auto* cpw = W("cond_projection.weight"); const auto* cpb = W("cond_projection.bias");
     std::vector<float> condp(static_cast<size_t>(T) * D);
-    gpu.linear(cond, T, 512, cpw->data(), cpb->data(), D, condp.data());
+    gemm_linear(cond, T, 512, cpw->data(), cpb->data(), D, condp.data());
 
     // 3. x_in = cat([x(80), prompt_x(80), cond(512), style(192)]) = 864 -> 512
     const auto* mgw = W("cond_x_merge_linear.weight"); const auto* mgb = W("cond_x_merge_linear.bias");
@@ -156,7 +159,7 @@ bool IndexTtsDiT::forward(const float* x, const float* prompt_x, int T,
         for (int c = 0; c < 192; ++c) row[2 * MEL + D + c] = style[c];
     }
     std::vector<float> h(static_cast<size_t>(T) * D);
-    gpu.linear(xin.data(), T, 864, mgw->data(), mgb->data(), D, h.data());
+    gemm_linear(xin.data(), T, 864, mgw->data(), mgb->data(), D, h.data());
 
     // 4. Transformer: 13 blocks with adaLN(t1), RoPE, uvit skip connections.
     std::vector<std::vector<float>> skips;  // emitted from first half
@@ -175,7 +178,7 @@ bool IndexTtsDiT::forward(const float* x, const float* prompt_x, int T,
             }
             const auto* sw = W(P + "skip_in_linear.weight");
             const auto* sb = W(P + "skip_in_linear.bias");
-            gpu.linear(cat.data(), T, 2 * D, sw->data(), sb->data(), D, h.data());
+            gemm_linear(cat.data(), T, 2 * D, sw->data(), sb->data(), D, h.data());
         }
         // Adaptive LayerNorm helper: gamma,beta from project_layer(t1) split
         auto adaln = [&](const std::string& prefix, const std::vector<float>& in,
@@ -184,7 +187,7 @@ bool IndexTtsDiT::forward(const float* x, const float* prompt_x, int T,
             const auto* pb = W(prefix + "project_layer.bias");
             const auto* gw = W(prefix + "norm.weight");
             std::vector<float> proj(2 * D);
-            gpu.linear(t1.data(), 1, D, pw->data(), pb->data(), 2 * D, proj.data());
+            gemm_linear(t1.data(), 1, D, pw->data(), pb->data(), 2 * D, proj.data());
             // RMSNorm
             const float* gamma = gw->data();
             const float* weight = proj.data();
@@ -205,7 +208,7 @@ bool IndexTtsDiT::forward(const float* x, const float* prompt_x, int T,
         adaln(P + "attention_norm.", h, an);
         const auto* qw = W(P + "attention.wqkv.weight");
         std::vector<float> qkv(static_cast<size_t>(T) * 3 * D);
-        gpu.linear(an.data(), T, D, qw->data(), nullptr, 3 * D, qkv.data());
+        gemm_linear(an.data(), T, D, qw->data(), nullptr, 3 * D, qkv.data());
         // q,k,v [T,H,HD] (n_head=n_local_heads=8, split into 3x512)
         std::vector<float> q(static_cast<size_t>(T) * H * HD), k(static_cast<size_t>(T) * H * HD),
             v(static_cast<size_t>(T) * H * HD);
@@ -248,17 +251,17 @@ bool IndexTtsDiT::forward(const float* x, const float* prompt_x, int T,
                         outh[static_cast<size_t>(hh * T + i) * HD + d];
         const auto* ow = W(P + "attention.wo.weight");
         std::vector<float> ah(static_cast<size_t>(T) * D);
-        gpu.linear(attn.data(), T, D, ow->data(), nullptr, D, ah.data());
+        gemm_linear(attn.data(), T, D, ow->data(), nullptr, D, ah.data());
         for (size_t z = 0; z < ah.size(); ++z) h[z] += ah[z];
         // FFN: adaln -> SiLU(w1)*w3 -> w2
         std::vector<float> fn(static_cast<size_t>(T) * D);
         adaln(P + "ffn_norm.", h, fn);
         std::vector<float> f1(static_cast<size_t>(T) * FF), f3(static_cast<size_t>(T) * FF);
-        gpu.linear(fn.data(), T, D, W(P + "feed_forward.w1.weight")->data(), nullptr, FF, f1.data());
-        gpu.linear(fn.data(), T, D, W(P + "feed_forward.w3.weight")->data(), nullptr, FF, f3.data());
+        gemm_linear(fn.data(), T, D, W(P + "feed_forward.w1.weight")->data(), nullptr, FF, f1.data());
+        gemm_linear(fn.data(), T, D, W(P + "feed_forward.w3.weight")->data(), nullptr, FF, f3.data());
         for (size_t z = 0; z < f1.size(); ++z) f1[z] = f1[z] / (1.0f + std::exp(-f1[z])) * f3[z];
         std::vector<float> f2(static_cast<size_t>(T) * D);
-        gpu.linear(f1.data(), T, FF, W(P + "feed_forward.w2.weight")->data(), nullptr, D, f2.data());
+        gemm_linear(f1.data(), T, FF, W(P + "feed_forward.w2.weight")->data(), nullptr, D, f2.data());
         for (size_t z = 0; z < f2.size(); ++z) h[z] += f2[z];
         if (li < NL / 2) skips.push_back(h);
     }
@@ -268,7 +271,7 @@ bool IndexTtsDiT::forward(const float* x, const float* prompt_x, int T,
         const auto* pw = W(P + "project_layer.weight"); const auto* pb = W(P + "project_layer.bias");
         const auto* gw = W(P + "norm.weight");
         std::vector<float> proj(2 * D);
-        gpu.linear(t1.data(), 1, D, pw->data(), pb->data(), 2 * D, proj.data());
+        gemm_linear(t1.data(), 1, D, pw->data(), pb->data(), 2 * D, proj.data());
         for (int i = 0; i < T; ++i) {
             float* row = &h[static_cast<size_t>(i) * D];
             float ss = 0.0f;
@@ -286,13 +289,13 @@ bool IndexTtsDiT::forward(const float* x, const float* prompt_x, int T,
             for (int c = 0; c < MEL; ++c) cat[static_cast<size_t>(i) * (D + MEL) + D + c] = x[static_cast<size_t>(i) * MEL + c];
         }
         std::vector<float> hs(static_cast<size_t>(T) * D);
-        gpu.linear(cat.data(), T, D + MEL, W("skip_linear.weight")->data(),
+        gemm_linear(cat.data(), T, D + MEL, W("skip_linear.weight")->data(),
                     W("skip_linear.bias")->data(), D, hs.data());
         h.swap(hs);
     }
     // conv1: 512->512, then wavenet, res_projection, final_layer(adaLN), conv2
     std::vector<float> cw(static_cast<size_t>(T) * WN_CH);
-    gpu.linear(h.data(), T, D, W("conv1.weight")->data(), W("conv1.bias")->data(), WN_CH, cw.data());
+    gemm_linear(h.data(), T, D, W("conv1.weight")->data(), W("conv1.bias")->data(), WN_CH, cw.data());
     // wavenet input channels-first [512,T]
     std::vector<float> wx(static_cast<size_t>(WN_CH) * T);
     for (int i = 0; i < T; ++i)
@@ -304,10 +307,10 @@ bool IndexTtsDiT::forward(const float* x, const float* prompt_x, int T,
     timestep_embed(t, *t2f, te2.data());
     {
         std::vector<float> hh(WN_CH);
-        gpu.linear(te2.data(), 1, 256, W("t_embedder2.mlp.0.weight")->data(),
+        gemm_linear(te2.data(), 1, 256, W("t_embedder2.mlp.0.weight")->data(),
                     W("t_embedder2.mlp.0.bias")->data(), WN_CH, hh.data());
         silu_inplace(hh.data(), hh.size());
-        gpu.linear(hh.data(), 1, WN_CH, W("t_embedder2.mlp.2.weight")->data(),
+        gemm_linear(hh.data(), 1, WN_CH, W("t_embedder2.mlp.2.weight")->data(),
                     W("t_embedder2.mlp.2.bias")->data(), WN_CH, t2emb.data());
     }
     // cond_layer: WN_CH -> 2*WN_CH*8, weight_norm conv1d k1 (folded at load).
@@ -321,7 +324,7 @@ bool IndexTtsDiT::forward(const float* x, const float* prompt_x, int T,
         for (int i = 0; i < T; ++i)
             for (int c = 0; c < WN_CH; ++c) t2c[static_cast<size_t>(i) * WN_CH + c] = t2emb[c];
         std::vector<float> gc(static_cast<size_t>(T) * GCOUT);
-        gpu.linear(t2c.data(), T, WN_CH, cwv_vec->data(),
+        gemm_linear(t2c.data(), T, WN_CH, cwv_vec->data(),
                    W("wavenet.cond_layer.conv.conv.bias")->data(), GCOUT, gc.data());
         for (int c = 0; c < GCOUT; ++c)
             for (int i = 0; i < T; ++i)
@@ -368,7 +371,7 @@ bool IndexTtsDiT::forward(const float* x, const float* prompt_x, int T,
                 for (int i = 0; i < T; ++i)
                     acts_f[static_cast<size_t>(i) * WN_CH + c] = acts[static_cast<size_t>(c) * T + i];
             std::vector<float> rs_f(static_cast<size_t>(T) * rsout);
-            gpu.linear(acts_f.data(), T, WN_CH, rwv_vec->data(), W(RP + "bias")->data(),
+            gemm_linear(acts_f.data(), T, WN_CH, rwv_vec->data(), W(RP + "bias")->data(),
                        rsout, rs_f.data());
             for (int c = 0; c < rsout; ++c)
                 for (int i = 0; i < T; ++i)
@@ -391,7 +394,7 @@ bool IndexTtsDiT::forward(const float* x, const float* prompt_x, int T,
     // res_projection from transformer -> add
     {
         std::vector<float> rp(static_cast<size_t>(WN_CH) * T);
-        gpu.linear(h.data(), T, D, W("res_projection.weight")->data(), W("res_projection.bias")->data(),
+        gemm_linear(h.data(), T, D, W("res_projection.weight")->data(), W("res_projection.bias")->data(),
                     WN_CH, rp.data());
         for (int i = 0; i < T; ++i)
             for (int c = 0; c < WN_CH; ++c)
@@ -403,7 +406,7 @@ bool IndexTtsDiT::forward(const float* x, const float* prompt_x, int T,
         std::vector<float> tc(t1);
         silu_inplace(tc.data(), tc.size());
         std::vector<float> mod(2 * WN_CH);
-        gpu.linear(tc.data(), 1, D, W("final_layer.adaLN_modulation.1.weight")->data(),
+        gemm_linear(tc.data(), 1, D, W("final_layer.adaLN_modulation.1.weight")->data(),
                     W("final_layer.adaLN_modulation.1.bias")->data(), 2 * WN_CH, mod.data());
         const float* shift = mod.data();
         const float* scale = mod.data() + WN_CH;
@@ -436,10 +439,10 @@ bool IndexTtsDiT::forward(const float* x, const float* prompt_x, int T,
             for (int c = 0; c < WN_CH; ++c)
                 fin[static_cast<size_t>(i) * WN_CH + c] = wx[static_cast<size_t>(c) * T + i];
         std::vector<float> fo(static_cast<size_t>(T) * WN_CH);
-        gpu.linear(fin.data(), T, WN_CH, fwv_vec->data(), W("final_layer.linear.bias")->data(), WN_CH, fo.data());
+        gemm_linear(fin.data(), T, WN_CH, fwv_vec->data(), W("final_layer.linear.bias")->data(), WN_CH, fo.data());
         // conv2 is a K=1 conv == GEMM on the already frames-first `fo`.
         std::vector<float> convout(static_cast<size_t>(T) * MEL);
-        gpu.linear(fo.data(), T, WN_CH, W("conv2.weight")->data(), W("conv2.bias")->data(),
+        gemm_linear(fo.data(), T, WN_CH, W("conv2.weight")->data(), W("conv2.bias")->data(),
                    MEL, convout.data());
         out = std::move(convout);
     }

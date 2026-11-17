@@ -128,20 +128,23 @@ float* IndexTtsBigVganGpu::buf(const std::string& name, size_t n) {
     return b.p;
 }
 
-bool IndexTtsBigVganGpu::init(const std::unordered_map<std::string, std::vector<float>>& w) {
+bool IndexTtsBigVganGpu::init(const std::unordered_map<std::string, std::vector<float>>& w,
+                              GpuGemm* gemm) {
 #ifdef USE_CUDA
-    auto& gg = GpuGemm::get();
-    if (!gg.ready()) return false;
-    gg.register_all(w);
-    for (const auto& kv : w) wdev_[kv.first] = gg.device_weight(kv.first);
+    gemm_ = gemm;
+    if (!gemm_ || !gemm_->ready()) return false;
+    gemm_->register_all(w);
+    for (const auto& kv : w) wdev_[kv.first] = gemm_->device_weight(kv.first);
     ok_ = !wdev_.empty();
+#else
+    (void)w; (void)gemm;
 #endif
     return ok_;
 }
 
 void IndexTtsBigVganGpu::launches(int T, float* dm, float* dout) {
 #ifdef USE_CUDA
-    auto& gg = GpuGemm::get();
+    auto& gg = *gemm_;
     cublasHandle_t ch = gg.cublas();
     const float alpha = 1.f, beta = 0.f;
     auto W = [&](const std::string& k) -> const float* {

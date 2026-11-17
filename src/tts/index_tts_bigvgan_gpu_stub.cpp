@@ -6,7 +6,7 @@ namespace tts {
 namespace indextts {
 
 IndexTtsBigVganGpu::~IndexTtsBigVganGpu() = default;
-bool IndexTtsBigVganGpu::init(const std::unordered_map<std::string, std::vector<float>>&) {
+bool IndexTtsBigVganGpu::init(const std::unordered_map<std::string, std::vector<float>>&, GpuGemm*) {
     return false;
 }
 bool IndexTtsBigVganGpu::synthesize(const float*, int, float*) { return false; }

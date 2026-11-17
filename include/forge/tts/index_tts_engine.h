@@ -8,9 +8,10 @@
 //   text + conditioning -> GPT autoregressive mel-code generation
 //   mel codes -> semantic codec -> length regulator -> CFM -> BigVGAN -> PCM
 //
-// Usage: pass the single GGUF as paths.model and the reference WAV through
-// paths.codec (reused as the audio-prompt field to avoid widening TtsPaths
-// for this family). `ref_audio` in TtsRunConfig overrides it when set.
+// The family owns IndexTtsConfig (built once from TtsPaths + TtsRunConfig):
+// all knobs — reference audio, emotion, diffusion steps, backend — live there.
+// A single ComputeBackend is created from the config and injected into the
+// sub-networks; no engine code reads the environment or TtsPaths directly.
 // ============================================================================
 
 #include <memory>
@@ -20,7 +21,9 @@
 #include "forge/gguf_model.h"
 #include "forge/tts/index_tts_bigvgan.h"
 #include "forge/tts/index_tts_campplus.h"
+#include "forge/tts/index_tts_backend.h"
 #include "forge/tts/index_tts_codec.h"
+#include "forge/tts/index_tts_config.h"
 #include "forge/tts/index_tts_emo.h"
 #include "forge/tts/index_tts_gpt.h"
 #include "forge/tts/index_tts_s2mel.h"
@@ -48,6 +51,7 @@ private:
     bool prepare_reference(std::string* err);
 
     GgufModel gguf_;
+    ComputeBackend backend_;
     IndexTtsW2v w2v_;
     IndexTtsEmo emo_;
     IndexTtsCampplus campplus_;
@@ -59,7 +63,7 @@ private:
     std::unique_ptr<IndexTtsTokenizer> tokenizer_;
 
     std::string ref_audio_;
-    TtsRunConfig cfg_;
+    IndexTtsConfig cfg_;
     bool loaded_ = false;
 
     // Cached reference conditioning.

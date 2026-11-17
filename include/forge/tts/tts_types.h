@@ -15,6 +15,7 @@
 
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace forge {
@@ -65,6 +66,12 @@ struct TtsRunConfig {
     std::string tokenizer_path;
     // Pre-tokenized text override; skips the tokenizer entirely.
     std::vector<int32_t> text_tokens;
+
+    // Family-specific flags (key -> raw string), filled by the CLI from
+    // --family-opt <key>=<value> and consumed by each family's own Config.
+    // Keeps TtsRunConfig family-agnostic while letting new knobs be added
+    // without editing this shared header.
+    std::unordered_map<std::string, std::string> family_options;
 };
 
 // ---- Output ---------------------------------------------------------------

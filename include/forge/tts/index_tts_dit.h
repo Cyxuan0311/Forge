@@ -15,9 +15,14 @@ namespace forge {
 namespace tts {
 namespace indextts {
 
+class GpuGemm;
+
 class IndexTtsDiT {
 public:
-    bool load(GgufModel& gguf, std::string* err = nullptr);
+    // `backend` is optional; when null the device path is disabled and GEMMs
+    // use the scalar CPU kernel. Kept default-null so standalone golden tests
+    // keep their two-argument load() call.
+    bool load(GgufModel& gguf, std::string* err = nullptr, GpuGemm* backend = nullptr);
 
     // x/prompt_x: [T,80] (mel frames x channels). cond: [T,512].
     // style: [192]. t: scalar. out: [T,80].
@@ -31,6 +36,7 @@ private:
     // every forward, which also produced fresh host pointers on the GPU path).
     std::unordered_map<std::string, std::vector<float>> wn_w_;
     std::unique_ptr<IndexTtsDiTGpu> gpu_;
+    GpuGemm* backend_ = nullptr;  // injected, not owned
 };
 
 }  // namespace indextts

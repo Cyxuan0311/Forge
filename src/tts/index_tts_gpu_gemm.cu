@@ -27,18 +27,39 @@ __global__ void add_bias_kernel(float* y, const float* b, int rows, int out) {
 
 #endif  // USE_CUDA
 
-GpuGemm& GpuGemm::get() {
-    static GpuGemm instance;
-    return instance;
-}
-
-GpuGemm::GpuGemm() {
+GpuGemm::GpuGemm(bool enabled) : enabled_(enabled) {
 #ifdef USE_CUDA
+    if (!enabled_) return;
     if (cublasCreate(&handle_) != CUBLAS_STATUS_SUCCESS) {
         handle_ = nullptr;
         return;
     }
 #endif
+}
+
+GpuGemm::GpuGemm(GpuGemm&& o) noexcept
+    : handle_(o.handle_), weights_(std::move(o.weights_)), by_name_(std::move(o.by_name_)),
+      xbuf_(o.xbuf_), ybuf_(o.ybuf_), bbuf_(o.bbuf_), pinned_y_(o.pinned_y_),
+      enabled_(o.enabled_) {
+    o.handle_ = nullptr;
+    o.xbuf_ = o.ybuf_ = o.bbuf_ = o.pinned_y_ = {};
+}
+GpuGemm& GpuGemm::operator=(GpuGemm&& o) noexcept {
+    if (this == &o) return *this;
+#ifdef USE_CUDA
+    for (auto& kv : weights_) if (kv.second.ptr) cudaFree(kv.second.ptr);
+    if (xbuf_.ptr) cudaFree(xbuf_.ptr);
+    if (ybuf_.ptr) cudaFree(ybuf_.ptr);
+    if (bbuf_.ptr) cudaFree(bbuf_.ptr);
+    if (pinned_y_.ptr) cudaFreeHost(pinned_y_.ptr);
+    if (handle_) cublasDestroy(handle_);
+#endif
+    handle_ = o.handle_; weights_ = std::move(o.weights_); by_name_ = std::move(o.by_name_);
+    xbuf_ = o.xbuf_; ybuf_ = o.ybuf_; bbuf_ = o.bbuf_; pinned_y_ = o.pinned_y_;
+    enabled_ = o.enabled_;
+    o.handle_ = nullptr;
+    o.xbuf_ = o.ybuf_ = o.bbuf_ = o.pinned_y_ = {};
+    return *this;
 }
 
 GpuGemm::~GpuGemm() {
@@ -56,15 +77,16 @@ GpuGemm::~GpuGemm() {
 
 bool GpuGemm::ready() const {
 #ifdef USE_CUDA
-    return handle_ != nullptr;
+    return enabled_ && handle_ != nullptr;
 #else
+    (void)enabled_;
     return false;
 #endif
 }
 
 void GpuGemm::register_weight(const std::string& name, const std::vector<float>& host) {
 #ifdef USE_CUDA
-    if (!handle_ || host.empty()) return;
+    if (!enabled_ || !handle_ || host.empty()) return;
     const float* key = host.data();
     const size_t bytes = host.size() * sizeof(float);
     std::lock_guard<std::mutex> lock(mu_);
@@ -123,7 +145,7 @@ const float* GpuGemm::upload(const std::string& name, const std::vector<float>& 
 void GpuGemm::linear(const float* x, int rows, int in, const float* W, const float* b,
                      int out, float* y) {
 #ifdef USE_CUDA
-    if (!handle_) {
+    if (!enabled_ || !handle_) {
         linear_rows(x, rows, in, W, b, out, y);
         return;
     }

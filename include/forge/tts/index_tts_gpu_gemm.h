@@ -28,7 +28,14 @@ namespace indextts {
 
 class GpuGemm {
 public:
-    static GpuGemm& get();
+    // `enabled` is false for the CPU backend (or CPU-only builds); every GEMM
+    // then runs the scalar kernel and `ready()` is false.
+    explicit GpuGemm(bool enabled);
+    ~GpuGemm();
+    GpuGemm(GpuGemm&&) noexcept;
+    GpuGemm& operator=(GpuGemm&&) noexcept;
+    GpuGemm(const GpuGemm&) = delete;
+    GpuGemm& operator=(const GpuGemm&) = delete;
 
     bool ready() const;
 
@@ -54,13 +61,7 @@ public:
     void linear(const float* x, int rows, int in, const float* W, const float* b,
                 int out, float* y);
 
-    GpuGemm(const GpuGemm&) = delete;
-    GpuGemm& operator=(const GpuGemm&) = delete;
-
 private:
-    GpuGemm();
-    ~GpuGemm();
-
     struct DevBuf {
         void* ptr = nullptr;
         size_t bytes = 0;
@@ -74,6 +75,7 @@ private:
     float* tmp_b_ = nullptr;  // host scratch for bias when b is unregistered
     size_t tmp_b_bytes_ = 0;
 #endif
+    bool enabled_ = false;
     mutable std::mutex mu_;
 };
 
