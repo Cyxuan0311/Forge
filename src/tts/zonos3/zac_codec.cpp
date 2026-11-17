@@ -109,9 +109,12 @@ static void moss_layer(const float* x, int d, int N, const std::string& p,
     auto Wp=[&](const std::string& k)->const float*{return w.at(p+k).data();};
     const int HD=C::head_dim,nh=d/HD,prefix=Wwin-1,nkv=prefix+N;
     std::vector<float> h((size_t)d*N),qkv((size_t)3*d*N);
-    for(int t=0;t<N;++t){double ss=0;for(int i=0;i<d;++i)ss+=(double)x[i*N+t]*x[i*N+t];
-        float inv=1.f/std::sqrt((float)(ss/d)+1e-5f);
-        for(int i=0;i<d;++i)h[i*N+t]=x[i*N+t]*inv*Wp("norm1.weight")[i]+Wp("norm1.bias")[i];}
+    // zonos3_layer_norm = mean-subtracted LayerNorm (ggml_norm), as in ConvNeXt
+    for(int t=0;t<N;++t){
+        double mean=0;for(int i=0;i<d;++i)mean+=x[i*N+t];mean/=d;
+        double ss=0;for(int i=0;i<d;++i){double dv=x[i*N+t]-mean;ss+=dv*dv;}
+        float inv=1.f/std::sqrt((float)(ss/d)+C::ln_eps);
+        for(int i=0;i<d;++i)h[i*N+t]=(float)(x[i*N+t]-mean)*inv*Wp("norm1.weight")[i]+Wp("norm1.bias")[i];}
     const float* qw=Wp("qkv.weight");
     for(int t=0;t<N;++t)for(int o=0;o<3*d;++o){float s=0;
         for(int i=0;i<d;++i)s+=qw[(size_t)o*d+i]*h[i*N+t];qkv[(size_t)o*N+t]=s;}
@@ -156,9 +159,11 @@ static void moss_layer(const float* x, int d, int N, const std::string& p,
     for(int i=0;i<(size_t)d*N;++i)resid[i]=x[i]+proj[i];
     int H=(int)(w.at(p+"ffn1.weight").size()/d);
     std::vector<float> ln((size_t)d*N),f1((size_t)H*N);
-    for(int t=0;t<N;++t){double ss=0;for(int i=0;i<d;++i)ss+=(double)resid[i*N+t]*resid[i*N+t];
-        float inv=1.f/std::sqrt((float)(ss/d)+1e-5f);
-        for(int i=0;i<d;++i)ln[i*N+t]=resid[i*N+t]*inv*Wp("norm2.weight")[i]+Wp("norm2.bias")[i];}
+    for(int t=0;t<N;++t){
+        double mean=0;for(int i=0;i<d;++i)mean+=resid[i*N+t];mean/=d;
+        double ss=0;for(int i=0;i<d;++i){double dv=resid[i*N+t]-mean;ss+=dv*dv;}
+        float inv=1.f/std::sqrt((float)(ss/d)+C::ln_eps);
+        for(int i=0;i<d;++i)ln[i*N+t]=(float)(resid[i*N+t]-mean)*inv*Wp("norm2.weight")[i]+Wp("norm2.bias")[i];}
     const float* w1=Wp("ffn1.weight");
     for(int t=0;t<N;++t)for(int o=0;o<H;++o){float s=0;
         for(int i=0;i<d;++i)s+=w1[(size_t)o*d+i]*ln[i*N+t];
