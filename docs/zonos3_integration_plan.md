@@ -41,6 +41,26 @@ mmproj: `mmproj-ZONOS3-Mini-F16.gguf`.
   immediately; exact first divergent layer still to be pinned down with
   reliable dumps.
 
+### Findings from later golden-alignment rounds
+- With reliable `ggml_set_output` dumps: sem ConvNeXt blocks and `zac_latent`
+  match the reference EXACTLY (corr 1.0000). Fixed a bug where `res_bias` was
+  added once per residual codebook instead of once.
+- Transformer stages 0-2 correlate 0.99+, but stages 3-4 drop to ~0.86-0.88;
+  final spectra ~0.94 (magnitude ~0.96, phase ~0.85); decoded audio still ~0.
+  Double-precision matmul accumulation did not help, so the drift is
+  structural in the later attention layers, not simple FP rounding.
+- A full Numpy reimplementation of the iSTFT synth (spec -> irfft -> OLA ->
+  FIR mix -> polyphase resample), fed the REFERENCE spec, reproduces the
+  reference raw audio at corr 0.9999995. So the vocoder-side algorithm is
+  fully understood; the sole remaining gap is the transformer producing the
+  correct spectra/phase.
+- Reference ggml intermediate dumps for the MOSS layers remain fragile:
+  adding enough `ggml_set_output` tensors triggers heap corruption
+  ("free(): invalid next size") in the PR build; an independent Numpy ZAC
+  decoder was written but itself only reaches spec corr ~0.77 (not a
+  trustworthy oracle). Pinned per-stage alignment of the attention internals
+  is therefore still open.
+
 ## Notes / constraints
 - No network in shell; reference fetched via GitHub API during development.
 - No reference golden available in-repo; validation uses reference-formula
