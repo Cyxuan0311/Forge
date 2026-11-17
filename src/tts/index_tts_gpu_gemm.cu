@@ -66,10 +66,24 @@ void GpuGemm::register_weight(const std::string& name, const std::vector<float>&
 #ifdef USE_CUDA
     if (!handle_ || host.empty()) return;
     const float* key = host.data();
+    const size_t bytes = host.size() * sizeof(float);
     std::lock_guard<std::mutex> lock(mu_);
-    if (weights_.count(key)) return;
+    auto it = weights_.find(key);
+    if (it != weights_.end()) {
+        // A previously-freed module's vector was reallocated at this address:
+        // refresh the device data instead of keeping stale weights.
+        if (it->second.bytes < bytes) {
+            cudaFree(it->second.ptr);
+            it->second.ptr = nullptr;
+            if (cudaMalloc(&it->second.ptr, bytes) != cudaSuccess) return;
+            it->second.bytes = bytes;
+        }
+        cudaMemcpy(it->second.ptr, host.data(), bytes, cudaMemcpyHostToDevice);
+        by_name_[name] = key;
+        return;
+    }
     DevBuf buf;
-    buf.bytes = host.size() * sizeof(float);
+    buf.bytes = bytes;
     if (cudaMalloc(&buf.ptr, buf.bytes) != cudaSuccess) {
         buf.ptr = nullptr;
         return;

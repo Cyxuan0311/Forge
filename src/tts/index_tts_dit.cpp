@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstring>
 #include <cstdio>
+#include <cstdlib>
 
 #include "forge/tts/index_tts_gpu_gemm.h"
 #include "forge/tts/index_tts_nn.h"
@@ -110,7 +111,7 @@ bool IndexTtsDiT::load(GgufModel& gguf, std::string* err) {
     // Try the fully device-resident forward. If CUDA is unavailable it simply
     // stays disabled and the CPU path below handles the call.
     auto dev = std::make_unique<IndexTtsDiTGpu>();
-    if (dev->init(w_, wn_w_)) gpu_ = std::move(dev);
+    if (!std::getenv("FORGE_DIT_CPU") && dev->init(w_, wn_w_)) gpu_ = std::move(dev);
     return true;
 }
 

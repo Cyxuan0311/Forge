@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <cstdio>
 
@@ -143,7 +144,7 @@ bool IndexTtsBigVgan::load(GgufModel& gguf, std::string* err) {
     auto all = w_;
     all.insert(wn_w_.begin(), wn_w_.end());
     auto dev = std::make_unique<IndexTtsBigVganGpu>();
-    if (dev->init(all)) gpu_ = std::move(dev);
+    if (!std::getenv("FORGE_BV_CPU") && dev->init(all)) gpu_ = std::move(dev);
     return true;
 }
 
