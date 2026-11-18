@@ -20,8 +20,8 @@ namespace {
 void rmsnorm(const float* x, float* out, const float* gamma, int n, float eps,
               bool weightless = false) {
     double ss = 0.0;
-    for (int i = 0; i < n; ++i) ss += (double)x[i] * x[i];
-    const float inv = 1.0f / std::sqrt(static_cast<float>(ss / n) + eps);
+    for (int i = 0; i < n; ++i) ss += (double)(x[i] * x[i]);
+    const float mean = (float)(ss / n); const float inv = 1.0f / std::sqrt(mean + eps);
     for (int i = 0; i < n; ++i)
         out[i] = x[i] * inv * (weightless ? 1.0f : gamma[i]);
 }
@@ -426,10 +426,14 @@ bool Zonos3Backbone::forward_row(const float* emb, float* hidden, std::string* e
         for (int s = 0; s < bank_nsrc; ++s) {
             const float* src = &bank_[static_cast<size_t>(s) * D];
             double ss = 0.0;
-            for (int i = 0; i < D; ++i) ss += (double)src[i] * src[i];
-            const float inv = 1.0f / std::sqrt((float)(ss / D) + eps);
+            for (int i = 0; i < D; ++i) ss += (double)(src[i] * src[i]);
+            const float mean = (float)(ss / D); const float inv = 1.0f / std::sqrt(mean + eps);
+            // ggml: scores = ggml_mul(ggml_rms_norm(bank), query) -> float
+            // products, then ggml_sum_rows -> double accumulate, cast to float.
+            std::vector<float> prod((size_t)D);
+            for (int i = 0; i < D; ++i) prod[i] = (src[i] * inv) * query[i];
             double dot = 0.0;
-            for (int i = 0; i < D; ++i) dot += (double)src[i] * inv * query[i];
+            for (int i = 0; i < D; ++i) dot += (double)prod[i];
             probs[s] = (float)dot;
         }
         ggml_softmax(probs.data(), probs.data(), bank_nsrc);
@@ -472,14 +476,14 @@ bool Zonos3Backbone::forward_row(const float* emb, float* hidden, std::string* e
                     float s = 0.0f;
                     for (int k = 0; k < d_conv; ++k)
                         s += cw[c * d_conv + k] * cst[static_cast<size_t>(k) * conv_ch + c];
-                    conv[c] = s / (1.0f + std::exp(-s));  // SiLU
+                    conv[c] = silu(s);  // ggml_vec_silu_f32 -> ggml_v_expf
                 }
                 // reference build_gdn_l2_norm: each q/k head is normalized by
                 // x / sqrt(sum(x^2) + 1e-6) (the eps/n + 1/sqrt(n) combine).
                 for (int h = 0; h < n_kh; ++h) {
                     for (int base : {h * head_k, (n_kh + h) * head_k}) {
                         double ss = 0.0;
-                        for (int d = 0; d < head_k; ++d) ss += (double)conv[base + d] * conv[base + d];
+                        for (int d = 0; d < head_k; ++d) ss += (double)(conv[base + d] * conv[base + d]);
                         float inv = 1.0f / std::sqrt((float)ss + 1e-6f);
                         for (int d = 0; d < head_k; ++d) conv[base + d] *= inv;
                     }
@@ -522,7 +526,7 @@ bool Zonos3Backbone::forward_row(const float* emb, float* hidden, std::string* e
                 for (int hv = 0; hv < n_vh; ++hv) {
                     const float* oh = &o[static_cast<size_t>(hv) * head_v];
                     double ss = 0.0;
-                    for (int d = 0; d < head_v; ++d) ss += (double)oh[d] * oh[d];
+                    for (int d = 0; d < head_v; ++d) ss += (double)(oh[d] * oh[d]);
                     const float inv = 1.0f / std::sqrt((float)(ss / head_v) + eps);
                     for (int d = 0; d < head_v; ++d) {
                         float zv = z[hv * head_v + d];
@@ -544,14 +548,14 @@ bool Zonos3Backbone::forward_row(const float* emb, float* hidden, std::string* e
                 for (int h = 0; h < n_attn_heads; ++h) {
                     float* q = &Q[static_cast<size_t>(h) * dh_k];
                     double ss = 0.0;
-                    for (int d = 0; d < dh_k; ++d) ss += (double)q[d] * q[d];
+                    for (int d = 0; d < dh_k; ++d) ss += (double)(q[d] * q[d]);
                     float inv = 1.0f / std::sqrt((float)(ss / dh_k) + 1e-6f);
                     for (int d = 0; d < dh_k; ++d) q[d] = (q[d] * inv) * qn[h * dh_k + d];
                 }
                 for (int h = 0; h < n_kv; ++h) {
                     float* k = &K[static_cast<size_t>(h) * dh_k];
                     double ss = 0.0;
-                    for (int d = 0; d < dh_k; ++d) ss += (double)k[d] * k[d];
+                    for (int d = 0; d < dh_k; ++d) ss += (double)(k[d] * k[d]);
                     float inv = 1.0f / std::sqrt((float)(ss / dh_k) + 1e-6f);
                     for (int d = 0; d < dh_k; ++d) k[d] *= inv;
                 }
