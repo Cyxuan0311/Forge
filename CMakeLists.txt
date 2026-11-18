@@ -405,28 +405,42 @@ endif()
 # Shared layer: tts_types (value types), tts_engine (registry), tts_backbone
 # (model/context/engine plumbing). Families: qwen3tts (backbone + mmproj codec),
 # orpheus (llama + SNAC decoder).
-add_library(forge_tts STATIC src/tts/tts_codec.cpp src/tts/tts_engine.cpp
-                                src/tts/tts_backbone.cpp src/tts/qwen3tts_engine.cpp
-                                src/tts/orpheus_engine.cpp src/tts/snac_decoder.cpp
-                                # IndexTTS 2.5 (independent subsystem: DSP/NN
-                                # operators + GPT backbone + sampler + encoder)
-                                src/tts/index_tts_audio.cpp src/tts/index_tts_nn.cpp
-                                src/tts/index_tts_gpt.cpp src/tts/index_tts_sampler.cpp
-                                src/tts/index_tts_campplus.cpp src/tts/index_tts_w2v.cpp
-                                src/tts/index_tts_codec.cpp src/tts/index_tts_s2mel.cpp src/tts/index_tts_dit.cpp src/tts/index_tts_bigvgan.cpp src/tts/index_tts_engine.cpp src/tts/index_tts_emo.cpp src/tts/index_tts_config.cpp src/tts/index_tts_backend.cpp src/tts/index_tts_stages.cpp src/tts/index_tts_tokenizer.cpp src/tts/zonos3/zonos3_config.cpp src/tts/zonos3/zonos3_backbone.cpp src/tts/zonos3/zac_codec.cpp src/tts/zonos3/zac_istft.cpp src/tts/zonos3/zonos3_engine.cpp)
+add_library(forge_tts STATIC
+  # common: shared NN/DSP operators (used by IndexTTS + ZONOS3)
+  src/tts/common/nn_utils.cpp
+  # core: shared abstraction (registry / backbone plumbing / qwen3 codec)
+  src/tts/core/tts_codec.cpp src/tts/core/tts_engine.cpp src/tts/core/tts_backbone.cpp
+  # qwen3tts family
+  src/tts/qwen3tts/qwen3tts_engine.cpp
+  # orpheus family (llama + SNAC decoder)
+  src/tts/orpheus/orpheus_engine.cpp src/tts/orpheus/snac_decoder.cpp
+  # IndexTTS 2.5 (independent subsystem: DSP/NN operators + GPT backbone +
+  # sampler + encoder)
+  src/tts/indextts/index_tts_audio.cpp
+  src/tts/indextts/index_tts_gpt.cpp src/tts/indextts/index_tts_sampler.cpp
+  src/tts/indextts/index_tts_campplus.cpp src/tts/indextts/index_tts_w2v.cpp
+  src/tts/indextts/index_tts_codec.cpp src/tts/indextts/index_tts_s2mel.cpp
+  src/tts/indextts/index_tts_dit.cpp src/tts/indextts/index_tts_bigvgan.cpp
+  src/tts/indextts/index_tts_engine.cpp src/tts/indextts/index_tts_emo.cpp
+  src/tts/indextts/index_tts_config.cpp src/tts/indextts/index_tts_backend.cpp
+  src/tts/indextts/index_tts_stages.cpp src/tts/indextts/index_tts_tokenizer.cpp
+  # ZONOS3-Mini (independent subsystem)
+  src/tts/zonos3/zonos3_config.cpp src/tts/zonos3/zonos3_backbone.cpp
+  src/tts/zonos3/zac_codec.cpp src/tts/zonos3/zac_istft.cpp
+  src/tts/zonos3/zonos3_engine.cpp)
 target_include_directories(forge_tts PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 if(CUDAToolkit_FOUND)
   # Codec GPU path: small device kernels (norm/rope/snake/attention/depthwise
   # conv) alongside the GEMMs that already dispatch through forge_ops.
-  target_sources(forge_tts PRIVATE src/tts/tts_cuda_kernels.cu
-                                   src/tts/index_tts_gpu_gemm.cu
-                                   src/tts/index_tts_dit_gpu.cu
-                                   src/tts/index_tts_bigvgan_gpu.cu)
+  target_sources(forge_tts PRIVATE src/tts/common/tts_cuda_kernels.cu
+                                   src/tts/indextts/index_tts_gpu_gemm.cu
+                                   src/tts/indextts/index_tts_dit_gpu.cu
+                                   src/tts/indextts/index_tts_bigvgan_gpu.cu)
 else()
   # CPU-only builds still need the GpuGemm API (no-op CPU fallback).
-  target_sources(forge_tts PRIVATE src/tts/index_tts_gpu_gemm_stub.cpp
-                                   src/tts/index_tts_dit_gpu_stub.cpp
-                                   src/tts/index_tts_bigvgan_gpu_stub.cpp)
+  target_sources(forge_tts PRIVATE src/tts/indextts/index_tts_gpu_gemm_stub.cpp
+                                   src/tts/indextts/index_tts_dit_gpu_stub.cpp
+                                   src/tts/indextts/index_tts_bigvgan_gpu_stub.cpp)
   target_compile_definitions(forge_tts PUBLIC USE_CUDA)
   target_include_directories(forge_tts PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
   set_target_properties(

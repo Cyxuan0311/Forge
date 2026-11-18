@@ -5,7 +5,7 @@
 #include <cstring>
 #include <vector>
 
-#include "forge/tts/index_tts_nn.h"
+#include "forge/tts/common/nn_utils.h"
 #include "forge/tts/zonos3/zac_istft.h"
 
 namespace forge {

@@ -6,7 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 
-#include "forge/tts/index_tts_nn.h"  // load_weight_f32, linear_rows, softmax_rows
+#include "forge/tts/common/nn_utils.h"  // load_weight_f32, linear_rows, softmax_rows
 #include "forge/fp16_compat.h"       // fp16_detail conversions for Q8_0 dot
 
 namespace forge {

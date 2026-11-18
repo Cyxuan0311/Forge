@@ -10,7 +10,7 @@
 #include <cstring>
 #include <numeric>
 
-#include "forge/tts/index_tts_nn.h"  // load_weight_f32
+#include "forge/tts/common/nn_utils.h"  // load_weight_f32
 #include "forge/logger.h"
 
 namespace forge {
