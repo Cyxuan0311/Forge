@@ -103,19 +103,28 @@ The GPT-2 tokenizer with the `zonos3` pre-tokenizer regex was verified to
 produce the exact golden token IDs for "Hello, this is a test." (`[2,45,1158,
 7063,7082,264,3600,19,3]`). The ZAC vocoder is golden-exact (above).
 
-The **backbone is not yet numerically aligned** end-to-end. Golden-layer dumps
-found and fixed six real bugs in `Zonos3Backbone`: conv-state off-by-one /
-out-of-bounds and wrong size; missing q/k L2 norm after the depthwise conv;
-`sigmoid(z)` instead of `SiLU(z)` in the gated norm; GQA kv head mapping
-(`h/(n_head/n_kv)`, not `h%n_kv`); and MoE `SOFTMAX_WEIGHT` gating (top-k on
-biased logits, softmax on unbiased logits). After these fixes layer outputs at
-the first prompt row match golden to corr 0.95-0.9999, but small float
-reduction-order differences in the GDN recurrent state compound over the 16
-prompt rows (hidden corr degrades 0.999 -> 0.70), so the sampled codes do NOT
-match the golden sequence (engine emits ~5 frames vs 50 golden). Do NOT use
-this engine for production audio until the backbone is bit-aligned against the
-reference (likely requires emulating ggml's SIMD reduction order in the GDN
-state update). Codec users should feed golden codes via `decode_codes_file`.
+### Backbone bit-alignment work (in progress, substantially improved)
+Beyond the six structural fixes (conv-state off-by-one/size, missing q/k L2
+norm, sigmoid→SiLU, GQA kv mapping, MoE SOFTMAX_WEIGHT gating, gated-norm eps
+1e-6→1e-5), golden layer dumps revealed ggml's quantized-matmul semantics:
+`ggml_mul_mat` **re-quantizes the F32 activation** to the weight's vec-dot type
+before an integer dot product (not dequantize-then-F32-dot). The backbone now
+replicates these paths bit-for-bit:
+- Q8_0 weights: activation re-quantized per 32-block (amax/127), AVX2
+  `vec_dot_q8_0_q8_0` accumulation order reproduced in scalar code.
+- Q5_K/Q6_K (MoE experts): activation re-quantized to Q8_K (per-256-block),
+  generic K-quant dot with the AVX2 8-lane FMA + `hsum_float_8` reduction.
+- F32 dot products: ggml's AVX2 4-accumulator FMA reduction order reproduced.
+- ggml's fast `ggml_v_expf` approximation for sigmoid/silu/softmax.
+
+With these, layers 0-2 are bit-exact at the first prompt row, the GDN state and
+output are bit-exact (maxdiff ~1e-8), and the prompt hidden states improved from
+corr 0.70 → 0.9988+. The engine now emits ~38-39 frames (was 5) with the first
+two frames matching golden, but a residual ~1e-3 per-layer drift at the global
+attention / MoE layers still compounds over the 16 prompt rows, so the sampled
+codes diverge from frame 2 onward and the sequence does not match golden yet.
+Do NOT use for production audio. Codec users should feed golden codes via
+`decode_codes_file`.
 
 ## Notes / constraints
 - No network in shell; reference fetched via GitHub API during development.

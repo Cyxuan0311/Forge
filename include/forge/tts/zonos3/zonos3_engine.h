@@ -4,12 +4,13 @@
 // Zonos3Engine — end-to-end ZONOS3-Mini TTS (text -> 10 codebook codes -> PCM).
 //
 // STATUS: WORK IN PROGRESS — NOT GOLDEN-VERIFIED. The GPT-2/SuperBPE
-// tokenizer and ZAC vocoder are golden-exact, and the backbone numerics were
-// corrected (q/k L2 norm, SiLU gate, GQA kv mapping, MoE softmax weighting,
-// conv state), but the backbone still drifts from the reference over the
-// prompt (float reduction-order differences compound through the GDN state),
-// so sampled codes do NOT yet match the golden sequence. Do not use for
-// production audio. See docs/zonos3_integration_plan.md.
+// tokenizer and ZAC vocoder are golden-exact. The backbone now reproduces
+// ggml's quantized-matmul semantics (Q8_0/Q5_K/Q6_K activation re-quantization
+// and dot reduction order), fast exp, and the structural fixes, making layers
+// 0-2 and the GDN state bit-exact and the prompt hidden states corr 0.9988+.
+// A residual ~1e-3 drift at the global-attention/MoE layers still compounds,
+// so sampled codes diverge from the golden sequence. Do not use for production
+// audio; feed golden codes via decode_codes_file. See the integration plan.
 //
 // Composition only: the backbone numerics live in Zonos3Backbone, the vocoder
 // in ZacCodec. This class owns the GPT-2/SuperBPE tokenizer, builds the prompt

@@ -53,6 +53,15 @@ private:
     std::vector<float> bank_;  // [n_src * dim]
     int n_src_ = 0;
 
+    // Raw Q8_0 weight blocks (owned by the GGUF model). ggml multiplies a
+    // quantized weight by re-quantizing the F32 activation to Q8_0 per 32-elem
+    // block and doing integer dot products; keeping the raw blocks lets the
+    // host matmul reproduce that path bit-for-bit.
+    struct Q8Raw { const uint8_t* data; int64_t rows; int64_t cols; };
+    std::unordered_map<std::string, Q8Raw> q8w_;
+    struct KRaw { const uint8_t* data; int64_t rows; int64_t cols; int dtype; };
+    std::unordered_map<std::string, KRaw> kw_;
+
     const float* W(const std::string& k) const { return w_.at(k).data(); }
 };
 
