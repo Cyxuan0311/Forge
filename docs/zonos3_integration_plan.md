@@ -125,10 +125,23 @@ With all these, the ENTIRE first prompt row (all 11 layers) is bit-exact vs
 golden (maxdiff 0.0), and the prompt hidden states improved from corr 0.70 →
 0.9988+. The engine now emits ~41 frames (was 5) and the first frames match
 golden (first divergence moved from frame 2 → frame 6). A residual per-row
-drift at rows 1+ (from global-attention / GDN chunked-vs-sequential reduction
-differences) still compounds, so the sequence does not fully match golden yet.
-Do NOT use for production audio. Codec users should feed golden codes via
+drift at rows 1+ still compounds, so the sequence does not fully match golden
+yet. Do NOT use for production audio. Codec users should feed golden codes via
 `decode_codes_file`.
+
+Investigation of the row1+ drift (per-tensor golden dumps, single-output hook
+to avoid the multi-output heap corruption): forcing the reference to decode one
+row at a time (`n_batch=1`) produces the SAME drift as batched decoding, so GDN
+chunked-vs-sequential reduction is NOT the cause. At row1, layers 0-1 are
+bit-exact, L2's GDN is bit-exact (attn_out maxdiff 0), and the divergence first
+appears in the FFN: `ffn_norm` ~2e-5 → `ffn_latent_in` ~5e-4 → `ffn_moe_out`
+~1.5e-4. The amplification comes from ggml's quantized matmuls being
+**discontinuous functions of their input**: the Q8_0/Q8_K activation
+re-quantization flips int8 codes when the input crosses a quantization boundary,
+so even a few-ulp difference in the AttnRes-routed input produces a discrete
+jump in the matmul output. Reaching bit-exact codes therefore requires bit-exact
+hidden states at every step (including the AttnRes softmax/route reductions),
+not just approximate agreement. This is the remaining open item.
 
 ## Notes / constraints
 - No network in shell; reference fetched via GitHub API during development.
