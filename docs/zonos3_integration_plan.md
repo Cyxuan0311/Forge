@@ -91,6 +91,32 @@ Instead set a single named tensor as one graph output and read it with
 Reference dump flat layout is row-major `[N,C]` (t-first); my C++ dumps are
 `[C,N]` — transpose before comparing.
 
+### Phase 3 (end-to-end wiring) — implemented, NOT golden-verified
+A `Zonos3Engine` (`src/tts/zonos3/zonos3_engine.cpp`) now implements the full
+text -> codes -> PCM path: GPT-2/SuperBPE tokenizer, prompt layout (voice row +
+3 condition rows + BOS/text/EOS + delayed silence), the 10-codebook delay
+sampler (reference defaults temp 0.75 / top-k 80 / top-p 0.69 / rep-pen 2.4),
+and ZacCodec decode with output gain + limiter. It is registered as `zonos3`
+and auto-detected from a `zonos3`-named backbone/mmproj.
+
+The GPT-2 tokenizer with the `zonos3` pre-tokenizer regex was verified to
+produce the exact golden token IDs for "Hello, this is a test." (`[2,45,1158,
+7063,7082,264,3600,19,3]`). The ZAC vocoder is golden-exact (above).
+
+The **backbone is not yet numerically aligned** end-to-end. Golden-layer dumps
+found and fixed six real bugs in `Zonos3Backbone`: conv-state off-by-one /
+out-of-bounds and wrong size; missing q/k L2 norm after the depthwise conv;
+`sigmoid(z)` instead of `SiLU(z)` in the gated norm; GQA kv head mapping
+(`h/(n_head/n_kv)`, not `h%n_kv`); and MoE `SOFTMAX_WEIGHT` gating (top-k on
+biased logits, softmax on unbiased logits). After these fixes layer outputs at
+the first prompt row match golden to corr 0.95-0.9999, but small float
+reduction-order differences in the GDN recurrent state compound over the 16
+prompt rows (hidden corr degrades 0.999 -> 0.70), so the sampled codes do NOT
+match the golden sequence (engine emits ~5 frames vs 50 golden). Do NOT use
+this engine for production audio until the backbone is bit-aligned against the
+reference (likely requires emulating ggml's SIMD reduction order in the GDN
+state update). Codec users should feed golden codes via `decode_codes_file`.
+
 ## Notes / constraints
 - No network in shell; reference fetched via GitHub API during development.
 - No reference golden available in-repo; validation uses reference-formula

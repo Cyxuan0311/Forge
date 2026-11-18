@@ -41,7 +41,7 @@ void print_usage() {
         << "  -p, --prompt <text>      text to synthesize\n"
         << "\n"
         << "Model selection:\n"
-        << "      --engine <name>      force an engine (qwen3tts, orpheus); inferred\n"
+        << "      --engine <name>      force an engine (qwen3tts, orpheus, indextts2.5, zonos3); inferred\n"
         << "                           from --mmproj / --snac when omitted\n"
         << "      --mmproj <path>      qwen3tts codec GGUF\n"
         << "      --snac <path>        orpheus SNAC decoder blob (convert_snac.py)\n"

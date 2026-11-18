@@ -67,7 +67,7 @@ bool Zonos3Backbone::load(GgufModel& gguf, std::string* err) {
     for (int i = 0; i < cfg_.block_count; ++i) {
         if (cfg_.is_recurrent(i)) {
             gdn_state_[i].assign(static_cast<size_t>(n_vh) * head_v * head_v, 0.0f);
-            conv_state_[i].assign(static_cast<size_t>(d_conv - 1) * conv_ch, 0.0f);
+            conv_state_[i].assign(static_cast<size_t>(d_conv) * conv_ch, 0.0f);
         } else {
             const int kv_dim = cfg_.head_count_kv * cfg_.value_length;
             // lazy-grow on demand in forward_row
@@ -167,11 +167,11 @@ bool Zonos3Backbone::forward_row(const float* emb, float* hidden, std::string* e
                 // depthwise causal conv over the fused q(2*n_kh*head_k)+v(d_inner) input
                 const float* cw = W(P + "ssm_conv1d.weight");  // [conv_ch, d_conv]
                 std::vector<float>& cst = conv_state_[il];
-                // state rows 0..d_conv-2 hold the previous (d_conv-1) inputs in
-                // chronological order; append current qkv as the newest row.
+                // state rows 0..d_conv-1 hold the last d_conv inputs in
+                // chronological order (oldest first); row d_conv-1 is current.
                 std::memmove(cst.data(), cst.data() + conv_ch,
-                             (d_conv - 2) * conv_ch * sizeof(float));
-                std::memcpy(cst.data() + (d_conv - 2) * conv_ch, qkv.data(), conv_ch * sizeof(float));
+                             (d_conv - 1) * conv_ch * sizeof(float));
+                std::memcpy(cst.data() + (d_conv - 1) * conv_ch, qkv.data(), conv_ch * sizeof(float));
                 std::vector<float> conv(static_cast<size_t>(conv_ch));
                 // weight layout [conv_ch, d_conv]: w[c*d_conv + k]
                 for (int c = 0; c < conv_ch; ++c) {
@@ -179,6 +179,16 @@ bool Zonos3Backbone::forward_row(const float* emb, float* hidden, std::string* e
                     for (int k = 0; k < d_conv; ++k)
                         s += cw[c * d_conv + k] * cst[static_cast<size_t>(k) * conv_ch + c];
                     conv[c] = s / (1.0f + std::exp(-s));  // SiLU
+                }
+                // reference build_gdn_l2_norm: each q/k head is normalized by
+                // x / sqrt(sum(x^2) + 1e-6) (the eps/n + 1/sqrt(n) combine).
+                for (int h = 0; h < n_kh; ++h) {
+                    for (int base : {h * head_k, (n_kh + h) * head_k}) {
+                        double ss = 0.0;
+                        for (int d = 0; d < head_k; ++d) ss += (double)conv[base + d] * conv[base + d];
+                        float inv = 1.0f / std::sqrt((float)ss + 1e-6f);
+                        for (int d = 0; d < head_k; ++d) conv[base + d] *= inv;
+                    }
                 }
                 // q/k/v views: q then k occupy 2*n_kh*head_k, v is d_inner
                 const int qkdim = 2 * n_kh * head_k;
@@ -223,8 +233,10 @@ bool Zonos3Backbone::forward_row(const float* emb, float* hidden, std::string* e
                     float ss = 0.0f;
                     for (int d = 0; d < head_v; ++d) ss += oh[d] * oh[d];
                     const float inv = 1.0f / std::sqrt(ss / head_v + 1e-6f);
-                    for (int d = 0; d < head_v; ++d)
-                        gated[hv * head_v + d] = oh[d] * inv * nw[d] * sigmoid(z[hv * head_v + d]);
+                    for (int d = 0; d < head_v; ++d) {
+                        float zv = z[hv * head_v + d];
+                        gated[hv * head_v + d] = oh[d] * inv * nw[d] * (zv * sigmoid(zv));  // SiLU(z)
+                    }
                 }
                 mat(gated.data(), d_inner, W(P + "ssm_out.weight"), D, cur.data());
             } else {
@@ -272,7 +284,7 @@ bool Zonos3Backbone::forward_row(const float* emb, float* hidden, std::string* e
                 std::vector<float> attn(static_cast<size_t>(n_attn_heads * dh_v), 0.0f);
                 float scale = 1.0f / std::sqrt(static_cast<float>(dh_k));
                 for (int h = 0; h < n_attn_heads; ++h) {
-                    int hk = h % n_kv;
+                    int hk = h / (n_attn_heads / n_kv);  // grouped-query: GQA head -> kv head
                     std::vector<float> sc(static_cast<size_t>(cache_len_ + 1));
                     for (int t = 0; t <= cache_len_; ++t) {
                         const float* kt = &kv[static_cast<size_t>(t) * kv_dim + hk * dh_k];
@@ -318,13 +330,17 @@ bool Zonos3Backbone::forward_row(const float* emb, float* hidden, std::string* e
                 {
                     std::vector<float> nr(static_cast<size_t>(D));
                     rmsnorm(n.data(), nr.data(), nullptr, D, eps, true);
-                    matbias(nr.data(), D, W(P + "ffn_gate_inp.weight"), W(P + "exp_probs_b.bias"), E, lg.data());
+                    mat(nr.data(), D, W(P + "ffn_gate_inp.weight"), E, lg.data());
                 }
-                // top-k of logits+bias then softmax over the picked logits
+                // SOFTMAX_WEIGHT gating: top-k selection uses logits + exp_probs_b
+                // bias, but the softmax weights use the UNBIASED logits.
+                std::vector<float> sel(lg);
+                { const float* b = W(P + "exp_probs_b.bias");
+                  for (int e = 0; e < E; ++e) sel[e] = lg[e] + b[e]; }
                 std::vector<int> idx(E);
                 for (int e = 0; e < E; ++e) idx[e] = e;
                 std::partial_sort(idx.begin(), idx.begin() + topk, idx.end(),
-                    [&](int a, int b) { return lg[a] > lg[b]; });
+                    [&](int a, int b) { return sel[a] > sel[b]; });
                 std::vector<float> wtop(static_cast<size_t>(topk));
                 float sm = 0.0f;
                 for (int k = 0; k < topk; ++k) { wtop[k] = std::exp(lg[idx[k]]); sm += wtop[k]; }

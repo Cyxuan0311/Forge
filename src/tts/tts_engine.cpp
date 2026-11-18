@@ -14,6 +14,7 @@
 #include "forge/tts/index_tts_engine.h"
 #include "forge/tts/orpheus_engine.h"
 #include "forge/tts/qwen3tts_engine.h"
+#include "forge/tts/zonos3/zonos3_engine.h"
 namespace forge {
 
 namespace {
@@ -21,12 +22,14 @@ namespace {
 std::unique_ptr<TtsEngine> make_qwen3tts() { return std::make_unique<Qwen3TtsEngine>(); }
 std::unique_ptr<TtsEngine> make_orpheus() { return std::make_unique<OrpheusEngine>(); }
 std::unique_ptr<TtsEngine> make_indextts() { return std::make_unique<tts::indextts::IndexTtsEngine>(); }
+std::unique_ptr<TtsEngine> make_zonos3() { return std::make_unique<tts::zonos3::Zonos3Engine>(); }
 
 void register_builtins() {
     auto& reg = TtsEngineRegistry::instance();
     reg.add("qwen3tts", &make_qwen3tts);
     reg.add("orpheus", &make_orpheus);
     reg.add("indextts2.5", &make_indextts);
+    reg.add("zonos3", &make_zonos3);
 }
 
 // Built-in registration runs before main via static initialisation; the
@@ -93,11 +96,16 @@ std::unique_ptr<TtsEngine> detect_tts_engine(const TtsPaths& paths, std::string*
     auto& reg = TtsEngineRegistry::instance();
 
     // Explicit auxiliary file wins: each family has a distinct second artifact.
+    // Check zonos3 first: its mmproj shares the --mmproj flag with qwen3tts.
+    if (!paths.mmproj.empty() &&
+        (contains(paths.mmproj, "zonos3") || contains(paths.model, "zonos3")))
+        return reg.create("zonos3");
     if (!paths.codec.empty()) return reg.create("orpheus");
     if (!paths.mmproj.empty()) return reg.create("qwen3tts");
 
     // No auxiliary file: fall back to the checkpoint name so the engine can
     // report the flag it is missing instead of "unknown model".
+    if (contains(paths.model, "zonos3")) return reg.create("zonos3");
     if (contains(paths.model, "orpheus")) return reg.create("orpheus");
     if (contains(paths.model, "qwen")) return reg.create("qwen3tts");
     if (contains(paths.model, "indextts") || contains(paths.model, "index-tts"))

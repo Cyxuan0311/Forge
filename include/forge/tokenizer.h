@@ -116,6 +116,12 @@ private:
     // first (see encode_bpe). Used when tokenizer.ggml.pre == "raon".
     std::vector<std::string> bpe_pre_tokenize_raon(const std::string& text) const;
 
+    // ZONOS3 "SuperBPE" pre-tokenization (llama.cpp LLAMA_VOCAB_PRE_TYPE_ZONOS3):
+    //   \p{N}{1,3}| ?[^\s\p{L}\p{N}]{2,}[\r\n/]*| +(?!\S)
+    // Tokens may span several words (no whitespace split). Used when
+    // tokenizer.ggml.pre == "zonos3".
+    std::vector<std::string> bpe_pre_tokenize_zonos3(const std::string& text) const;
+
     // Apply BPE merges to a word
     std::vector<std::string> bpe_apply(const std::vector<std::string>& word) const;
 

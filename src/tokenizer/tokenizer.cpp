@@ -993,6 +993,11 @@ std::vector<std::string> Tokenizer::bpe_pre_tokenize(const std::string& text) co
         return bpe_pre_tokenize_raon(text);
     }
 
+    // zonos3 "SuperBPE": no whitespace split, tokens may span several words.
+    if (pre_type_ == "zonos3") {
+        return bpe_pre_tokenize_zonos3(text);
+    }
+
     // gemma4 (SPM-style BPE): the normalizer already replaced spaces with ▁;
     // llama.cpp only splits on newline runs so that BPE merge lookup never
     // sees a newline inside a token ("[^\n]+|[\n]+").
@@ -1444,6 +1449,76 @@ std::vector<std::string> Tokenizer::bpe_pre_tokenize_raon(const std::string& tex
         emit(i, consume);
         i += consume;
     }
+    return chunks;
+}
+
+std::vector<std::string> Tokenizer::bpe_pre_tokenize_zonos3(const std::string& text) const {
+    // llama.cpp LLAMA_VOCAB_PRE_TYPE_ZONOS3 regex:
+    //   \p{N}{1,3}| ?[^\s\p{L}\p{N}]{2,}[\r\n/]*| +(?!\S)
+    // A regex_iterator emits matched spans and the gaps between them as
+    // separate words (unicode_regex_split_stl). Reproduce that over UTF-8
+    // codepoints.
+    struct CP { uint32_t c; size_t b, n; };
+    std::vector<CP> cps;
+    for (size_t off = 0; off < text.size();) {
+        size_t b = off;
+        uint32_t c = utf8_to_unicode(text, off);
+        cps.push_back({c, b, off - b});
+    }
+    auto is_num    = [](uint32_t c) { return u_is_digit(c); };
+    auto is_ws     = [](uint32_t c) { return u_class(c) == UC::WS; };
+    auto is_letter = [](uint32_t c) { auto k=u_class(c); return k==UC::LETTER||k==UC::CJK||k==UC::ACCENT; };
+    auto is_other  = [&](uint32_t c) { return !is_ws(c) && !is_letter(c) && !is_num(c); };
+    auto is_rnl    = [](uint32_t c) { return c=='\r'||c=='\n'||c=='/'; };
+
+    std::vector<std::string> chunks;
+    auto emit = [&](size_t a, size_t b) {
+        if (b <= a) return;
+        size_t ba = cps[a].b, bb = cps[b-1].b + cps[b-1].n;
+        chunks.push_back(text.substr(ba, bb - ba));
+    };
+    size_t i = 0, last = 0;
+    while (i < cps.size()) {
+        size_t j = i;
+        bool matched = false;
+        // alt 1: \p{N}{1,3}
+        if (is_num(cps[i].c)) {
+            j = i;
+            while (j < cps.size() && j - i < 3 && is_num(cps[j].c)) ++j;
+            matched = true;
+        }
+        // alt 2: ' ?[^\s\p{L}\p{N}]{2,}[\r\n/]*'
+        if (!matched) {
+            size_t k = i;
+            if (k < cps.size() && cps[k].c == ' ') ++k;
+            size_t o = k;
+            while (o < cps.size() && is_other(cps[o].c)) ++o;
+            if (o - k >= 2) {
+                while (o < cps.size() && is_rnl(cps[o].c)) ++o;
+                j = o; matched = true;
+            }
+        }
+        // alt 3: ' +(?!\S)' — greedy spaces with next char not a non-space
+        if (!matched && cps[i].c == ' ') {
+            size_t k = i;
+            while (k < cps.size() && cps[k].c == ' ') ++k;
+            size_t m = k;
+            while (m > i) {
+                bool next_nonspace = (m < cps.size() && !is_ws(cps[m].c));
+                if (!next_nonspace) break;
+                --m;
+            }
+            if (m > i) { j = m; matched = true; }
+        }
+        if (matched) {
+            emit(last, i);  // gap before match
+            emit(i, j);     // the match itself
+            last = j; i = j;
+        } else {
+            ++i;
+        }
+    }
+    emit(last, cps.size());  // trailing gap
     return chunks;
 }
 
