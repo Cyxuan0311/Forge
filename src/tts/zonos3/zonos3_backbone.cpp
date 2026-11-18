@@ -86,9 +86,16 @@ static void quantize_q8_0(const float* x, int n, Q8Block* out) {
         float amax = 0.0f;
         for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(xv[j]));
         float d = amax / 127.0f;
-        float id = d != 0.0f ? 1.0f / d : 0.0f;
+        // ggml AVX2 quantize_row_q8_0: id = 127/amax (not 1/d); round is
+        // round-to-nearest-even (_mm256_round_ps _MM_ROUND_NEAREST), not
+        // std::round (half-away-from-zero).
+        float id = amax != 0.0f ? 127.0f / amax : 0.0f;
         out[b].d = forge::fp16_detail::float_to_half_bits(forge::fp16_detail::float_bits(d));
-        for (int j = 0; j < 32; ++j) out[b].qs[j] = (int8_t)std::round(xv[j] * id);
+        for (int j = 0; j < 32; ++j) {
+            float v = xv[j] * id;
+            float rf = std::nearbyint(v);  // round-to-nearest-even
+            out[b].qs[j] = (int8_t)rf;
+        }
     }
 }
 

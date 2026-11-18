@@ -129,6 +129,13 @@ drift at rows 1+ still compounds, so the sequence does not fully match golden
 yet. Do NOT use for production audio. Codec users should feed golden codes via
 `decode_codes_file`.
 
+A key quantization fix: ggml's AVX2 `quantize_row_q8_0` computes the
+reciprocal scale as `id = 127/amax` (not `1/(amax/127)`) and rounds with
+round-to-nearest-even (`_mm256_round_ps _MM_ROUND_NEAREST`, i.e. `nearbyint`),
+NOT `std::round` (half-away-from-zero). Using the wrong form flips int8 codes
+at quantization boundaries. After this fix, all QKV projections and layers
+0-2 (every GDN layer) are bit-exact vs golden across the prompt rows.
+
 Investigation of the row1+ drift (per-tensor golden dumps, single-output hook
 to avoid the multi-output heap corruption): forcing the reference to decode one
 row at a time (`n_batch=1`) produces the SAME drift as batched decoding, so GDN
