@@ -129,6 +129,32 @@ static float ggml_dot_f32(const float* x, const float* y, int n) {
     return r;
 }
 
+// ggml_vec_dot_f16_f32 AVX+F16C reduction (4x8-lane FMA, step 32; for n<32
+// only acc0 is filled in steps of 8, then scalar tail). `x` is F16-widened
+// values (already rounded fp16->f32 in our cache), `y` is F32.
+static float ggml_dot_f16(const float* x, const float* y, int n) {
+    float acc0[8]={0}, acc1[8]={0}, acc2[8]={0}, acc3[8]={0};
+    int i=0;
+    for (; i+32<=n; i+=32) {
+        for (int k=0;k<8;++k) {
+            acc0[k]=std::fma(x[i+k],y[i+k],acc0[k]);
+            acc1[k]=std::fma(x[i+8+k],y[i+8+k],acc1[k]);
+            acc2[k]=std::fma(x[i+16+k],y[i+16+k],acc2[k]);
+            acc3[k]=std::fma(x[i+24+k],y[i+24+k],acc3[k]);
+        }
+    }
+    for (; i+8<=n; i+=8)
+        for (int k=0;k<8;++k) acc0[k]=std::fma(x[i+k],y[i+k],acc0[k]);
+    float a[8];
+    for (int k=0;k<8;++k) a[k]=((acc0[k]+acc1[k])+(acc2[k]+acc3[k]));
+    // horizontal: r = lo+hi, r = r + movehl(r), r = r + movehdup(r)
+    float r0=a[0]+a[4], r1=a[1]+a[5], r2=a[2]+a[6], r3=a[3]+a[7];
+    float rh0=r0+r2, rh1=r1+r3;
+    float sum=rh0+rh1;
+    for (; i<n; ++i) sum += x[i]*y[i];
+    return sum;
+}
+
 // ---- ggml K-quant blocks (QK_K = 256) ----
 static constexpr int QK_K = 256;
 struct BlockQ5K {
@@ -543,8 +569,13 @@ bool Zonos3Backbone::forward_row(const float* emb, float* hidden, std::string* e
                 // append K,V to cache at position cache_len_
                 const int kv_dim = n_kv * dh_k;
                 float* kv = kv_cache_[il].data();
-                std::memcpy(&kv[static_cast<size_t>(cache_len_) * kv_dim], K.data(), kv_dim * sizeof(float));
-                std::memcpy(&kv[static_cast<size_t>(cfg_.context_length + cache_len_) * kv_dim], V.data(), kv_dim * sizeof(float));
+                // reference KV cache is FP16 (common default); round K and V on write.
+                for (int i = 0; i < kv_dim; ++i) {
+                    uint16_t hk = forge::fp16_detail::float_to_half_bits(forge::fp16_detail::float_bits(K[i]));
+                    kv[static_cast<size_t>(cache_len_) * kv_dim + i] = forge::fp16_detail::float_from_bits(forge::fp16_detail::half_to_float_bits(hk));
+                    uint16_t hv = forge::fp16_detail::float_to_half_bits(forge::fp16_detail::float_bits(V[i]));
+                    kv[static_cast<size_t>(cfg_.context_length + cache_len_) * kv_dim + i] = forge::fp16_detail::float_from_bits(forge::fp16_detail::half_to_float_bits(hv));
+                }
                 // attention over all cached positions
                 std::vector<float> attn(static_cast<size_t>(n_attn_heads * dh_v), 0.0f);
                 float scale = 1.0f / std::sqrt(static_cast<float>(dh_k));
@@ -554,7 +585,7 @@ bool Zonos3Backbone::forward_row(const float* emb, float* hidden, std::string* e
                     for (int t = 0; t <= cache_len_; ++t) {
                         const float* kt = &kv[static_cast<size_t>(t) * kv_dim + hk * dh_k];
                         const float* qt = &Q[static_cast<size_t>(h) * dh_k];
-                        sc[t] = ggml_dot_f32(qt, kt, dh_k) * scale;
+                        sc[t] = ggml_dot_f16(kt, qt, dh_k) * scale;
                     }
                     ggml_softmax(sc.data(), sc.data(), cache_len_ + 1);
                     // kqv = V^T @ sc (ggml_mul_mat(v, kq)); gather per output dim
@@ -562,8 +593,8 @@ bool Zonos3Backbone::forward_row(const float* emb, float* hidden, std::string* e
                         std::vector<float> col((size_t)(cache_len_ + 1));
                         for (int t = 0; t <= cache_len_; ++t)
                             col[t] = kv[static_cast<size_t>(cfg_.context_length + t) * kv_dim + hk * dh_v + d];
-                        int nround = (int)col.size();  // ggml_vec_dot requires multiple of 32 for exact SIMD
-                        attn[h * dh_v + d] = ggml_dot_f32(sc.data(), col.data(), nround);
+                        int nround = (int)col.size();
+                        attn[h * dh_v + d] = ggml_dot_f16(col.data(), sc.data(), nround);
                     }
                 }
                 // output gate (sigmoid per head) then wo

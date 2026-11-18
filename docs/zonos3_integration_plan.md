@@ -117,12 +117,16 @@ replicates these paths bit-for-bit:
 - F32 dot products: ggml's AVX2 4-accumulator FMA reduction order reproduced.
 - ggml's fast `ggml_v_expf` approximation for sigmoid/silu/softmax.
 
-With these, layers 0-2 are bit-exact at the first prompt row, the GDN state and
-output are bit-exact (maxdiff ~1e-8), and the prompt hidden states improved from
-corr 0.70 → 0.9988+. The engine now emits ~38-39 frames (was 5) with the first
-two frames matching golden, but a residual ~1e-3 per-layer drift at the global
-attention / MoE layers still compounds over the 16 prompt rows, so the sampled
-codes diverge from frame 2 onward and the sequence does not match golden yet.
+Golden dumps also showed the reference KV cache is FP16 (`attn_pregate ==
+fp16(V)` exactly), so K/V are rounded to FP16 on cache write and the attention
+Q·K / V-weighted dots use a matching `vec_dot_f16_f32` AVX+F16C reduction.
+
+With all these, the ENTIRE first prompt row (all 11 layers) is bit-exact vs
+golden (maxdiff 0.0), and the prompt hidden states improved from corr 0.70 →
+0.9988+. The engine now emits ~41 frames (was 5) and the first frames match
+golden (first divergence moved from frame 2 → frame 6). A residual per-row
+drift at rows 1+ (from global-attention / GDN chunked-vs-sequential reduction
+differences) still compounds, so the sequence does not fully match golden yet.
 Do NOT use for production audio. Codec users should feed golden codes via
 `decode_codes_file`.
 
