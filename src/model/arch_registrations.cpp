@@ -263,6 +263,21 @@ static ArchCapabilityAutoRegister _cap_qwen35("qwen35",
                                               ArchCapability{.use_ssm = true, .use_mrope = true});
 
 // ============================================================================
+// SenseNova-Loop (looped block + two-stream mHC + hybrid GDN/full attention;
+// dedicated SensenovaLoopEngine). Reuses qwen35 weight layout for the trunk.
+// ============================================================================
+
+static EngineAutoRegister _eng_sensenova_loop("sensenova_loop",
+                                      [](Model& m,
+                                         InferenceContext& c) -> std::unique_ptr<InferenceEngine> {
+                                          return std::make_unique<Qwen35Engine>(m, c);  // TODO: SensenovaLoopEngine
+                                      });
+static ConfigParserAutoRegister _cfg_sensenova_loop("sensenova_loop", parse_sensenova_loop_config);
+static WeightInitAutoRegister _winit_sensenova_loop("sensenova_loop", init_qwen35_layer_weights);
+static ArchCapabilityAutoRegister _cap_sensenova_loop("sensenova_loop",
+                                              ArchCapability{.use_ssm = true, .use_mrope = true});
+
+// ============================================================================
 // Spark-X2.5 (iFlytek SparkLLM: mixed SWA/full attention, dual RoPE,
 // per-head sigmoid output gate, GeGLU, tied embeddings)
 // ============================================================================

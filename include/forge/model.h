@@ -214,6 +214,26 @@ struct ModelConfig {
     float situ_beta = 4.0f;             // activation.situ_beta (gate tanh scale)
     float situ_linear_beta = 25.0f;     // activation.situ_linear_beta (up tanh scale)
     float latent_rms_norm_eps = -1.0f;  // attention.latent_norm_rms_epsilon; <0 -> use rms_norm_eps
+
+    // ---- SenseNova-Loop: looped block + two-stream mHC ----
+    // The GGUF stores 32 decoder blocks but executes 56 per forward pass: layers
+    // [loop_start, loop_end) are re-entered `loop_count` times with shared weights.
+    int loop_start = 0;
+    int loop_end = 0;
+    int loop_count = 1;
+    // mHC residual streams (2 for SenseNova-Loop). Per-layer kind:
+    // 0 = plain residual, 1 = enter/in-loop mHC, 2 = leave mHC (average streams).
+    int mhc_streams = 0;
+    int mhc_iterations = 20;
+    float mhc_pre_scale = 1.0f;
+    bool mhc_fixed_identity = false;
+    std::vector<int> mhc_layer_kinds;   // size = num_layers + n_nextn_layers
+    // Per-layer attention type: 1 = recurrent (GDN/linear), 0 = full attention.
+    // Empty => derive from full_attention_interval.
+    std::vector<int> recurrent_layers;
+    // Offset between the first and second visit of the looped block (stored
+    // blocks are aliased). 0 when no loop.
+    int loop_shift = 0;
 };
 
 class WeightStore {

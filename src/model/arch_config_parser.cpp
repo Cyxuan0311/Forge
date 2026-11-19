@@ -403,6 +403,112 @@ ModelConfig parse_qwen35_config(ModelLoader& loader, const std::string& arch) {
 }
 
 // ============================================================================
+// SenseNova-Loop: looped decoder block + two-stream mHC + hybrid GDN/full attn.
+// 32 stored blocks, 56 executed (layers [4,28) re-entered twice with shared
+// weights). Closely related to qwen35 (same GDN + QK-norm + MRoPE + MTP), plus
+// a two-stream manifold-constrained hyper-connection router on looped layers.
+// ============================================================================
+ModelConfig parse_sensenova_loop_config(ModelLoader& loader, const std::string& arch) {
+    auto cfg = parse_common_gguf_config(loader, arch);
+    cfg.tie_embeddings = true;
+    cfg.use_ssm = true;
+
+    // MTP: trailing nextn block is a decoder layer + nextn glue, not a trunk layer.
+    cfg.n_nextn_layers =
+        static_cast<int>(loader.get_metadata_int(arch + ".nextn_predict_layers", 0));
+    const int n_layer_all = cfg.num_layers;
+    if (cfg.n_nextn_layers > 0 && cfg.num_layers > cfg.n_nextn_layers)
+        cfg.num_layers -= cfg.n_nextn_layers;
+    else
+        cfg.n_nextn_layers = 0;
+
+    // GDN / linear-attention dimensions.
+    cfg.ssm_group_count     = static_cast<int>(loader.get_metadata_int(arch + ".ssm.group_count", 0));
+    cfg.ssm_time_step_rank  = static_cast<int>(loader.get_metadata_int(arch + ".ssm.time_step_rank", 0));
+    cfg.ssm_inner_size      = static_cast<int>(loader.get_metadata_int(arch + ".ssm.inner_size", 0));
+    cfg.ssm_state_size      = static_cast<int>(loader.get_metadata_int(arch + ".ssm.state_size", 0));
+    cfg.ssm_conv_kernel     = static_cast<int>(loader.get_metadata_int(arch + ".ssm.conv_kernel", 0));
+    cfg.full_attention_interval =
+        static_cast<int>(loader.get_metadata_int(arch + ".full_attention_interval", 4));
+
+    // Per-layer recurrent flag (1 = GDN, 0 = full). Covers all stored blocks.
+    cfg.recurrent_layers = loader.get_metadata_int_array(arch + ".attention.recurrent_layers", {});
+    // Fallback derives from the interval: layer i is full when (i+1)%interval==0.
+    if (static_cast<int>(cfg.recurrent_layers.size()) < n_layer_all) {
+        cfg.recurrent_layers.assign(n_layer_all, 1);
+        for (int i = 0; i < cfg.num_layers; ++i)
+            cfg.recurrent_layers[i] =
+                (cfg.full_attention_interval > 0 && (i + 1) % cfg.full_attention_interval == 0) ? 0 : 1;
+        for (int i = cfg.num_layers; i < n_layer_all; ++i)
+            cfg.recurrent_layers[i] = 0;  // MTP block is full-attention
+    }
+
+    // MRoPE sections.
+    cfg.rope_dimension_count =
+        static_cast<int>(loader.get_metadata_int(arch + ".rope.dimension_count", 0));
+    auto sections = loader.get_metadata_int_array(arch + ".rope.dimension_sections", {});
+    if (!sections.empty() && cfg.rope_dimension_count > 0) {
+        cfg.use_mrope = true;
+        for (size_t i = 0; i < sections.size() && i < 4; ++i)
+            cfg.rope_dimension_sections[i] = sections[i];
+    }
+
+    // YaRN scaling (full-attention layers).
+    const double yarn_factor = loader.get_metadata_float(arch + ".rope.scaling.factor", 0.0);
+    if (yarn_factor > 0.0) {
+        const float factor = static_cast<float>(yarn_factor);
+        cfg.rope_yarn_enabled = true;
+        cfg.rope_yarn_freq_scale = 1.0f / factor;
+        cfg.rope_yarn_orig_ctx = static_cast<int>(
+            loader.get_metadata_int(arch + ".rope.scaling.original_context_length", 0));
+        cfg.rope_yarn_ext_factor = 1.0f;
+        cfg.rope_yarn_attn_factor =
+            static_cast<float>(loader.get_metadata_float(arch + ".rope.scaling.attn_factor", 1.0));
+        cfg.rope_yarn_beta_fast = static_cast<float>(
+            loader.get_metadata_float(arch + ".rope.scaling.yarn_beta_fast", 32.0));
+        cfg.rope_yarn_beta_slow = static_cast<float>(
+            loader.get_metadata_float(arch + ".rope.scaling.yarn_beta_slow", 1.0));
+        cfg.rope_dimension_count = cfg.head_dim;
+    }
+
+    // Loop + mHC.
+    cfg.loop_start = static_cast<int>(loader.get_metadata_int(arch + ".loop.start", 0));
+    cfg.loop_end   = static_cast<int>(loader.get_metadata_int(arch + ".loop.end", 0));
+    cfg.loop_count = static_cast<int>(loader.get_metadata_int(arch + ".loop.count", 1));
+    cfg.mhc_streams = static_cast<int>(loader.get_metadata_int(arch + ".mhc.streams", 0));
+    cfg.mhc_iterations = static_cast<int>(loader.get_metadata_int(arch + ".mhc.iterations", 20));
+    cfg.mhc_pre_scale = static_cast<float>(loader.get_metadata_float(arch + ".mhc.pre_scale", 1.0));
+    cfg.mhc_fixed_identity = loader.get_metadata_int(arch + ".mhc.fixed_identity", 0) != 0;
+    cfg.mhc_layer_kinds = loader.get_metadata_int_array(arch + ".mhc.layer_kinds", {});
+
+    // Derive loop shift: the block [loop_start, loop_end) is stored once and
+    // re-entered `loop_count` times. The second visit begins at loop_start+shift.
+    cfg.loop_shift = (cfg.loop_count > 1 && cfg.loop_end > cfg.loop_start)
+                   ? (cfg.loop_end - cfg.loop_start) : 0;
+
+    // Derive mHC layer kinds (by *execution* layer index) if GGUF lacks them.
+    // kind 0 = plain residual, 1 = inside mHC (first or repeated pass),
+    // 2 = leaving mHC (average the two streams back to one). The loop block is
+    // visited loop_count times, so kind 1 spans [loop_start, loop_start+count*shift).
+    if (static_cast<int>(cfg.mhc_layer_kinds.size()) < n_layer_all && cfg.mhc_streams > 0) {
+        cfg.mhc_layer_kinds.assign(n_layer_all, 0);
+        const int lo = cfg.loop_start;
+        const int hi = (cfg.loop_shift > 0) ? lo + cfg.loop_count * cfg.loop_shift : cfg.loop_end;
+        for (int i = lo; i < hi && i < n_layer_all; ++i)
+            cfg.mhc_layer_kinds[i] = 1;
+        if (hi < n_layer_all) cfg.mhc_layer_kinds[hi] = 2;  // leaving
+    }
+
+    LOG_INFO("sensenova_loop: trunk=" + std::to_string(cfg.num_layers) +
+             " mtp=" + std::to_string(cfg.n_nextn_layers) +
+             " loop=[" + std::to_string(cfg.loop_start) + "," + std::to_string(cfg.loop_end) +
+             ")x" + std::to_string(cfg.loop_count) +
+             " shift=" + std::to_string(cfg.loop_shift) +
+             " mhc_streams=" + std::to_string(cfg.mhc_streams));
+    return cfg;
+}
+
+// ============================================================================
 // LFM2 / LFM2.5 (LiquidAI): hybrid shortconv + full attention, tied embeddings.
 // Per-layer `attention.head_count_kv`: 0 => shortconv operator layer,
 // >0 => GQA full attention (QK-norm, NeoX RoPE). No GDN/SSM layers.

@@ -692,8 +692,16 @@ bool Model::load_from_loader(ModelLoader& loader, const std::vector<DeviceType>&
 
         // Build GGUF-specific layer mapping based on the arch mapping
         // GGUF uses "blk.{i}" prefix and names like attn_q.weight, ffn_gate.weight
+        const bool is_sensenova = (config_.arch_type == "sensenova_loop");
         for (int i = 0; i < config_.num_layers; ++i) {
-            std::string blk = "blk." + std::to_string(i);
+            // SenseNova-Loop: execution layers 28..51 re-enter stored blocks 4..27
+            // (shift=24). Map execution index -> stored block index for GGUF reads.
+            int stored = i;
+            if (is_sensenova && config_.loop_shift > 0 &&
+                i >= config_.loop_start + config_.loop_shift &&
+                i < config_.loop_start + config_.loop_count * config_.loop_shift)
+                stored = i - config_.loop_shift;
+            std::string blk = "blk." + std::to_string(stored);
             std::string base = "layers." + std::to_string(i);
             DeviceType layer_dev = layer_devices[i];
 
