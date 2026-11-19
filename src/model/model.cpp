@@ -760,24 +760,33 @@ bool Model::load_from_loader(ModelLoader& loader, const std::vector<DeviceType>&
                 set_if(base + ".per_layer_post_norm", blk + ".post_norm.weight");
                 // Layer output scale
                 set_if(base + ".layer_out_scale", blk + ".layer_output_scale.weight");
-            } else if (config_.arch_type == "qwen35") {
+            } else if (config_.arch_type == "qwen35" || config_.arch_type == "sensenova_loop") {
                 set_if(base + ".attn_q", blk + ".attn_q.weight");
                 set_if(base + ".attn_k", blk + ".attn_k.weight");
                 set_if(base + ".attn_v", blk + ".attn_v.weight");
                 set_if(base + ".attn_output", blk + ".attn_output.weight");
-                // SSM weights
-                set_if(base + ".attn_qkv", blk + ".attn_qkv.weight");
-                set_if(base + ".attn_gate", blk + ".attn_gate.weight");
                 set_if(base + ".attn_q_norm", blk + ".attn_q_norm.weight");
                 set_if(base + ".attn_k_norm", blk + ".attn_k_norm.weight");
                 set_if(base + ".post_attention_norm", blk + ".post_attention_norm.weight");
+                // SSM weights (qwen35 stores them separately; SenseNova fuses qkv+gate
+                // into attn_qkv_gate and beta+alpha into ssm_beta_alpha — loaded raw
+                // here and split by SensenovaLoopEngine at init).
+                set_if(base + ".attn_qkv", blk + ".attn_qkv.weight");
+                set_if(base + ".attn_gate", blk + ".attn_gate.weight");
+                set_if(base + ".attn_qkv_gate", blk + ".attn_qkv_gate.weight");
                 set_if(base + ".ssm_norm", blk + ".ssm_norm.weight");
                 set_if(base + ".ssm_a", blk + ".ssm_a");
                 set_if(base + ".ssm_dt", blk + ".ssm_dt.bias");
                 set_if(base + ".ssm_conv1d", blk + ".ssm_conv1d.weight");
                 set_if(base + ".ssm_alpha", blk + ".ssm_alpha.weight");
                 set_if(base + ".ssm_beta", blk + ".ssm_beta.weight");
+                set_if(base + ".ssm_beta_alpha", blk + ".ssm_beta_alpha.weight");
                 set_if(base + ".ssm_out", blk + ".ssm_out.weight");
+                // SenseNova mHC routing weights (FP32, per sublayer).
+                set_if(base + ".hc_attn_w", blk + ".hc_attn_fn.weight");
+                set_if(base + ".hc_attn_b", blk + ".hc_attn_fn.bias");
+                set_if(base + ".hc_ffn_w", blk + ".hc_ffn_fn.weight");
+                set_if(base + ".hc_ffn_b", blk + ".hc_ffn_fn.bias");
             } else if (config_.arch_type == "lfm2") {
                 // LFM2: hybrid shortconv operator + GQA attention layers. The
                 // canonical attn_* names mirror the qwen35 branch so the

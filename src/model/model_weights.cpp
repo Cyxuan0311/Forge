@@ -282,6 +282,7 @@ bool ModelWeights::init(const WeightStore& store, const ModelConfig& config) {
     layers.resize(config.num_layers);
 
     bool is_qwen35 = (config.arch_type == "qwen35");
+    bool is_sensenova = (config.arch_type == "sensenova_loop");
     int full_attn_interval =
         config.full_attention_interval > 0 ? config.full_attention_interval : 4;
 
@@ -291,11 +292,15 @@ bool ModelWeights::init(const WeightStore& store, const ModelConfig& config) {
     for (int i = 0; i < config.num_layers; ++i) {
         auto& lw = layers[i];
 
-        if (is_qwen35) {
-            bool is_full_attn = ((i + 1) % full_attn_interval == 0);
-            std::string base = "layers." + std::to_string(i);
-            if (store.has(base + ".attn_q")) {
-                is_full_attn = true;
+        if (is_qwen35 || is_sensenova) {
+            bool is_full_attn;
+            if (is_sensenova && i < (int)config.recurrent_layers.size()) {
+                // SenseNova carries an explicit per-layer flag: 1=GDN (linear), 0=full.
+                is_full_attn = (config.recurrent_layers[i] == 0);
+            } else {
+                is_full_attn = ((i + 1) % full_attn_interval == 0);
+                std::string base = "layers." + std::to_string(i);
+                if (store.has(base + ".attn_q")) is_full_attn = true;
             }
             lw.layer_type = is_full_attn ? LayerType::FullAttention : LayerType::LinearAttention;
         } else if (config.arch_type == "bailingmoe3") {
@@ -353,7 +358,7 @@ bool ModelWeights::init(const WeightStore& store, const ModelConfig& config) {
                 "', using default GQA init. Consider registering via FORGE_REGISTER_WEIGHT_INIT.");
         }
 
-        if (lw.layer_type == LayerType::FullAttention && !is_qwen35) {
+        if (lw.layer_type == LayerType::FullAttention && !is_qwen35 && !is_sensenova) {
             bool is_gemma4 = (config.arch_type == "gemma4" ||
                               config.arch_type == "gemma-embedding2");
             bool is_lfm2 = (config.arch_type == "lfm2" || config.arch_type == "lfm3");
