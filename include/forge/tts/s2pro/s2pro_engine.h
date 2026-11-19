@@ -8,6 +8,7 @@
 #include "forge/tts/tts_engine.h"
 #include "forge/tts/s2pro/s2pro_config.h"
 #include "forge/tts/s2pro/s2pro_backbone.h"
+#include "forge/tts/s2pro/s2pro_backbone_gpu.h"
 #include "forge/tts/s2pro/s2pro_codec.h"
 #include "forge/tts/s2pro/s2pro_tokenizer.h"
 #include "forge/gguf_model.h"
@@ -35,6 +36,8 @@ private:
     GgufModel gguf_;
     S2ProConfig cfg_;
     S2ProBackbone backbone_;
+    S2ProBackboneGPU backbone_gpu_;
+    bool use_gpu_ = false;
     S2ProCodec codec_;
     S2ProTokenizer tokenizer_;
 

@@ -46,6 +46,27 @@ bool S2ProEngine::load(const TtsPaths& paths, const TtsRunConfig& cfg, std::stri
     tokenizer_.config().codebook_size = cfg_.codebook_size;
     tokenizer_.config().vocab_size = cfg_.vocab_size;
 
+    // Choose backbone device: GPU by default when compiled with CUDA, unless
+    // --family-opt s2pro.device=cpu forces the CPU reference path.
+    use_gpu_ = false;
+    {
+        auto it = cfg.family_options.find("s2pro.device");
+        bool force_cpu = (it != cfg.family_options.end() && it->second == "cpu");
+#ifdef USE_CUDA
+        if (!force_cpu) {
+            std::string gpu_err;
+            if (backbone_gpu_.load(gguf_, cfg_, &gpu_err)) {
+                use_gpu_ = true;
+                std::fprintf(stderr, "[s2pro] GPU backbone enabled (~%.2f GB weights on VRAM)\n", 2.58);
+            } else {
+                std::fprintf(stderr, "[s2pro] GPU backbone unavailable (%s), falling back to CPU\n", gpu_err.c_str());
+            }
+        }
+#else
+        (void)force_cpu;
+#endif
+    }
+
     temp_ = cfg.sampling.do_sample ? cfg.sampling.temperature : 0.0f;
     top_k_ = cfg.sampling.top_k > 0 ? cfg.sampling.top_k : 30;
     top_p_ = cfg.sampling.top_p > 0.0f && cfg.sampling.top_p < 1.0f ? cfg.sampling.top_p : 0.8f;
@@ -115,11 +136,21 @@ void S2ProEngine::buildPrompt(const std::string& text, std::vector<int32_t>& fla
 
 bool S2ProEngine::synthesize(const std::string& text, TtsResult* out, std::string* err) {
     if (!loaded_ || !out) { if (err) *err = "s2pro: not loaded"; return false; }
-    if (!backbone_loaded_) {
+    if (!backbone_loaded_ && !use_gpu_) {
         if (!backbone_.load(gguf_, cfg_, err)) return false;
         backbone_loaded_ = true;
     }
-    backbone_.reset();
+    auto bb_reset = [&]() { if (use_gpu_) backbone_gpu_.reset(); else backbone_.reset(); };
+    auto bb_prefill = [&](const int32_t* f, int n, std::vector<float>& h, std::vector<float>& l) {
+        return use_gpu_ ? backbone_gpu_.prefill(f, n, h, l, err) : backbone_.prefill(f, n, h, l, err);
+    };
+    auto bb_step = [&](const int32_t* f, std::vector<float>& h, std::vector<float>& l) {
+        return use_gpu_ ? backbone_gpu_.step(f, h, l, err) : backbone_.step(f, h, l, err);
+    };
+    auto bb_fast = [&](const std::vector<float>& h, const int32_t* p, int n, std::vector<float>& l) {
+        return use_gpu_ ? backbone_gpu_.fast_decode(h, p, n, l, err) : backbone_.fast_decode(h, p, n, l, err);
+    };
+    bb_reset();
     rng_.seed((uint32_t)seed_);
 
     std::vector<int32_t> flat;
@@ -127,7 +158,7 @@ bool S2ProEngine::synthesize(const std::string& text, TtsResult* out, std::strin
     buildPrompt(text, flat, n_prompt);
 
     std::vector<float> hidden, logits;
-    if (!backbone_.prefill(flat.data(), n_prompt, hidden, logits, err)) return false;
+    if (!bb_prefill(flat.data(), n_prompt, hidden, logits)) return false;
 
     int cb_dim = cfg_.num_codebooks + 1;
     int ncb = cfg_.num_codebooks;
@@ -167,7 +198,7 @@ bool S2ProEngine::synthesize(const std::string& text, TtsResult* out, std::strin
         cb[0] = sem_code;
         for (int b = 1; b < ncb; ++b) {
             std::vector<float> fl;
-            if (!backbone_.fast_decode(hidden, cb.data(), b, fl, err)) return false;
+            if (!bb_fast(hidden, cb.data(), b, fl)) return false;
             cb[b] = sample(fl.data(), (int)fl.size(), temp_ <= 0.0f);
         }
         for (int b = 0; b < ncb; ++b) codes[(size_t)b * max_frames_ + step] = cb[b];
@@ -176,7 +207,7 @@ bool S2ProEngine::synthesize(const std::string& text, TtsResult* out, std::strin
         std::vector<int32_t> next(cb_dim);
         next[0] = main_token;
         for (int b = 0; b < ncb; ++b) next[b + 1] = cb[b];
-        if (!backbone_.step(next.data(), hidden, logits, err)) return false;
+        if (!bb_step(next.data(), hidden, logits)) return false;
         ++step;
         main_token = mask_sample(logits, false);
     }

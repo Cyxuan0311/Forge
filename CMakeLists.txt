@@ -440,7 +440,9 @@ if(CUDAToolkit_FOUND)
   target_sources(forge_tts PRIVATE src/tts/common/tts_cuda_kernels.cu
                                    src/tts/indextts/index_tts_gpu_gemm.cu
                                    src/tts/indextts/index_tts_dit_gpu.cu
-                                   src/tts/indextts/index_tts_bigvgan_gpu.cu)
+                                   src/tts/indextts/index_tts_bigvgan_gpu.cu
+                                   src/tts/s2pro/s2pro_gpu_kernels.cu
+                                   src/tts/s2pro/s2pro_backbone_gpu.cpp)
 else()
   # CPU-only builds still need the GpuGemm API (no-op CPU fallback).
   target_sources(forge_tts PRIVATE src/tts/indextts/index_tts_gpu_gemm_stub.cpp
