@@ -77,6 +77,12 @@ add_executable(forge-args-test test_args.cpp)
 forge_link_native(forge-args-test)
 add_test(NAME args COMMAND forge-args-test)
 
+# SenseNova-Loop mHC router: bit-exact CPU parity vs the llama.cpp reference
+# math. Host-only (no model / no GPU required).
+add_executable(forge-mhc-test test_mhc.cpp)
+forge_link_native(forge-mhc-test)
+add_test(NAME mhc COMMAND forge-mhc-test)
+
 # WP1 phase 0: an injected InferenceContext must be reused verbatim (no second
 # engine / KV pool). Host-only and model-free.
 add_executable(forge-scheduler-context-test test_scheduler_context.cpp)

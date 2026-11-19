@@ -14,6 +14,7 @@ add_library(
   cpu/attention.cpp
   cpu/conv.cpp
   cpu/gdn.cpp
+  cpu/mhc.cpp
   cpu/common/dequant.cpp
   cpu/common/quant_tables.cpp
 )# 6-C-5.7: interim FP8 scale registry (fp8_scale_registry.cpp) deleted
@@ -54,6 +55,7 @@ if(CUDAToolkit_FOUND)
             cuda/cuda_sampler.cu
             cuda/cuda_ssm.cu
             cuda/cuda_gdn.cu
+            cuda/cuda_mhc.cu
             cuda/cuda_mla.cu
             cuda/cuda_xing4.cu
             cuda/cuda_mmq.cu
