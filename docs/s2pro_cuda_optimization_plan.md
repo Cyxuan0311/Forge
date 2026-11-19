@@ -51,10 +51,16 @@
 - 验证：8 帧 codes 解码 corr=0.9999995, maxdiff=0.00048（与参考 golden 一致）
 - 实测 codec decode 10 帧 134ms（CPU ~9s，~70×）
 
-### Phase D — CUDA Graph（未实施）
-- 当前 70ms/帧已接近实时（S2 Pro ~21Hz → 47ms/帧目标），主要耗时是 GPU 计算
-  而非 launch 开销；CUDA Graph 收益有限且需大量 tensor 地址固定重构，暂缓
-- 如后续需要：捕获单 token decode 步（step + fast_decode）
+### Phase D — CUDA Graph（未实施，profiling 显示收益有限）
+- nsys profiling 结果：cudaLaunchKernel 仅占 2.0% CUDA API 时间（14µs/次中位）；
+  **cudaMemcpy 占 95.2%**（大量 D2D 小拷贝：qkv split / scatter / convT 权重切片），
+  cudaMalloc 2.3%（~840 次，matmul_transB 每次分配输出）
+- 结论：瓶颈是内存操作而非 kernel launch，CUDA Graph 主要省 launch 开销，
+  收益有限。更高价值的后续优化：
+  1. 用自定义 kernel 合并 qkv split 的 3 次 D2D memcpy（每步每层）
+  2. tensor buffer 池复用，减少 matmul_transB 的 cudaMalloc
+  3. 若要上 Graph，需先做 1+2 固定地址
+- 当前 70ms/帧已接近实时（S2 Pro ~21Hz → 47ms/帧目标）
 
 ### Phase E — 集成与验证
 - engine 根据 `cfg.backbone.device` / 编译期 `USE_CUDA` 选择 CPU/GPU 路径
