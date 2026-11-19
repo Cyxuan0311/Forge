@@ -408,8 +408,10 @@ endif()
 add_library(forge_tts STATIC
   # common: shared NN/DSP operators (used by IndexTTS + ZONOS3)
   src/tts/common/nn_utils.cpp
-  # s2pro: Fish Speech S2 Pro dual-AR codec (WIP end-to-end)
+  # s2pro: Fish Speech S2 Pro dual-AR codec + tokenizer (WIP end-to-end)
   src/tts/s2pro/s2pro_config.cpp src/tts/s2pro/s2pro_codec.cpp
+  src/tts/s2pro/s2pro_tokenizer.cpp src/tts/s2pro/s2pro_backbone.cpp
+  src/tts/s2pro/s2pro_engine.cpp
   # core: shared abstraction (registry / backbone plumbing / qwen3 codec)
   src/tts/core/tts_codec.cpp src/tts/core/tts_engine.cpp src/tts/core/tts_backbone.cpp
   # qwen3tts family
@@ -430,7 +432,8 @@ add_library(forge_tts STATIC
   src/tts/zonos3/zonos3_config.cpp src/tts/zonos3/zonos3_backbone.cpp
   src/tts/zonos3/zac_codec.cpp src/tts/zonos3/zac_istft.cpp
   src/tts/zonos3/zonos3_engine.cpp)
-target_include_directories(forge_tts PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(forge_tts PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                              ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
 if(CUDAToolkit_FOUND)
   # Codec GPU path: small device kernels (norm/rope/snake/attention/depthwise
   # conv) alongside the GEMMs that already dispatch through forge_ops.

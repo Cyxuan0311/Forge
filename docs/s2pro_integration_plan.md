@@ -1,5 +1,10 @@
 # Fish Speech S2 Pro (dual-AR) 接入计划
 
+> **状态（2026-11-19）**：Phase 1-7 全部落地。RVQ codec 解码逐位精确
+> （corr 0.9999997），端到端文本→音频已能出声（WIP，backbone 用 FP16 反量化
+> 权重 + FP32 朴素计算，不与 ggml 量化 matmul 逐位对齐）。CLI 用法：
+> `forge-tts -m s2-pro-q2_k.gguf --engine s2pro --tokenizer tokenizer.json -p "..." -o out.wav`
+
 ## 1. 模型身份
 
 - 文件：`/mnt/g/AI/s2-pro-gguf/s2-pro-q2_k.gguf`（2.6 GB，813 张量，71 个元数据字段）
@@ -60,18 +65,26 @@ cd /tmp/s2ref && ZREF_DUMP=1 ./build/golden_codec \
 - 初始 conv → 4 级 decoder block（snake + conv-transpose stride + 3 residual units）→ snake + conv + tanh
 - 验证：我的 audio vs `/tmp/zr_s2_audio.bin` 逐位一致（corr 1.0000）
 
-### Phase 5 — Slow-AR backbone
+### Phase 5 — Slow-AR backbone ✅
 - 36 层 Qwen3-style transformer，prefill / step，KV cache（GQA 8 KV heads）
-- 对齐 ref 的 prefill/step 输出 logits（尽力，不要求逐位）
+- 权重 FP16 驻留（避免 FP32 全量反量化爆内存），matmul 时转回 FP32
+- 不对齐 ref 的量化 matmul（尽力，不要求逐位）
 
-### Phase 6 — Fast-AR backbone
+### Phase 6 — Fast-AR backbone ✅
 - 4 层 transformer，fast_decode(hidden, prefix_codes) → 9 个声学 codebook logits
 
-### Phase 7 — tokenizer + prompt + 端到端接线
-- 外部 `tokenizer.json`（Qwen3 BPE）加载
-- build_prompt（文本 + 参考音频 codes）、双 AR 生成循环、采样
-- 引擎注册（`tts_engine.cpp`）、CMake、CLI 帮助文本
-- 验证：端到端出声，听感正常（不强求逐位）
+### Phase 7 — tokenizer + prompt + 端到端接线 ✅
+- 外部 `tokenizer.json`（Qwen3 BPE）加载（移植自参考实现，encode 与参考逐位一致）
+- build_prompt（无参考音频分支）、双 AR 生成循环、top-k/top-p/temperature 采样
+- 引擎注册（`tts_engine.cpp`，name=s2pro）、CMake、CLI 帮助文本
+- tokenizer 路径经 `--tokenizer` 传入（不写死）；backbone 延迟加载（codes 模式省内存）
+- 验证：端到端出声（如 "Hi" → 4 帧 / 0.19s 音频，波形正常）；不强求逐位
+
+### 已知限制
+- 端到端 backbone 非逐位：Q2_K/Q3_K/Q4_K 量化 matmul 未按 ggml 语义复刻，
+  采样结果与参考可能不同；听感为 WIP
+- 无参考音频（voice cloning）路径未接入（仅零参考文本→语音）
+- 峰值内存约 14 GB（FP16 权重 + codec FP32 + KV cache），低内存机器可能无法运行
 
 ## 4. 关键算子对齐清单（codec）
 

@@ -14,6 +14,7 @@
 #include "forge/tts/indextts/index_tts_engine.h"
 #include "forge/tts/orpheus/orpheus_engine.h"
 #include "forge/tts/qwen3tts/qwen3tts_engine.h"
+#include "forge/tts/s2pro/s2pro_engine.h"
 #include "forge/tts/zonos3/zonos3_engine.h"
 namespace forge {
 
@@ -23,6 +24,7 @@ std::unique_ptr<TtsEngine> make_qwen3tts() { return std::make_unique<Qwen3TtsEng
 std::unique_ptr<TtsEngine> make_orpheus() { return std::make_unique<OrpheusEngine>(); }
 std::unique_ptr<TtsEngine> make_indextts() { return std::make_unique<tts::indextts::IndexTtsEngine>(); }
 std::unique_ptr<TtsEngine> make_zonos3() { return std::make_unique<tts::zonos3::Zonos3Engine>(); }
+std::unique_ptr<TtsEngine> make_s2pro() { return std::make_unique<tts::s2pro::S2ProEngine>(); }
 
 void register_builtins() {
     auto& reg = TtsEngineRegistry::instance();
@@ -30,6 +32,7 @@ void register_builtins() {
     reg.add("orpheus", &make_orpheus);
     reg.add("indextts2.5", &make_indextts);
     reg.add("zonos3", &make_zonos3);
+    reg.add("s2pro", &make_s2pro);
 }
 
 // Built-in registration runs before main via static initialisation; the
@@ -102,6 +105,10 @@ std::unique_ptr<TtsEngine> detect_tts_engine(const TtsPaths& paths, std::string*
         return reg.create("zonos3");
     if (!paths.codec.empty()) return reg.create("orpheus");
     if (!paths.mmproj.empty()) return reg.create("qwen3tts");
+
+    // s2pro uses --tokenizer (no mmproj/codec); infer from the checkpoint name.
+    if (contains(paths.model, "s2-pro") || contains(paths.model, "s2pro"))
+        return reg.create("s2pro");
 
     // No auxiliary file: fall back to the checkpoint name so the engine can
     // report the flag it is missing instead of "unknown model".
