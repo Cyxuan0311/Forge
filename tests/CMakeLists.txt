@@ -821,3 +821,11 @@ if(FORGE_BUILD_BENCHMARKS)
   add_executable(forge-bench-gpu_bandwidth bench_gpu_bandwidth.cu)
   forge_link_native(forge-bench-gpu_bandwidth)
 endif()
+
+# ---- S2 Pro codec alignment tool (manual, requires GGUF + golden dumps) ----
+# Not registered with ctest: needs model weights and reference dumps under /tmp.
+if(TARGET forge_tts)
+  add_executable(forge-s2pro-codec-test test_s2pro_codec.cpp)
+  target_include_directories(forge-s2pro-codec-test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+  target_link_libraries(forge-s2pro-codec-test PRIVATE forge_tts ${FORGE_TEST_LIBS})
+endif()
