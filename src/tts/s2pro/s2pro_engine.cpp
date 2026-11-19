@@ -57,7 +57,14 @@ bool S2ProEngine::load(const TtsPaths& paths, const TtsRunConfig& cfg, std::stri
             std::string gpu_err;
             if (backbone_gpu_.load(gguf_, cfg_, &gpu_err)) {
                 use_gpu_ = true;
-                std::fprintf(stderr, "[s2pro] GPU backbone enabled (~%.2f GB weights on VRAM)\n", 2.58);
+                std::string cg_err;
+                if (!codec_gpu_.load(gguf_, cfg_, &cg_err)) {
+                    std::fprintf(stderr, "[s2pro] GPU codec unavailable (%s), using CPU codec\n", cg_err.c_str());
+                    use_gpu_codec_ = false;
+                } else {
+                    use_gpu_codec_ = true;
+                    std::fprintf(stderr, "[s2pro] GPU backbone + codec enabled\n");
+                }
             } else {
                 std::fprintf(stderr, "[s2pro] GPU backbone unavailable (%s), falling back to CPU\n", gpu_err.c_str());
             }
@@ -217,8 +224,11 @@ bool S2ProEngine::synthesize(const std::string& text, TtsResult* out, std::strin
     for (int b = 0; b < ncb; ++b)
         for (int t = 0; t < n_frames; ++t) compact[(size_t)b * n_frames + t] = codes[(size_t)b * max_frames_ + t];
 
+    auto codec_decode = [&](const int32_t* c, int nf, std::vector<float>* a) {
+        return use_gpu_codec_ ? codec_gpu_.decode(c, nf, a, err) : codec_.decode(c, nf, a, err);
+    };
     std::vector<float> audio;
-    if (!codec_.decode(compact.data(), n_frames, &audio, err)) return false;
+    if (!codec_decode(compact.data(), n_frames, &audio)) return false;
     out->samples = std::move(audio);
     out->sample_rate = codec_.sample_rate();
     out->frames = n_frames;
@@ -237,8 +247,11 @@ bool S2ProEngine::decode_codes_file(const std::string& path, TtsResult* out, std
     std::vector<int32_t> codes((size_t)ncb * nf);
     if (std::fread(codes.data(), sizeof(int32_t), codes.size(), f) != codes.size()) { std::fclose(f); return false; }
     std::fclose(f);
+    auto codec_decode = [&](const int32_t* c, int nf, std::vector<float>* a) {
+        return use_gpu_codec_ ? codec_gpu_.decode(c, nf, a, err) : codec_.decode(c, nf, a, err);
+    };
     std::vector<float> audio;
-    if (!codec_.decode(codes.data(), nf, &audio, err)) return false;
+    if (!codec_decode(codes.data(), nf, &audio)) return false;
     out->samples = std::move(audio);
     out->sample_rate = codec_.sample_rate();
     out->frames = nf;

@@ -59,6 +59,30 @@ void convT_scatter(const float* contrib, float* out, int seq, int Cout,
 void mul_channels(const float* x, const float* gamma, float* out, int seq, int C,
                   cudaStream_t stream = 0);
 
+// snake activation: out = x + sin(alpha[c]*x)^2 / alpha[c] over [seq, C]
+void snake_act(const float* x, const float* alpha, float* out, int seq, int C,
+               cudaStream_t stream = 0);
+
+// gather convT weight slice: F16 w[(ci*Cout+co)*K+kk] -> F16 out[co*Cin+ci]
+// (i.e. build a [Cout, Cin] matrix for matmul_transB at a given kk).
+void convt_weight_slice(const uint16_t* w, uint16_t* out, int Cin, int Cout, int K, int kk,
+                        cudaStream_t stream = 0);
+
+// tanh elementwise: out = tanh(x)
+void tanh_act(const float* x, float* out, int n, cudaStream_t stream = 0);
+
+// out = tanh(x + bias) where bias is a single scalar
+void tanh_add_bias(const float* x, float bias, float* out, int n, cudaStream_t stream = 0);
+
+// depthwise causal conv1d: x [seq, C], weight F16 [C, K] (data (C,K)),
+// out [outlen, C]. out[t,c] = sum_k x[t*stride+k*dil-pad, c] * w[c,k].
+void depthwise_conv1d(const float* x, const uint16_t* w, float* out,
+                      int seq, int C, int K, int outlen, int stride, int dil, int pad,
+                      cudaStream_t stream = 0);
+
+// bias broadcast add over [seq, dim] with bias [dim]
+void bias_broadcast_add(float* x, const float* bias, int seq, int dim, cudaStream_t stream = 0);
+
 }  // namespace gpu
 }  // namespace s2pro
 }  // namespace tts

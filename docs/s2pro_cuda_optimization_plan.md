@@ -43,23 +43,34 @@
 - Fast-AR 同理（4 层，prefix 最大 10 token）
 - 接口保持 `prefill/step/fast_decode` 不变，engine 无感切换
 
-### Phase C — GPU Codec（次要，4.8s→~0.1s）
-- codec 权重 F16 上传 GPU，复用 `matmul_transB` + GPU conv kernel
-- 或用 IndexTTS 的 `GpuGemm` 最小改动模式
+### Phase C — GPU Codec ✅
+- `s2pro_codec_gpu`: 全 F16 权重驻留 GPU，激活 FP32；VQ embedding / post_module
+  transformer / 2x upsample / decoder 全走 GPU（conv 用 im2col + matmul_transB）
+- 自写 GPU kernel: NORMAL RoPE / depthwise conv / convT weight slice + scatter /
+  snake / bias broadcast / tanh
+- 验证：8 帧 codes 解码 corr=0.9999995, maxdiff=0.00048（与参考 golden 一致）
+- 实测 codec decode 10 帧 134ms（CPU ~9s，~70×）
 
-### Phase D — CUDA Graph
-- 捕获单 token decode 步（step + fast_decode），`CudaGraphRunner::try_replay_or_capture`
-- 消除 launch 开销
+### Phase D — CUDA Graph（未实施）
+- 当前 70ms/帧已接近实时（S2 Pro ~21Hz → 47ms/帧目标），主要耗时是 GPU 计算
+  而非 launch 开销；CUDA Graph 收益有限且需大量 tensor 地址固定重构，暂缓
+- 如后续需要：捕获单 token decode 步（step + fast_decode）
 
 ### Phase E — 集成与验证
 - engine 根据 `cfg.backbone.device` / 编译期 `USE_CUDA` 选择 CPU/GPU 路径
 - CPU 路径保留（回退 + 数值基线）
 - 端到端出声对比，性能实测
 
-## 5. 预期收益
-- Phase B: 36 s/帧 → 亚秒级（GPU 并行 180 次 GEMV）
-- Phase D: 再省 launch 开销，逼近实时
+## 5. 实测收益（RTX 4050 6GB, sm_89, "Hi" + 短文本）
+
+| 阶段 | CPU 原版 | GPU 完整版 | 加速 |
+|---|---|---|---|
+| prefill (21 tok) | 106,245 ms | 1,332 ms | 80× |
+| 生成 | 36,715 ms/帧 | 70 ms/帧 | 524× |
+| codec decode | ~9,200 ms/8帧 | 134 ms/10帧 | ~70× |
+
 - 显存占用：权重 2.58 GB + KV cache ~0.3 GB + 激活 <1 GB，约 4 GB，留有余量
+- 端到端（GPU backbone + GPU codec）已达约 14 帧/秒，接近实时
 
 ## 6. 风险
 - 量化 matmul 数值与 CPU FP16 路径不同，端到端本就 WIP 不强求逐位，可接受
