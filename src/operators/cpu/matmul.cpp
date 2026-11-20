@@ -1841,15 +1841,37 @@ TensorPtr matmul_transB_fused_qkv_q4_k(const TensorPtr& input, const TensorPtr& 
         std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{M, N_v}, DeviceType::CPU);
 
 #ifdef USE_AVX2
-    PERF_SCOPE("matmul_transB/fused_qkv_q4_k");
     const float* a_data = static_cast<const float*>(input->data());
-    for (int m = 0; m < M; ++m) {
-        cpu::gemv_q4_K_fused_qkv_avx2(
-            a_data + m * K, static_cast<const uint8_t*>(wq->data()),
-            static_cast<const uint8_t*>(wk->data()), static_cast<const uint8_t*>(wv->data()),
-            static_cast<float*>(q_out->data()) + m * N_q,
-            static_cast<float*>(k_out->data()) + m * N_k,
-            static_cast<float*>(v_out->data()) + m * N_v, K, N_q, N_k, N_v);
+    if (M == 1) {
+        // Decode: the fused per-row dot kernel has no 8x8 repack and is ~100x
+        // slower than the repacked Q8_K GEMV used by plain Q4_K matmul. Run
+        // q/k/v through that path; activation re-quantization is negligible.
+        const uint8_t* rq = get_repacked_q4_K(wq->data(), K, N_q);
+        const uint8_t* rk = get_repacked_q4_K(wk->data(), K, N_k);
+        const uint8_t* rv = get_repacked_q4_K(wv->data(), K, N_v);
+        if (rq && rk && rv) {
+            PERF_SCOPE("matmul_transB/fused_qkv_q4_k_repacked");
+            cpu::gemv_q4_K_8x8_q8_K_avx2(a_data, rq, static_cast<float*>(q_out->data()), K, N_q);
+            cpu::gemv_q4_K_8x8_q8_K_avx2(a_data, rk, static_cast<float*>(k_out->data()), K, N_k);
+            cpu::gemv_q4_K_8x8_q8_K_avx2(a_data, rv, static_cast<float*>(v_out->data()), K, N_v);
+        } else {
+            PERF_SCOPE("matmul_transB/fused_qkv_q4_k");
+            cpu::gemv_q4_K_fused_qkv_avx2(
+                a_data, static_cast<const uint8_t*>(wq->data()),
+                static_cast<const uint8_t*>(wk->data()), static_cast<const uint8_t*>(wv->data()),
+                static_cast<float*>(q_out->data()), static_cast<float*>(k_out->data()),
+                static_cast<float*>(v_out->data()), K, N_q, N_k, N_v);
+        }
+    } else {
+        PERF_SCOPE("matmul_transB/fused_qkv_q4_k");
+        for (int m = 0; m < M; ++m) {
+            cpu::gemv_q4_K_fused_qkv_avx2(
+                a_data + m * K, static_cast<const uint8_t*>(wq->data()),
+                static_cast<const uint8_t*>(wk->data()), static_cast<const uint8_t*>(wv->data()),
+                static_cast<float*>(q_out->data()) + m * N_q,
+                static_cast<float*>(k_out->data()) + m * N_k,
+                static_cast<float*>(v_out->data()) + m * N_v, K, N_q, N_k, N_v);
+        }
     }
 #elif defined(USE_NEON)
     PERF_SCOPE("matmul_transB/fused_qkv_q4_k");
