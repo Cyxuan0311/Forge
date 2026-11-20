@@ -13,6 +13,11 @@
 #include "forge/operators.h"
 #include "forge/perf_profiler.h"
 
+#ifdef USE_CUDA
+#    include <cuda_runtime.h>
+#    include "forge/cuda_stream_route.h"
+#endif
+
 namespace forge {
 
 namespace {
@@ -22,6 +27,22 @@ namespace {
 static TensorPtr extract_cols(const TensorPtr& parent, int64_t c0, int64_t c1) {
     const int64_t rows = parent->shape()[0], W = parent->shape()[1];
     const int64_t cols = c1 - c0;
+#ifdef USE_CUDA
+    if (parent->device() == DeviceType::CUDA && parent->dtype() == DataType::FP32) {
+        // Device-side strided 2D copy: no D2H round-trip. Under partial offload
+        // mHC packs/streams live on the GPU; pulling them to the host and back
+        // three times per sublayer cost far more than the copy itself.
+        auto dev = std::make_shared<Tensor>(DataType::FP32,
+                                            std::vector<int64_t>{rows, cols}, DeviceType::CUDA);
+        cudaMemcpy2DAsync(dev->data(), static_cast<size_t>(cols) * sizeof(float),
+                          static_cast<const float*>(parent->data()) + c0,
+                          static_cast<size_t>(W) * sizeof(float),
+                          static_cast<size_t>(cols) * sizeof(float),
+                          static_cast<size_t>(rows), cudaMemcpyDeviceToDevice,
+                          forge::cuda::route(nullptr));
+        return dev;
+    }
+#endif
     auto cpu = ensure_cpu(parent);
     auto out = std::make_shared<Tensor>(DataType::FP32,
                                         std::vector<int64_t>{rows, cols}, DeviceType::CPU);
