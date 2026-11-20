@@ -1,6 +1,7 @@
 # Build
 build/
 build-asan/
+build-prof/
 cmake-build-*/
 CMakeUserPresets.json
 CMakeCache.txt
