@@ -1,0 +1,180 @@
+#include "forge/engines/sensenova_loop_engine.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+
+#include "forge/inference/tensor_device_utils.h"
+#include "forge/operator_activation.h"
+#include "forge/operator_elementwise.h"
+#include "forge/operator_matmul.h"
+#include "forge/operator_mhc.h"
+#include "forge/operator_norm.h"
+#include "forge/operators.h"
+#include "forge/perf_profiler.h"
+
+namespace forge {
+
+SensenovaLoopEngine::SensenovaLoopEngine(Model& model, InferenceContext& ctx)
+    : Qwen35Engine(model, ctx) {
+    sn_cfg_ = &model.config();
+    std::fprintf(stderr,
+                 "[SensenovaLoop] engine init: layers=%d loop=[%d,%d)x%d shift=%d mhc_streams=%d\n",
+                 sn_cfg_->num_layers, sn_cfg_->loop_start, sn_cfg_->loop_end,
+                 sn_cfg_->loop_count, sn_cfg_->loop_shift, sn_cfg_->mhc_streams);
+}
+
+void SensenovaLoopEngine::reset() {
+    Qwen35Engine::reset();
+    stream_b_.reset();
+    in_mhc_ = false;
+}
+
+void SensenovaLoopEngine::mhcSublayer(TensorPtr& a, TensorPtr& b, int layer_idx,
+                                      const TensorPtr& w, const TensorPtr& bias,
+                                      const TensorPtr& norm_w, bool is_attn,
+                                      const ForwardRequest& req, DeviceTarget dev) {
+    if (!w || !bias) {  // no mHC weights — fall back to plain single-stream
+        TensorPtr h = a;
+        if (norm_w) h = ops::rms_norm(a, norm_w, sn_cfg_->rms_norm_eps);
+        if (is_attn) {
+            auto lctx = make_layer_context(layer_idx, req, dev);
+            auto lw = lctx.weights;
+            // Use the engine's existing sublayer through forward_layer on the
+            // normed input (forward_layer norms again — acceptable degrade path).
+            h = Qwen35Engine::forward_layer(a, lctx);
+        } else {
+            auto lctx = make_layer_context(layer_idx, req, dev);
+            h = apply_ffn(a, lctx);
+        }
+        a = h; b = h;
+        return;
+    }
+
+    const int64_t d = a->shape()[1];   // [seq, d]
+    const int seq = static_cast<int>(a->shape()[0]);
+    // mHC operates on FP32 streams; ensure all operands share one device. The
+    // stream tensors (a/b) live where the layer runs; mHC router weights may be
+    // on CPU under partial offload, so move them to match.
+    TensorPtr w_dev = w, bias_dev = bias;
+    if (w_dev->device() != dev.type) w_dev = transfer_hidden(w_dev, dev);
+    if (bias_dev->device() != dev.type) bias_dev = transfer_hidden(bias_dev, dev);
+    // route -> packed [seq, d+6]
+    auto packed = std::make_shared<Tensor>(DataType::FP32,
+                                           std::vector<int64_t>{seq, d + 6}, dev.type);
+    ops::mhc_route(static_cast<const float*>(a->data()),
+                   static_cast<const float*>(b->data()),
+                   static_cast<const float*>(w_dev->data()),
+                   static_cast<const float*>(bias_dev->data()),
+                   static_cast<float*>(packed->data()), seq, static_cast<int>(d), dev.type);
+
+    // routed branch = packed[:, 0:d]
+    auto branch = std::make_shared<Tensor>(packed->slice(1, 0, d));
+    // norm on the branch (reference folds norm into the mHC sublayer)
+    TensorPtr x = norm_w ? ops::rms_norm(branch, norm_w, sn_cfg_->rms_norm_eps) : branch;
+
+    TensorPtr sub_out;
+    if (is_attn) {
+        auto lctx = make_layer_context(layer_idx, req, dev);
+        const auto& lw = lctx.weights;
+        if (lw.layer_type == LayerType::FullAttention)
+            sub_out = full_attention_.attend(x, lctx);
+        else
+            sub_out = linear_attention_.apply(x, lctx);
+    } else {
+        // SwiGLU FFN on the normed branch (no residual here; merge handles it).
+        auto lctx = make_layer_context(layer_idx, req, dev);
+        const auto& lw = lctx.weights;
+        if (lw.w1() && lw.w3() && lw.w2()) {
+            auto g = ops::matmul_transB(x, lw.w1());
+            auto u = ops::matmul_transB(x, lw.w3());
+            auto gu = ops::silu_multiply(g, u);
+            sub_out = ops::matmul_transB(gu, lw.w2());
+        } else {
+            sub_out = x;
+        }
+    }
+    if (!sub_out) sub_out = x;
+
+    // merge -> [seq, 2d]
+    auto merged = std::make_shared<Tensor>(DataType::FP32,
+                                           std::vector<int64_t>{seq, 2 * d}, dev.type);
+    ops::mhc_merge(static_cast<const float*>(a->data()),
+                   static_cast<const float*>(b->data()),
+                   static_cast<const float*>(sub_out->data()),
+                   static_cast<const float*>(packed->data()),
+                   static_cast<float*>(merged->data()), seq, static_cast<int>(d), dev.type);
+    a = std::make_shared<Tensor>(merged->slice(1, 0, d));
+    b = std::make_shared<Tensor>(merged->slice(1, d, 2 * d));
+}
+
+TensorPtr SensenovaLoopEngine::forward_request(const ForwardRequest& req) {
+    const auto& cfg = *sn_cfg_;
+    { SyncScopeTimer t("req/0_init_kv_cache"); init_kv_cache(cfg); }
+
+    DeviceTarget first_dev = layer_device_target(0);
+    auto token_emb = model_.weights().get("token_embedding");
+    if (!token_emb) { fprintf(stderr, "[SensenovaLoop] NULL token_embedding\n"); return nullptr; }
+
+    auto ids = transfer_hidden(req.input_ids, first_dev);
+    auto hidden = ops::embedding(token_emb, ids, weights_.token_embedding_fp32);
+    if (!hidden) { fprintf(stderr, "[SensenovaLoop] embedding failed\n"); return nullptr; }
+    hidden = transfer_hidden(hidden, first_dev);
+
+    in_mhc_ = false;
+    stream_b_.reset();
+
+    for (int i = 0; i < cfg.num_layers; ++i) {
+        auto dev = layer_device_target(i);
+        // Under partial offload the residual can cross device boundaries; keep
+        // the stream on the device of the layer about to consume it.
+        if (hidden && hidden->device() != dev.type)
+            hidden = transfer_hidden(hidden, dev);
+        if (stream_b_ && stream_b_->device() != dev.type)
+            stream_b_ = transfer_hidden(stream_b_, dev);
+        auto lctx = make_layer_context(i, req, dev);
+        const int kind = (i < static_cast<int>(cfg.mhc_layer_kinds.size()))
+                       ? cfg.mhc_layer_kinds[i] : 0;
+        const auto& lw = lctx.weights;
+
+        if (kind == 0 && !in_mhc_) {
+            // Plain residual layer: reuse Qwen35Engine's full forward_layer.
+            hidden = Qwen35Engine::forward_layer(hidden, lctx);
+        } else {
+            // Entering the mHC range: both streams start equal to the single residual.
+            if ((kind == 1 || kind == 2) && !in_mhc_) {
+                stream_b_ = hidden;
+                in_mhc_ = true;
+            }
+            TensorPtr a = hidden, b = stream_b_;
+            // Attention mHC sublayer.
+            mhcSublayer(a, b, i, lw.get("hc_attn_w"), lw.get("hc_attn_b"), lw.attn_norm(),
+                        true, req, dev);
+            // FFN mHC sublayer (norm uses post_attention_norm).
+            mhcSublayer(a, b, i, lw.get("hc_ffn_w"), lw.get("hc_ffn_b"), lw.post_attention_norm(),
+                        false, req, dev);
+            hidden = a;
+            stream_b_ = b;
+            if (kind == 2) {
+                // Leaving the mHC range: average the two streams back to one.
+                auto sum = ops::add(a, b);
+                auto half = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1}, dev.type);
+                static_cast<float*>(half->data())[0] = 0.5f;
+                hidden = ops::multiply(sum, half);
+                stream_b_.reset();
+                in_mhc_ = false;
+            }
+        }
+        if (!hidden) { fprintf(stderr, "[SensenovaLoop] layer %d returned NULL\n", i); return nullptr; }
+    }
+
+    // Output head: final norm + lm_head (same as TransformerEngine).
+    auto out_norm = weights_.output_norm;
+    if (out_norm)
+        hidden = ops::rms_norm(hidden, out_norm, cfg.rms_norm_eps);
+    auto lm_head = weights_.output_weight;
+    if (!lm_head) lm_head = model_.weights().get("token_embedding");
+    return ops::matmul_transB(hidden, lm_head);
+}
+
+}  // namespace forge

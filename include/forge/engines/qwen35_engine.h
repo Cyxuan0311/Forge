@@ -44,8 +44,9 @@ protected:
     TensorPtr forward_layer(const TensorPtr& hidden, const LayerExecutionContext& lctx) override;
     bool init_weights() override;
 
-private:
+protected:
     // FFN 对 FullAttention 与 LinearAttention 两种层型完全相同。
+    // (protected so SenseNova's engine can reuse the sublayer components)
     TensorPtr apply_ffn(const TensorPtr& hidden_after_attn, const LayerExecutionContext& lctx);
 
     // recurrent state 由 InferenceContext 的 HybridMemory 持有, engine 只引用。

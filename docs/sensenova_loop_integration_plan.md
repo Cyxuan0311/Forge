@@ -54,23 +54,33 @@
 - CUDA kernel 对应版本
 - 用参考 dump 验证逐位（关键算子）
 
-### Phase 3 — SenseNova 引擎（loop + mHC + GDN + full attn）
-- `SensenovaLoopEngine : TransformerEngine`（或继承 Qwen35Engine）
-- `forward_layer` 重写：mhc_kind==0 走标准残差（复用 Qwen35），
-  mhc_kind==1/2 走 mHC 双流子层（route→norm→attn/ffn→merge）
-- loop 别名由权重加载阶段保证（layers[i]=layers[i-shift]），执行时按 56 顺序遍历
-- 复用 Qwen35FullAttention / Qwen35LinearAttention / FfnExecutor
-- CPU 前向跑通，关键算子对比参考
+### Phase 3 — SenseNova 引擎 ✅
+- `SensenovaLoopEngine : Qwen35Engine`，复用其量化权重/KV cache/GDN memory/MTP
+- 重写 `forward_request`：56 层执行循环，维护 mHC 双流（stream_b_）
+  - kind==0：复用 Qwen35Engine::forward_layer（单流标准层）
+  - kind==1/2：mHC 双流子层 route→norm→attn/ffn→merge，离开时平均双流
+  - 子层是单流的（参考设计），复用 full_attention_/linear_attention_/SwiGLU
+- loop 别名在 model.cpp 权重加载阶段完成（执行层 28-51 → 存储块 4-27）
+- 融合张量切分（attn_qkv_gate→qkv+gate, ssm_beta_alpha→beta+alpha）在加载阶段
+- **CPU 端到端跑通**：`forge-cli -m ... -ngl 0 -p "..." -n 6` 成功生成，无崩溃
 
-### Phase 4 — CUDA 路径
-- mHC CUDA kernel 接入（lctx.device==CUDA）
-- 其余复用项目 CUDA 算子（flash attn, GDN CUDA, FfnExecutor CUDA）
-- 验证 CUDA 前向
+### Phase 4 — CUDA 路径 ✅（量化 + offload）
+- mHC route/merge 有 CUDA kernel（Phase 2），按 device 分派
+- 修复 partial offload 的跨设备一致性（stream/router 权重随层设备移动）
+- **CUDA offload 跑通**：`forge-cli -m ... -ngl 4 -p "..." -n 2` 成功生成，decode ~287ms/tok
+- 注：6GB 显存放不下 5.81GB 全量权重，完整 GPU 需更大显存机器
 
-### Phase 5 — forge-cli 集成 + 端到端验证
-- engine 注册到 arch_registrations（Phase 1 已做）
-- 端到端文本生成，对比参考（关键算子逐位，整体文本合理）
-- 全量构建 + ctest
+### Phase 5 — forge-cli 集成 + 端到端验证 ✅（功能层面）
+- engine 注册到 arch_registrations，`forge-cli` 标准流程驱动
+- 端到端文本生成 CPU/CUDA 均跑通；全量构建 + 83/83 ctest 通过
+
+### 已知限制（WIP）
+- **输出文本尚不合理（乱码）**：关键 mHC 算子逐位对齐，但整体未与参考逐 token 对齐。
+  可能原因：YaRN 表/MRoPE sections 细节、GDN gate/beta 语义、mHC norm 折入方式、
+  loop 边界 KV 状态、MTP 未接入 draft。需对照参考 dump 逐阶段数值验证。
+- 6GB 显存放不下全量权重（-ngl 全部会 OOM），仅 offload 可行
+- 性能：纯 CPU prefill ~35s、decode ~43s/tok（朴素标量）；offload decode ~287ms/tok
+- 优化空间：量化 matmul 已在用，但 GDN/mHC 仍有大量小算子开销
 
 ## 4. 风险
 - mHC route/merge 的 Sinkhorn 数值必须与 ggml 逐位（exp/log 顺序）

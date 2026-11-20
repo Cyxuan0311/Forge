@@ -117,6 +117,11 @@ void init_qwen35_layer_weights(LayerWeightInitContext& ctx) {
     load_if_present(store, lw, "ssm_beta", base + ".ssm_beta");
     load_if_present(store, lw, "ssm_norm", base + ".ssm_norm");
     load_if_present(store, lw, "ssm_out", base + ".ssm_out");
+    // SenseNova-Loop mHC routing weights (no-op for plain qwen35).
+    load_if_present(store, lw, "hc_attn_w", base + ".hc_attn_w");
+    load_if_present(store, lw, "hc_attn_b", base + ".hc_attn_b");
+    load_if_present(store, lw, "hc_ffn_w", base + ".hc_ffn_w");
+    load_if_present(store, lw, "hc_ffn_b", base + ".hc_ffn_b");
 }
 
 // LFM2 / LFM2.5: hybrid shortconv + GQA attention. Attention layers use the

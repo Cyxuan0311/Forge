@@ -29,6 +29,7 @@
 #include "forge/engines/mellum_engine.h"
 #include "forge/engines/phimoe_engine.h"
 #include "forge/engines/qwen35_engine.h"
+#include "forge/engines/sensenova_loop_engine.h"
 #include "forge/engines/spark25_engine.h"
 #include "forge/engines/xing4_engine.h"
 #include "forge/logger.h"
@@ -270,7 +271,7 @@ static ArchCapabilityAutoRegister _cap_qwen35("qwen35",
 static EngineAutoRegister _eng_sensenova_loop("sensenova_loop",
                                       [](Model& m,
                                          InferenceContext& c) -> std::unique_ptr<InferenceEngine> {
-                                          return std::make_unique<Qwen35Engine>(m, c);  // TODO: SensenovaLoopEngine
+                                          return std::make_unique<SensenovaLoopEngine>(m, c);
                                       });
 static ConfigParserAutoRegister _cfg_sensenova_loop("sensenova_loop", parse_sensenova_loop_config);
 static WeightInitAutoRegister _winit_sensenova_loop("sensenova_loop", init_qwen35_layer_weights);

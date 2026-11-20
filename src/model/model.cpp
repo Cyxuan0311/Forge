@@ -26,6 +26,45 @@ namespace forge {
 // RMSNorm 只接受 FP32/FP16/BF16 权重, 量化 norm 若不提升会走 float* 直读被静默
 // 错读 (require_dtype_supported 对 CUDA 直接抛错)。CPU 反量化 (dequant 内核全部
 // 是 host 实现), 再拷回原设备。
+static TensorPtr dequant_norm_to_f32(const TensorPtr& t);
+
+// SenseNova-Loop: split a fused [out, A+B] quantized tensor into two FP32
+// matrices along the column (feature) dimension. Uses the row-wise dequantizer
+// so the split works regardless of the K-quant block layout.
+static bool split_fused_cols(const TensorPtr& fused, int split,
+                             TensorPtr& a, TensorPtr& b) {
+    if (!fused || fused->ndim() < 2) return false;
+    // Tensor shape is the reversed GGUF shape: [out_total, in].
+    const int64_t out_total = fused->shape()[0];
+    const int64_t in = fused->shape()[1];
+    if (split <= 0 || split >= out_total) return false;
+    // Always bring the source to CPU before reading raw bytes (offload may put
+    // the fused tensor on GPU, where data() is a device pointer).
+    TensorPtr src = fused;
+    if (src->device() != DeviceType::CPU) {
+        auto cpu = std::make_shared<Tensor>(src->dtype(), src->shape(), DeviceType::CPU);
+        cpu->copy_from(*src);
+        src = cpu;
+    }
+    if (src->dtype() != DataType::FP32) {
+        src = dequant_norm_to_f32(src);
+        if (src->dtype() != DataType::FP32) return false;
+    }
+    // Output canonical [out_part, in] for matmul_transB (row = output).
+    a = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{split, in}, DeviceType::CPU);
+    b = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{out_total - split, in}, DeviceType::CPU);
+    const float* s = static_cast<const float*>(src->data());
+    float* da = static_cast<float*>(a->data());
+    float* db = static_cast<float*>(b->data());
+    for (int64_t o = 0; o < split; ++o)
+        for (int64_t i = 0; i < in; ++i)
+            da[o * in + i] = s[o * in + i];
+    for (int64_t o = 0; o < out_total - split; ++o)
+        for (int64_t i = 0; i < in; ++i)
+            db[o * in + i] = s[(split + o) * in + i];
+    return true;
+}
+
 static TensorPtr dequant_norm_to_f32(const TensorPtr& t) {
     if (!t || t->dtype() == DataType::FP32)
         return t;
@@ -787,6 +826,27 @@ bool Model::load_from_loader(ModelLoader& loader, const std::vector<DeviceType>&
                 set_if(base + ".hc_attn_b", blk + ".hc_attn_fn.bias");
                 set_if(base + ".hc_ffn_w", blk + ".hc_ffn_fn.weight");
                 set_if(base + ".hc_ffn_b", blk + ".hc_ffn_fn.bias");
+                // Split the fused SSM tensors into the canonical keys Qwen35LinearAttention
+                // consumes: attn_qkv_gate -> attn_qkv + attn_gate,
+                // ssm_beta_alpha -> ssm_beta + ssm_alpha. FP32 views, shared weight store.
+                if (is_sensenova) {
+                    const int d_state = config_.ssm_state_size;
+                    const int n_group = config_.ssm_group_count;
+                    const int dt_rank = config_.ssm_time_step_rank;
+                    const int d_inner = config_.ssm_inner_size;
+                    const int conv_dim = d_inner + 2 * n_group * d_state;
+                    TensorPtr qkv, gate, beta, alpha;
+                    auto fused_qkv = weight_store_.get(base + ".attn_qkv_gate");
+                    if (fused_qkv && split_fused_cols(fused_qkv, conv_dim, qkv, gate)) {
+                        weight_store_.set(base + ".attn_qkv", qkv);
+                        weight_store_.set(base + ".attn_gate", gate);
+                    }
+                    auto fused_ba = weight_store_.get(base + ".ssm_beta_alpha");
+                    if (fused_ba && split_fused_cols(fused_ba, dt_rank, beta, alpha)) {
+                        weight_store_.set(base + ".ssm_beta", beta);
+                        weight_store_.set(base + ".ssm_alpha", alpha);
+                    }
+                }
             } else if (config_.arch_type == "lfm2") {
                 // LFM2: hybrid shortconv operator + GQA attention layers. The
                 // canonical attn_* names mirror the qwen35 branch so the
