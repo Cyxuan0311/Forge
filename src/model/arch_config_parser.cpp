@@ -468,7 +468,11 @@ ModelConfig parse_sensenova_loop_config(ModelLoader& loader, const std::string& 
             loader.get_metadata_float(arch + ".rope.scaling.yarn_beta_fast", 32.0));
         cfg.rope_yarn_beta_slow = static_cast<float>(
             loader.get_metadata_float(arch + ".rope.scaling.yarn_beta_slow", 1.0));
-        cfg.rope_dimension_count = cfg.head_dim;
+        // SenseNova uses MRoPE with dimension_count=64 (sections [11,11,10,0]
+        // => 32 rotation pairs). Do NOT overwrite it with head_dim=256; only
+        // the first 64 dims rotate and the rest pass through unchanged.
+        if (arch != "sensenova_loop")
+            cfg.rope_dimension_count = cfg.head_dim;
     }
 
     // Loop + mHC.
