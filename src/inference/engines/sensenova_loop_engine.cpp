@@ -15,6 +15,30 @@
 
 namespace forge {
 
+namespace {
+// Extract columns [c0,c1) from a contiguous 2D tensor `parent` [rows, W]
+// (row stride W) into a fresh contiguous FP32 [rows, c1-c0] tensor. This avoids
+// Tensor::slice, whose recomputed strides are wrong for a partial-column slice.
+static TensorPtr extract_cols(const TensorPtr& parent, int64_t c0, int64_t c1) {
+    const int64_t rows = parent->shape()[0], W = parent->shape()[1];
+    const int64_t cols = c1 - c0;
+    auto cpu = ensure_cpu(parent);
+    auto out = std::make_shared<Tensor>(DataType::FP32,
+                                        std::vector<int64_t>{rows, cols}, DeviceType::CPU);
+    const float* src = static_cast<const float*>(cpu->data());
+    float* dst = static_cast<float*>(out->data());
+    for (int64_t r = 0; r < rows; ++r)
+        std::copy_n(src + r * W + c0, cols, dst + r * cols);
+    if (parent->device() != DeviceType::CPU) {
+        auto dev = std::make_shared<Tensor>(DataType::FP32,
+                                            std::vector<int64_t>{rows, cols}, parent->device());
+        dev->copy_from(*out);
+        return dev;
+    }
+    return out;
+}
+}  // namespace
+
 SensenovaLoopEngine::SensenovaLoopEngine(Model& model, InferenceContext& ctx)
     : Qwen35Engine(model, ctx) {
     sn_cfg_ = &model.config();
@@ -68,8 +92,8 @@ void SensenovaLoopEngine::mhcSublayer(TensorPtr& a, TensorPtr& b, int layer_idx,
                    static_cast<const float*>(bias_dev->data()),
                    static_cast<float*>(packed->data()), seq, static_cast<int>(d), dev.type);
 
-    // routed branch = packed[:, 0:d]
-    auto branch = std::make_shared<Tensor>(packed->slice(1, 0, d));
+    // routed branch = packed[:, 0:d] — a strided slice; compact before use.
+    auto branch = extract_cols(packed, 0, d);
     // norm on the branch (reference folds norm into the mHC sublayer)
     TensorPtr x = norm_w ? ops::rms_norm(branch, norm_w, sn_cfg_->rms_norm_eps) : branch;
 
@@ -104,8 +128,8 @@ void SensenovaLoopEngine::mhcSublayer(TensorPtr& a, TensorPtr& b, int layer_idx,
                    static_cast<const float*>(sub_out->data()),
                    static_cast<const float*>(packed->data()),
                    static_cast<float*>(merged->data()), seq, static_cast<int>(d), dev.type);
-    a = std::make_shared<Tensor>(merged->slice(1, 0, d));
-    b = std::make_shared<Tensor>(merged->slice(1, d, 2 * d));
+    a = extract_cols(merged, 0, d);
+    b = extract_cols(merged, d, 2 * d);
 }
 
 TensorPtr SensenovaLoopEngine::forward_request(const ForwardRequest& req) {

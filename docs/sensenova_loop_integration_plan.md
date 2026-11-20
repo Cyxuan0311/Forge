@@ -70,17 +70,38 @@
 - **CUDA offload 跑通**：`forge-cli -m ... -ngl 4 -p "..." -n 2` 成功生成，decode ~287ms/tok
 - 注：6GB 显存放不下 5.81GB 全量权重，完整 GPU 需更大显存机器
 
-### Phase 5 — forge-cli 集成 + 端到端验证 ✅（功能层面）
+### Phase 5 — forge-cli 集成 + 端到端验证 ✅
 - engine 注册到 arch_registrations，`forge-cli` 标准流程驱动
 - 端到端文本生成 CPU/CUDA 均跑通；全量构建 + 83/83 ctest 通过
 
-### 已知限制（WIP）
-- **输出文本尚不合理（乱码）**：关键 mHC 算子逐位对齐，但整体未与参考逐 token 对齐。
-  可能原因：YaRN 表/MRoPE sections 细节、GDN gate/beta 语义、mHC norm 折入方式、
-  loop 边界 KV 状态、MTP 未接入 draft。需对照参考 dump 逐阶段数值验证。
+### Phase 6 — 数值对齐完成 ✅（输出合理文本）
+通过 golden fork 逐层对比定位并修复了乱码根因：
+
+- **根因：mHC 子层的 `packed->slice(1,0,d)` 是非连续 stride view**。`Tensor::slice`
+  对部分列切片会**错误地重算 stride**（packed 行宽 d+6=4102，但 slice 得到的
+  stride 被算成 d=4096）。Forge 的所有 op（rms_norm/matmul）按 `data_ + r*cols`
+  紧凑读取、忽略 stride，导致 mHC 分支的 norm/attn/ffn 输入错位。
+  修复：新增 `extract_cols()`，按父张量行宽手动把 `[c0,c1)` 列物化为连续 FP32
+  张量，替换 branch 与双流 a/b 的 slice。
+- **逐层验证**（llama-debug REF_DUMP_DIR dump 参考 l_out）：层 0–54 全部
+  corr≈0.9995+、rms ratio≈1.0；层 55 末 token corr=0.9988。整个 56 层 backbone
+  与参考数值对齐。
+- **端到端输出**：`forge-cli ... -p "The capital of France is"` →
+  `" Paris. The Eiffel Tower is located in which city?"`（CPU 与 CUDA offload 均合理）。
+- 之前排查中确认的环节（均正确，非主因）：tokenizer、output head（corr 0.9999）、
+  NaN 修复、layer_kinds 派生、GDN 递推（0–3 层 corr 1.0）、mHC route/merge。
+
+**Golden 工具链的关键坑**：转换脚本 `/tmp/convert_sn_gguf.py` 里
+`gguf.dequantize(...).reshape(t.shape)` 是错的——dequantize 返回 [out,in]，reshape
+成 [in,out] 会打乱数据，导致参考 fork 加载错误权重、输出乱码。正确做法是直接传
+[out,in] 数组给 gguf writer（它写出的 GGUF shape 是 data.shape 的反转）。修复后
+参考 fork 输出正常（"Okay, let me see."），golden 才可信。
+
+### 已知限制 / 后续优化
 - 6GB 显存放不下全量权重（-ngl 全部会 OOM），仅 offload 可行
-- 性能：纯 CPU prefill ~35s、decode ~43s/tok（朴素标量）；offload decode ~287ms/tok
-- 优化空间：量化 matmul 已在用，但 GDN/mHC 仍有大量小算子开销
+- 性能：`extract_cols` 在 offload 下引入逐层 D2H 拷贝，decode ~1.4s/tok
+  （修复前 ~0.29s/tok，但当时输出错误）；纯 CPU decode 仍较慢。后续可优化为
+  修正 `Tensor::slice` 的 stride 计算，或让 mhc op 直接接受 stride 参数。
 
 ## 4. 风险
 - mHC route/merge 的 Sinkhorn 数值必须与 ggml 逐位（exp/log 顺序）
