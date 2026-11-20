@@ -70,4 +70,44 @@ void Qwen35Rope::apply_cpu(const float* q_data, const float* k_data, float* q_ou
         });
 }
 
+void Qwen35Rope::apply_yarn_cpu(const float* q_data, const float* k_data, float* q_out,
+                               float* k_out, int seq_len, int num_heads, int num_kv_heads,
+                               int head_dim, int n_rot, int64_t start_pos, float theta,
+                               const float* pair_scale, float mscale) {
+    const int half_rot = n_rot / 2;
+    const float theta_scale = 1.0f / theta;
+    const int q_stride = num_heads * head_dim;
+    const int k_stride = num_kv_heads * head_dim;
+
+    cpu::parallel_for(seq_len, [&](int s) {
+        const int64_t pos = start_pos + s;
+        for (int h = 0; h < num_heads; ++h) {
+            const float* qs = q_data + s * q_stride + h * head_dim;
+            float* qd = q_out + s * q_stride + h * head_dim;
+            for (int d = 0; d < half_rot; ++d) {
+                const float freq = std::pow(theta_scale, 2.0f * d / n_rot) * pair_scale[d];
+                const float angle = pos * freq;
+                const float c = std::cos(angle) * mscale, sn = std::sin(angle) * mscale;
+                const float x0 = qs[d], x1 = qs[d + half_rot];
+                qd[d] = x0 * c - x1 * sn;
+                qd[d + half_rot] = x0 * sn + x1 * c;
+            }
+            for (int d = n_rot; d < head_dim; ++d) qd[d] = qs[d];
+        }
+        for (int h = 0; h < num_kv_heads; ++h) {
+            const float* ks = k_data + s * k_stride + h * head_dim;
+            float* kd = k_out + s * k_stride + h * head_dim;
+            for (int d = 0; d < half_rot; ++d) {
+                const float freq = std::pow(theta_scale, 2.0f * d / n_rot) * pair_scale[d];
+                const float angle = pos * freq;
+                const float c = std::cos(angle) * mscale, sn = std::sin(angle) * mscale;
+                const float x0 = ks[d], x1 = ks[d + half_rot];
+                kd[d] = x0 * c - x1 * sn;
+                kd[d + half_rot] = x0 * sn + x1 * c;
+            }
+            for (int d = n_rot; d < head_dim; ++d) kd[d] = ks[d];
+        }
+    });
+}
+
 }  // namespace forge

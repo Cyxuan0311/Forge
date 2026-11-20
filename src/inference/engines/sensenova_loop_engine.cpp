@@ -141,8 +141,11 @@ TensorPtr SensenovaLoopEngine::forward_request(const ForwardRequest& req) {
             // Plain residual layer: reuse Qwen35Engine's full forward_layer.
             hidden = Qwen35Engine::forward_layer(hidden, lctx);
         } else {
-            // Entering the mHC range: both streams start equal to the single residual.
-            if ((kind == 1 || kind == 2) && !in_mhc_) {
+            // mHC kinds (official converter): 1=enter, 4=plain router, 2=leave,
+            // 3=both. Entering: both streams start equal to the single residual.
+            const bool enters = (kind == 1 || kind == 3);
+            const bool leaves = (kind == 2 || kind == 3);
+            if (enters || !in_mhc_) {
                 stream_b_ = hidden;
                 in_mhc_ = true;
             }
@@ -153,16 +156,21 @@ TensorPtr SensenovaLoopEngine::forward_request(const ForwardRequest& req) {
             // FFN mHC sublayer (norm uses post_attention_norm).
             mhcSublayer(a, b, i, lw.get("hc_ffn_w"), lw.get("hc_ffn_b"), lw.post_attention_norm(),
                         false, req, dev);
-            hidden = a;
-            stream_b_ = b;
-            if (kind == 2) {
+            if (leaves) {
                 // Leaving the mHC range: average the two streams back to one.
                 auto sum = ops::add(a, b);
-                auto half = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1}, dev.type);
-                static_cast<float*>(half->data())[0] = 0.5f;
+                // NOTE: ops::multiply has no broadcasting — build a full-shape
+                // 0.5 tensor (a [1] scalar would be read out of bounds).
+                auto half = std::make_shared<Tensor>(DataType::FP32, sum->shape(), sum->device());
+                auto hc = ensure_cpu(half);
+                std::fill_n(static_cast<float*>(hc->data()), hc->numel(), 0.5f);
+                if (half->device() != DeviceType::CPU) half->copy_from(*hc);
                 hidden = ops::multiply(sum, half);
                 stream_b_.reset();
                 in_mhc_ = false;
+            } else {
+                hidden = a;
+                stream_b_ = b;
             }
         }
         if (!hidden) { fprintf(stderr, "[SensenovaLoop] layer %d returned NULL\n", i); return nullptr; }
@@ -174,7 +182,8 @@ TensorPtr SensenovaLoopEngine::forward_request(const ForwardRequest& req) {
         hidden = ops::rms_norm(hidden, out_norm, cfg.rms_norm_eps);
     auto lm_head = weights_.output_weight;
     if (!lm_head) lm_head = model_.weights().get("token_embedding");
-    return ops::matmul_transB(hidden, lm_head);
+    auto logits = ops::matmul_transB(hidden, lm_head);
+    return logits;
 }
 
 }  // namespace forge

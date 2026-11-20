@@ -9,6 +9,7 @@
 #include "forge/inference/layers/attention_executor.h"
 #include "forge/inference/layers/per_head_norm.h"
 #include "forge/inference/layers/qwen35_rope.h"
+#include "forge/inference/layers/yarn_rope.h"
 #include "forge/inference/tensor_device_utils.h"
 #include "forge/logger.h"
 #include "forge/operators.h"
@@ -114,10 +115,28 @@ TensorPtr Qwen35FullAttention::attend_cpu(const TensorPtr& normed,
     const int n_rot = Qwen35Rope::rot_dim(cfg);
     auto q_rope = std::make_shared<Tensor>(DataType::FP32, q->shape(), DeviceType::CPU);
     auto k_rope = std::make_shared<Tensor>(DataType::FP32, k->shape(), DeviceType::CPU);
-    Qwen35Rope::apply_cpu(static_cast<const float*>(q->data()),
-                          static_cast<const float*>(k->data()), static_cast<float*>(q_rope->data()),
-                          static_cast<float*>(k_rope->data()), seq_len, num_heads, num_kv_heads,
-                          head_dim, n_rot, lctx.rope_pos(), cfg.rope_theta);
+    if (cfg.rope_yarn_enabled) {
+        // SenseNova-Loop uses YaRN (rope_type=yarn); build the per-pair scale
+        // table once and apply the frequency scaling + magnitude rescale.
+        static std::vector<float> yarn_s, yarn_pairs;
+        static float yarn_mscale = 1.0f;
+        static bool built = false;
+        if (!built) {
+            build_yarn_freq_table(cfg, n_rot, yarn_s, yarn_mscale);
+            yarn_pairs = yarn_pair_table(yarn_s);
+            built = true;
+        }
+        Qwen35Rope::apply_yarn_cpu(
+            static_cast<const float*>(q->data()), static_cast<const float*>(k->data()),
+            static_cast<float*>(q_rope->data()), static_cast<float*>(k_rope->data()),
+            seq_len, num_heads, num_kv_heads, head_dim, n_rot, lctx.rope_pos(),
+            cfg.rope_theta, yarn_pairs.data(), yarn_mscale);
+    } else {
+        Qwen35Rope::apply_cpu(static_cast<const float*>(q->data()),
+                              static_cast<const float*>(k->data()), static_cast<float*>(q_rope->data()),
+                              static_cast<float*>(k_rope->data()), seq_len, num_heads, num_kv_heads,
+                              head_dim, n_rot, lctx.rope_pos(), cfg.rope_theta);
+    }
 
     // ---- KV write (storage-aware: paged PagedKVStorage or contiguous KVCache) ----
     if (kv_memory_) {

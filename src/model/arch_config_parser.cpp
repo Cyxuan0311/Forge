@@ -485,22 +485,45 @@ ModelConfig parse_sensenova_loop_config(ModelLoader& loader, const std::string& 
     cfg.mhc_fixed_identity = loader.get_metadata_int(arch + ".mhc.fixed_identity", 0) != 0;
     cfg.mhc_layer_kinds = loader.get_metadata_int_array(arch + ".mhc.layer_kinds", {});
 
+    const int mhc_start = static_cast<int>(loader.get_metadata_int(arch + ".mhc.start", cfg.loop_start));
+    const int mhc_end   = static_cast<int>(loader.get_metadata_int(arch + ".mhc.end", cfg.loop_end));
+
     // Derive loop shift: the block [loop_start, loop_end) is stored once and
     // re-entered `loop_count` times. The second visit begins at loop_start+shift.
     cfg.loop_shift = (cfg.loop_count > 1 && cfg.loop_end > cfg.loop_start)
                    ? (cfg.loop_end - cfg.loop_start) : 0;
 
-    // Derive mHC layer kinds (by *execution* layer index) if GGUF lacks them.
-    // kind 0 = plain residual, 1 = inside mHC (first or repeated pass),
-    // 2 = leaving mHC (average the two streams back to one). The loop block is
-    // visited loop_count times, so kind 1 spans [loop_start, loop_start+count*shift).
+    // Derive mHC layer kinds exactly like the official converter
+    // (conversion/sensenova.py execution_plan + mhc_kinds), keyed by *execution*
+    // layer index. Kinds: 0 none, 1 enter streams, 2 leave streams, 3 both,
+    // 4 plain router (inside, neither enter nor leave).
     if (static_cast<int>(cfg.mhc_layer_kinds.size()) < n_layer_all && cfg.mhc_streams > 0) {
-        cfg.mhc_layer_kinds.assign(n_layer_all, 0);
-        const int lo = cfg.loop_start;
-        const int hi = (cfg.loop_shift > 0) ? lo + cfg.loop_count * cfg.loop_shift : cfg.loop_end;
-        for (int i = lo; i < hi && i < n_layer_all; ++i)
-            cfg.mhc_layer_kinds[i] = 1;
-        if (hi < n_layer_all) cfg.mhc_layer_kinds[hi] = 2;  // leaving
+        // execution plan: layers[0,loop_start) + loop block * count + [loop_end,n_phys)
+        // block_count is the number of *virtual* decoder blocks (loop expanded).
+        // Recover the physical layer count by removing the extra loop visits.
+        int n_phys = n_layer_all - cfg.n_nextn_layers;
+        if (cfg.loop_count > 1 && cfg.loop_end > cfg.loop_start)
+            n_phys -= (cfg.loop_count - 1) * (cfg.loop_end - cfg.loop_start);
+        std::vector<int> plan;
+        for (int i = 0; i < cfg.loop_start; ++i) plan.push_back(i);
+        for (int c = 0; c < cfg.loop_count; ++c)
+            for (int i = cfg.loop_start; i < cfg.loop_end; ++i) plan.push_back(i);
+        for (int i = cfg.loop_end; i < n_phys; ++i) plan.push_back(i);
+
+        auto inside = [&](int p) { return p >= mhc_start && p < mhc_end; };
+        cfg.mhc_layer_kinds.assign(plan.size(), 0);
+        for (size_t v = 0; v < plan.size(); ++v) {
+            const int p = plan[v];
+            if (!inside(p)) continue;
+            const int prev_p = (v > 0) ? plan[v-1] : -1;
+            const int next_p = (v+1 < plan.size()) ? plan[v+1] : -1;
+            const bool enters = !inside(prev_p) || p <= prev_p;
+            const bool leaves = !inside(next_p) || next_p <= p;
+            cfg.mhc_layer_kinds[v] = (enters && leaves) ? 3 : enters ? 1 : leaves ? 2 : 4;
+        }
+        // MTP layers (trailing) get kind 0.
+        while ((int)cfg.mhc_layer_kinds.size() < n_layer_all)
+            cfg.mhc_layer_kinds.push_back(0);
     }
 
     LOG_INFO("sensenova_loop: trunk=" + std::to_string(cfg.num_layers) +
