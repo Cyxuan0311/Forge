@@ -97,11 +97,31 @@
 [out,in] 数组给 gguf writer（它写出的 GGUF shape 是 data.shape 的反转）。修复后
 参考 fork 输出正常（"Okay, let me see."），golden 才可信。
 
+### Phase 7 — 推理速度优化 ✅（profile 驱动）
+用 `FORGE_PERF_DECODE=1` / `--sync-prof` 定位并修复（提交 4a614f8, 03d32e7, 6237729）：
+
+- **Q4_K decode 走 repack 8x8 GEMV**：M==1 时 `matmul_transB` 的 Q4_K 分支
+  改走 `get_repacked_q4_K` + `gemv_q4_K_8x8_q8_K_avx2`（原来用通用逐行 GEMM，
+  ~73ms/次 → ~0.8ms/次）。Q6_K 早已走这条路。
+- **修复 repack_fingerprint**：原实现用 `step=bytes/8192` 跨 28MB 权重采样
+  8192 个 cache line，每次 M==1 matmul 花 100–400ms。改为头尾各 4KB 连续采样（~1us）。
+- **并行化 repack_q4_K/q6_K_weights**：按 8 行组并行，首 token 的 lazy repack
+  从 ~450ms/权重降到 ~1–4ms。
+- **禁用慢速 CPU fused Q4_K FFN / QKV kernel**：它们用逐行 dot 无 8x8 repack，
+  改走普通 repack matmul 路径。
+- **CUDA 端 extract_cols 用 `cudaMemcpy2DAsync`** device-to-device 提取列，
+  避免 offload 下每个 mHC sublayer 的 D2H→host→H2D 往返。
+
+**推荐运行配置**：本机 RTX 4050 Laptop (6GB) 用 `-ngl 16`（前 16 层 offload，
+显存刚好用尽），decode ~0.5s/tok；`-ngl 4` 仅 ~1.9s/tok；纯 CPU 仍较慢。
+输出均为 " Paris. The Eiffel Tower..."。
+
 ### 已知限制 / 后续优化
-- 6GB 显存放不下全量权重（-ngl 全部会 OOM），仅 offload 可行
-- 性能：`extract_cols` 在 offload 下引入逐层 D2H 拷贝，decode ~1.4s/tok
-  （修复前 ~0.29s/tok，但当时输出错误）；纯 CPU decode 仍较慢。后续可优化为
-  修正 `Tensor::slice` 的 stride 计算，或让 mhc op 直接接受 stride 参数。
+- 6GB 显存放不下全量权重；`-ngl 16` 是本机上限（vram 用尽）。
+- prefill 仍在 CPU 主导（~80s for 5 tokens on this machine），是下一个优化点：
+  主要是 FFN/attention 的量化 GEMM 和 GDN 标量递推。
+- `Tensor::slice` 的部分列 stride 计算仍是隐患（本引擎已用 extract_cols 规避）；
+  若全局修复可去掉 extract_cols 的额外拷贝。
 
 ## 4. 风险
 - mHC route/merge 的 Sinkhorn 数值必须与 ggml 逐位（exp/log 顺序）
