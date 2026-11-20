@@ -779,9 +779,24 @@ TensorPtr matmul_transB(const TensorPtr& a, const TensorPtr& b, const TensorPtr&
                 cpu::gemv_q5_1_maddubs_transB_avx2(a_data, static_cast<const uint8_t*>(b->data()), o_data,
                                                      M, K, N);
             } else if (b->dtype() == DataType::Q4_K) {
-                PERF_SCOPE("matmul_transB/q4_k_gemm");
-                cpu::gemm_q4_K_avx2(a_data, static_cast<const uint8_t*>(b->data()), o_data,
-                                     M, K, N);
+                if (M == 1) {
+                    // Decode: llama-style 8-row-interleaved repacked layout +
+                    // Q8_K GEMV (same path Q6_K already takes). Much faster than
+                    // the generic per-row GEMM for M==1.
+                    const uint8_t* repacked = get_repacked_q4_K(b->data(), K, N);
+                    if (repacked) {
+                        PERF_SCOPE("matmul_transB/q4_k_gemm_8x8_repacked");
+                        cpu::gemv_q4_K_8x8_q8_K_avx2(a_data, repacked, o_data, K, N);
+                    } else {
+                        PERF_SCOPE("matmul_transB/q4_k_gemm");
+                        cpu::gemm_q4_K_avx2(a_data, static_cast<const uint8_t*>(b->data()), o_data,
+                                             M, K, N);
+                    }
+                } else {
+                    PERF_SCOPE("matmul_transB/q4_k_gemm");
+                    cpu::gemm_q4_K_avx2(a_data, static_cast<const uint8_t*>(b->data()), o_data,
+                                         M, K, N);
+                }
             } else if (b->dtype() == DataType::Q6_K) {
                 if (M == 1) {
                     // Try repacked weights for better cache locality.

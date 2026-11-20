@@ -954,17 +954,23 @@ static inline std::pair<uint8_t*, size_t> repack_q4_K_weights(
 
     block_q4_Kx8* dst = reinterpret_cast<block_q4_Kx8*>(repacked);
     const block_q4_K* src = reinterpret_cast<const block_q4_K*>(w_data);
-    block_q4_K dst_tmp[8];
 
-    for (int64_t b = 0; b < N; b += nrows_interleaved) {
-        for (int64_t x = 0; x < nblocks; ++x) {
-            for (int i = 0; i < nrows_interleaved; ++i) {
-                dst_tmp[i] = src[x + i * nblocks];
+    // Repacking a 28 MiB FFN weight is memory-bound; do it in parallel over
+    // groups of 8 rows. Lazy repack happens on first decode, so a serial loop
+    // added ~0.45 s per weight (~30 s for a whole model's first token).
+    const int64_t n_groups = N / nrows_interleaved;
+    cpu::parallel_for_chunks(static_cast<int>(n_groups), 1, [&](int g0, int g1) {
+        for (int64_t g = g0; g < g1; ++g) {
+            const block_q4_K* src_g = src + g * nrows_interleaved * nblocks;
+            block_q4_Kx8* dst_g = dst + g * nblocks;
+            for (int64_t x = 0; x < nblocks; ++x) {
+                block_q4_K dst_tmp[8];
+                for (int i = 0; i < nrows_interleaved; ++i)
+                    dst_tmp[i] = src_g[x + i * nblocks];
+                dst_g[x] = make_block_q4_Kx8(dst_tmp, 8);
             }
-            *dst++ = make_block_q4_Kx8(dst_tmp, 8);
         }
-        src += nrows_interleaved * nblocks;
-    }
+    });
     return {repacked, total_bytes};
 }
 
@@ -1039,17 +1045,21 @@ static inline std::pair<uint8_t*, size_t> repack_q6_K_weights(
 
     block_q6_Kx8* dst = reinterpret_cast<block_q6_Kx8*>(repacked);
     const block_q6_K* src = reinterpret_cast<const block_q6_K*>(w_data);
-    block_q6_K dst_tmp[8];
 
-    for (int64_t b = 0; b < N; b += nrows_interleaved) {
-        for (int64_t x = 0; x < nblocks; ++x) {
-            for (int i = 0; i < nrows_interleaved; ++i) {
-                dst_tmp[i] = src[x + i * nblocks];
+    // Parallel repack over groups of 8 rows (see repack_q4_K_weights).
+    const int64_t n_groups = N / nrows_interleaved;
+    cpu::parallel_for_chunks(static_cast<int>(n_groups), 1, [&](int g0, int g1) {
+        for (int64_t g = g0; g < g1; ++g) {
+            const block_q6_K* src_g = src + g * nrows_interleaved * nblocks;
+            block_q6_Kx8* dst_g = dst + g * nblocks;
+            for (int64_t x = 0; x < nblocks; ++x) {
+                block_q6_K dst_tmp[8];
+                for (int i = 0; i < nrows_interleaved; ++i)
+                    dst_tmp[i] = src_g[x + i * nblocks];
+                dst_g[x] = make_block_q6_Kx8(dst_tmp, 8);
             }
-            *dst++ = make_block_q6_Kx8(dst_tmp, 8);
         }
-        src += nrows_interleaved * nblocks;
-    }
+    });
     return {repacked, total_bytes};
 }
 

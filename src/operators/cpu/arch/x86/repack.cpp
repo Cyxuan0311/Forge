@@ -42,17 +42,21 @@ static std::mutex& repack_mutex() {
 // shared one address, so cases 1..5 silently used case 0's weights).
 //
 // Fingerprint the source bytes so a reused address never aliases a stale
-// entry. Sample at most 8 KiB uniformly across the buffer: a few hundred
-// loads per call, negligible next to a repack, and enough to distinguish any
-// real weight change. Length is mixed in so two buffers with the same sample
-// but different sizes cannot collide.
+// entry. The old strided sampler walked ~8192 cache lines across a 28 MiB
+// weight (step = bytes/8192), costing 100-400 ms per M==1 matmul. Sample two
+// small CONTIGUOUS runs (head + tail) instead: a few sequential KB stay in
+// cache (~1 us) while the length mix-in still separates different buffers.
 static uint64_t repack_fingerprint(const void* data, size_t bytes) {
     const uint8_t* p = static_cast<const uint8_t*>(data);
     uint64_t h = 1469598103934665603ull;  // FNV-1a 64 offset basis
-    const size_t step = bytes > 8192 ? bytes / 8192 : 1;
-    for (size_t i = 0; i < bytes; i += step) {
+    constexpr size_t kSample = 4096;
+    const size_t head = bytes < kSample ? bytes : kSample;
+    const size_t tail = bytes < kSample ? 0 : kSample;
+    for (size_t i = 0; i < head; ++i)
         h = (h ^ p[i]) * 1099511628211ull;  // FNV-1a 64 prime
-    }
+    if (tail)
+        for (size_t i = bytes - tail; i < bytes; ++i)
+            h = (h ^ p[i]) * 1099511628211ull;
     return h ^ (static_cast<uint64_t>(bytes) << 1);
 }
 

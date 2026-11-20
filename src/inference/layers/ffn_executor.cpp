@@ -81,11 +81,15 @@ switch (cfg.ffn_type) {
                          lw.w1()->dtype() == DataType::Q4_0 && lw.w3()->dtype() == DataType::Q4_0) {
                     ffn_mid = ops::matmul_transB_fused_ffn_up_q4_0(x, lw.w1(), lw.w3());
                 }
-                // Fused CPU Q4_K gate+up
-                else if (dev == DeviceType::CPU && seq_len == 1 && lw.w1() && lw.w3() &&
-                         lw.w1()->dtype() == DataType::Q4_K && lw.w3()->dtype() == DataType::Q4_K) {
-                    ffn_mid = ops::matmul_transB_fused_ffn_up_q4_k(x, lw.w1(), lw.w3());
-                }
+                // NOTE: CPU Q4_K fused gate+up is intentionally disabled. Its
+                // kernel uses a per-row Q4_K dot (no 8x8 repack) and is ~100x
+                // slower than two plain matmul_transB calls, which now route
+                // M==1 Q4_K through the repacked 8x8 Q8_K GEMV. Falling through
+                // to the generic path below keeps identical Q8_K math but is
+                // dramatically faster.
+                // else if (dev == DeviceType::CPU && seq_len == 1 && ... Q4_K ...) {
+                //     ffn_mid = ops::matmul_transB_fused_ffn_up_q4_k(x, lw.w1(), lw.w3());
+                // }
                 // Fused CPU Q5_K gate+up
                 else if (dev == DeviceType::CPU && seq_len == 1 && lw.w1() && lw.w3() &&
                          lw.w1()->dtype() == DataType::Q5_K && lw.w3()->dtype() == DataType::Q5_K) {
