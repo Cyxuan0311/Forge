@@ -113,8 +113,17 @@ num_rope_angles=32, tpa_rank=4, attn_logit_softcapping=150, zero_centered_gamma=
 - CUDA 路径 ✅（提交 8323d4d）：4 个算子均有 CUDA 实现 + 引擎按 layer_device_target 分派。
   各算子单独验证 corr：geodesic 1.0、softcap attn 0.99999、V-attn 0.999996、
   Mamba3 0.9999、MoE 1.0。`-ngl 1/4` 输出合理（"Paris..."），逐层 corr>=0.986。
-  硬件限制：本机 6GB 显存，`-ngl 16` OOM；且 hybrid（部分层 GPU）每 token
-  CPU↔GPU 边界传输使 decode 比纯 CPU 慢（~5.7s/tok @ -ngl 4）。全 GPU 需更大显存机器。
+  硬件限制：本机 6GB 显存，`-ngl 8+` OOM。
+
+### Phase 6 — 推理速度优化 ✅（提交 8e8cdf7）
+Profile 发现每层 CPU MoE 花 200-300ms 反量化 256 专家权重（~300MB FP32），
+而 GEMV 本身仅 5-8ms。FP32 反量化缓存无效（32 层各不同，全缓存会 OOM）。
+改为直接用量化 GEMV：Q8_0 expert up (`gemv_q8_0_maddubs_transB_avx2`)、
+Q6_K expert down (`gemv_q6_K_transB_avx2`)，小 2D 权重仍用缓存 FP32。
+输出逐位不变（逐层 corr 与优化前完全一致）。
+- decode: CPU 6184→180 ms/tok（34x），CUDA -ngl 4 5759→160 ms/tok（36x）
+- prefill: 9329→750 ms
+- 当前 `-ngl 4` 是最优配置（~6.3 tok/s），略快于纯 CPU（5.6 tok/s）
 
 ### Phase 4 — 输出头 + forge-cli 端到端（CPU）
 - 无 final norm，`output.weight` matmul
