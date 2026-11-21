@@ -27,6 +27,7 @@
 #include "forge/engines/lfm2_engine.h"
 #include "forge/engines/lfm3_engine.h"
 #include "forge/engines/mellum_engine.h"
+#include "forge/engines/olala_engine.h"
 #include "forge/engines/phimoe_engine.h"
 #include "forge/engines/qwen35_engine.h"
 #include "forge/engines/sensenova_loop_engine.h"
@@ -280,11 +281,11 @@ static ArchCapabilityAutoRegister _cap_sensenova_loop("sensenova_loop",
 
 // ============================================================================
 // Olala 7A1B (Mamba3-MIMO 'M' + Diff-TPA-V2 'V' + latent MoE + geodesic).
-// Engine is temporarily make_generic; a dedicated OlalaEngine replaces it in
-// Phase 3. Config + weight-init are registered now so the GGUF loads and its
-// tensor mapping can be validated before the forward path exists.
 // ============================================================================
-static EngineAutoRegister _eng_olala("olala", make_generic);
+static EngineAutoRegister _eng_olala("olala",
+    [](Model& m, InferenceContext& c) -> std::unique_ptr<InferenceEngine> {
+        return std::make_unique<OlalaEngine>(m, c);
+    });
 static ConfigParserAutoRegister _cfg_olala("olala", parse_olala_config);
 static WeightInitAutoRegister _winit_olala("olala", init_olala_layer_weights);
 static ArchCapabilityAutoRegister _cap_olala("olala",

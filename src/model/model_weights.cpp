@@ -283,6 +283,7 @@ bool ModelWeights::init(const WeightStore& store, const ModelConfig& config) {
 
     bool is_qwen35 = (config.arch_type == "qwen35");
     bool is_sensenova = (config.arch_type == "sensenova_loop");
+    bool is_olala = (config.arch_type == "olala");
     int full_attn_interval =
         config.full_attention_interval > 0 ? config.full_attention_interval : 4;
 
@@ -358,7 +359,7 @@ bool ModelWeights::init(const WeightStore& store, const ModelConfig& config) {
                 "', using default GQA init. Consider registering via FORGE_REGISTER_WEIGHT_INIT.");
         }
 
-        if (lw.layer_type == LayerType::FullAttention && !is_qwen35 && !is_sensenova) {
+        if (lw.layer_type == LayerType::FullAttention && !is_qwen35 && !is_sensenova && !is_olala) {
             bool is_gemma4 = (config.arch_type == "gemma4" ||
                               config.arch_type == "gemma-embedding2");
             bool is_lfm2 = (config.arch_type == "lfm2" || config.arch_type == "lfm3");

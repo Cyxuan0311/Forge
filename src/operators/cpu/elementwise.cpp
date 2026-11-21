@@ -330,6 +330,28 @@ TensorPtr softmax(const TensorPtr& x, float temperature) {
     return out;
 }
 
+// Per-row L2 normalization: out[i] = x[i] / sqrt(sum(x^2) + eps).
+// Used by Olala to normalize each token's embedding row before block 0.
+TensorPtr l2_normalize(const TensorPtr& x, float eps) {
+    if (!x) return nullptr;
+    if (x->device() != DeviceType::CPU || x->dtype() != DataType::FP32)
+        throw std::runtime_error("l2_normalize: expects FP32 CPU input");
+    auto out = std::make_shared<Tensor>(DataType::FP32, x->shape(), DeviceType::CPU);
+    const float* xd = static_cast<const float*>(x->data());
+    float* od = static_cast<float*>(out->data());
+    const int64_t rows = x->shape()[0];
+    const int64_t dim = x->numel() / rows;
+    for (int64_t r = 0; r < rows; ++r) {
+        const float* xr = xd + (size_t)r*dim;
+        float* orow = od + (size_t)r*dim;
+        double ss = 0.0;
+        for (int64_t i = 0; i < dim; ++i) ss += (double)xr[i]*xr[i];
+        const float inv = 1.0f/std::sqrt((float)ss + eps);
+        for (int64_t i = 0; i < dim; ++i) orow[i] = xr[i]*inv;
+    }
+    return out;
+}
+
 }  // namespace ops
 
 namespace {

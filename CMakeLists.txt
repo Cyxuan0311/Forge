@@ -321,6 +321,7 @@ add_library(
   src/inference/layers/olala_v_attention.cpp
   src/inference/layers/olala_geodesic.cpp
   src/inference/layers/olala_moe.cpp
+  src/inference/engines/olala_engine.cpp
   src/inference/layers/qwen35_rope.cpp
   src/inference/layers/qwen35_full_attention.cpp
   src/inference/layers/qwen35_linear_attention.cpp
