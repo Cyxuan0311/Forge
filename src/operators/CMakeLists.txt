@@ -54,6 +54,7 @@ if(CUDAToolkit_FOUND)
             cuda/cuda_moe.cu
             cuda/cuda_sampler.cu
             cuda/cuda_ssm.cu
+            cuda/cuda_olala.cu
             cuda/cuda_gdn.cu
             cuda/cuda_mhc.cu
             cuda/cuda_mla.cu
