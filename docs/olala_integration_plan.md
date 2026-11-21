@@ -110,7 +110,11 @@ num_rope_angles=32, tpa_rank=4, attn_logit_softcapping=150, zero_centered_gamma=
 - 注：各算子单独验证 corr≈1.0，引擎里 0.98 是 prim 路径累积误差；输出 token
   偶尔与 golden 不同但整体合理。
 - state 由算子内部管理（Mamba3Memory / VAttention kv_state），未用共享 HybridMemory。
-- CUDA 路径尚未接入（Phase 5）。
+- CUDA 路径 ✅（提交 8323d4d）：4 个算子均有 CUDA 实现 + 引擎按 layer_device_target 分派。
+  各算子单独验证 corr：geodesic 1.0、softcap attn 0.99999、V-attn 0.999996、
+  Mamba3 0.9999、MoE 1.0。`-ngl 1/4` 输出合理（"Paris..."），逐层 corr>=0.986。
+  硬件限制：本机 6GB 显存，`-ngl 16` OOM；且 hybrid（部分层 GPU）每 token
+  CPU↔GPU 边界传输使 decode 比纯 CPU 慢（~5.7s/tok @ -ngl 4）。全 GPU 需更大显存机器。
 
 ### Phase 4 — 输出头 + forge-cli 端到端（CPU）
 - 无 final norm，`output.weight` matmul
