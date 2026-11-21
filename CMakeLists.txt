@@ -319,6 +319,7 @@ add_library(
   src/inference/layers/olala_mamba3_memory.cpp
   src/inference/layers/olala_mamba3.cpp
   src/inference/layers/olala_v_attention.cpp
+  src/inference/layers/olala_geodesic.cpp
   src/inference/layers/qwen35_rope.cpp
   src/inference/layers/qwen35_full_attention.cpp
   src/inference/layers/qwen35_linear_attention.cpp

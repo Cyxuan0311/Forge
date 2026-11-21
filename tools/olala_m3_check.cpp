@@ -13,6 +13,7 @@
 #include "forge/inference/forward_request.h"
 #include "forge/inference/layer_execution_context.h"
 #include "forge/inference/layers/olala_mamba3.h"
+#include "forge/inference/layers/olala_geodesic.h"
 #include "forge/tensor.h"
 
 using namespace forge;
@@ -88,5 +89,13 @@ int main(int argc, char** argv) {
     auto out = op.apply(x, lctx);
     if (!out) { std::fprintf(stderr, "apply returned null\n"); return 2; }
     std::printf("out shape=[%lld,%lld]\n", (long long)out->shape()[0], (long long)out->shape()[1]);
+    if (std::getenv("SN_OLALA_DUMP_Y")) {
+        auto gs = gg.get_tensor("blk.0.geo_mixer_scale", DeviceType::CPU);
+        auto gb = gg.get_tensor("blk.0.geo_mixer_bias", DeviceType::CPU);
+        auto geo = olala_geodesic(x, out, gs, gb, 0);
+        { FILE* gf = std::fopen("/tmp/ol_my_mixer_out.bin", "wb"); if(gf){fwrite(out->data(),4,out->numel(),gf);fclose(gf);} }
+        FILE* f = std::fopen("/tmp/ol_my_geo.bin", "wb");
+        if (f && geo) { fwrite(geo->data(), 4, geo->numel(), f); fclose(f); }
+    }
     return 0;
 }
