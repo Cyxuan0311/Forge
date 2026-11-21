@@ -67,8 +67,13 @@ num_rope_angles=32, tpa_rank=4, attn_logit_softcapping=150, zero_centered_gamma=
    - 差分门控 `ggml_olala_diff_gate`：signal(36头) - lambda(12)·noise(12)，再 × gate(silu)
    - 输出：wo[6144,1536] 投影
    - 参考：olala.cpp build_olala_v_mixer 3419-3620 + ggml_olala_tpa_prep/diff_gate 算子
-3. Geodesic 残差
-4. Latent MoE（复用现有 MoE 组件 + sigmoid gating + DeepSeek bias + shared expert）
+3. **Geodesic 残差 ✅**（提交 c62c755）：正交切线旋转，C++ 与 Python 参考 corr=1.0。
+4. **Latent MoE ✅**（提交 e3e78e8）：sigmoid router + top-6 + ReLU² expert
+   up/down + shared expert + latent up。对照 golden layer-0 MoE+geodesic2
+   corr=0.9999999996（逐 token 1.0）。要点：3D expert 权重需 nd-aware 反量化
+   （ops::dequantize_weight 只支持 2D 会越界）；BF16 latent-up 需显式展开
+   （dequantize_weight 保留 BF16 字节，当 FP32 读会 NaN）；ThreadPool 不可重入，
+   token 串行 + gemv 内并行。验证工具 `olala-moe-check`。
 
 **Phase 2 调研结论（重要）**：
 - 参考有两个 Mamba3 实现：`olala_mamba3_mimo_kernel`（hand-optimized custom op，
