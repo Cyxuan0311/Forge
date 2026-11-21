@@ -49,8 +49,11 @@ num_rope_angles=32, tpa_rank=4, attn_logit_softcapping=150, zero_centered_gamma=
 
 ### Phase 2 — 核心算子（CPU 优先）
 按依赖顺序实现并逐算子对照 golden：
-1. Mamba3-MIMO 递推算子（最大工作量，逐 token state 递推）
-2. Diff-TPA-V2 注意力
+1. **Mamba3-MIMO 递推算子 ✅**（提交 fd7f104）：OlalaMamba3 + OlalaMamba3Memory，
+   输入投影/离散化/rotary/state sweep 全部实现。对照 golden
+   `m_00_06_kernel_out` corr=0.9999（逐 token 0.9987-1.0），投影 qf/kf/vf corr=1.0。
+   验证工具 `olala-m3-check`。
+2. Diff-TPA-V2 注意力（进行中）
 3. Geodesic 残差
 4. Latent MoE（复用现有 MoE 组件 + sigmoid gating + DeepSeek bias + shared expert）
 
