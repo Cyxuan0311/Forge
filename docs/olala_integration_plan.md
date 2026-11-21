@@ -1,0 +1,84 @@
+# Olala-v1.0-mini-7A1B 集成计划（WIP）
+
+## 目标
+将 `/mnt/g/AI/Olala-v1.0-mini-7A1B-GGUF/Olala-v1.0-mini-7A1B-q5_k_m.gguf`
+接入 Forge，使其通过 `forge-cli` 在 CPU 与 CUDA 上正常推理。参考其他模型（尤其
+SenseNova-Loop 的混合架构接入模式）。
+
+## 架构调研（来自 GGUF 元数据 + 官方 llama.cpp fork）
+
+`general.architecture = olala`，6.0GB Q5_K_M。全新混合架构，比 SenseNova 更复杂：
+
+- **36 层**，`layer_types = MMMMVMMMMVMMMMVMMMMVMMMMVMMMMVMMMMVM`
+  - `M` = Mamba3-MIMO（29 层，递归）  `V` = Differential-TPA-V2（7 层，注意力，在 4,9,14,19,24,29,34）
+- **Mamba3-MIMO（M 层）**：全新算子，项目无 Mamba 支持。核心是 `olala_mamba3_mimo_kernel`
+  （参考 fork ggml-cpu/ops.cpp:~370 行）。状态包含 S 矩阵 / K_state / V_state / angle_state，
+  MIMO rank R=4，逐 token 递推 + rotary(32 angles) + trap 门控。涉及张量：
+  `ssm_in`(1536×6288) `ssm_in_dyn`(1536×1056) `ssm_b/c_bias`(128×4×48) `ssm_b/c_norm`
+  `ssm_d`(48) `ssm_dt_bias`(48) `ssm_mimo_x/z/o`(64×4×48) `ssm_m3_*`
+- **Differential-TPA-V2（V 层）**：低秩 TPA(rank=4) + 差分注意力 + scalable softmax。
+  张量：`attn_q`(n_head×128) `attn_wa_k/v`(n_kv×4) `attn_wb_k/v`(4×128)
+  `attn_shift_k/v` `attn_lambda` `attn_softmax_scaler` `attn_gate` `attn_q/k_norm`
+- **Latent MoE（每层）**：256 routed experts(6 active) + 1 shared expert，latent size 384。
+  张量：`ffn_gate_inp`(1536×256) `exp_probs_b`(256) `ffn_latent_down/up`
+  `ffn_up_exps`(384×768×256) `ffn_down_exps`(768×384×256) `ffn_up/down_shexp`
+  → **项目已有 MoE 基础设施可复用**（bailingmoe3 的 gate/route/expert GEMM）
+- **Geodesic 残差（每层两个）**：`geo_mixer/geo_mlp_{scale,bias}` 标量，全新残差机制
+- **无 final norm**（`olala.final_norm=False`），LM head 直接接 output.weight
+
+关键 hparams：hidden=1536, 48 heads(12 KV), head_dim=128, vocab=151936,
+context=100000(实际 32K), 256 experts/6 active, moe_latent=384,
+expert_gating_func=2, ssm inner=3072/state=128/dt_rank=64/group=1,
+mamba_headdim=64, mamba_mimo_dim=4, num_signal_heads=36, num_noise_heads=12,
+num_rope_angles=32, tpa_rank=4, attn_logit_softcapping=150, zero_centered_gamma=true。
+
+## Golden 工具链（已就绪，可信）
+- 参考 fork：`/mnt/f/olala_llama`（分支 olala-master，clone 自 OVHai-LLM/llama.cpp）
+- `olala-logits` 已编译：`build/bin/olala-logits`，单次 prefill dump logits
+- golden 产物：`/tmp/ol_golden/logits.bin`（格式 int32 n_tokens, int32 n_vocab, float[]），
+  `/tmp/ol_blocks/block_XX_in.bin`（每层 mixer 输入 hidden）
+- 验证：prompt "The capital of France is" → top token " Paris"（合理），工具链可信
+
+## 分阶段实施计划
+
+### Phase 1 — 配置解析 + 架构注册 + 张量映射
+- 新增 `parse_olala_config`：解析上述 hparams；扩展 ModelConfig（Mamba/MoE/TPA/geodesic 字段）
+- 注册 `olala` arch：engine/config/weight-init/capability
+- model.cpp GGUF 张量映射（注意 384 列张量不能 K-quant，模型已 pin 为 BF16/Q8_0）
+- 权重分层设备 + offload 一致性
+
+### Phase 2 — 核心算子（CPU 优先）
+按依赖顺序实现并逐算子对照 golden：
+1. Mamba3-MIMO 递推算子（最大工作量，逐 token state 递推）
+2. Diff-TPA-V2 注意力
+3. Geodesic 残差
+4. Latent MoE（复用现有 MoE 组件 + sigmoid gating + DeepSeek bias + shared expert）
+
+### Phase 3 — 引擎前向（36 层混合循环）
+- 按 layer_types 分发 M/V 层，串接 mixer + geodesic + MoE + geodesic
+- 处理 state/KV cache（M 层递归 state，V 层 KV cache，仅 7 层）
+- 逐层 hidden 对齐 golden（参考 SenseNova 的 nnllama-debug dump 对比方法）
+
+### Phase 4 — 输出头 + forge-cli 端到端（CPU）
+- 无 final norm，`output.weight` matmul
+- tokenization 对照（prompt ids 与参考一致）
+
+### Phase 5 — CUDA 路径
+- Mamba3-MIMO 的 GPU 实现（参考 fork 用通用 ggml 算子组合，项目可用现有算子拼装）
+- MoE 复用现有 CUDA 路由/expert GEMM
+- partial offload 一致性
+
+### Phase 6 — 端到端验证 + 性能
+
+## 关键风险
+- Mamba3-MIMO 递推的逐位正确性（大量标量运算、state 编解码、rotary wrap）
+- 数值对齐可能需多轮（参考 SenseNova 花了多轮才定位 strided-slice bug）
+- MoE expert 权重巨大（82% 文件），CPU/GPU 内存与分页
+- 384 列张量量化陷阱（官方 recipe 已 pin，加载需保持原 dtype）
+- 无现成 Mamba 组件，CUDA 实现需从零拼装
+
+## 参考文件（fork）
+- `src/models/olala.cpp`（4035 行，核心图构建 + CPU 算子）
+- `ggml/src/ggml-cpu/olala-pager.cpp`（691 行，MoE 分页）
+- `examples/olala-logits/olala-logits.cpp`（golden 工具）
+- `conversion/olala.py`, `docs/olala.md`
