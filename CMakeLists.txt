@@ -320,6 +320,7 @@ add_library(
   src/inference/layers/olala_mamba3.cpp
   src/inference/layers/olala_v_attention.cpp
   src/inference/layers/olala_geodesic.cpp
+  src/inference/layers/olala_moe.cpp
   src/inference/layers/qwen35_rope.cpp
   src/inference/layers/qwen35_full_attention.cpp
   src/inference/layers/qwen35_linear_attention.cpp
@@ -777,6 +778,9 @@ target_link_libraries(olala-m3-check PRIVATE forge_model forge_core forge_ops fo
 
 add_executable(olala-v-check tools/olala_v_check.cpp)
 target_link_libraries(olala-v-check PRIVATE forge_model forge_core forge_ops forge_infer)
+
+add_executable(olala-moe-check tools/olala_moe_check.cpp)
+target_link_libraries(olala-moe-check PRIVATE forge_model forge_core forge_ops forge_infer)
 
 # ---- Python bindings ----
 if(FORGE_BUILD_PYTHON)
