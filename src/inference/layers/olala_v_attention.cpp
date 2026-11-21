@@ -1,5 +1,11 @@
 #include "forge/inference/layers/olala_v_attention.h"
 
+#ifdef USE_CUDA
+#include <cuda_runtime.h>
+#include "forge/cuda_kernels.h"
+#include "forge/cuda_olala.h"
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -33,6 +39,10 @@ std::vector<float> to_f32_vec(const TensorPtr& t) {
 }  // namespace
 
 TensorPtr OlalaVAttention::apply(const TensorPtr& normed, const LayerExecutionContext& lctx) {
+#ifdef USE_CUDA
+    if (normed->device() == DeviceType::CUDA)
+        return apply_cuda(normed, lctx);
+#endif
     const auto& cfg = lctx.config;
     const auto& lw = lctx.weights;
     const int seq_len = lctx.seq_len();
@@ -218,4 +228,113 @@ TensorPtr OlalaVAttention::apply(const TensorPtr& normed, const LayerExecutionCo
     return ops::matmul_transB(y, wo);
 }
 
+#ifdef USE_CUDA
+namespace {
+TensorPtr make_gpu_cuda(std::vector<int64_t> shape) {
+    return std::make_shared<Tensor>(DataType::FP32, std::move(shape), DeviceType::CUDA);
+}
+}  // namespace
+
+TensorPtr OlalaVAttention::apply_cuda(const TensorPtr& normed, const LayerExecutionContext& lctx) {
+    const auto& cfg = lctx.config;
+    const auto& lw = lctx.weights;
+    const int seq_len = lctx.seq_len();
+    const int layer_idx = lctx.layer_idx;
+    const int seq_id = lctx.request.seq_id;
+    const int H = cfg.num_signal_heads + cfg.num_noise_heads;
+    const int Hn = cfg.num_noise_heads;
+    const int Hs = cfg.num_signal_heads;
+    const int R = cfg.tpa_rank;
+    const int Dh = cfg.head_dim;
+    const int snr = Hs / Hn;
+    const int G = H / Hn;
+    const float eps = cfg.layer_norm_eps > 0 ? cfg.layer_norm_eps : 1e-6f;
+    const float gate_b = cfg.gate_bias;
+    const float softcap = cfg.attn_logit_softcapping > 0 ? cfg.attn_logit_softcapping : 0.0f;
+    cudaStream_t stream = 0;
+
+    TensorPtr wq = lw.get("wq"), wa_k = lw.get("attn_wa_k"), wb_k = lw.get("attn_wb_k");
+    TensorPtr wa_v = lw.get("attn_wa_v"), wb_v = lw.get("attn_wb_v");
+    TensorPtr shift_k = lw.get("attn_shift_k"), shift_v = lw.get("attn_shift_v");
+    TensorPtr lambda = lw.get("attn_lambda"), gate = lw.get("attn_gate");
+    TensorPtr q_norm = lw.get("attn_q_norm"), k_norm = lw.get("attn_k_norm");
+    TensorPtr scaler = lw.get("attn_softmax_scaler"), wo = lw.get("wo");
+    if (!wq || !wa_k || !wb_k || !wa_v || !wb_v || !shift_k || !shift_v ||
+        !lambda || !gate || !q_norm || !k_norm || !scaler || !wo)
+        return nullptr;
+
+    // ensure weights on GPU (matmul_transB requires same device)
+    auto on_gpu = [&](const TensorPtr& w) {
+        if (w->device() == DeviceType::CUDA) return w;
+        auto g = std::make_shared<Tensor>(w->dtype(), w->shape(), DeviceType::CUDA);
+        g->copy_from(*w);
+        return g;
+    };
+
+    // 1) Projections (matmul_transB, CUDA)
+    auto Q = ops::matmul_transB(normed, on_gpu(wq));         // [L, H*Dh]
+    auto Ak = ops::matmul_transB(normed, on_gpu(wa_k));      // [L, Hn*R]
+    auto Bk = ops::matmul_transB(normed, on_gpu(wb_k));      // [L, R*Dh]
+    auto Av = ops::matmul_transB(normed, on_gpu(wa_v));
+    auto Bv = ops::matmul_transB(normed, on_gpu(wb_v));
+    auto Sk = ops::matmul_transB(normed, on_gpu(shift_k));   // [L, Hn]
+    auto Sv = ops::matmul_transB(normed, on_gpu(shift_v));
+    auto Lam = ops::matmul_transB(normed, on_gpu(lambda));   // [L, Hn]
+    auto Gt = ops::matmul_transB(normed, on_gpu(gate));      // [L, Hs*Dh]
+
+    // 2) TPA K/V expansion -> [L, Hn*Dh]
+    auto Kraw = make_gpu_cuda({seq_len, (int64_t)Hn*Dh});
+    auto Vraw = make_gpu_cuda({seq_len, (int64_t)Hn*Dh});
+    cuda::launch_olala_tpa_expand((const float*)Ak->data(), (const float*)Bk->data(),
+                                  (float*)Kraw->data(), seq_len, Hn, R, Dh, stream);
+    cuda::launch_olala_tpa_expand((const float*)Av->data(), (const float*)Bv->data(),
+                                  (float*)Vraw->data(), seq_len, Hn, R, Dh, stream);
+
+    // 3) token shift. t=0 uses cached prev, t>0 uses this batch's t-1 raw.
+    const size_t kvh = (size_t)Hn * Dh;
+    const int64_t skey = (int64_t)seq_id * 4096 + layer_idx;
+    auto& gst = kv_state_gpu_[skey];
+    if (!gst) gst = make_gpu_cuda({2, (int64_t)kvh});
+    float* Kprev = (float*)gst->data();
+    float* Vprev = Kprev + kvh;
+    auto Ks = make_gpu_cuda({seq_len, (int64_t)Hn*Dh});
+    auto Vs = make_gpu_cuda({seq_len, (int64_t)Hn*Dh});
+    cuda::launch_olala_token_shift((const float*)Kraw->data(), Kprev,
+        (const float*)Sk->data(), (float*)Ks->data(), seq_len, Hn, Dh, stream);
+    cuda::launch_olala_token_shift((const float*)Vraw->data(), Vprev,
+        (const float*)Sv->data(), (float*)Vs->data(), seq_len, Hn, Dh, stream);
+    // writeback cached prev = last token raw K/V (for next forward)
+    cudaMemcpyAsync(Kprev, (const float*)Kraw->data() + (size_t)(seq_len-1)*kvh,
+                    kvh*sizeof(float), cudaMemcpyDeviceToDevice, stream);
+    cudaMemcpyAsync(Vprev, (const float*)Vraw->data() + (size_t)(seq_len-1)*kvh,
+                    kvh*sizeof(float), cudaMemcpyDeviceToDevice, stream);
+
+    // 4) Q/K RMSNorm (per head over Dh) + weights
+    auto Qn = make_gpu_cuda({seq_len, (int64_t)H*Dh});
+    auto Kn = make_gpu_cuda({seq_len, (int64_t)Hn*Dh});
+    auto qn_w = on_gpu(q_norm), kn_w = on_gpu(k_norm);
+    cuda::launch_rms_norm((const float*)Q->data(), (const float*)qn_w->data(),
+                          (float*)Qn->data(), seq_len*H, Dh, eps, stream);
+    cuda::launch_rms_norm((const float*)Ks->data(), (const float*)kn_w->data(),
+                          (float*)Kn->data(), seq_len*Hn, Dh, eps, stream);
+
+    // 5) scalable softmax Q pre-scale
+    auto sc_w = on_gpu(scaler);
+    cuda::launch_olala_q_scale((const float*)Qn->data(), (const float*)sc_w->data(),
+                               (float*)Qn->data(), seq_len, H, Dh, 32768.0f, stream);
+
+    // 6) softcap attention
+    auto attn = make_gpu_cuda({seq_len, (int64_t)H*Dh});
+    cuda::launch_olala_softcap_attention((const float*)Qn->data(), (const float*)Kn->data(),
+        (const float*)Vs->data(), (float*)attn->data(), seq_len, seq_len, H, Hn, Dh, softcap, stream);
+
+    // 7) diff gate
+    auto y = make_gpu_cuda({seq_len, (int64_t)Hs*Dh});
+    cuda::launch_olala_diff_gate((const float*)attn->data(), (const float*)Lam->data(),
+        (const float*)Gt->data(), (float*)y->data(), seq_len, Hn, snr, Dh, gate_b, stream);
+
+    // 8) wo projection
+    return ops::matmul_transB(y, on_gpu(wo));
+}
 }  // namespace forge
+#endif  // USE_CUDA

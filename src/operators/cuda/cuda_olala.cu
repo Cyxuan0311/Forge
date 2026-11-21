@@ -255,6 +255,120 @@ void launch_olala_softcap_attention(const float* Q, const float* K, const float*
 #undef LAUNCH
 }
 
+// ---- TPA low-rank expansion ----
+__global__ void olala_tpa_expand_kernel(const float* __restrict__ A, const float* __restrict__ B,
+                                        float* __restrict__ out,
+                                        int Hn, int R, int Dh) {
+    // one thread per (t, hn, d)
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int HnDh = Hn * Dh;
+    int total = gridDim.x * blockDim.x;  // covered by grid stride below
+    (void)total;
+    // decode idx -> t, hn, d  (we pass L via grid; use flat over L*Hn*Dh)
+    // caller launches enough blocks for L*Hn*Dh; we derive d fastest.
+    int d = idx % Dh;
+    int hn = (idx / Dh) % Hn;
+    int t = idx / (Dh * Hn);
+    float s = 0.0f;
+    for (int r = 0; r < R; ++r)
+        s += B[((size_t)t*R + r)*Dh + d] * A[(size_t)t*Hn*R + hn*R + r];
+    out[(size_t)t*HnDh + hn*Dh + d] = s / (float)R;
+}
+
+void launch_olala_tpa_expand(const float* A, const float* B, float* out,
+                             int L, int Hn, int R, int Dh, cudaStream_t stream) {
+    stream = forge::cuda::route(stream);
+    size_t n = (size_t)L * Hn * Dh;
+    int threads = 256;
+    int blocks = (int)((n + threads - 1) / threads);
+    olala_tpa_expand_kernel<<<blocks, threads, 0, stream>>>(A, B, out, Hn, R, Dh);
+}
+
+// ---- token shift ----
+__global__ void olala_token_shift_kernel(const float* __restrict__ cur,
+                                         const float* __restrict__ cache_prev,
+                                         const float* __restrict__ a,
+                                         float* __restrict__ out,
+                                         int Hn, int Dh) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int HnDh = Hn * Dh;
+    int d = idx % Dh;
+    int hn = (idx / Dh) % Hn;
+    int t = idx / HnDh;
+    // a is the raw shift-logit projection; apply sigmoid (CPU reference does
+    // sigmoid(proj) * pos_mask). alpha is zeroed at t=0 (doc-start).
+    float av = (t == 0) ? 0.0f : (1.0f / (1.0f + expf(-a[(size_t)t*Hn + hn])));
+    size_t o = (size_t)t*HnDh + hn*Dh + d;
+    // t=0 uses cached previous (from prior batch); t>0 uses this batch's t-1.
+    float pv = (t == 0) ? cache_prev[hn*Dh+d] : cur[o - HnDh];
+    out[o] = pv*av + cur[o]*(1.0f-av);
+}
+
+void launch_olala_token_shift(const float* cur, const float* cache_prev, const float* a,
+                              float* out, int L, int Hn, int Dh, cudaStream_t stream) {
+    stream = forge::cuda::route(stream);
+    size_t n = (size_t)L * Hn * Dh;
+    int threads = 256;
+    int blocks = (int)((n + threads - 1) / threads);
+    olala_token_shift_kernel<<<blocks, threads, 0, stream>>>(cur, cache_prev, a, out, Hn, Dh);
+}
+
+// ---- scalable softmax Q pre-scale ----
+__global__ void olala_q_scale_kernel(const float* __restrict__ Q, const float* __restrict__ scaler,
+                                     float* __restrict__ out, int H, int Dh, float wsize) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int HDh = H * Dh;
+    int d = idx % Dh;
+    int h = (idx / Dh) % H;
+    int t = idx / HDh;
+    float lp = logf(fminf((float)(t+1), wsize));
+    size_t o = (size_t)t*HDh + h*Dh + d;
+    out[o] = Q[o] * lp * scaler[h];
+}
+
+void launch_olala_q_scale(const float* Q, const float* scaler, float* out,
+                          int L, int H, int Dh, float wsize, cudaStream_t stream) {
+    stream = forge::cuda::route(stream);
+    size_t n = (size_t)L * H * Dh;
+    int threads = 256;
+    int blocks = (int)((n + threads - 1) / threads);
+    olala_q_scale_kernel<<<blocks, threads, 0, stream>>>(Q, scaler, out, H, Dh, wsize);
+}
+
+// ---- diff gate ----
+__global__ void olala_diff_gate_kernel(const float* __restrict__ attn,
+                                       const float* __restrict__ lam,
+                                       const float* __restrict__ gate,
+                                       float* __restrict__ out,
+                                       int Hn, int snr, int Dh, float gate_b) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int Hs = Hn * snr;
+    int HDh = (Hn*(snr+1)) * Dh;
+    int d = idx % Dh;
+    int hs = (idx / Dh) % Hs;
+    int t = idx / (Hs*Dh);
+    int hn = hs / snr;
+    int k = hs - hn*snr;
+    int sig_h = hn*(snr+1) + k;
+    int noi_h = hn*(snr+1) + snr;
+    // lam is the raw lambda projection; CPU reference applies sigmoid.
+    float l = 1.0f / (1.0f + expf(-lam[(size_t)t*Hn + hn]));
+    float sv = attn[(size_t)t*HDh + sig_h*Dh + d];
+    float nv = attn[(size_t)t*HDh + noi_h*Dh + d];
+    float g = gate[(size_t)t*Hs*Dh + hs*Dh + d] + gate_b;
+    float gs = g / (1.0f + expf(-g));
+    out[(size_t)t*Hs*Dh + hs*Dh + d] = (sv - nv*l) * gs;
+}
+
+void launch_olala_diff_gate(const float* attn, const float* lam, const float* gate, float* out,
+                            int L, int Hn, int snr, int Dh, float gate_b, cudaStream_t stream) {
+    stream = forge::cuda::route(stream);
+    size_t n = (size_t)L * Hn * snr * Dh;
+    int threads = 256;
+    int blocks = (int)((n + threads - 1) / threads);
+    olala_diff_gate_kernel<<<blocks, threads, 0, stream>>>(attn, lam, gate, out, Hn, snr, Dh, gate_b);
+}
+
 }  // namespace cuda
 }  // namespace forge
 
