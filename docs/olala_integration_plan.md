@@ -100,10 +100,17 @@ num_rope_angles=32, tpa_rank=4, attn_logit_softcapping=150, zero_centered_gamma=
 - MoE（1369-1547）：sigmoid gating + DeepSeek-V3 selection bias(exp_probs_b) +
   top-6 + latent(384) 投影 + shared expert；可直接复用项目 bailingmoe3 MoE 框架。
 
-### Phase 3 — 引擎前向（36 层混合循环）
-- 按 layer_types 分发 M/V 层，串接 mixer + geodesic + MoE + geodesic
-- 处理 state/KV cache（M 层递归 state，V 层 KV cache，仅 7 层）
-- 逐层 hidden 对齐 golden（参考 SenseNova 的 nnllama-debug dump 对比方法）
+### Phase 3 — 引擎前向（36 层混合循环）✅ CPU
+- **OlalaEngine ✅**（提交 4449d2d）：按 layer_types 分发 M/V 层，串接
+  mixer + geodesic + MoE + geodesic；无 final norm 输出头。
+- 关键：embedding 后需 L2 归一化（normalize_embeddings_ngpt，否则 hidden 大 5.7 倍），
+  实现 `ops::l2_normalize`；ModelWeights::init 需对 olala 跳过标准 wq/wk/wv 检查。
+- 逐层对齐 golden：corr 0.98-0.999（rms 完全一致），端到端
+  "The capital of France is" → " Paris. However, maybe it's see"。
+- 注：各算子单独验证 corr≈1.0，引擎里 0.98 是 prim 路径累积误差；输出 token
+  偶尔与 golden 不同但整体合理。
+- state 由算子内部管理（Mamba3Memory / VAttention kv_state），未用共享 HybridMemory。
+- CUDA 路径尚未接入（Phase 5）。
 
 ### Phase 4 — 输出头 + forge-cli 端到端（CPU）
 - 无 final norm，`output.weight` matmul
