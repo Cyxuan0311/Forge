@@ -1,5 +1,11 @@
 #include "forge/inference/layers/olala_mamba3.h"
 
+#ifdef USE_CUDA
+#include <cuda_runtime.h>
+#include "forge/cuda_kernels.h"
+#include "forge/cuda_olala.h"
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -45,6 +51,10 @@ std::vector<float> to_f32_vec(const TensorPtr& t) {
 }  // namespace
 
 TensorPtr OlalaMamba3::apply(const TensorPtr& normed, const LayerExecutionContext& lctx) {
+#ifdef USE_CUDA
+    if (normed->device() == DeviceType::CUDA)
+        return apply_cuda(normed, lctx);
+#endif
     const auto& cfg = lctx.config;
     const auto& lw = lctx.weights;
     const auto& dims = memory_.dims();
@@ -258,5 +268,74 @@ TensorPtr OlalaMamba3::apply(const TensorPtr& normed, const LayerExecutionContex
 
     return ops::matmul_transB(ytensor, wo);
 }
+
+#ifdef USE_CUDA
+namespace {
+TensorPtr mk_gpu(std::vector<int64_t> shape) {
+    return std::make_shared<Tensor>(DataType::FP32, std::move(shape), DeviceType::CUDA);
+}
+std::vector<float> w_f32_cuda(const TensorPtr& t) {
+    std::vector<float> v;
+    if (!t) return v;
+    auto cpu = ensure_cpu(t);
+    v.resize(cpu->numel());
+    if (cpu->dtype()==DataType::FP32) std::memcpy(v.data(),cpu->data(),cpu->numel()*sizeof(float));
+    else { auto f=ops::dequantize_weight(cpu); auto c=ensure_cpu(f); v.resize(c->numel()); std::memcpy(v.data(),c->data(),c->numel()*sizeof(float)); }
+    return v;
+}
+}
+
+TensorPtr OlalaMamba3::apply_cuda(const TensorPtr& normed, const LayerExecutionContext& lctx) {
+    const auto& cfg=lctx.config; const auto& lw=lctx.weights;
+    const int seq_len=lctx.seq_len(), layer_idx=lctx.layer_idx, seq_id=lctx.request.seq_id;
+    const int H=memory_.dims().num_heads, Dqk=memory_.dims().head_k_dim();
+    const int Dv=memory_.dims().head_v_dim(), R=memory_.dims().mimo_dim;
+    const int A=memory_.dims().num_angles, G=memory_.dims().n_group;
+    const int per_head=2*Dv+3, BC=R*G*Dqk;
+    const float eps=cfg.layer_norm_eps>0?cfg.layer_norm_eps:1e-6f;
+
+    TensorPtr w_in=lw.get("ssm_in"), w_dyn=lw.get("ssm_in_dyn");
+    TensorPtr bn=lw.get("ssm_b_norm"), cn=lw.get("ssm_c_norm");
+    TensorPtr bb=lw.get("ssm_b_bias"), cb=lw.get("ssm_c_bias");
+    TensorPtr mx=lw.get("ssm_mimo_x"), mz=lw.get("ssm_mimo_z"), mo=lw.get("ssm_mimo_o");
+    TensorPtr dtb=lw.get("ssm_dt_bias"), ds=lw.get("ssm_d"), wo=lw.get("wo");
+    if(!w_in||!w_dyn||!bn||!cn||!bb||!cb||!mx||!mz||!mo||!dtb||!ds||!wo) return nullptr;
+    auto on_gpu=[&](const TensorPtr& w){ if(w->device()==DeviceType::CUDA) return w;
+        auto g=std::make_shared<Tensor>(w->dtype(),w->shape(),DeviceType::CUDA); g->copy_from(*w); return g; };
+
+    // projections
+    auto ps=ops::matmul_transB(normed,on_gpu(w_in));   // [L,H*per_head]
+    auto pd=ops::matmul_transB(normed,on_gpu(w_dyn));  // [L,2*BC+A]
+
+    // weights to device FP32
+    auto up=[&](const TensorPtr& w){ auto v=w_f32_cuda(w); auto t=mk_gpu({(int64_t)v.size()});
+        cudaMemcpy(t->data(),v.data(),v.size()*sizeof(float),cudaMemcpyHostToDevice); return t; };
+    auto d_bn=up(bn),d_cn=up(cn),d_bb=up(bb),d_cb=up(cb),d_mx=up(mx),d_mz=up(mz),d_mo=up(mo),d_dtb=up(dtb),d_ds=up(ds);
+
+    auto qf=mk_gpu({(int64_t)seq_len*H*R*Dqk}), kf=mk_gpu({(int64_t)seq_len*H*R*Dqk});
+    auto vf=mk_gpu({(int64_t)seq_len*H*R*Dv}), wf=mk_gpu({(int64_t)seq_len*H*R*Dv});
+    auto alpha=mk_gpu({(int64_t)seq_len*H}), beta=mk_gpu({(int64_t)seq_len*H}), gamma=mk_gpu({(int64_t)seq_len*H});
+    auto angle=mk_gpu({(int64_t)seq_len*H*A}); cudaMemset(angle->data(),0,(size_t)seq_len*H*A*sizeof(float));
+
+    cuda::launch_olala_m3_prep((const float*)ps->data(),(const float*)pd->data(),
+        (const float*)d_bn->data(),(const float*)d_cn->data(),(const float*)d_bb->data(),(const float*)d_cb->data(),
+        (const float*)d_mx->data(),(const float*)d_mz->data(),(const float*)d_mo->data(),
+        (const float*)d_dtb->data(),(const float*)d_ds->data(),
+        (float*)angle->data(),(float*)qf->data(),(float*)kf->data(),(float*)vf->data(),(float*)wf->data(),
+        (float*)alpha->data(),(float*)beta->data(),(float*)gamma->data(),
+        seq_len,H,R,Dqk,Dv,A,eps);
+
+    // state [S|K|V]
+    auto gst=memory_.get_gpu(seq_id,layer_idx);
+    float* base=(float*)gst->data();
+    float* S=base; float* Kst=S+memory_.dims().state_floats(); float* Vst=Kst+memory_.dims().k_floats();
+    auto y=mk_gpu({(int64_t)seq_len,(int64_t)Dv*H}); cudaMemset(y->data(),0,(size_t)seq_len*Dv*H*sizeof(float));
+    cuda::launch_olala_m3_sweep((const float*)qf->data(),(const float*)kf->data(),(const float*)vf->data(),(const float*)wf->data(),
+        (const float*)alpha->data(),(const float*)beta->data(),(const float*)gamma->data(),(const float*)d_ds->data(),
+        S,Kst,Vst,(float*)y->data(),seq_len,H,R,Dqk,Dv);
+
+    return ops::matmul_transB(y,on_gpu(wo));
+}
+#endif  // USE_CUDA
 
 }  // namespace forge

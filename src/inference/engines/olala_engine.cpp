@@ -12,6 +12,10 @@
 #include "forge/operator_elementwise.h"
 #include "forge/perf_profiler.h"
 #include "forge/operator_matmul.h"
+#ifdef USE_CUDA
+#include <cuda_runtime.h>
+#include "forge/cuda_olala.h"
+#endif
 
 namespace forge {
 
@@ -34,16 +38,6 @@ OlalaMamba3Dims OlalaEngine::make_mamba3_dims() const {
     d.num_angles = cfg.num_rope_angles;
     d.num_heads = cfg.ssm_inner_size / cfg.ssm_time_step_rank;
     return d;
-}
-
-void OlalaEngine::set_gpu_layers(int gpu_layers) {
-    if (gpu_layers != 0) {
-        std::fprintf(stderr,
-            "[Olala] CUDA/partial offload is not yet supported (mixers/MoE/geodesic are "
-            "CPU-only); ignoring -ngl %d and running fully on CPU to avoid illegal "
-            "device-pointer access.\n", gpu_layers);
-    }
-    TransformerEngine::set_gpu_layers(0);
 }
 
 TensorPtr OlalaEngine::forward_layer(const TensorPtr& hidden,
@@ -76,16 +70,23 @@ TensorPtr OlalaEngine::forward_request(const ForwardRequest& req) {
     const auto& cfg = model_.config();
     { SyncScopeTimer t("req/0_init_kv_cache"); init_kv_cache(cfg); }
 
-    DeviceTarget first_dev = DeviceTarget::cpu();  // ops are CPU for now
+    DeviceTarget first_dev = layer_device_target(0);
     auto token_emb = model_.weights().get("token_embedding");
     if (!token_emb) { std::fprintf(stderr, "[Olala] NULL token_embedding\n"); return nullptr; }
     auto ids = transfer_hidden(req.input_ids, first_dev);
     auto hidden = ops::embedding(token_emb, ids, weights_.token_embedding_fp32);
     if (!hidden) { std::fprintf(stderr, "[Olala] embedding failed\n"); return nullptr; }
-    hidden = ensure_cpu(hidden);
     // Olala L2-normalizes each embedding row before the first block
     // (normalize_embeddings_ngpt). Without this, hidden is ~5.7x too large.
-    hidden = ops::l2_normalize(hidden, 1e-12f);
+#ifdef USE_CUDA
+    if (hidden->device() == DeviceType::CUDA) {
+        auto normed = std::make_shared<Tensor>(DataType::FP32, hidden->shape(), DeviceType::CUDA);
+        cuda::launch_olala_l2_norm((const float*)hidden->data(), (float*)normed->data(),
+            (int)hidden->shape()[0], (int)hidden->shape()[1], 1e-12f);
+        hidden = normed;
+    } else
+#endif
+        hidden = ops::l2_normalize(hidden, 1e-12f);
     if (std::getenv("OLALA_LAYER_DUMP")) {
         auto hc = ensure_cpu(hidden);
         FILE* f = fopen("/tmp/ol_mylayers/embed.bin", "wb");
@@ -93,7 +94,9 @@ TensorPtr OlalaEngine::forward_request(const ForwardRequest& req) {
     }
 
     for (int i = 0; i < cfg.num_layers; ++i) {
-        auto dev = DeviceTarget::cpu();
+        auto dev = layer_device_target(i);
+        if (hidden && hidden->device() != dev.type)
+            hidden = transfer_hidden(hidden, dev);
         auto lctx = make_layer_context(i, req, dev);
         const auto& lw = lctx.weights;
         const bool is_m = (i < (int)cfg.layer_types.size()) && cfg.layer_types[i] == 'M';

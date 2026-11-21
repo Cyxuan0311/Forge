@@ -20,6 +20,9 @@ public:
     TensorPtr apply(const TensorPtr& normed, const LayerExecutionContext& lctx);
 
 private:
+#ifdef USE_CUDA
+    TensorPtr apply_cuda(const TensorPtr& normed, const LayerExecutionContext& lctx);
+#endif
     OlalaMamba3Memory& memory_;
 };
 

@@ -54,6 +54,33 @@ void launch_olala_q_scale(const float* Q, const float* scaler, float* out,
 void launch_olala_diff_gate(const float* attn, const float* lam, const float* gate, float* out,
                             int L, int Hn, int snr, int Dh, float gate_b,
                             cudaStream_t stream = 0);
+
+// Mamba3-MIMO per-token prep: given proj_static [L,H,per_head=(2Dv+3)] and
+// proj_dyn [L, 2*R*Dqk+A], compute qf/kf [L,H,R,Dqk], vf/wf [L,H,R,Dv],
+// alpha/beta/gamma [L,H], and update angle state [H,A].
+// Weight tensors (b_norm/c_norm [Dqk], b_bias/c_bias [H,R,Dqk],
+// mimo_x/z/o [H,R,Dv], dt_bias/d [H]) are FP32 device tensors.
+void launch_olala_m3_prep(const float* ps, const float* pd,
+                          const float* b_norm, const float* c_norm,
+                          const float* b_bias, const float* c_bias,
+                          const float* mimo_x, const float* mimo_z, const float* mimo_o,
+                          const float* dt_bias, const float* d_skip,
+                          float* angle_state,  // [H,A] in/out
+                          float* qf, float* kf, float* vf, float* wf,
+                          float* alpha, float* beta, float* gamma,
+                          int L, int H, int R, int Dqk, int Dv, int A,
+                          float eps, cudaStream_t stream = 0);
+
+// Mamba3-MIMO state sweep: for each head h and each state row p (Dv),
+// recurrence over tokens: S[h,p,:] updated, output y[L,Dv,H] accumulated.
+// S[K|V] state [H,Dv,Dqk | H,R,Dqk | H,R,Dv] persists across calls.
+void launch_olala_m3_sweep(const float* qf, const float* kf, const float* vf, const float* wf,
+                           const float* alpha, const float* beta, const float* gamma,
+                           const float* d_skip,
+                           float* S, float* Kst, float* Vst,
+                           float* y,  // [L, Dv, H]
+                           int L, int H, int R, int Dqk, int Dv,
+                           cudaStream_t stream = 0);
 void launch_olala_softcap_attention_seq(const float* Q, const float* K, const float* V, float* O,
                                     int q_len, int kv_len, int num_heads, int num_kv_heads,
                                     int head_dim, float softcap, cudaStream_t stream = 0);

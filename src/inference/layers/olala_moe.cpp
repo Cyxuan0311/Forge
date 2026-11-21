@@ -1,5 +1,11 @@
 #include "forge/inference/layers/olala_moe.h"
 
+#ifdef USE_CUDA
+#include <cuda_runtime.h>
+#include "forge/cuda_kernels.h"
+#include "forge/cuda_olala.h"
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -90,6 +96,10 @@ void gemv(const float* W, const float* x, float* y, int rows, int K) {
 }  // namespace
 
 TensorPtr olala_moe(const TensorPtr& x_in, const LayerExecutionContext& lctx) {
+#ifdef USE_CUDA
+    if (x_in->device() == DeviceType::CUDA)
+        return olala_moe_cuda(x_in, lctx);
+#endif
     const auto& cfg = lctx.config;
     const auto& lw = lctx.weights;
     const int seq_len = lctx.seq_len();
@@ -193,5 +203,78 @@ TensorPtr olala_moe(const TensorPtr& x_in, const LayerExecutionContext& lctx) {
     }
     return out;
 }
+
+#ifdef USE_CUDA
+namespace {
+TensorPtr mg(std::vector<int64_t> shape) {
+    return std::make_shared<Tensor>(DataType::FP32, std::move(shape), DeviceType::CUDA);
+}
+}
+TensorPtr olala_moe_cuda(const TensorPtr& x_in, const LayerExecutionContext& lctx) {
+    const auto& cfg=lctx.config; const auto& lw=lctx.weights;
+    const int L=lctx.seq_len();
+    const int n_embd=(int)x_in->shape()[1];
+    const int n_lat=cfg.moe_latent_size, n_ff=cfg.expert_feed_forward_length;
+    const int n_ff_sh=cfg.expert_shared_feed_forward_length;
+    const int ne=cfg.n_expert, k=cfg.n_expert_used;
+    const float w_scale=cfg.moe_weights_scale;
+    cudaStream_t stream=0;
+
+    TensorPtr w_ld=lw.get("ffn_latent_down"), w_r=lw.get("ffn_gate_inp");
+    TensorPtr rb=lw.get("ffn_exp_probs_b");
+    TensorPtr w_up=lw.get("ffn_up_exps"), w_dn=lw.get("ffn_down_exps");
+    TensorPtr w_lu=lw.get("ffn_latent_up");
+    TensorPtr w_us=lw.get("ffn_up_shexp"), w_ds=lw.get("ffn_down_shexp");
+    if(!w_ld||!w_r||!rb||!w_up||!w_dn||!w_lu||!w_us||!w_ds) return nullptr;
+    auto on_gpu=[&](const TensorPtr& w){ if(w->device()==DeviceType::CUDA) return w;
+        auto g=std::make_shared<Tensor>(w->dtype(),w->shape(),DeviceType::CUDA); g->copy_from(*w); return g; };
+
+    // 1) projections
+    auto lat=ops::matmul_transB(x_in,on_gpu(w_ld));     // [L,n_lat]
+    auto logits=ops::matmul_transB(x_in,on_gpu(w_r));   // [L,ne]
+    auto ush=ops::matmul_transB(x_in,on_gpu(w_us));     // [L,n_ff_sh]
+
+    // 2) router (Olala math == llama.cpp router: sigmoid(logit)+bias select,
+    //    weight=sigmoid(logit)/sum*w_scale). n_group=1, norm_w=1.
+    auto idx=mg({(int64_t)L*k});  // need int tensor; allocate as int32 via raw
+    // allocate int indices separately
+    auto idx_t=std::make_shared<Tensor>(DataType::INT32,std::vector<int64_t>{(int64_t)L*k},DeviceType::CUDA);
+    auto wt=mg({(int64_t)L*k});
+    auto rb_g=on_gpu(rb);
+    cuda::launch_moe_router_sigmoid((const float*)logits->data(),(const float*)rb_g->data(),
+        (int*)idx_t->data(),(float*)wt->data(),ne,k,1,0,1,w_scale,L,stream);
+
+    // 3) expert up: reuse gateup slots with gate=up (same Q8_0 weights).
+    // out_gate is dummy, out_up holds per-slot up results [L*k, n_ff].
+    auto dummy=mg({(int64_t)L*k*n_ff});
+    auto upslots=mg({(int64_t)L*k*n_ff});
+    cuda::launch_moe_expert_gateup_slots<DataType::Q8_0>(
+        (const float*)lat->data(), (const void*)w_up->data(), (const void*)w_up->data(),
+        (float*)dummy->data(), (float*)upslots->data(), (const int*)idx_t->data(),
+        n_lat,n_ff,ne,k,L,stream);
+
+    // 4) relu2 per slot
+    auto act=mg({(int64_t)L*k*n_ff});
+    cuda::launch_olala_relu2((const float*)upslots->data(),(float*)act->data(),(int)(L*k*n_ff),stream);
+
+    // 5) expert down (Q6_K): per-slot input, weighted accumulate into [L,n_lat]
+    auto routed=mg({(int64_t)L,(int64_t)n_lat});
+    cudaMemsetAsync(routed->data(),0,(size_t)L*n_lat*sizeof(float),stream);
+    cuda::launch_moe_expert_down_slots<DataType::Q6_K>(
+        (const float*)act->data(),(const void*)w_dn->data(),(float*)routed->data(),
+        (const int*)idx_t->data(),(const float*)wt->data(),n_ff,n_lat,ne,k,L,stream);
+
+    // 6) latent up -> n_embd
+    auto out=ops::matmul_transB(routed,on_gpu(w_lu));  // [L,n_embd]
+
+    // 7) shared expert: relu2(ush) -> down_shexp -> n_embd, added
+    auto ush_act=mg({(int64_t)L,(int64_t)n_ff_sh});
+    cuda::launch_olala_relu2((const float*)ush->data(),(float*)ush_act->data(),(int)(L*n_ff_sh),stream);
+    auto sh=ops::matmul_transB(ush_act,on_gpu(w_ds));  // [L,n_embd]
+    // out += sh
+    cuda::launch_add_bias((const float*)sh->data(),(float*)out->data(),(float*)out->data(),(int)(L*n_embd),stream);
+    return out;
+}
+#endif  // USE_CUDA
 
 }  // namespace forge

@@ -22,12 +22,6 @@ public:
 
     TensorPtr forward_request(const ForwardRequest& req) override;
     void reset() override;
-    // Olala's mixers/MoE/geodesic are currently CPU-only. Offloading weights
-    // to GPU while activations stay on CPU makes the CPU quant-GEMM kernels
-    // dereference device pointers (segfault). Force CPU placement until the
-    // device-side operators exist.
-    void set_gpu_layers(int gpu_layers) override;
-
     bool prefix_cache_supported() const override { return false; }
 
 protected:

@@ -369,6 +369,199 @@ void launch_olala_diff_gate(const float* attn, const float* lam, const float* ga
     olala_diff_gate_kernel<<<blocks, threads, 0, stream>>>(attn, lam, gate, out, Hn, snr, Dh, gate_b);
 }
 
+// ---- Mamba3-MIMO prep ----
+__device__ __forceinline__ float olala_softplus(float x) {
+    return x > 0.0f ? x + logf(1.0f + expf(-x)) : logf(1.0f + expf(x));
+}
+
+// grid=(H, L), block=128 (one thread per Dqk element). Each block handles one
+// (t,h): B/C norm+bias -> qf/kf, MIMO v/w, discretisation, angle+rotary.
+__global__ void olala_m3_prep_kernel(const float* __restrict__ ps, const float* __restrict__ pd,
+    const float* __restrict__ bn, const float* __restrict__ cn,
+    const float* __restrict__ bb, const float* __restrict__ cb,
+    const float* __restrict__ mx, const float* __restrict__ mz, const float* __restrict__ mo,
+    const float* __restrict__ dtb, const float* __restrict__ ds,
+    float* __restrict__ ang, const float* __restrict__ ang_prev,
+    float* __restrict__ qf, float* __restrict__ kf,
+    float* __restrict__ vf, float* __restrict__ wf,
+    float* __restrict__ alpha, float* __restrict__ beta, float* __restrict__ gamma,
+    int H, int R, int Dqk, int Dv, int A, float eps, int t) {
+    int h = blockIdx.x;
+    int d = threadIdx.x;             // 0..Dqk-1 (128)
+    int per_head = 2*Dv + 3;
+    const int BC = R*Dqk;            // 512
+    const float* prow = ps + (size_t)h*per_head;
+    const float* drow = pd;
+    const float* ang_raw = drow + 2*BC;
+
+    // --- discretisation (thread 0) ---
+    __shared__ float sa, sb, sg;
+    if (d == 0) {
+        float dt = olala_softplus(prow[2*Dv+0] + dtb[h]);
+        float aneg = -olala_softplus(prow[2*Dv+1]);
+        if (aneg > -1e-4f) aneg = -1e-4f;
+        sa = expf(aneg * dt);                    // alpha
+        float tr = 1.0f/(1.0f+expf(-prow[2*Dv+2]));
+        sb = (1.0f - tr)*dt*sa;                  // beta
+        sg = tr*dt;                              // gamma
+        alpha[h] = sa;
+        beta[h] = sb;
+        gamma[h] = sg;
+    }
+    __syncthreads();
+
+    // --- B/C norm + bias -> qf/kf. B/C shared across heads, per (r,d). ---
+    // Each thread handles d for all R ranks of head h.
+    // norm reduction over Dqk needs all threads; do per-r sequentially with __syncthreads.
+    for (int r = 0; r < R; ++r) {
+        __shared__ float sbn, scn;
+        float bv = drow[r*Dqk + d];
+        float cv = drow[BC + r*Dqk + d];
+        // reduce sum of squares
+        __shared__ float partb[128], partc[128];
+        partb[d] = bv*bv; partc[d] = cv*cv;
+        __syncthreads();
+        for (int stride = 64; stride > 0; stride >>= 1) {
+            if (d < stride) { partb[d]+=partb[d+stride]; partc[d]+=partc[d+stride]; }
+            __syncthreads();
+        }
+        if (d == 0) { sbn = rsqrtf(partb[0]/Dqk + eps); scn = rsqrtf(partc[0]/Dqk + eps); }
+        __syncthreads();
+        size_t oq = (size_t)h*R*Dqk + (size_t)r*Dqk + d;
+        size_t obias = ((size_t)h*R + r)*Dqk + d;
+        kf[oq] = (bv*sbn)*bn[d] + bb[obias];
+        qf[oq] = (cv*scn)*cn[d] + cb[obias];
+    }
+    __syncthreads();
+
+    // --- MIMO v/w: per (r, p), p=0..Dv-1; Dv=64 <= 128 threads ---
+    if (d < Dv) {
+        const float* xv = prow + Dv;
+        const float* zv = prow;
+        float dt = olala_softplus(prow[2*Dv+0] + dtb[h]);
+        for (int r = 0; r < R; ++r) {
+            size_t ow = (size_t)h*R*Dv + (size_t)r*Dv + d;
+            size_t om = ((size_t)h*R + r)*Dv + d;
+            float xval = xv[d]*mx[om];
+            float zval = zv[d]*mz[om];
+            vf[ow] = xval;
+            float silu = zval/(1.0f+expf(-zval));
+            wf[ow] = silu*mo[om];
+        }
+    }
+    __syncthreads();
+
+    // --- angle update + rotary on qf/kf (all R) ---
+    // angle[h,A] shared across tokens (sequential across t via grid order assumption:
+    // grid.y = t, but blocks run concurrently -> need per-token angle state).
+    // We store angle per (t,h): angle[(t*H+h)*A+i] via a scratch passed in `ang`.
+    // Caller allocates ang[L,H,A].
+    const float dt = olala_softplus(prow[2*Dv+0] + dtb[h]);
+    const int quarter = Dqk/4;  // 32; rotary pair is (i, i+quarter) = (i, i+32)
+    const int pair_off = quarter;
+    __shared__ float cs[32], sn[32];
+    if (d < A) {
+        // angle for this (t,h): use previous token's angle if t>0
+        float prev = ang_prev ? ang_prev[h*A + d] : 0.0f;
+        float a = prev + tanhf(ang_raw[d]) * 3.14159265f * dt;
+        a = a - 6.28318531f * rintf(a * 0.15915494f);
+        ang[h*A + d] = a;
+        cs[d] = cosf(a); sn[d] = sinf(a);
+    }
+    __syncthreads();
+    if (d < quarter) {
+        for (int r = 0; r < R; ++r) {
+            size_t oq = (size_t)h*R*Dqk + (size_t)r*Dqk;
+            size_t ok = oq;
+            float q0=qf[oq+d], q2=qf[oq+d+pair_off];
+            qf[oq+d]=q0*cs[d]-q2*sn[d];
+            qf[oq+d+pair_off]=q0*sn[d]+q2*cs[d];
+            float k0=kf[ok+d], k2=kf[ok+d+pair_off];
+            kf[ok+d]=k0*cs[d]-k2*sn[d];
+            kf[ok+d+pair_off]=k0*sn[d]+k2*cs[d];
+        }
+    }
+}
+
+void launch_olala_m3_prep(const float* ps, const float* pd,
+    const float* bn, const float* cn, const float* bb, const float* cb,
+    const float* mx, const float* mz, const float* mo, const float* dtb, const float* ds,
+    float* angle, float* qf, float* kf, float* vf, float* wf,
+    float* alpha, float* beta, float* gamma,
+    int L, int H, int R, int Dqk, int Dv, int A, float eps, cudaStream_t stream) {
+    stream = forge::cuda::route(stream);
+    // angle recurrence is sequential across tokens: launch one kernel per token
+    // on the same stream so t reads t-1's angle (grid.y is only 0 for each launch).
+    for (int t = 0; t < L; ++t) {
+        dim3 grid(H, 1);
+        // offset the ps/pd/qf/... pointers by token t, pass t via a dedicated launch
+        olala_m3_prep_kernel<<<grid, 128, 0, stream>>>(
+            ps + (size_t)t*H*(2*Dv+3), pd + (size_t)t*(2*R*Dqk+A),
+            bn, cn, bb, cb, mx, mz, mo, dtb, ds,
+            angle + (size_t)t*H*A,
+            (t>0) ? (const float*)(angle + (size_t)(t-1)*H*A) : nullptr,
+            qf + (size_t)t*H*R*Dqk, kf + (size_t)t*H*R*Dqk,
+            vf + (size_t)t*H*R*Dv, wf + (size_t)t*H*R*Dv,
+            alpha + (size_t)t*H, beta + (size_t)t*H, gamma + (size_t)t*H,
+            H, R, Dqk, Dv, A, eps, t);
+    }
+}
+
+// ---- Mamba3-MIMO state sweep ----
+__global__ void olala_m3_sweep_kernel(const float* __restrict__ qf, const float* __restrict__ kf,
+    const float* __restrict__ vf, const float* __restrict__ wf,
+    const float* __restrict__ alpha, const float* __restrict__ beta, const float* __restrict__ gamma,
+    const float* __restrict__ ds,
+    float* __restrict__ S, float* __restrict__ Kst, float* __restrict__ Vst,
+    float* __restrict__ y, int L, int H, int R, int Dqk, int Dv) {
+    int h = blockIdx.x;
+    int p = threadIdx.x;      // 0..Dv-1 (64)
+    if (p >= Dv) return;
+    float* st_row = S + ((size_t)h*Dv + p)*Dqk;
+    for (int t = 0; t < L; ++t) {
+        float a = alpha[(size_t)t*H+h], b = beta[(size_t)t*H+h], g = gamma[(size_t)t*H+h];
+        float acc = 0.0f;
+        for (int d = 0; d < Dqk; ++d) {
+            float s = st_row[d];
+            float kv_prev = 0.0f, kv = 0.0f, qw = 0.0f;
+            for (int r = 0; r < R; ++r) {
+                kv_prev += Vst[((size_t)h*R+r)*Dv+p] * Kst[((size_t)h*R+r)*Dqk+d];
+                kv += vf[((size_t)t*H+h)*R*Dv+r*Dv+p] * kf[((size_t)t*H+h)*R*Dqk+r*Dqk+d];
+                qw += wf[((size_t)t*H+h)*R*Dv+r*Dv+p] * qf[((size_t)t*H+h)*R*Dqk+r*Dqk+d];
+            }
+            s = a*s + b*kv_prev + g*kv;
+            acc += s*qw;
+            st_row[d] = s;
+        }
+        // D-skip seed
+        float dseed = 0.0f;
+        for (int r = 0; r < R; ++r)
+            dseed += ds[h] * wf[((size_t)t*H+h)*R*Dv+r*Dv+p] * vf[((size_t)t*H+h)*R*Dv+r*Dv+p];
+        y[((size_t)t*H + h)*Dv + p] = acc + dseed;
+        // Update K/V state for the NEXT token (CPU reference updates every step).
+        // Vst[h,r,p] is written by this thread (distinct p -> no conflict).
+        for (int r = 0; r < R; ++r)
+            Vst[((size_t)h*R+r)*Dv+p] = vf[((size_t)t*H+h)*R*Dv+r*Dv+p];
+        // Kst[h,r,d] is shared across p threads: let p==0 write it, then sync
+        // so all p threads read the updated Kst at the next token.
+        if (p == 0) {
+            for (int r = 0; r < R; ++r)
+                for (int d = 0; d < Dqk; ++d)
+                    Kst[((size_t)h*R+r)*Dqk+d] = kf[((size_t)t*H+h)*R*Dqk+r*Dqk+d];
+        }
+        __syncthreads();
+    }
+}
+
+void launch_olala_m3_sweep(const float* qf, const float* kf, const float* vf, const float* wf,
+    const float* alpha, const float* beta, const float* gamma, const float* ds,
+    float* S, float* Kst, float* Vst, float* y,
+    int L, int H, int R, int Dqk, int Dv, cudaStream_t stream) {
+    stream = forge::cuda::route(stream);
+    olala_m3_sweep_kernel<<<H, 64, 0, stream>>>(qf, kf, vf, wf, alpha, beta, gamma, ds,
+        S, Kst, Vst, y, L, H, R, Dqk, Dv);
+}
+
 }  // namespace cuda
 }  // namespace forge
 

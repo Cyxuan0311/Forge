@@ -789,6 +789,12 @@ target_link_libraries(olala-cuda-check PRIVATE forge_core forge_ops)
 add_executable(olala-v-cuda-check tools/olala_v_cuda_check.cpp)
 target_link_libraries(olala-v-cuda-check PRIVATE forge_model forge_core forge_ops forge_infer)
 
+add_executable(olala-m3-cuda-check tools/olala_m3_cuda_check.cpp)
+target_link_libraries(olala-m3-cuda-check PRIVATE forge_core forge_ops)
+
+add_executable(olala-moe-cuda-check tools/olala_moe_cuda_check.cpp)
+target_link_libraries(olala-moe-cuda-check PRIVATE forge_model forge_core forge_ops forge_infer)
+
 # ---- Python bindings ----
 if(FORGE_BUILD_PYTHON)
   pybind11_add_module(

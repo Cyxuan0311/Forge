@@ -7,10 +7,33 @@
 #include "cpu/common/thread_pool.h"
 #include "forge/inference/tensor_device_utils.h"
 
+#ifdef USE_CUDA
+#include <cuda_runtime.h>
+#include "forge/cuda_olala.h"
+#endif
+
 namespace forge {
 
 TensorPtr olala_geodesic(const TensorPtr& x_in, const TensorPtr& g_in,
                          const TensorPtr& scale_in, const TensorPtr& bias_in, int il) {
+#ifdef USE_CUDA
+    if (x_in->device() == DeviceType::CUDA && g_in->device() == DeviceType::CUDA) {
+        // scale/bias are 1-element scalars; read their value on host (scalars
+        // are tiny, and the kernel takes them by value).
+        float scale = 0.0f, bias = 0.0f;
+        if (scale_in && scale_in->device()==DeviceType::CUDA)
+            cudaMemcpy(&scale, scale_in->data(), 4, cudaMemcpyDeviceToHost);
+        else if (scale_in) scale = static_cast<const float*>(scale_in->data())[0];
+        if (bias_in && bias_in->device()==DeviceType::CUDA)
+            cudaMemcpy(&bias, bias_in->data(), 4, cudaMemcpyDeviceToHost);
+        else if (bias_in) bias = static_cast<const float*>(bias_in->data())[0];
+        auto out = std::make_shared<Tensor>(DataType::FP32, x_in->shape(), DeviceType::CUDA);
+        int rows = static_cast<int>(x_in->shape()[0]), dim = static_cast<int>(x_in->numel()/rows);
+        cuda::launch_olala_geodesic((const float*)x_in->data(), (const float*)g_in->data(),
+            scale, bias, il, (float*)out->data(), rows, dim);
+        return out;
+    }
+#endif
     auto x = ensure_cpu(x_in), g = ensure_cpu(g_in);
     auto sc = ensure_cpu(scale_in), bi = ensure_cpu(bias_in);
     if (!x || !g || !sc || !bi) return nullptr;

@@ -10,5 +10,8 @@
 namespace forge {
 
 TensorPtr olala_moe(const TensorPtr& x, const LayerExecutionContext& lctx);
+#ifdef USE_CUDA
+TensorPtr olala_moe_cuda(const TensorPtr& x, const LayerExecutionContext& lctx);
+#endif
 
 }  // namespace forge
