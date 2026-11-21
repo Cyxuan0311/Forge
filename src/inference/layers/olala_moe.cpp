@@ -8,12 +8,15 @@
 
 #include <algorithm>
 #include <cmath>
+#include <mutex>
+#include <unordered_map>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
 
 #include "cpu/common/thread_pool.h"
+#include "cpu/simd.h"  // x86 quant GEMV kernels (gemv_q8_0 / gemv_q6_K ...)
 #include "forge/inference/tensor_device_utils.h"
 #include "forge/operator_matmul.h"
 #include "forge/quant_traits.h"
@@ -22,6 +25,83 @@ namespace forge {
 
 namespace {
 inline float sigmoid_f(float x) { return 1.0f/(1.0f+std::exp(-x)); }
+
+// Cache dequantized FP32 weights by source data pointer. Without this, the
+// 256-expert up/down tensors (~300 MB FP32) are dequantized on EVERY layer and
+// EVERY token, costing hundreds of ms per decode step. Weights are immutable,
+// so a pointer-keyed cache is safe and amortizes the cost to once per process.
+struct DequantCache {
+    std::mutex mu;
+    std::unordered_map<const void*, std::shared_ptr<std::vector<float>>> map;
+    // Keep only a handful of big (expert) tensors: each is ~150MB FP32, so a
+    // full 36-layer cache would exceed system RAM. A small LRU suffices since
+    // forward is layer-major (all tokens of a layer run consecutively).
+    std::vector<const void*> order;
+    static constexpr size_t kMaxEntries = 8;
+};
+static DequantCache& dequant_cache() { static DequantCache c; return c; }
+// caller holds dequant_cache().mu
+static void cache_touch(const void* key) {
+    auto& c = dequant_cache();
+    c.order.push_back(key);
+    if (c.order.size() > DequantCache::kMaxEntries) {
+        const void* old = c.order.front();
+        c.order.erase(c.order.begin());
+        c.map.erase(old);
+    }
+}
+
+const std::vector<float>* cached_f32(const TensorPtr& t) {
+    if (!t) return nullptr;
+    auto cpu = ensure_cpu(t);
+    const void* key = cpu->data();
+    auto& c = dequant_cache();
+    std::lock_guard<std::mutex> lk(c.mu);
+    auto it = c.map.find(key);
+    if (it != c.map.end()) return it->second.get();
+    auto v = std::make_shared<std::vector<float>>();
+    // dequantize (shared implementation reused below)
+    auto make = [&](std::vector<float>& out) {
+        out.resize(cpu->numel());
+        if (cpu->dtype() == DataType::FP32) {
+            std::memcpy(out.data(), cpu->data(), cpu->numel()*sizeof(float));
+        } else if (cpu->dtype() == DataType::BF16) {
+            const uint16_t* b = static_cast<const uint16_t*>(cpu->data());
+            for (size_t i=0;i<cpu->numel();++i) { uint32_t u=(uint32_t)b[i]<<16; std::memcpy(&out[i],&u,4); }
+        } else {
+            auto f = ops::dequantize_weight(cpu); auto fc = ensure_cpu(f);
+            out.resize(fc->numel()); std::memcpy(out.data(), fc->data(), fc->numel()*sizeof(float));
+        }
+    };
+    make(*v);
+    c.map[key] = v;
+    cache_touch(key);
+    return v.get();
+}
+
+const std::vector<float>* cached_f32_nd(const TensorPtr& t) {
+    if (!t) return nullptr;
+    auto cpu = ensure_cpu(t);
+    const void* key = cpu->data();
+    auto& c = dequant_cache();
+    std::lock_guard<std::mutex> lk(c.mu);
+    auto it = c.map.find(key);
+    if (it != c.map.end()) return it->second.get();
+    auto v = std::make_shared<std::vector<float>>();
+    if (cpu->dtype() == DataType::FP32) {
+        v->resize(cpu->numel()); std::memcpy(v->data(), cpu->data(), cpu->numel()*sizeof(float));
+    } else {
+        auto fn = get_dequant_row_fn(cpu->dtype());
+        const int64_t rows_dim = cpu->ndim()>=2 ? cpu->shape()[cpu->ndim()-1] : cpu->numel();
+        const int row_len = (int)rows_dim, n_rows = (int)(cpu->numel()/rows_dim);
+        v->resize(cpu->numel());
+        const uint8_t* qd = static_cast<const uint8_t*>(cpu->data());
+        cpu::parallel_for(n_rows, [&](int n){ fn(qd, v->data()+(size_t)n*row_len, row_len, n); });
+    }
+    c.map[key] = v;
+    cache_touch(key);
+    return v.get();
+}
 
 std::vector<float> to_f32_vec(const TensorPtr& t) {
     std::vector<float> v;
@@ -93,6 +173,29 @@ void gemv(const float* W, const float* x, float* y, int rows, int K) {
         y[r] = (float)s;
     });
 }
+
+// Quantized GEMV on a single 2D weight slab [N,K] (K quant-block aligned).
+// Avoids the 150-300 MB FP32 dequantization of the full expert tensor.
+bool gemv_quant(DataType dt, const void* w, const float* x, float* y, int K, int N) {
+    const uint8_t* qb = static_cast<const uint8_t*>(w);
+    switch (dt) {
+        case DataType::Q8_0:
+            cpu::gemv_q8_0_maddubs_transB_avx2(x, qb, y, 1, K, N); return true;
+        case DataType::Q6_K:
+            cpu::gemv_q6_K_transB_avx2(x, qb, y, 1, K, N); return true;
+        default:
+            return false;  // caller falls back to FP32 dequant
+    }
+}
+
+// Dequantize a single quantized slab [rows, K] into FP32 (fallback path).
+std::vector<float> dequantize_2d(const uint8_t* q, DataType dt, int64_t rows, int K) {
+    std::vector<float> v((size_t)rows * K);
+    auto fn = get_dequant_row_fn(dt);
+    if (fn) for (int64_t r = 0; r < rows; ++r)
+        fn(q, v.data() + (size_t)r*K, K, (int)r);
+    return v;
+}
 }  // namespace
 
 TensorPtr olala_moe(const TensorPtr& x_in, const LayerExecutionContext& lctx) {
@@ -129,18 +232,23 @@ TensorPtr olala_moe(const TensorPtr& x_in, const LayerExecutionContext& lctx) {
         return std::vector<float>(static_cast<const float*>(c->data()),
                                   static_cast<const float*>(c->data())+c->numel());
     };
-    auto lat = proj2d(w_ld);    // [L, n_lat]
-    auto logits = proj2d(w_r);  // [L, n_expert]
-    auto ush = proj2d(w_us);    // [L, n_ff_sh]
+    auto lat = proj2d(w_ld);
+    auto logits = proj2d(w_r);
+    auto ush = proj2d(w_us);
 
-    auto bias = to_f32_vec(r_bias);
-    // Expert weights dequantized to FP32 [n_expert, out, in] (3D -> nd helper).
-    auto up_all = to_f32_nd(w_up);
-    auto down_all = to_f32_nd(w_down);
-    auto lu = to_f32_vec(w_lu);
-    auto ds = to_f32_vec(w_ds);
-    const size_t up_slab = (size_t)n_ff * n_lat;      // per expert
-    const size_t down_slab = (size_t)n_lat * n_ff;
+    const std::vector<float>* bias = cached_f32(r_bias);
+    const std::vector<float>* lu = cached_f32(w_lu);
+    const std::vector<float>* ds = cached_f32(w_ds);
+    if(!bias||!lu||!ds) return nullptr;
+    // Expert weights stay quantized: no 150-300 MB FP32 dequant per layer.
+    auto w_up_cpu = ensure_cpu(w_up), w_dn_cpu = ensure_cpu(w_down);
+    const uint8_t* up_q = static_cast<const uint8_t*>(w_up_cpu->data());
+    const uint8_t* dn_q = static_cast<const uint8_t*>(w_dn_cpu->data());
+    // byte size of one expert slab [n_ff, n_lat] / [n_lat, n_ff]
+    const int64_t up_slab_el = (int64_t)n_ff * n_lat;
+    const int64_t dn_slab_el = (int64_t)n_lat * n_ff;
+    const size_t up_slab_bytes = compute_quantized_bytes(up_slab_el, w_up_cpu->dtype());
+    const size_t dn_slab_bytes = compute_quantized_bytes(dn_slab_el, w_dn_cpu->dtype());
 
     auto out = std::make_shared<Tensor>(DataType::FP32,
         std::vector<int64_t>{seq_len, (int64_t)n_embd}, DeviceType::CPU);
@@ -156,7 +264,7 @@ TensorPtr olala_moe(const TensorPtr& x_in, const LayerExecutionContext& lctx) {
         // routing: scores = sigmoid(logit)+bias, top-k greedy (ties -> lower idx)
         std::vector<float> scores(n_expert);
         std::vector<char> taken(n_expert, 0);
-        for (int e = 0; e < n_expert; ++e) scores[e] = sigmoid_f(lr[e]) + bias[e];
+        for (int e = 0; e < n_expert; ++e) scores[e] = sigmoid_f(lr[e]) + (*bias)[e];
         std::vector<int> sel(k);
         for (int i = 0; i < k; ++i) {
             int best = -1; float bv = -1e30f;
@@ -176,24 +284,31 @@ TensorPtr olala_moe(const TensorPtr& x_in, const LayerExecutionContext& lctx) {
         std::vector<float> upbuf(n_ff), dnplace(n_lat), tmp(n_ff);
         for (int i = 0; i < k; ++i) {
             int e = sel[i];
-            const float* Wup = up_all.data() + (size_t)e*up_slab;
-            const float* Wdn = down_all.data() + (size_t)e*down_slab;
-            gemv(Wup, latr, upbuf.data(), n_ff, n_lat);
+            const uint8_t* Wup = up_q + (size_t)e*up_slab_bytes;
+            const uint8_t* Wdn = dn_q + (size_t)e*dn_slab_bytes;
+            if (!gemv_quant(w_up_cpu->dtype(), Wup, latr, upbuf.data(), n_lat, n_ff)) {
+                // fallback (should not happen for Q8_0 up)
+                auto tmpq = dequantize_2d(Wup, w_up_cpu->dtype(), n_ff, n_lat);
+                gemv(tmpq.data(), latr, upbuf.data(), n_ff, n_lat);
+            }
             for (int j = 0; j < n_ff; ++j) { float r = upbuf[j] > 0 ? upbuf[j] : 0; tmp[j] = r*r; }
-            gemv(Wdn, tmp.data(), dnplace.data(), n_lat, n_ff);
+            if (!gemv_quant(w_dn_cpu->dtype(), Wdn, tmp.data(), dnplace.data(), n_ff, n_lat)) {
+                auto tmpq = dequantize_2d(Wdn, w_dn_cpu->dtype(), n_lat, n_ff);
+                gemv(tmpq.data(), tmp.data(), dnplace.data(), n_lat, n_ff);
+            }
             for (int j = 0; j < n_lat; ++j) routed[j] += wt[i]*dnplace[j];
         }
 
         // latent up -> n_embd
         float* outr = od + (size_t)t*n_embd;
-        gemv(lu.data(), routed.data(), outr, n_embd, n_lat);
+        gemv(lu->data(), routed.data(), outr, n_embd, n_lat);
 
         // shared expert: relu2(ush) -> ds -> n_embd, added
         const float* ur = ush.data() + (size_t)t*n_ff_sh;
         std::vector<float> uact(n_ff_sh);
         for (int j = 0; j < n_ff_sh; ++j) { float r = ur[j] > 0 ? ur[j] : 0; uact[j] = r*r; }
         std::vector<float> dsh(n_embd);
-        gemv(ds.data(), uact.data(), dsh.data(), n_embd, n_ff_sh);
+        gemv(ds->data(), uact.data(), dsh.data(), n_embd, n_ff_sh);
         for (int j = 0; j < n_embd; ++j) outr[j] += dsh[j];
     }
 
