@@ -128,20 +128,40 @@
   （GPU 层的 per-token kernel launch / 同步开销累积）。短请求选 -ngl 28，
   长生成选 -ngl 16 更优。
 
-**诊断到的剩余 GPU 瓶颈（未修复，改动风险高）**：
+**诊断到的剩余 GPU 瓶颈（两项优化均已尝试并回退，见下）**：
 - loop 第二遍执行层 28-51 复用存储块 4-27 的权重（在 GPU），但
   `layer_device_target(i)` 按执行层索引判断，把 28-51 标为 CPU →
   这些层的 GDN/FFN 实际走 CPU（profile 里 `fp32_gemv_avx2`/`q4_k_gemm` 大量出现）。
-- 曾尝试给 SensenovaLoopEngine 加 device 映射 override 让 28-51 跟随权重设备，
-  但触发 `CUDA malloc failed: illegal memory access`（loop 别名层的 state/KV
-  设备分配与权重 alias 不一致），已撤销。正确修复需同时处理 state/KV 的设备
-  分配与别名语义，改动面大。
+
+**尝试 1：loop 别名层设备一致性（已回退）**
+- 实现：`set_gpu_layers(int)` override + `exec_layer_device()`，让 28-51 跟随
+  stored 块（4-27）设备；修正点：stored 映射必须与 `Model::load` 完全一致
+  ——只有 `[loop_start+shift, loop_start+count*shift)` 即 `[28,52)` 减 shift，
+  i>=52 保持（否则 layer 52-55 被错误映射 → illegal memory access）。
+  `get_tensor` 每次建新 Tensor，别名层权重是**独立副本**，需逐层 to_device。
+- 结果：不再 illegal access、输出正确，但 **decode 显著变慢**：
+  -ngl 16 从 333ms/tok → 1065ms/tok；-ngl 28 从 712ms/tok → 3024ms/tok。
+  原因：别名层移到 GPU 后 GDN 的单 token 递推 CUDA 路径有大量小 kernel
+  launch + 同步，比 CPU 标量循环更慢。**结论：此方向负收益，已回退到 bd14d2f。**
+
+**尝试 2：CUDA Graph capture（判定不可行，未实施）**
+- `CudaGraphRunner` 需要把前向构建为 `ComputeGraph` 节点；SenseNova 自行 override
+  了 `forward_request` 走命令式循环，完全绕过基类 graph 路径。
+- 双流 mHC 状态（`stream_b_`/`in_mhc_`）是跨层命令式状态，现有单层 closure
+  builder（含 qwen35）无法表达；SenseNova 也未注册任何 graph builder。
+- hybrid offload（-ngl 16/28，部分层在 CPU）需要 segmented graph（GPU island +
+  CPU gap），而 6GB 显存无法全层 offload。
+- 结论：需重写 SenseNovaGraphBuilder + mHC 算子纳入 graph-safe 集合 + 双流
+  状态静态化，属重大重构，当前硬件/架构下不具可行性。
 
 ### 已知限制 / 后续优化
-- 6GB 显存放不下全量权重；`-ngl 28 -c 4096 q8_0` 是本机 prefill 最优配置。
-- decode 的 0.7s/tok 主要受 loop 别名层设备错配 + GPU 小算子 launch 开销限制。
-- prefill 仍在 CPU 主导（~80s for 5 tokens on this machine），是下一个优化点：
-  主要是 FFN/attention 的量化 GEMM 和 GDN 标量递推。
+- 6GB 显存放不下全量权重；`-ngl 28 -c 4096 q8_0` 是本机 prefill 最优配置
+  （短请求）；`-ngl 16 -c 4096 q8_0` decode 最优（~333ms/tok，长生成）。
+- loop 别名层的 CPU/GPU 设备错配虽然让部分 GDN/FFN 走 CPU，但把别名层移到
+  GPU 反而更慢（GDN 单 token CUDA 递推的小 kernel 开销），已验证负收益并回退。
+  真正的 decode 优化需优化 GDN 的 CUDA 递推本身（融合 kernel），而非改设备分布。
+- prefill 用 `-ngl 28` 已降到 1.5s；默认大 context 下 3GB KV cache 预分配曾是
+  主要瓶颈，用 `-c 4096` 解决。
 - `Tensor::slice` 的部分列 stride 计算仍是隐患（本引擎已用 extract_cols 规避）；
   若全局修复可去掉 extract_cols 的额外拷贝。
 
