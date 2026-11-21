@@ -36,6 +36,16 @@ OlalaMamba3Dims OlalaEngine::make_mamba3_dims() const {
     return d;
 }
 
+void OlalaEngine::set_gpu_layers(int gpu_layers) {
+    if (gpu_layers != 0) {
+        std::fprintf(stderr,
+            "[Olala] CUDA/partial offload is not yet supported (mixers/MoE/geodesic are "
+            "CPU-only); ignoring -ngl %d and running fully on CPU to avoid illegal "
+            "device-pointer access.\n", gpu_layers);
+    }
+    TransformerEngine::set_gpu_layers(0);
+}
+
 TensorPtr OlalaEngine::forward_layer(const TensorPtr& hidden,
                                      const LayerExecutionContext& lctx) {
     // Single-layer entry (unused by forward_request). Runs one full Olala block.
