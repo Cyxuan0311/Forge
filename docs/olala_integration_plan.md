@@ -54,6 +54,31 @@ num_rope_angles=32, tpa_rank=4, attn_logit_softcapping=150, zero_centered_gamma=
 3. Geodesic 残差
 4. Latent MoE（复用现有 MoE 组件 + sigmoid gating + DeepSeek bias + shared expert）
 
+**Phase 2 调研结论（重要）**：
+- 参考有两个 Mamba3 实现：`olala_mamba3_mimo_kernel`（hand-optimized custom op，
+  默认）和 `build_olala_m_recurrence_prim`（标准 ggml ops 组合）。项目**没有**
+  cumsum/tri 算子，无法直接照搬 prim 路径 → 必须写**专用 Mamba3-MIMO 算子**
+  （类似项目的 GDN 专用算子）。
+- 核心递推（参考 olala.cpp 1639-2170）要点：
+  - 维度：H=48 heads(36 signal+12 noise), D_qk=128(d_state), D_v=64(mamba_headdim),
+    R=4(mimo), angles=32, G=1
+  - 输入投影：`ssm_in`→(1536,6288)=[z|x|dt|A|trap]×H-static(2D_v+3 per head)，
+    `ssm_in_dyn`→(1536,1056)=[B|C|ang] (2·R·D_qk+angles=1056)
+  - 每 token：B/C RMSNorm(用 ssm_b/c_norm) + bias(ssm_b/c_bias) → k/q；
+    z*x 经 mimo_x/z/o 得 v/w；softplus dt/A → alpha；sigmoid trap → beta/gamma；
+    rotary(q,k, angle_state 累积 tanh(ang)·π·dt, wrap [-π,π])
+  - state：S(H×D_v×D_qk) + K_state(H×R×D_qk) + V_state(H×R×D_v) + angle_state(H×angles)
+  - 递推 `olala_step_v2_dispatch`：MIMO rank-R delta-rule 更新 S，输出 y = Σ_r w·(D·v + S·q)
+  - 精度关键：double 累加 norm、stable softplus、angle wrap、逐元素顺序
+- **实现策略**：先实现 decode 专用路径（seq_len=1，无 chunking/TB grouping），
+  用标量 C++ 循环（参考 custom kernel 的单 token 语义），对照 golden 逐层验证；
+  prefill（seq>1）后续扩展 TB_MAX=4 分组。CUDA 路径先用通用算子拼装或专用 kernel。
+- V 层（Diff-TPA-V2，3419 行起）：低秩 TPA(wa/wb, rank4) 生成 K/V + 差分注意力
+  (signal-noisе) + softmax_scaler·log(pos) scalable softmax + attn_gate。
+- Geodesic（832-980 行）：y = x + scale·tanh(g) ... 的残差旋转，每层 mixer/MLP 各一次。
+- MoE（1369-1547）：sigmoid gating + DeepSeek-V3 selection bias(exp_probs_b) +
+  top-6 + latent(384) 投影 + shared expert；可直接复用项目 bailingmoe3 MoE 框架。
+
 ### Phase 3 — 引擎前向（36 层混合循环）
 - 按 layer_types 分发 M/V 层，串接 mixer + geodesic + MoE + geodesic
 - 处理 state/KV cache（M 层递归 state，V 层 KV cache，仅 7 层）
