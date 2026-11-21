@@ -1103,6 +1103,59 @@ bool Model::load_from_loader(ModelLoader& loader, const std::vector<DeviceType>&
                     set_if(base + ".ffn_up_shexp", blk + ".ffn_up_shexp.weight");
                     set_if(base + ".ffn_down_shexp", blk + ".ffn_down_shexp.weight");
                 }
+            } else if (config_.arch_type == "olala") {
+                // Olala 7A1B: per-layer type 'M' (Mamba3-MIMO) or 'V' (Diff-TPA-V2),
+                // each followed by a latent MoE. Geodesic scalars on every block.
+                const bool is_m = (i < (int)config_.layer_types.size()) &&
+                                  config_.layer_types[i] == 'M';
+                // Geodesic residual scalars (every block).
+                set_if(base + ".geo_mixer_scale", blk + ".geo_mixer_scale");
+                set_if(base + ".geo_mixer_bias", blk + ".geo_mixer_bias");
+                set_if(base + ".geo_mlp_scale", blk + ".geo_mlp_scale");
+                set_if(base + ".geo_mlp_bias", blk + ".geo_mlp_bias");
+                // Shared mixer output projection (mixer_in -> n_embd).
+                set_if(base + ".wo", blk + ".attn_output.weight");
+                if (is_m) {
+                    // Mamba3-MIMO projections / per-head params.
+                    set_if(base + ".ssm_in", blk + ".ssm_in.weight");
+                    set_if(base + ".ssm_in_dyn", blk + ".ssm_in_dyn.weight");
+                    set_if(base + ".ssm_b_norm", blk + ".ssm_b_norm.weight");
+                    set_if(base + ".ssm_c_norm", blk + ".ssm_c_norm.weight");
+                    set_if(base + ".ssm_b_bias", blk + ".ssm_b_bias");
+                    set_if(base + ".ssm_c_bias", blk + ".ssm_c_bias");
+                    set_if(base + ".ssm_dt_bias", blk + ".ssm_dt_bias");
+                    set_if(base + ".ssm_d", blk + ".ssm_d");
+                    set_if(base + ".ssm_mimo_x", blk + ".ssm_mimo_x");
+                    set_if(base + ".ssm_mimo_z", blk + ".ssm_mimo_z");
+                    set_if(base + ".ssm_mimo_o", blk + ".ssm_mimo_o");
+                    set_if(base + ".ssm_m3_bias", blk + ".ssm_m3_bias");
+                    set_if(base + ".ssm_m3_mxz", blk + ".ssm_m3_mxz");
+                    set_if(base + ".ssm_m3_norms", blk + ".ssm_m3_norms");
+                    set_if(base + ".ssm_m3_misc", blk + ".ssm_m3_misc");
+                } else {
+                    // Diff-TPA-V2 attention.
+                    set_if(base + ".wq", blk + ".attn_q.weight");
+                    set_if(base + ".attn_wa_k", blk + ".attn_wa_k.weight");
+                    set_if(base + ".attn_wa_v", blk + ".attn_wa_v.weight");
+                    set_if(base + ".attn_wb_k", blk + ".attn_wb_k.weight");
+                    set_if(base + ".attn_wb_v", blk + ".attn_wb_v.weight");
+                    set_if(base + ".attn_shift_k", blk + ".attn_shift_k.weight");
+                    set_if(base + ".attn_shift_v", blk + ".attn_shift_v.weight");
+                    set_if(base + ".attn_lambda", blk + ".attn_lambda.weight");
+                    set_norm_if(base + ".attn_softmax_scaler", blk + ".attn_softmax_scaler");
+                    set_norm_if(base + ".attn_q_norm", blk + ".attn_q_norm.weight");
+                    set_norm_if(base + ".attn_k_norm", blk + ".attn_k_norm.weight");
+                    set_if(base + ".attn_gate", blk + ".attn_gate.weight");
+                }
+                // Latent MoE (every block).
+                set_if(base + ".ffn_gate_inp", blk + ".ffn_gate_inp.weight");
+                set_if(base + ".ffn_exp_probs_b", blk + ".exp_probs_b");
+                set_if(base + ".ffn_latent_down", blk + ".ffn_latent_down.weight");
+                set_if(base + ".ffn_latent_up", blk + ".ffn_latent_up.weight");
+                set_if(base + ".ffn_up_exps", blk + ".ffn_up_exps.weight");
+                set_if(base + ".ffn_down_exps", blk + ".ffn_down_exps.weight");
+                set_if(base + ".ffn_up_shexp", blk + ".ffn_up_shexp.weight");
+                set_if(base + ".ffn_down_shexp", blk + ".ffn_down_shexp.weight");
             } else if (config_.use_mla) {
                 set_if(base + ".wq_a", blk + ".attn_q_a.weight");
                 set_if(base + ".wq_b", blk + ".attn_q_b.weight");

@@ -204,6 +204,20 @@ struct ModelConfig {
     std::vector<int32_t> head_count_kv; // per-layer KV heads: 0 => SSM/linear branch, >0 => MLA
     int expert_shared_count = 0;         // shared expert count (derived; usually 1)
 
+    // ---- Olala 7A1B (Mamba3-MIMO 'M' + Diff-TPA-V2 'V' + latent MoE + geodesic) ----
+    std::string layer_types;            // per-layer 'M' (Mamba3) / 'V' (attention)
+    int mamba_mimo_dim = 0;             // mamba_mimo_dim (R=4)
+    int mamba_headdim = 0;              // mamba_headdim (64, = ssm dt_rank)
+    int num_signal_heads = 0;           // signal attention heads (36)
+    int num_noise_heads = 0;            // noise/KV attention heads (12)
+    int num_rope_angles = 0;            // Mamba3 rotary angle count (32)
+    int tpa_rank = 0;                   // Diff-TPA low rank (4)
+    int moe_latent_size = 0;            // latent MoE projection dim (384)
+    float attn_logit_softcapping = 0.0f; // scalable-softmax softcap (150)
+    float gate_bias = 0.0f;             // gdn/attn gate bias (1.15)
+    bool zero_centered_gamma = false;   // RMSNorm zero-centered gamma
+    bool final_norm = true;             // Olala has no final norm
+
     // ---- Xing4.0 mHC (Manifold-Constrained Hyper-Connections) ----
     // 4-way residual stream: each layer runs hc_pre -> norm -> body -> hc_post
     // twice (attn + ffn); streams are averaged before the output head.

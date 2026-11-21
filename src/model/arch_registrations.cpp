@@ -279,6 +279,18 @@ static ArchCapabilityAutoRegister _cap_sensenova_loop("sensenova_loop",
                                               ArchCapability{.use_ssm = true, .use_mrope = true});
 
 // ============================================================================
+// Olala 7A1B (Mamba3-MIMO 'M' + Diff-TPA-V2 'V' + latent MoE + geodesic).
+// Engine is temporarily make_generic; a dedicated OlalaEngine replaces it in
+// Phase 3. Config + weight-init are registered now so the GGUF loads and its
+// tensor mapping can be validated before the forward path exists.
+// ============================================================================
+static EngineAutoRegister _eng_olala("olala", make_generic);
+static ConfigParserAutoRegister _cfg_olala("olala", parse_olala_config);
+static WeightInitAutoRegister _winit_olala("olala", init_olala_layer_weights);
+static ArchCapabilityAutoRegister _cap_olala("olala",
+                                    ArchCapability{.use_gqa = true, .use_ssm = true});
+
+// ============================================================================
 // Spark-X2.5 (iFlytek SparkLLM: mixed SWA/full attention, dual RoPE,
 // per-head sigmoid output gate, GeGLU, tied embeddings)
 // ============================================================================

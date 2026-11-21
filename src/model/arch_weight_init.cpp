@@ -395,4 +395,64 @@ void init_xing4_0_layer_weights(LayerWeightInitContext& ctx) {
     }
 }
 
+// Olala 7A1B: every block has geodesic scalars + latent MoE; the mixer is
+// Mamba3-MIMO ('M', recurrent) or Diff-TPA-V2 ('V', attention) per layer_types.
+void init_olala_layer_weights(LayerWeightInitContext& ctx) {
+    const auto& store = ctx.store;
+    auto& lw = ctx.lw;
+    std::string base = "layers." + std::to_string(ctx.layer_idx);
+
+    const bool is_m = (ctx.layer_idx < (int)ctx.config.layer_types.size()) &&
+                      ctx.config.layer_types[ctx.layer_idx] == 'M';
+    lw.layer_type = is_m ? LayerType::LinearAttention : LayerType::FullAttention;
+
+    // Geodesic residual scalars + shared mixer output projection.
+    load_if_present(store, lw, "geo_mixer_scale", base + ".geo_mixer_scale");
+    load_if_present(store, lw, "geo_mixer_bias", base + ".geo_mixer_bias");
+    load_if_present(store, lw, "geo_mlp_scale", base + ".geo_mlp_scale");
+    load_if_present(store, lw, "geo_mlp_bias", base + ".geo_mlp_bias");
+    load_if_present(store, lw, "wo", base + ".wo");
+
+    if (is_m) {
+        load_if_present(store, lw, "ssm_in", base + ".ssm_in");
+        load_if_present(store, lw, "ssm_in_dyn", base + ".ssm_in_dyn");
+        load_if_present(store, lw, "ssm_b_norm", base + ".ssm_b_norm");
+        load_if_present(store, lw, "ssm_c_norm", base + ".ssm_c_norm");
+        load_if_present(store, lw, "ssm_b_bias", base + ".ssm_b_bias");
+        load_if_present(store, lw, "ssm_c_bias", base + ".ssm_c_bias");
+        load_if_present(store, lw, "ssm_dt_bias", base + ".ssm_dt_bias");
+        load_if_present(store, lw, "ssm_d", base + ".ssm_d");
+        load_if_present(store, lw, "ssm_mimo_x", base + ".ssm_mimo_x");
+        load_if_present(store, lw, "ssm_mimo_z", base + ".ssm_mimo_z");
+        load_if_present(store, lw, "ssm_mimo_o", base + ".ssm_mimo_o");
+        load_if_present(store, lw, "ssm_m3_bias", base + ".ssm_m3_bias");
+        load_if_present(store, lw, "ssm_m3_mxz", base + ".ssm_m3_mxz");
+        load_if_present(store, lw, "ssm_m3_norms", base + ".ssm_m3_norms");
+        load_if_present(store, lw, "ssm_m3_misc", base + ".ssm_m3_misc");
+    } else {
+        load_if_present(store, lw, "wq", base + ".wq");
+        load_if_present(store, lw, "attn_wa_k", base + ".attn_wa_k");
+        load_if_present(store, lw, "attn_wa_v", base + ".attn_wa_v");
+        load_if_present(store, lw, "attn_wb_k", base + ".attn_wb_k");
+        load_if_present(store, lw, "attn_wb_v", base + ".attn_wb_v");
+        load_if_present(store, lw, "attn_shift_k", base + ".attn_shift_k");
+        load_if_present(store, lw, "attn_shift_v", base + ".attn_shift_v");
+        load_if_present(store, lw, "attn_lambda", base + ".attn_lambda");
+        load_if_present(store, lw, "attn_softmax_scaler", base + ".attn_softmax_scaler");
+        load_if_present(store, lw, "attn_q_norm", base + ".attn_q_norm");
+        load_if_present(store, lw, "attn_k_norm", base + ".attn_k_norm");
+        load_if_present(store, lw, "attn_gate", base + ".attn_gate");
+    }
+
+    // Latent MoE (every block): router + latent projections + experts + shared.
+    load_if_present(store, lw, "ffn_gate_inp", base + ".ffn_gate_inp");
+    load_if_present(store, lw, "ffn_exp_probs_b", base + ".ffn_exp_probs_b");
+    load_if_present(store, lw, "ffn_latent_down", base + ".ffn_latent_down");
+    load_if_present(store, lw, "ffn_latent_up", base + ".ffn_latent_up");
+    load_if_present(store, lw, "ffn_up_exps", base + ".ffn_up_exps");
+    load_if_present(store, lw, "ffn_down_exps", base + ".ffn_down_exps");
+    load_if_present(store, lw, "ffn_up_shexp", base + ".ffn_up_shexp");
+    load_if_present(store, lw, "ffn_down_shexp", base + ".ffn_down_shexp");
+}
+
 }  // namespace forge

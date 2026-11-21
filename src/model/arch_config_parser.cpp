@@ -1406,4 +1406,71 @@ ModelConfig parse_hunyuan_dense_config(ModelLoader& loader, const std::string& a
     return cfg;
 }
 
+// ============================================================================
+// Olala 7A1B — hybrid Mamba3-MIMO ('M') + Diff-TPA-V2 ('V') + latent MoE with
+// geodesic residual. Each block is mixer -> geodesic -> MoE -> geodesic; there
+// is no final norm (lm_head directly follows the last block).
+// ============================================================================
+ModelConfig parse_olala_config(ModelLoader& loader, const std::string& arch) {
+    auto cfg = parse_common_gguf_config(loader, arch);
+    cfg.tie_embeddings = false;
+    cfg.use_gqa = true;
+    cfg.ffn_type = FFNType::MoE;
+    cfg.use_ssm = true;
+    cfg.final_norm = false;
+    cfg.rope_type = RopeType::NeoX;  // Mamba3 rotary on q/k pairs; V uses no standard rope
+
+    cfg.layer_types = loader.get_metadata_str(arch + ".layer_types", "");
+    cfg.ssm_inner_size =
+        static_cast<int>(loader.get_metadata_int(arch + ".ssm.inner_size", 3072));
+    cfg.ssm_state_size =
+        static_cast<int>(loader.get_metadata_int(arch + ".ssm.state_size", 128));
+    cfg.ssm_group_count =
+        static_cast<int>(loader.get_metadata_int(arch + ".ssm.group_count", 1));
+    cfg.ssm_time_step_rank =
+        static_cast<int>(loader.get_metadata_int(arch + ".ssm.time_step_rank", 64));
+    cfg.mamba_mimo_dim =
+        static_cast<int>(loader.get_metadata_int(arch + ".mamba_mimo_dim", 4));
+    cfg.mamba_headdim =
+        static_cast<int>(loader.get_metadata_int(arch + ".mamba_headdim", 64));
+    cfg.num_signal_heads =
+        static_cast<int>(loader.get_metadata_int(arch + ".num_signal_heads", 36));
+    cfg.num_noise_heads =
+        static_cast<int>(loader.get_metadata_int(arch + ".num_noise_heads", 12));
+    cfg.num_rope_angles =
+        static_cast<int>(loader.get_metadata_int(arch + ".num_rope_angles", 32));
+    cfg.tpa_rank = static_cast<int>(loader.get_metadata_int(arch + ".tpa_rank", 4));
+    cfg.moe_latent_size =
+        static_cast<int>(loader.get_metadata_int(arch + ".moe_latent_size", 384));
+    cfg.attn_logit_softcapping = static_cast<float>(
+        loader.get_metadata_float(arch + ".attn_logit_softcapping", 150.0f));
+    cfg.gate_bias =
+        static_cast<float>(loader.get_metadata_float(arch + ".gate_bias", 1.15f));
+    cfg.zero_centered_gamma =
+        loader.get_metadata_int(arch + ".zero_centered_gamma", 0) != 0;
+
+    // MoE routing / expert dims (reuse existing MoE config fields)
+    cfg.n_expert = static_cast<int>(loader.get_metadata_int(arch + ".expert_count", 256));
+    cfg.n_expert_used =
+        static_cast<int>(loader.get_metadata_int(arch + ".expert_used_count", 6));
+    cfg.moe_gating_func =
+        static_cast<int>(loader.get_metadata_int(arch + ".expert_gating_func", 2));
+    cfg.moe_weights_scale = static_cast<float>(
+        loader.get_metadata_float(arch + ".expert_weights_scale", 2.45f));
+    cfg.expert_feed_forward_length = static_cast<int>(
+        loader.get_metadata_int(arch + ".expert_feed_forward_length", 768));
+    cfg.expert_shared_feed_forward_length = static_cast<int>(
+        loader.get_metadata_int(arch + ".expert_shared_feed_forward_length", 1536));
+    cfg.expert_shared_count =
+        static_cast<int>(loader.get_metadata_int(arch + ".expert_shared_count", 1));
+
+    LOG_INFO("olala: layers=" + std::to_string(cfg.num_layers) +
+             " M/V layer_types='" + cfg.layer_types + "'" +
+             " experts=" + std::to_string(cfg.n_expert) + "/" +
+             std::to_string(cfg.n_expert_used) +
+             " latent=" + std::to_string(cfg.moe_latent_size) +
+             " mimo_R=" + std::to_string(cfg.mamba_mimo_dim));
+    return cfg;
+}
+
 }  // namespace forge
