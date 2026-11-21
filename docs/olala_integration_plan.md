@@ -53,7 +53,10 @@ num_rope_angles=32, tpa_rank=4, attn_logit_softcapping=150, zero_centered_gamma=
    输入投影/离散化/rotary/state sweep 全部实现。对照 golden
    `m_00_06_kernel_out` corr=0.9999（逐 token 0.9987-1.0），投影 qf/kf/vf corr=1.0。
    验证工具 `olala-m3-check`。
-2. Diff-TPA-V2 注意力（下一轮实现，数学已分析）
+2. **Diff-TPA-V2 注意力 ✅**（提交 c5484df）：OlalaVAttention，低秩 TPA K/V、
+   token shift、QK norm、scalable softmax、causal attention+softcap、差分门控。
+   对照 golden layer-4 y_attn corr=0.9999996（逐 token 1.0），qproj/Kraw corr~1.0。
+   验证工具 `olala-v-check`。
    - 维度：n_head=48(36 signal+12 noise), n_kv=12(noise), rank=4, head_dim=128, snr=3
    - 9 个投影：wq[1536,6144], wa_k/wa_v[1536,48], wb_k/wb_v[1536,512],
      shift_k/shift_v[1536,12], lambda[1536,12], gate[1536,4608]
