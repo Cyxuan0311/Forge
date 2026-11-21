@@ -316,6 +316,8 @@ add_library(
   src/inference/layers/mellum_moe.cpp
   src/inference/layers/qwen35_recurrent_memory.cpp
   src/inference/layers/bailingmoe3_recurrent_memory.cpp
+  src/inference/layers/olala_mamba3_memory.cpp
+  src/inference/layers/olala_mamba3.cpp
   src/inference/layers/qwen35_rope.cpp
   src/inference/layers/qwen35_full_attention.cpp
   src/inference/layers/qwen35_linear_attention.cpp
@@ -767,6 +769,9 @@ target_include_directories(
                         ${CMAKE_CURRENT_SOURCE_DIR}/src/inspect)
 target_link_libraries(forge-inspect PRIVATE forge_inspect forge_model
                                             forge_core forge_ops forge_infer)
+
+add_executable(olala-m3-check tools/olala_m3_check.cpp)
+target_link_libraries(olala-m3-check PRIVATE forge_model forge_core forge_ops forge_infer)
 
 # ---- Python bindings ----
 if(FORGE_BUILD_PYTHON)
