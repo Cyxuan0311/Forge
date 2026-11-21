@@ -112,12 +112,34 @@
 - **CUDA 端 extract_cols 用 `cudaMemcpy2DAsync`** device-to-device 提取列，
   避免 offload 下每个 mHC sublayer 的 D2H→host→H2D 往返。
 
-**推荐运行配置**：本机 RTX 4050 Laptop (6GB) 用 `-ngl 16`（前 16 层 offload，
-显存刚好用尽），decode ~0.5s/tok；`-ngl 4` 仅 ~1.9s/tok；纯 CPU 仍较慢。
-输出均为 " Paris. The Eiffel Tower..."。
+### Phase 8 — GPU offload 配置优化（实测）
+关键发现：默认配置 KV cache 预分配 3GB（f16, max_seq=17664），挤占显存。
+用小 context + q8_0 KV cache 可大幅减少 KV 占用，从而 offload 更多层：
+
+- **最佳实测配置**：`-ngl 28 -c 4096 --kv-cache-dtype q8_0`
+  → prefill **1.5s**（默认 -c 的 -ngl 16 是 64s，~40x），decode ~0.7s/tok，
+  输出正确 " Paris. The Eiffel Tower..."。
+- 对比数据（5-token prompt, 8 gen）：
+  - `-ngl 16` 默认 -c：prefill 64s, decode 442ms/tok
+  - `-ngl 16 -c 4096`：prefill 21s, decode 349ms/tok
+  - `-ngl 28 -c 4096 f16`：prefill 6.6s, decode 719ms/tok
+  - `-ngl 28 -c 4096 q8_0`：prefill 1.5s, decode 712ms/tok
+- 结论：**prefill 收益主要来自更多层 offload；decode 反而随层数略降**
+  （GPU 层的 per-token kernel launch / 同步开销累积）。短请求选 -ngl 28，
+  长生成选 -ngl 16 更优。
+
+**诊断到的剩余 GPU 瓶颈（未修复，改动风险高）**：
+- loop 第二遍执行层 28-51 复用存储块 4-27 的权重（在 GPU），但
+  `layer_device_target(i)` 按执行层索引判断，把 28-51 标为 CPU →
+  这些层的 GDN/FFN 实际走 CPU（profile 里 `fp32_gemv_avx2`/`q4_k_gemm` 大量出现）。
+- 曾尝试给 SensenovaLoopEngine 加 device 映射 override 让 28-51 跟随权重设备，
+  但触发 `CUDA malloc failed: illegal memory access`（loop 别名层的 state/KV
+  设备分配与权重 alias 不一致），已撤销。正确修复需同时处理 state/KV 的设备
+  分配与别名语义，改动面大。
 
 ### 已知限制 / 后续优化
-- 6GB 显存放不下全量权重；`-ngl 16` 是本机上限（vram 用尽）。
+- 6GB 显存放不下全量权重；`-ngl 28 -c 4096 q8_0` 是本机 prefill 最优配置。
+- decode 的 0.7s/tok 主要受 loop 别名层设备错配 + GPU 小算子 launch 开销限制。
 - prefill 仍在 CPU 主导（~80s for 5 tokens on this machine），是下一个优化点：
   主要是 FFN/attention 的量化 GEMM 和 GDN 标量递推。
 - `Tensor::slice` 的部分列 stride 计算仍是隐患（本引擎已用 extract_cols 规避）；
