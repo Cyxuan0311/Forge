@@ -53,7 +53,17 @@ num_rope_angles=32, tpa_rank=4, attn_logit_softcapping=150, zero_centered_gamma=
    输入投影/离散化/rotary/state sweep 全部实现。对照 golden
    `m_00_06_kernel_out` corr=0.9999（逐 token 0.9987-1.0），投影 qf/kf/vf corr=1.0。
    验证工具 `olala-m3-check`。
-2. Diff-TPA-V2 注意力（进行中）
+2. Diff-TPA-V2 注意力（下一轮实现，数学已分析）
+   - 维度：n_head=48(36 signal+12 noise), n_kv=12(noise), rank=4, head_dim=128, snr=3
+   - 9 个投影：wq[1536,6144], wa_k/wa_v[1536,48], wb_k/wb_v[1536,512],
+     shift_k/shift_v[1536,12], lambda[1536,12], gate[1536,4608]
+   - TPA：K = A(rank,n_kv) × B(rank,head_dim) / rank，V 同理（低秩张量积注意力）
+   - K/V 用 token-shift（shift_k/shift_v + 上一步 recurrent state），存 factored TPA 因子到 KV cache
+   - Q：wq 投影 + q_norm；K_norm；scalable softmax：q *= softmax_scaler[h]·log(min(pos+1,32768))
+   - 注意力：标准 scaled dot-product（kq_scale=1/head_dim）+ softcap(150) tanh
+   - 差分门控 `ggml_olala_diff_gate`：signal(36头) - lambda(12)·noise(12)，再 × gate(silu)
+   - 输出：wo[6144,1536] 投影
+   - 参考：olala.cpp build_olala_v_mixer 3419-3620 + ggml_olala_tpa_prep/diff_gate 算子
 3. Geodesic 残差
 4. Latent MoE（复用现有 MoE 组件 + sigmoid gating + DeepSeek bias + shared expert）
 
