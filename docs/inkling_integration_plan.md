@@ -64,6 +64,23 @@ Source: downloaded via codeload tarball to `/tmp/ink_ref` (git clone times out o
 - [ ] CUDA operators + validation
 - [ ] End-to-end forge-cli CPU + CUDA
 
+## Latest validation (commit 6ea4ab6)
+- Golden logits tool: `/tmp/ink_ref/build/bin/ink_dump "Hi" 1 /tmp/g`, C API with
+  `llama_batch_ext` (this fork renamed the batch API). Golden "Hi" top-1 = `,`(11).
+- Forge `forge-cli -p "Hi"` logits vs golden: corr ~0.62, golden top-1 ranked #3.
+  Full prompt "The capital of France is" still emits non-coherent text — numeric
+  alignment is NOT complete. MoE output is ~4.5x too small (golden L0 MoE rms
+  1.47 vs Forge 0.32); expert weights/Q2_0 dequant verified bit-exact, so the
+  residual divergence is in attention/residual/routing details.
+- Perf: CPU ~35 s/token on this 6 GB machine (naive FP32, per-expert dequant).
+  Needs quantized GEMV + CUDA offload (7.2 GB > 6 GB VRAM, so partial offload).
+
+## Remaining work
+1. Finish numeric alignment: dump/compare L0 attention output (`attn_out`) and
+   MoE gate/up/down against golden; suspected scale/residual ordering.
+2. CUDA kernels for Q2_0/NVFP4 dequant + attention + MoE; partial offload.
+3. Performance (batch experts, cached dequant, avoid per-layer 4 GB FP32).
+
 ## Debugging notes
 - Forge reverses GGUF tensor dims; data stays [out, in] row-major. gemv must
   index W[o*in + k]. attn_gate projects to n_head*head_dim (3072), NOT n_embd.
