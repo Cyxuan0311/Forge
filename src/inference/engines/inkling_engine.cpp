@@ -397,6 +397,25 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
             auto& lc = g_cache[ip];
             auto& st = layers_[il];
 
+            // ---- capture prelude / restart at first core layer ----
+            if (in_core && ip == core_start) {
+                if (pass == 0) {
+                    prelude_cur = x;
+                    prelude_blocks = current_blocks;
+                } else {
+                    // llama.cpp: bank = blocks[prelude_blocks.size()+1:] — the
+                    // previous pass's core block outputs (skip the first core block,
+                    // which is re-entered); bank_last = previous pass output.
+                    prev_pass_last = x;
+                    size_t skip = prelude_blocks.size() + 1;
+                    prev_pass_blocks.clear();
+                    if (skip < current_blocks.size())
+                        prev_pass_blocks.assign(current_blocks.begin() + skip, current_blocks.end());
+                    x = prelude_cur;
+                    current_blocks = prelude_blocks;
+                }
+            }
+
             // ---- cross-pass messages (pass > 0) ----
             std::vector<float> msg_q, msg_k, msg_v, msg_mlp;
             if (in_core && pass > 0 && !prev_pass_blocks.empty()) {
@@ -419,29 +438,26 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
                 if (m_kv.size()>=2) { msg_k=m_kv[0]; msg_v=m_kv[1]; }
             }
 
-            // ---- capture prelude / restart at first core layer ----
-            if (in_core && ip == core_start) {
-                if (pass == 0) {
-                    prelude_cur = x;
-                    prelude_blocks = current_blocks;
-                } else {
-                    // bank = previous pass core-layer outputs; restart from prelude.
-                    prev_pass_last = x;
-                    x = prelude_cur;
-                    current_blocks = prelude_blocks;
-                }
-            }
-
             std::vector<float> inp = x;
             bool is_swa = (ip < (int)cfg.swa_layers.size() && cfg.swa_layers[ip] == 1);
 
             // ---- depth residual mix (llama.cpp mix(blocks, cur, attn_res_query)) ----
-            int n_q = is_swa ? 1 : 3;
+            // With cross-pass messages, SWA layers also carry 3 distinct inputs
+            // (Q/K/V) because each is mixed with its own message.
+            bool has_msg = !msg_q.empty();
+            int n_q = (is_swa && !has_msg) ? 1 : 3;
             std::vector<std::vector<float>> mixed_inputs(n_q, inp);
             auto arq_t = weights_.layers[ip].get("attn_res_query");
             if (stored_has_arq(ip) && !current_blocks.empty()) {
                 auto arq = to_f32(arq_t);
-                if (!arq.empty()) depth_mix(current_blocks, inp, arq, n_q, n_embd, mixed_inputs);
+                if (!arq.empty()) {
+                    // gold: SWA uses view index 0 for all j; full uses 0/1/2
+                    int arq_nq = is_swa ? 1 : 3;
+                    std::vector<std::vector<float>> arq_mix;
+                    depth_mix(current_blocks, inp, arq, arq_nq, n_embd, arq_mix);
+                    for (int j = 0; j < n_q; ++j)
+                        mixed_inputs[j] = arq_mix[is_swa ? 0 : j];
+                }
             }
 
             // ---- loop control on the (mixed) attention inputs ----
@@ -458,9 +474,15 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
 
             // ---- input norms ----
             std::vector<float> xq(n_embd), xk(n_embd), xv(n_embd);
-            if (is_swa) {
+            if (is_swa && !has_msg) {
                 rmsnorm_vec(mixed_inputs[0].data(), xq.data(), n_embd, lc.anorm.empty()?nullptr:lc.anorm.data(), kEps);
                 xk = xq; xv = xq;
+            } else if (is_swa) {
+                // SWA + messages: three separately controlled inputs, all with attn_norm
+                for (int j=0;j<3;++j) {
+                    float* dst = (j==0)?xq.data():(j==1)?xk.data():xv.data();
+                    rmsnorm_vec(mixed_inputs[j].data(), dst, n_embd, lc.anorm.empty()?nullptr:lc.anorm.data(), kEps);
+                }
             } else {
                 rmsnorm_vec(mixed_inputs[0].data(), xq.data(), n_embd, lc.qnorm.empty()?nullptr:lc.qnorm.data(), kEps);
                 rmsnorm_vec(mixed_inputs[1].data(), xk.data(), n_embd, lc.knorm.empty()?nullptr:lc.knorm.data(), kEps);
@@ -668,7 +690,7 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
                 if (df) { fwrite(moe.data(), sizeof(float), moe.size(), df); fclose(df); }
             }
             for(int i=0;i<n_embd;++i) x[i]+=moe[i];
-            if (in_core && ip > core_start && pass==0) prev_pass_blocks.push_back(x);
+
         }
 
         // ---- output ----
