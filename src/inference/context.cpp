@@ -1,5 +1,6 @@
 #include "forge/context.h"
 
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 
@@ -156,6 +157,13 @@ void InferenceContext::set_kv_cache_dtype(KVCacheDType dtype) {
 void InferenceContext::warmup() {
     if (!engine_) {
         LOG_WARN("InferenceContext::warmup: no engine, skipping");
+        return;
+    }
+    // Debug escape hatch: for numeric alignment dumps we need exactly one
+    // clean forward (the real prompt), not the dummy token-0 warmup passes
+    // that would otherwise overwrite step0 dumps.
+    if (std::getenv("INK_NO_WARMUP")) {
+        LOG_INFO("InferenceContext::warmup: skipped via INK_NO_WARMUP");
         return;
     }
 

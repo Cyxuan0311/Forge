@@ -105,7 +105,8 @@ void l2_clip_rows(const float* x, float* y, int n_heads, int hd, const float* sc
         float* yh = y + (size_t)h * hd;
         float ss = 0.f;
         for (int j = 0; j < hd; ++j) {
-            float v = xh[j] * (scale ? scale[j] : 1.f);
+            // scale is per-head-per-dim, Forge layout [n_head, hd]
+            float v = xh[j] * (scale ? scale[(size_t)h*hd + j] : 1.f);
             yh[j] = v;
             ss += v * v;
         }
@@ -337,6 +338,8 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
     const std::vector<float>& out_norm = s_out_norm;
     static std::vector<float> s_tok_norm;
     if (s_tok_norm.empty()) s_tok_norm = to_f32(model_.weights().get("token_embd_norm"));
+    static std::vector<float> s_out_res_q;
+    if (s_out_res_q.empty()) s_out_res_q = to_f32(model_.weights().get("output_res_query"));
     // log-scale tau for full-attention layers: 1 + alpha*log(max(1,(pos+1)/floor))
     auto tau_at = [&](int pos)->float {
         double p = (double)(pos+1)/(double)std::max(1.0f,cfg.log_scale_floor);
@@ -470,6 +473,23 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
             gemv_f32(lc.wk.data(), xk.data(), K.data(), n_kv*hd, n_embd);
             gemv_f32(lc.wv.data(), xv.data(), V.data(), n_kv*hd, n_embd);
             gemv_f32(lc.rel.data(), xq.data(), R.data(), n_head*rel_len, n_embd);
+
+            // ---- shortconv on K/V BEFORE clip/norm (llama.cpp order) ----
+            if (st.k_conv_state.empty()) st.k_conv_state.assign((lcache-1)*n_kv*hd, 0.f);
+            if (st.v_conv_state.empty()) st.v_conv_state.assign((lcache-1)*n_kv*hd, 0.f);
+            static std::vector<float> s_kdyn, s_vdyn;
+            const float* kdyn = nullptr, *vdyn = nullptr;
+            if (!is_swa) {
+                auto kdp = weights_.layers[ip].get("attn_k_conv_proj");
+                auto vdp = weights_.layers[ip].get("attn_v_conv_proj");
+                if (kdp) { s_kdyn = to_f32(kdp); std::vector<float> o(n_kv*lcache,0.f);
+                    gemv_f32(s_kdyn.data(), xk.data(), o.data(), n_kv*lcache, n_embd); s_kdyn = o; kdyn = s_kdyn.data(); }
+                if (vdp) { s_vdyn = to_f32(vdp); std::vector<float> o(n_kv*lcache,0.f);
+                    gemv_f32(s_vdyn.data(), xv.data(), o.data(), n_kv*lcache, n_embd); s_vdyn = o; vdyn = s_vdyn.data(); }
+            }
+            depthwise_conv(K.data(), lc.kconv.empty()?nullptr:lc.kconv.data(), st.k_conv_state, n_kv*hd, lcache, !is_swa, kdyn, hd);
+            depthwise_conv(V.data(), lc.vconv.empty()?nullptr:lc.vconv.data(), st.v_conv_state, n_kv*hd, lcache, !is_swa, vdyn, hd);
+
             // ---- clip Q/K/R and RMSNorm V AFTER conv (llama.cpp order) ----
             l2_clip_rows(Q.data(), Q.data(), n_head, hd, lc.qclip.empty()?nullptr:lc.qclip.data(), cfg.qk_clip);
             l2_clip_rows(K.data(), K.data(), n_kv, hd, nullptr, cfg.qk_clip);
@@ -485,23 +505,14 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
                 float inv=1.f/std::sqrt(ss/hd+kEps);
                 for (int j=0;j<hd;++j) vh[j]*=inv;
             }
-
-            // ---- shortconv on K/V (kernel = lcache, state keeps lcache-1) ----
-            if (st.k_conv_state.empty()) st.k_conv_state.assign((lcache-1)*n_kv*hd, 0.f);
-            if (st.v_conv_state.empty()) st.v_conv_state.assign((lcache-1)*n_kv*hd, 0.f);
-            // full-attention layers have input-dependent conv taps
-            static std::vector<float> s_kdyn, s_vdyn;
-            const float* kdyn = nullptr, *vdyn = nullptr;
-            if (!is_swa) {
-                auto kdp = weights_.layers[ip].get("attn_k_conv_proj");
-                auto vdp = weights_.layers[ip].get("attn_v_conv_proj");
-                if (kdp) { s_kdyn = to_f32(kdp); std::vector<float> o(n_kv*lcache,0.f);
-                    gemv_f32(s_kdyn.data(), xk.data(), o.data(), n_kv*lcache, n_embd); s_kdyn = o; kdyn = s_kdyn.data(); }
-                if (vdp) { s_vdyn = to_f32(vdp); std::vector<float> o(n_kv*lcache,0.f);
-                    gemv_f32(s_vdyn.data(), xv.data(), o.data(), n_kv*lcache, n_embd); s_vdyn = o; vdyn = s_vdyn.data(); }
+            if (il == 0 && std::getenv("INK_DUMP_L0")) {
+                FILE* f = fopen("/tmp/align_f/F_Q_L0.bin", "wb");
+                if (f) { fwrite(Q.data(), sizeof(float), Q.size(), f); fclose(f); }
+                f = fopen("/tmp/align_f/F_K_L0.bin", "wb");
+                if (f) { fwrite(K.data(), sizeof(float), K.size(), f); fclose(f); }
+                f = fopen("/tmp/align_f/F_V_L0.bin", "wb");
+                if (f) { fwrite(V.data(), sizeof(float), V.size(), f); fclose(f); }
             }
-            depthwise_conv(K.data(), lc.kconv.empty()?nullptr:lc.kconv.data(), st.k_conv_state, n_kv*hd, lcache, !is_swa, kdyn, hd);
-            depthwise_conv(V.data(), lc.vconv.empty()?nullptr:lc.vconv.data(), st.v_conv_state, n_kv*hd, lcache, !is_swa, vdyn, hd);
 
             // ---- write KV cache ----
             st.k_cache.insert(st.k_cache.end(), K.begin(), K.end());
@@ -526,7 +537,7 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
             }
             // sink logits
             std::vector<float> sink(n_head,0.f);
-            if (!lc.sink.empty()) gemv_f32(lc.sink.data(), mixed_inputs[0].data(), sink.data(), n_head, n_embd);
+            if (!lc.sink.empty()) gemv_f32(lc.sink.data(), xq.data(), sink.data(), n_head, n_embd);
 
             // ---- attention ----
             std::vector<float> attn(n_head*hd, 0.f);
@@ -559,11 +570,19 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
                 }
             }
 
+            if (il == 0 && std::getenv("INK_DUMP_L0")) {
+                FILE* f = fopen("/tmp/align_f/F_ATTNCORE_L0.bin", "wb");
+                if (f) { fwrite(attn.data(), sizeof(float), attn.size(), f); fclose(f); }
+            }
             // output gate: wqkv_gate projects to n_head*head_dim (same as attn output)
             const int n_qout = n_head*hd;
             std::vector<float> g(n_qout,0.f);
-            if(!lc.gate.empty()) gemv_f32(lc.gate.data(), mixed_inputs[0].data(), g.data(), n_qout, n_embd);
+            if(!lc.gate.empty()) gemv_f32(lc.gate.data(), xq.data(), g.data(), n_qout, n_embd);
             for(int i=0;i<n_qout;++i) attn[i]*=sigmoid_f(g[i]);
+            if (il == 0 && std::getenv("INK_DUMP_L0")) {
+                FILE* f = fopen("/tmp/align_f/F_GATED_L0.bin", "wb");
+                if (f) { fwrite(attn.data(), sizeof(float), attn.size(), f); fclose(f); }
+            }
             // wo projection: attn output [n_head*hd] -> n_embd
             std::vector<float> wo(n_embd,0.f);
             if(!lc.wo.empty()) gemv_f32(lc.wo.data(), attn.data(), wo.data(), n_embd, n_qout);
@@ -571,6 +590,10 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
             if (st.post_conv_state.empty()) st.post_conv_state.assign((lcache-1)*n_embd, 0.f);
             depthwise_conv(wo.data(), lc.postconv.empty()?nullptr:lc.postconv.data(),
                            st.post_conv_state, n_embd, lcache, false);
+            if (il == 0 && std::getenv("INK_DUMP_L0")) {
+                FILE* f = fopen("/tmp/align_f/F_ATTN_L0.bin", "wb");
+                if (f) { fwrite(wo.data(), sizeof(float), wo.size(), f); fclose(f); }
+            }
 
             // ---- residual ----
             if (ip % block_size == 0) {
@@ -598,6 +621,10 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
             }
             std::vector<float> fnorm(n_embd);
             rmsnorm_vec(ffn_in.data(), fnorm.data(), n_embd, lc.ffnnorm.empty()?nullptr:lc.ffnnorm.data(), kEps);
+            if (il == 0 && std::getenv("INK_DUMP_L0")) {
+                FILE* f = fopen("/tmp/align_f/F_MOEIN_L0.bin", "wb");
+                if (f) { fwrite(fnorm.data(), sizeof(float), fnorm.size(), f); fclose(f); }
+            }
             std::vector<float> logits(n_exp,0.f);
             if(!lc.gate_inp.empty()) gemv_f32(lc.gate_inp.data(), fnorm.data(), logits.data(), n_exp, n_embd);
             for(int e=0;e<n_exp;++e) logits[e]=sigmoid_f(logits[e])+(e<(int)lc.exp_b.size()?lc.exp_b[e]:0.f);
@@ -627,20 +654,30 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
                 float scale=lc.down_s.empty()?1.f:lc.down_s[e];
                 for(int j=0;j<n_embd;++j) moe[j]+=w*scale*dn[j];
             }
+            if (il == 0 && std::getenv("INK_DUMP_L0")) {
+                FILE* f = fopen("/tmp/align_f/F_MOE_L0.bin", "wb");
+                if (f) { fwrite(moe.data(), sizeof(float), moe.size(), f); fclose(f); }
+            }
             if (st.ffn_conv_state.empty()) st.ffn_conv_state.assign((lcache-1)*n_embd, 0.f);
             depthwise_conv(moe.data(), lc.ffnpostconv.empty()?nullptr:lc.ffnpostconv.data(),
                            st.ffn_conv_state, n_embd, lcache, false);
-            for(int i=0;i<n_embd;++i) x[i]+=moe[i];
-
+            // golden DUMP_Lxx captures ffn_out (MoE post-conv, before residual add)
             if (const char* ld = std::getenv("INK_DUMP_LAYER")) {
                 char fn[256]; snprintf(fn, sizeof(fn), "%s/DUMP_L%02d.step%d.bin", ld, il, ti);
                 FILE* df = fopen(fn, "wb");
-                if (df) { fwrite(x.data(), sizeof(float), x.size(), df); fclose(df); }
+                if (df) { fwrite(moe.data(), sizeof(float), moe.size(), df); fclose(df); }
             }
+            for(int i=0;i<n_embd;++i) x[i]+=moe[i];
             if (in_core && ip > core_start && pass==0) prev_pass_blocks.push_back(x);
         }
 
         // ---- output ----
+        // llama.cpp: cur = reshape(mix(blocks, cur, output_res_query))
+        if (!s_out_res_q.empty()) {
+            std::vector<std::vector<float>> omix;
+            depth_mix(current_blocks, x, s_out_res_q, 1, n_embd, omix);
+            if (!omix.empty()) x = omix[0];
+        }
         rmsnorm_vec(x.data(), x.data(), n_embd, out_norm.empty()?nullptr:out_norm.data(), kEps);
         std::vector<float> logits(vocab,0.f);
         if(!out_w.empty()) gemv_f32(out_w.data(), x.data(), logits.data(), vocab, n_embd);

@@ -671,6 +671,8 @@ bool Model::load_from_loader(ModelLoader& loader, const std::vector<DeviceType>&
             if (config_.arch_type == "inkling2") {
                 if (auto t = load_tensor("token_embd_norm.weight", emb_dev))
                     weight_store_.set("token_embd_norm", t);
+                if (auto t = load_tensor("output_res_query.weight", last_layer_dev))
+                    weight_store_.set("output_res_query", t);
                 if (auto t = load_tensor("loop_res_query.weight", last_layer_dev))
                     weight_store_.set("loop_res_query", t);
                 if (auto t = load_tensor("loop_kv_res_query.weight", last_layer_dev))
