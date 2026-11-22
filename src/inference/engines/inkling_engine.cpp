@@ -685,7 +685,7 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
                            st.ffn_conv_state, n_embd, lcache, false);
             // golden DUMP_Lxx captures ffn_out (MoE post-conv, before residual add)
             if (const char* ld = std::getenv("INK_DUMP_LAYER")) {
-                char fn[256]; snprintf(fn, sizeof(fn), "%s/DUMP_L%02d.step%d.bin", ld, il, ti);
+                char fn[256]; snprintf(fn, sizeof(fn), "%s/DUMP_L%02d.t%d.bin", ld, il, ti);
                 FILE* df = fopen(fn, "wb");
                 if (df) { fwrite(moe.data(), sizeof(float), moe.size(), df); fclose(df); }
             }
