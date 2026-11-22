@@ -248,6 +248,17 @@ struct ModelConfig {
     // Offset between the first and second visit of the looped block (stored
     // blocks are aliased). 0 when no loop.
     int loop_shift = 0;
+
+    // ---- Inkling2: relative-position attention + looped core ----
+    float qk_clip = 0.0f;             // attention.qk_clip (L2 clip on Q/K)
+    float relative_clip = 0.0f;       // attention.relative_clip (L2 clip on R)
+    int relative_length = 0;          // attention.relative_length (R dim per head)
+    int relative_extent = 0;          // attention.relative_extent (bias table rows)
+    float log_scale_alpha = 0.0f;     // attention.log_scale_alpha
+    float log_scale_floor = 0.0f;     // attention.log_scale_floor
+    int attn_res_block_size = 0;      // attn_res.block_size
+    int loop_gate_rank = 0;           // loop.gate_rank
+    int loop_phys_layers = 0;         // number of physical layers (0 = no loop); execution layers = num_layers
 };
 
 class WeightStore {

@@ -740,6 +740,14 @@ bool Model::load_from_loader(ModelLoader& loader, const std::vector<DeviceType>&
                 i >= config_.loop_start + config_.loop_shift &&
                 i < config_.loop_start + config_.loop_count * config_.loop_shift)
                 stored = i - config_.loop_shift;
+            // Inkling2: 48 execution visits share 24 physical layers; core
+            // visits [6,18) are re-entered num_loops times.
+            const bool is_inkling2 = (config_.arch_type == "inkling2");
+            if (is_inkling2 && config_.loop_phys_layers > 0 && i >= config_.loop_phys_layers) {
+                const int n_core = config_.loop_end - config_.loop_start;
+                if (n_core > 0)
+                    stored = config_.loop_start + (i - config_.loop_phys_layers) % n_core;
+            }
             std::string blk = "blk." + std::to_string(stored);
             std::string base = "layers." + std::to_string(i);
             DeviceType layer_dev = layer_devices[i];
@@ -1162,6 +1170,58 @@ bool Model::load_from_loader(ModelLoader& loader, const std::vector<DeviceType>&
                 set_if(base + ".kv_a_proj", blk + ".attn_kv_a.weight");
                 set_if(base + ".kv_b_proj", blk + ".attn_kv_b.weight");
                 set_if(base + ".wo", blk + ".attn_output.weight");
+            } else if (is_inkling2) {
+                // Inkling-2-Mini: hybrid SWA/full attention + MoE + shortconv.
+                const bool is_swa = (i < (int)config_.swa_layers.size() && config_.swa_layers[i] == 1);
+                // Norms: SWA layers share one attn_norm; full layers have separate q/k/v norms.
+                if (is_swa) {
+                    set_norm_if(base + ".attn_norm", blk + ".attn_norm.weight");
+                } else {
+                    set_norm_if(base + ".attn_q_norm", blk + ".attn_q_inp_norm.weight");
+                    set_norm_if(base + ".attn_k_norm", blk + ".attn_k_inp_norm.weight");
+                    set_norm_if(base + ".attn_v_norm", blk + ".attn_v_inp_norm.weight");
+                }
+                set_norm_if(base + ".ffn_norm", blk + ".ffn_norm.weight");
+                // Attention projections
+                set_if(base + ".wq", blk + ".attn_q.weight");
+                set_if(base + ".wk", blk + ".attn_k.weight");
+                set_if(base + ".wv", blk + ".attn_v.weight");
+                set_if(base + ".wo", blk + ".attn_output.weight");
+                set_if(base + ".attn_gate", blk + ".attn_gate.weight");
+                set_if(base + ".attn_q_clip", blk + ".attn_q_clip.weight");
+                set_if(base + ".attn_rel", blk + ".attn_rel.weight");
+                set_if(base + ".attn_rel_bias", blk + ".attn_rel_bias.weight");
+                set_if(base + ".attn_rel_clip", blk + ".attn_rel_clip.weight");
+                set_if(base + ".attn_sink_proj", blk + ".attn_sink_proj.weight");
+                // shortconv (causal depthwise conv)
+                set_if(base + ".attn_k_conv", blk + ".attn_k_conv.weight");
+                set_if(base + ".attn_v_conv", blk + ".attn_v_conv.weight");
+                set_if(base + ".attn_post_conv", blk + ".attn_post_conv.weight");
+                if (!is_swa) {
+                    set_if(base + ".attn_k_conv_proj", blk + ".attn_k_conv_proj.weight");
+                    set_if(base + ".attn_v_conv_proj", blk + ".attn_v_conv_proj.weight");
+                }
+                // attention-residual / ffn-residual mix queries
+                if (stored > 0) set_if(base + ".attn_res_query", blk + ".attn_res_query.weight");
+                set_if(base + ".ffn_res_query", blk + ".ffn_res_query.weight");
+                set_if(base + ".ffn_post_conv", blk + ".ffn_post_conv.weight");
+                // MoE
+                set_if(base + ".ffn_gate_inp", blk + ".ffn_gate_inp.weight");
+                set_if(base + ".ffn_exp_probs_b", blk + ".exp_probs_b.bias");
+                set_if(base + ".ffn_gate_up_exps", blk + ".ffn_gate_up_exps.weight");
+                set_if(base + ".ffn_gate_up_exps_s", blk + ".ffn_gate_up_exps.scale");
+                set_if(base + ".ffn_down_exps", blk + ".ffn_down_exps.weight");
+                set_if(base + ".ffn_down_exps_s", blk + ".ffn_down_exps.scale");
+                // loop message controllers (core layers only)
+                if (stored >= config_.loop_start && stored < config_.loop_end) {
+                    static const char* mods[4] = {"attn", "k", "v", "mlp"};
+                    for (int m = 0; m < 4; ++m) {
+                        std::string p = std::string(".loop_") + mods[m] + "_";
+                        set_if(base + p + "down", blk + p + "down.weight");
+                        set_if(base + p + "gain", blk + p + "gain.weight");
+                        set_if(base + p + "forget", blk + p + "forget.weight");
+                    }
+                }
             } else if (config_.arch_type == "phimoe") {
                 // phimoe: standard GQA attention weights + biases (attn_output.bias,
                 // attn_norm.bias, ffn_norm.bias) + MoE expert weights.

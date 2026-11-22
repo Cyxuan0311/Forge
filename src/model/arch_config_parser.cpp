@@ -1411,6 +1411,63 @@ ModelConfig parse_hunyuan_dense_config(ModelLoader& loader, const std::string& a
 // geodesic residual. Each block is mixer -> geodesic -> MoE -> geodesic; there
 // is no final norm (lm_head directly follows the last block).
 // ============================================================================
+// Inkling-2-Mini: looped (24 physical layers -> 48 visits) MoE transformer with
+// hybrid SWA/full attention, relative-position logits + learned sinks, shortconv,
+// and cross-pass message controllers. No RoPE.
+ModelConfig parse_inkling2_config(ModelLoader& loader, const std::string& arch) {
+    auto cfg = parse_common_gguf_config(loader, arch);
+    cfg.tie_embeddings = false;
+    cfg.use_gqa = true;
+    cfg.ffn_type = FFNType::MoE;
+    cfg.rope_type = RopeType::None;
+    cfg.final_norm = true;
+
+    // block_count in this GGUF is the LOGICAL visit count (48). Keep all 48
+    // execution layers (each visit owns a KV/conv slot); weights are shared
+    // per physical layer via loop_phys_layers when the model loads tensors.
+    cfg.loop_start = static_cast<int>(loader.get_metadata_int(arch + ".loop.core_start", 0));
+    cfg.loop_end = static_cast<int>(loader.get_metadata_int(arch + ".loop.core_end", 0));
+    cfg.loop_count = static_cast<int>(loader.get_metadata_int(arch + ".num_loops", 1));
+    cfg.loop_gate_rank = static_cast<int>(loader.get_metadata_int(arch + ".loop.gate_rank", 0));
+    if (cfg.loop_count > 1 && cfg.loop_end > cfg.loop_start) {
+        cfg.loop_phys_layers = cfg.num_layers - (cfg.loop_count - 1) * (cfg.loop_end - cfg.loop_start);
+    }
+
+    cfg.attn_res_block_size = static_cast<int>(loader.get_metadata_int(arch + ".attn_res.block_size", 6));
+    cfg.qk_clip = static_cast<float>(loader.get_metadata_float(arch + ".attention.qk_clip", 0.0));
+    cfg.relative_clip = static_cast<float>(loader.get_metadata_float(arch + ".attention.relative_clip", 0.0));
+    cfg.relative_length = static_cast<int>(loader.get_metadata_int(arch + ".attention.relative_length", 0));
+    cfg.relative_extent = static_cast<int>(loader.get_metadata_int(arch + ".attention.relative_extent", 0));
+    cfg.log_scale_alpha = static_cast<float>(loader.get_metadata_float(arch + ".attention.log_scale_alpha", 0.0));
+    cfg.log_scale_floor = static_cast<float>(loader.get_metadata_float(arch + ".attention.log_scale_floor", 0.0));
+    cfg.n_swa = static_cast<int>(loader.get_metadata_int(arch + ".attention.sliding_window", 0));
+
+    auto pattern = loader.get_metadata_int_array(arch + ".attention.sliding_window_pattern", {});
+    if (!pattern.empty()) cfg.swa_layers = pattern;
+
+    // head counts are per-layer arrays in this GGUF; get_metadata_int cannot read arrays.
+    auto head_arr = loader.get_metadata_int_array(arch + ".attention.head_count", {});
+    auto kv_arr = loader.get_metadata_int_array(arch + ".attention.head_count_kv", {});
+    if (!head_arr.empty()) cfg.num_heads = head_arr[0];
+    if (!kv_arr.empty()) {
+        cfg.num_kv_heads = kv_arr[0];
+        cfg.num_kv_heads_per_layer.assign(kv_arr.begin(), kv_arr.end());
+    }
+
+    cfg.n_expert = static_cast<int>(loader.get_metadata_int(arch + ".expert_count", 128));
+    cfg.n_expert_used = static_cast<int>(loader.get_metadata_int(arch + ".expert_used_count", 8));
+    cfg.expert_feed_forward_length = static_cast<int>(loader.get_metadata_int(arch + ".expert_feed_forward_length", 1152));
+    cfg.moe_weights_scale = static_cast<float>(loader.get_metadata_float(arch + ".expert_weights_scale", 8.0));
+    cfg.moe_gating_func = 2;  // SIGMOID
+
+    cfg.situ_beta = static_cast<float>(loader.get_metadata_float(arch + ".activation.situ_beta", 4.0));
+    cfg.situ_linear_beta = static_cast<float>(loader.get_metadata_float(arch + ".activation.situ_linear_beta", 25.0));
+    cfg.shortconv_l_cache = static_cast<int>(loader.get_metadata_int(arch + ".shortconv.l_cache", 4));
+    cfg.f_final_logit_softcapping = static_cast<float>(loader.get_metadata_float(arch + ".final_logit_softcapping", 30.0));
+
+    return cfg;
+}
+
 ModelConfig parse_olala_config(ModelLoader& loader, const std::string& arch) {
     auto cfg = parse_common_gguf_config(loader, arch);
     cfg.tie_embeddings = false;

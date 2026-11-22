@@ -291,6 +291,10 @@ static WeightInitAutoRegister _winit_olala("olala", init_olala_layer_weights);
 static ArchCapabilityAutoRegister _cap_olala("olala",
                                     ArchCapability{.use_gqa = true, .use_ssm = true});
 
+// Inkling-2-Mini (looped MoE transformer). Config parser and GGUF weight mapping
+// only for now; the dedicated engine is added in a later stage.
+static ConfigParserAutoRegister _cfg_inkling2("inkling2", parse_inkling2_config);
+
 // ============================================================================
 // Spark-X2.5 (iFlytek SparkLLM: mixed SWA/full attention, dual RoPE,
 // per-head sigmoid output gate, GeGLU, tied embeddings)
