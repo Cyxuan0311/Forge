@@ -1,0 +1,664 @@
+#include "forge/engines/inkling_engine.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <stdexcept>
+#include <vector>
+#include <chrono>
+
+#include "forge/operator_embedding.h"
+#include "forge/operator_matmul.h"
+#include "forge/operator_norm.h"
+#include "forge/inference/tensor_device_utils.h"
+#include "cpu/common/dequant.h"
+#include "forge/quant_traits.h"
+
+namespace forge {
+
+namespace {
+
+// Dequantize any tensor to a flat FP32 vector (host).
+std::vector<float> to_f32(const TensorPtr& t) {
+    std::vector<float> v;
+    if (!t) return v;
+    auto cpu = ensure_cpu(t);
+    if (!cpu) return v;
+    v.resize(cpu->numel());
+    if (cpu->dtype() == DataType::FP32) {
+        std::memcpy(v.data(), cpu->data(), cpu->numel() * sizeof(float));
+    } else if (cpu->dtype() == DataType::BF16) {
+        const uint16_t* b = static_cast<const uint16_t*>(cpu->data());
+        for (size_t i = 0; i < cpu->numel(); ++i) {
+            uint32_t u = (uint32_t)b[i] << 16;
+            std::memcpy(&v[i], &u, 4);
+        }
+    } else if (cpu->dtype() == DataType::FP16) {
+        const uint16_t* h = static_cast<const uint16_t*>(cpu->data());
+        for (size_t i = 0; i < cpu->numel(); ++i) {
+            uint32_t sign = (h[i] >> 15) & 1, exp = (h[i] >> 10) & 0x1f, mant = h[i] & 0x3ff;
+            uint32_t u;
+            if (exp == 0) u = (sign << 31) | (mant << 13);
+            else if (exp == 31) u = (sign << 31) | 0x7f800000 | (mant << 13);
+            else u = (sign << 31) | ((exp + 112) << 23) | (mant << 13);
+            std::memcpy(&v[i], &u, 4);
+        }
+    } else {
+        auto fn = get_dequant_row_fn(cpu->dtype());
+        if (!fn) return v;
+        const int64_t rows_dim = cpu->ndim() >= 2 ? cpu->shape()[cpu->ndim() - 1] : cpu->numel();
+        const int K = (int)rows_dim;
+        const int nrows = (int)(cpu->numel() / rows_dim);
+        const uint8_t* qd = static_cast<const uint8_t*>(cpu->data());
+        for (int r = 0; r < nrows; ++r)
+            fn(qd, v.data() + (size_t)r * K, K, r);
+    }
+    return v;
+}
+
+inline float sigmoid_f(float x) { return 1.0f / (1.0f + std::exp(-x)); }
+
+// Dequantize one expert slab [out, in] of a Forge 3D [n_expert, out, in] tensor.
+std::vector<float> dequant_expert(const TensorPtr& t, int expert, int out, int in) {
+    std::vector<float> v((size_t)out * in);
+    if (!t) return v;
+    auto cpu = ensure_cpu(t);
+    if (!cpu) return v;
+    DataType dt = cpu->dtype();
+    if (dt == DataType::FP32) {
+        size_t off = (size_t)expert * out * in;
+        std::memcpy(v.data(), (const float*)cpu->data() + off, v.size()*sizeof(float));
+        return v;
+    }
+    auto fn = get_dequant_row_fn(dt);
+    if (!fn) return v;
+    const size_t slab_bytes = compute_quantized_bytes((int64_t)out * in, dt);
+    const uint8_t* qd = static_cast<const uint8_t*>(cpu->data()) + (size_t)expert * slab_bytes;
+    for (int r = 0; r < out; ++r)
+        fn(qd, v.data() + (size_t)r*in, in, r);
+    return v;
+}
+
+// y = W * x, W stored row-major [out, in]: W[o*in + k].
+void gemv_f32(const float* W, const float* x, float* y, int out, int in) {
+    for (int o = 0; o < out; ++o) {
+        const float* wr = W + (size_t)o * in;
+        float s = 0.f;
+        for (int k = 0; k < in; ++k) s += wr[k] * x[k];
+        y[o] = s;
+    }
+}
+
+// RMS norm of a vector, returns FP32.
+void rmsnorm_vec(const float* x, float* y, int n, const float* w, float eps) {
+    float ss = 0.f;
+    for (int i = 0; i < n; ++i) ss += x[i] * x[i];
+    float inv = 1.0f / std::sqrt(ss / n + eps);
+    for (int i = 0; i < n; ++i) y[i] = x[i] * inv * (w ? w[i] : 1.f);
+}
+
+// L2 clip each "head" row of length hd to at most `threshold`, after per-channel scale.
+void l2_clip_rows(const float* x, float* y, int n_heads, int hd, const float* scale, float threshold) {
+    for (int h = 0; h < n_heads; ++h) {
+        const float* xh = x + (size_t)h * hd;
+        float* yh = y + (size_t)h * hd;
+        float ss = 0.f;
+        for (int j = 0; j < hd; ++j) {
+            float v = xh[j] * (scale ? scale[j] : 1.f);
+            yh[j] = v;
+            ss += v * v;
+        }
+        float norm = std::sqrt(ss) + 1e-6f;
+        float factor = std::min(1.0f, threshold / norm);
+        for (int j = 0; j < hd; ++j) yh[j] *= factor;
+    }
+}
+
+void softmax_vec(float* x, int n) {
+    float mx = x[0];
+    for (int i = 1; i < n; ++i) mx = std::max(mx, x[i]);
+    float sum = 0.f;
+    for (int i = 0; i < n; ++i) { x[i] = std::exp(x[i] - mx); sum += x[i]; }
+    for (int i = 0; i < n; ++i) x[i] /= sum;
+}
+
+// llama.cpp mix(): softmax attention over block outputs + current state.
+void depth_mix(const std::vector<std::vector<float>>& blocks,
+               const std::vector<float>& cur,
+               const std::vector<float>& query, int n_q, int n_embd,
+               std::vector<std::vector<float>>& out) {
+    int nb = (int)blocks.size() + 1;
+    if (cur.empty() || n_q <= 0 || n_embd <= 0) return;
+    std::vector<std::vector<float>> states(nb, std::vector<float>(n_embd));
+    for (int i = 0; i < nb-1; ++i)
+        rmsnorm_vec(blocks[i].data(), states[i].data(), n_embd, nullptr, 1e-6f);
+    rmsnorm_vec(cur.data(), states[nb-1].data(), n_embd, nullptr, 1e-6f);
+    out.assign(n_q, std::vector<float>(n_embd, 0.f));
+    float inv_sqrt = 1.f/std::sqrt((float)n_embd);
+    for (int j = 0; j < n_q; ++j) {
+        const float* q = query.data() + (size_t)j*n_embd;
+        std::vector<float> scores(nb); float mx=-1e30f;
+        for (int i = 0; i < nb; ++i) {
+            float sc=0.f; for(int k=0;k<n_embd;++k) sc+=q[k]*states[i][k];
+            sc*=inv_sqrt; scores[i]=sc; if(sc>mx) mx=sc;
+        }
+        float sum=0.f;
+        for(int i=0;i<nb;++i){ scores[i]=std::exp(scores[i]-mx); sum+=scores[i]; }
+        for(int i=0;i<nb;++i){
+            float p=scores[i]/sum;
+            for(int k=0;k<n_embd;++k) out[j][k]+=p*states[i][k];
+        }
+    }
+}
+
+// causal depthwise conv: out[c] = sum_t seq[t,c]*w[t,c], seq = [state; cur].
+void depthwise_conv(float* cur, const float* w, std::vector<float>& state,
+                    int chans, int lcache, bool dynamic,
+                    const float* dyn_w = nullptr, int head_dim = 0) {
+    if (!w || lcache <= 1) return;
+    std::vector<float> seq((size_t)lcache*chans, 0.f);
+    for (int t = 0; t < lcache-1; ++t)
+        for (int c = 0; c < chans; ++c) seq[(size_t)t*chans+c] = state[(size_t)t*chans+c];
+    for (int c = 0; c < chans; ++c) seq[(size_t)(lcache-1)*chans+c] = cur[c];
+    std::vector<float> out(chans, 0.f);
+    std::vector<float> cur_input(chans);
+    for (int c = 0; c < chans; ++c) cur_input[c] = cur[c];
+    for (int t = 0; t < lcache; ++t)
+        // Forge weight layout is [chans, lcache] (reversed GGUF [lcache, chans]).
+        for (int c = 0; c < chans; ++c) out[c] += seq[(size_t)t*chans+c] * w[(size_t)c*lcache+t];
+    // dynamic input-dependent taps (full-attention layers): tap[lag, head]
+    if (dynamic && dyn_w && head_dim > 0) {
+        int n_heads = chans / head_dim;
+        for (int lag = 0; lag < lcache; ++lag)
+            for (int c = 0; c < chans; ++c) {
+                int h = c / head_dim;
+                out[c] += seq[(size_t)(lcache-1-lag)*chans+c] * dyn_w[(size_t)h*lcache+lag];
+            }
+    }
+    // llama.cpp convolve(): out = scale(cur + conv, 1/sqrt((dynamic?2:1)*n_conv+1))
+    float inv = 1.0f/std::sqrt((float)((dynamic?2:1)*lcache + 1));
+    for (int c = 0; c < chans; ++c) cur[c] = (cur[c] + out[c]) * inv;
+    for (int t = 0; t < lcache-2; ++t)
+        for (int c = 0; c < chans; ++c) state[(size_t)t*chans+c] = state[(size_t)(t+1)*chans+c];
+    for (int c = 0; c < chans; ++c) state[(size_t)(lcache-2)*chans+c] = out[c];
+    (void)cur_input;
+}
+
+static bool stored_has_arq(int p) { return p > 0; }
+
+// llama.cpp control(): (1 - tanh(F h))*cur + tanh(G h)*msg,
+// h = rms_norm([rms(cur); rms(msg)] @ D), D/G/F are rank-r gates.
+void loop_control(float* cur, const std::vector<float>& msg,
+                  const std::vector<float>& down, const std::vector<float>& gain,
+                  const std::vector<float>& forget, int n_embd, int rank) {
+    if (msg.empty() || down.empty() || gain.empty() || forget.empty()) return;
+    if ((int)msg.size() < n_embd || (int)down.size() < rank*2*n_embd ||
+        (int)gain.size() < n_embd*rank || (int)forget.size() < n_embd*rank) return;
+    std::vector<float> h(2*n_embd);
+    rmsnorm_vec(cur, h.data(), n_embd, nullptr, 1e-6f);
+    rmsnorm_vec(msg.data(), h.data()+n_embd, n_embd, nullptr, 1e-6f);
+    rmsnorm_vec(h.data(), h.data(), 2*n_embd, nullptr, 1e-6f);
+    std::vector<float> hd(rank,0.f);
+    gemv_f32(down.data(), h.data(), hd.data(), rank, 2*n_embd);
+    std::vector<float> g(n_embd,0.f), f(n_embd,0.f);
+    gemv_f32(gain.data(), hd.data(), g.data(), n_embd, rank);
+    gemv_f32(forget.data(), hd.data(), f.data(), n_embd, rank);
+    for (int i=0;i<n_embd;++i) {
+        float fo=std::tanh(f[i]), ga=std::tanh(g[i]);
+        cur[i] = (1.f-fo)*cur[i] + ga*msg[i];
+    }
+}
+
+}  // namespace
+
+InklingEngine::InklingEngine(Model& model, InferenceContext& ctx)
+    : TransformerEngine(model, ctx) {
+    if (!init_weights())
+        throw std::runtime_error("InklingEngine: failed to initialize weights");
+    const auto& cfg = model_.config();
+    layers_.resize(cfg.num_layers);
+}
+
+bool InklingEngine::init_weights() {
+    const auto& cfg = model_.config();
+    if (!weights_.init(model_.weights(), cfg))
+        return false;
+    // Model-level weights
+    weights_.token_embedding = model_.weights().get("token_embedding");
+    weights_.token_embedding_fp32 = model_.weights().get("token_embedding_fp32");
+    weights_.output_norm = model_.weights().get("output_norm");
+    weights_.output_weight = model_.weights().get("output_weight");
+    weights_.output_weight_fp32 = model_.weights().get("output_weight_fp32");
+    return true;
+}
+
+void InklingEngine::reset() {
+    TransformerEngine::reset();
+    for (auto& s : layers_) {
+        s.k_cache.clear(); s.v_cache.clear(); s.n_tokens = 0;
+        s.k_conv_state.clear(); s.v_conv_state.clear();
+    }
+    prev_bank_.clear();
+    prev_bank_last_.reset();
+}
+
+TensorPtr InklingEngine::forward_layer(const TensorPtr& hidden,
+                                       const LayerExecutionContext& lctx) {
+    // Single-layer entry is not used by InklingEngine's fused forward_request.
+    (void)lctx;
+    return hidden;
+}
+
+void InklingEngine::set_gpu_layers(int layers) {
+    gpu_layers_ = layers;
+    // CPU-only for now; ignore offload request but report gracefully.
+}
+
+}  // namespace forge
+
+namespace forge {
+
+// Physical layer index for execution visit `il` (llama.cpp loop_layer).
+static int ink_phys_layer(int il, int core_start, int core_end, int n_phys) {
+    if (il < core_start) return il;
+    const int n_core = core_end - core_start;
+    if (il < core_start + 3 * n_core) return core_start + (il - core_start) % n_core;
+    return core_start + n_core + (il - (core_start + 3 * n_core));
+}
+
+// Dequantized weights cache per physical layer (built once, reused across visits).
+struct InkLayerCache {
+    std::vector<float> wq, wk, wv, wo, gate, qclip, rel, relbias, relclip, sink;
+    std::vector<float> kconv, vconv, postconv, ffnpostconv;
+    std::vector<float> anorm, qnorm, knorm, vnorm, ffnnorm;
+    std::vector<float> gate_inp, exp_b, up_exps, up_s, down_exps, down_s;
+    std::vector<float> loop_down[4], loop_gain[4], loop_forget[4];
+    bool ready = false;
+};
+static std::vector<InkLayerCache> g_cache;
+
+TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
+    const auto& cfg = model_.config();
+    const int n_embd = cfg.hidden_dim;
+    const int n_head = cfg.num_heads;
+    const int n_kv = cfg.num_kv_heads;
+    const int hd = cfg.head_dim;                 // 128
+    const int n_ff = cfg.expert_feed_forward_length; // 1152
+    const int n_exp = cfg.n_expert;
+    const int n_used = cfg.n_expert_used;
+    const int rel_len = cfg.relative_length;     // 16
+    const int rel_extent = cfg.relative_extent;  // 1024
+    const int lcache = cfg.shortconv_l_cache;    // 4
+    const int block_size = cfg.attn_res_block_size ? cfg.attn_res_block_size : 6;
+    const int core_start = cfg.loop_start, core_end = cfg.loop_end, n_core = core_end - core_start;
+    const int n_phys = cfg.loop_phys_layers ? cfg.loop_phys_layers : cfg.num_layers;
+
+    if (g_cache.size() < (size_t)n_phys) g_cache.resize(n_phys);
+
+    // Prepare dequantized weights per physical layer (once).
+    for (int p = 0; p < n_phys; ++p) {
+        auto& c = g_cache[p];
+        if (c.ready) continue;
+        const auto& lw = weights_.layers[p];
+        c.wq = to_f32(lw.get("wq")); c.wk = to_f32(lw.get("wk"));
+        c.wv = to_f32(lw.get("wv")); c.wo = to_f32(lw.get("wo"));
+        c.gate = to_f32(lw.get("attn_gate")); c.qclip = to_f32(lw.get("attn_q_clip"));
+        c.rel = to_f32(lw.get("attn_rel")); c.relbias = to_f32(lw.get("attn_rel_bias"));
+        c.relclip = to_f32(lw.get("attn_rel_clip")); c.sink = to_f32(lw.get("attn_sink_proj"));
+        c.kconv = to_f32(lw.get("attn_k_conv")); c.vconv = to_f32(lw.get("attn_v_conv"));
+        c.postconv = to_f32(lw.get("attn_post_conv")); c.ffnpostconv = to_f32(lw.get("ffn_post_conv"));
+        c.anorm = to_f32(lw.get("attn_norm")); c.qnorm = to_f32(lw.get("attn_q_norm"));
+        c.knorm = to_f32(lw.get("attn_k_norm")); c.vnorm = to_f32(lw.get("attn_v_norm"));
+        c.ffnnorm = to_f32(lw.get("ffn_norm"));
+        c.gate_inp = to_f32(lw.get("ffn_gate_inp")); c.exp_b = to_f32(lw.get("ffn_exp_probs_b"));
+        // NOTE: expert weights (each ~2.7 GB FP32) are NOT cached — dequantized
+        // on demand per MoE call and freed immediately, to avoid OOM (24 layers).
+        c.up_s = to_f32(lw.get("ffn_gate_up_exps_s")); c.down_s = to_f32(lw.get("ffn_down_exps_s"));
+        static const char* mods[4] = {"attn","k","v","mlp"};
+        for (int m = 0; m < 4; ++m) {
+            std::string pre = std::string("loop_") + mods[m] + "_";
+            c.loop_down[m] = to_f32(lw.get(pre+"down"));
+            c.loop_gain[m] = to_f32(lw.get(pre+"gain"));
+            c.loop_forget[m] = to_f32(lw.get(pre+"forget"));
+        }
+        c.ready = true;
+    }
+
+    // Model-level weights (cache the two huge embedding/lm_head matrices once).
+    static std::vector<float> s_emb_w, s_out_w, s_out_norm;
+    if (s_emb_w.empty()) {
+        s_emb_w = to_f32(weights_.token_embedding);
+        s_out_w = to_f32(weights_.output_weight);
+        s_out_norm = to_f32(weights_.output_norm);
+    }
+    const std::vector<float>& emb_w = s_emb_w;
+    const std::vector<float>& out_w = s_out_w;
+    const std::vector<float>& out_norm = s_out_norm;
+    static std::vector<float> s_tok_norm;
+    if (s_tok_norm.empty()) s_tok_norm = to_f32(model_.weights().get("token_embd_norm"));
+    // log-scale tau for full-attention layers: 1 + alpha*log(max(1,(pos+1)/floor))
+    auto tau_at = [&](int pos)->float {
+        double p = (double)(pos+1)/(double)std::max(1.0f,cfg.log_scale_floor);
+        if (p < 1.0) p = 1.0;
+        return 1.0f + cfg.log_scale_alpha*(float)std::log(p);
+    };
+    const int vocab = cfg.vocab_size;
+
+    auto inv_embed = [&](int token) -> std::vector<float> {
+        std::vector<float> v(n_embd);
+        if (!emb_w.empty()) std::memcpy(v.data(), emb_w.data() + (size_t)token*n_embd, n_embd*sizeof(float));
+        return v;
+    };
+
+    int n_tokens = req.n_tokens;
+    if (n_tokens <= 0) n_tokens = 1;
+    std::vector<int> toks(n_tokens, 0);
+    if (req.input_ids) {
+        auto ids_cpu = ensure_cpu(req.input_ids);
+        if (ids_cpu && ids_cpu->numel() >= (size_t)n_tokens) {
+            const int32_t* p = static_cast<const int32_t*>(ids_cpu->data());
+            for (int i = 0; i < n_tokens; ++i) toks[i] = p[i];
+        }
+    }
+
+    std::vector<float> result;
+    for (int ti = 0; ti < n_tokens; ++ti) {
+        int token = toks[ti];
+        int pos = (int)req.start_pos + ti;
+        std::vector<float> x = inv_embed(token);
+        if (const char* ld = std::getenv("INK_DUMP_LAYER")) {
+            char fn[256]; snprintf(fn, sizeof(fn), "%s/DUMP_RAWEMB.step%d.bin", ld, ti);
+            FILE* df = fopen(fn, "wb");
+            if (df) { fwrite(x.data(), sizeof(float), x.size(), df); fclose(df); }
+        }
+        // token embedding norm (llama.cpp: build_norm(model.tok_norm))
+        rmsnorm_vec(x.data(), x.data(), n_embd, s_tok_norm.empty()?nullptr:s_tok_norm.data(), kEps);
+        if (const char* ld = std::getenv("INK_DUMP_LAYER")) {
+            char fn[256]; snprintf(fn, sizeof(fn), "%s/DUMP_EMB.step%d.bin", ld, ti);
+            FILE* df = fopen(fn, "wb");
+            if (df) { fwrite(x.data(), sizeof(float), x.size(), df); fclose(df); }
+        }
+
+        std::vector<std::vector<float>> current_blocks;
+        std::vector<std::vector<float>> prelude_blocks;
+        std::vector<float> prelude_cur;
+        std::vector<std::vector<float>> prev_pass_blocks;  // bank from previous pass
+        std::vector<float> prev_pass_last;
+
+        for (int il = 0; il < cfg.num_layers; ++il) {
+            auto tl = std::chrono::steady_clock::now();
+            int ip = ink_phys_layer(il, core_start, core_end, n_phys);
+            bool in_core = (ip >= core_start && ip < core_end);
+            int pass = in_core ? (il - core_start) / n_core : 0;
+            auto& lc = g_cache[ip];
+            auto& st = layers_[il];
+
+            // ---- cross-pass messages (pass > 0) ----
+            std::vector<float> msg_q, msg_k, msg_v, msg_mlp;
+            if (in_core && pass > 0 && !prev_pass_blocks.empty()) {
+                int row = 2*(ip - core_start);
+                static std::vector<float> s_lrq, s_lkvq;
+                if (s_lrq.empty()) {
+                    s_lrq = to_f32(model_.weights().get("loop_res_query"));
+                    s_lkvq = to_f32(model_.weights().get("loop_kv_res_query"));
+                }
+                std::vector<std::vector<float>> m_attn, m_kv;
+                if (!s_lrq.empty() && (int)s_lrq.size() >= (row+2)*n_embd)
+                    depth_mix(prev_pass_blocks, prev_pass_last,
+                              std::vector<float>(s_lrq.begin()+row*n_embd, s_lrq.begin()+(row+2)*n_embd),
+                              2, n_embd, m_attn);
+                if (!s_lkvq.empty() && (int)s_lkvq.size() >= (row+2)*n_embd)
+                    depth_mix(prev_pass_blocks, prev_pass_last,
+                              std::vector<float>(s_lkvq.begin()+row*n_embd, s_lkvq.begin()+(row+2)*n_embd),
+                              2, n_embd, m_kv);
+                if (m_attn.size()>=2) { msg_q=m_attn[0]; msg_mlp=m_attn[1]; }
+                if (m_kv.size()>=2) { msg_k=m_kv[0]; msg_v=m_kv[1]; }
+            }
+
+            // ---- capture prelude / restart at first core layer ----
+            if (in_core && ip == core_start) {
+                if (pass == 0) {
+                    prelude_cur = x;
+                    prelude_blocks = current_blocks;
+                } else {
+                    // bank = previous pass core-layer outputs; restart from prelude.
+                    prev_pass_last = x;
+                    x = prelude_cur;
+                    current_blocks = prelude_blocks;
+                }
+            }
+
+            std::vector<float> inp = x;
+            bool is_swa = (ip < (int)cfg.swa_layers.size() && cfg.swa_layers[ip] == 1);
+
+            // ---- depth residual mix (llama.cpp mix(blocks, cur, attn_res_query)) ----
+            int n_q = is_swa ? 1 : 3;
+            std::vector<std::vector<float>> mixed_inputs(n_q, inp);
+            auto arq_t = weights_.layers[ip].get("attn_res_query");
+            if (stored_has_arq(ip) && !current_blocks.empty()) {
+                auto arq = to_f32(arq_t);
+                if (!arq.empty()) depth_mix(current_blocks, inp, arq, n_q, n_embd, mixed_inputs);
+            }
+
+            // ---- loop control on the (mixed) attention inputs ----
+            std::vector<float> ictl[3] = {msg_q, msg_k, msg_v};
+            static const char* mods3[3] = {"attn","k","v"};
+            for (int j=0; j<3 && j<(int)mixed_inputs.size(); ++j) {
+                if (!ictl[j].empty()) {
+                    auto dn=to_f32(weights_.layers[ip].get((std::string("loop_")+mods3[j]+"_down")));
+                    auto gn=to_f32(weights_.layers[ip].get((std::string("loop_")+mods3[j]+"_gain")));
+                    auto fn=to_f32(weights_.layers[ip].get((std::string("loop_")+mods3[j]+"_forget")));
+                    loop_control(mixed_inputs[j].data(), ictl[j], dn, gn, fn, n_embd, cfg.loop_gate_rank);
+                }
+            }
+
+            // ---- input norms ----
+            std::vector<float> xq(n_embd), xk(n_embd), xv(n_embd);
+            if (is_swa) {
+                rmsnorm_vec(mixed_inputs[0].data(), xq.data(), n_embd, lc.anorm.empty()?nullptr:lc.anorm.data(), kEps);
+                xk = xq; xv = xq;
+            } else {
+                rmsnorm_vec(mixed_inputs[0].data(), xq.data(), n_embd, lc.qnorm.empty()?nullptr:lc.qnorm.data(), kEps);
+                rmsnorm_vec(mixed_inputs[1].data(), xk.data(), n_embd, lc.knorm.empty()?nullptr:lc.knorm.data(), kEps);
+                rmsnorm_vec(mixed_inputs[2].data(), xv.data(), n_embd, lc.vnorm.empty()?nullptr:lc.vnorm.data(), kEps);
+            }
+
+            // ---- Q/K/V + R projections ----
+            std::vector<float> Q(n_head*hd), K(n_kv*hd), V(n_kv*hd), R(n_head*rel_len);
+            gemv_f32(lc.wq.data(), xq.data(), Q.data(), n_head*hd, n_embd);
+            gemv_f32(lc.wk.data(), xk.data(), K.data(), n_kv*hd, n_embd);
+            gemv_f32(lc.wv.data(), xv.data(), V.data(), n_kv*hd, n_embd);
+            gemv_f32(lc.rel.data(), xq.data(), R.data(), n_head*rel_len, n_embd);
+            // ---- clip Q/K/R and RMSNorm V AFTER conv (llama.cpp order) ----
+            l2_clip_rows(Q.data(), Q.data(), n_head, hd, lc.qclip.empty()?nullptr:lc.qclip.data(), cfg.qk_clip);
+            l2_clip_rows(K.data(), K.data(), n_kv, hd, nullptr, cfg.qk_clip);
+            l2_clip_rows(R.data(), R.data(), n_head, rel_len, lc.relclip.empty()?nullptr:lc.relclip.data(), cfg.relative_clip);
+            if (!is_swa) {
+                float tau = tau_at(pos);
+                for(auto& v:Q) v*=tau;
+                for(auto& v:R) v*=tau;
+            }
+            for (int h = 0; h < n_kv; ++h) {
+                float* vh = V.data()+h*hd; float ss=0.f;
+                for (int j=0;j<hd;++j) ss+=vh[j]*vh[j];
+                float inv=1.f/std::sqrt(ss/hd+kEps);
+                for (int j=0;j<hd;++j) vh[j]*=inv;
+            }
+
+            // ---- shortconv on K/V (kernel = lcache, state keeps lcache-1) ----
+            if (st.k_conv_state.empty()) st.k_conv_state.assign((lcache-1)*n_kv*hd, 0.f);
+            if (st.v_conv_state.empty()) st.v_conv_state.assign((lcache-1)*n_kv*hd, 0.f);
+            // full-attention layers have input-dependent conv taps
+            static std::vector<float> s_kdyn, s_vdyn;
+            const float* kdyn = nullptr, *vdyn = nullptr;
+            if (!is_swa) {
+                auto kdp = weights_.layers[ip].get("attn_k_conv_proj");
+                auto vdp = weights_.layers[ip].get("attn_v_conv_proj");
+                if (kdp) { s_kdyn = to_f32(kdp); std::vector<float> o(n_kv*lcache,0.f);
+                    gemv_f32(s_kdyn.data(), xk.data(), o.data(), n_kv*lcache, n_embd); s_kdyn = o; kdyn = s_kdyn.data(); }
+                if (vdp) { s_vdyn = to_f32(vdp); std::vector<float> o(n_kv*lcache,0.f);
+                    gemv_f32(s_vdyn.data(), xv.data(), o.data(), n_kv*lcache, n_embd); s_vdyn = o; vdyn = s_vdyn.data(); }
+            }
+            depthwise_conv(K.data(), lc.kconv.empty()?nullptr:lc.kconv.data(), st.k_conv_state, n_kv*hd, lcache, !is_swa, kdyn, hd);
+            depthwise_conv(V.data(), lc.vconv.empty()?nullptr:lc.vconv.data(), st.v_conv_state, n_kv*hd, lcache, !is_swa, vdyn, hd);
+
+            // ---- write KV cache ----
+            st.k_cache.insert(st.k_cache.end(), K.begin(), K.end());
+            st.v_cache.insert(st.v_cache.end(), V.begin(), V.end());
+            st.n_tokens++;
+            int n_cached = st.n_tokens;
+
+            // ---- relative-position bias table ----
+            // table[h, d] = sum_l R[h,l] * relbias[d,l], d in [0, rel_extent)
+            std::vector<float> table(n_head*rel_extent, 0.f);
+            if (!lc.relbias.empty()) {
+                for (int h=0;h<n_head;++h) {
+                    const float* rh = R.data()+(size_t)h*rel_len;
+                    for (int d=0;d<rel_extent;++d) {
+                        float s=0.f;
+                        // Forge layout (reversed GGUF dims): [extent, rel_len]
+                        for (int l=0;l<rel_len;++l)
+                            s += lc.relbias[(size_t)d*rel_len+l] * rh[l];
+                        table[h*rel_extent+d]=s;
+                    }
+                }
+            }
+            // sink logits
+            std::vector<float> sink(n_head,0.f);
+            if (!lc.sink.empty()) gemv_f32(lc.sink.data(), mixed_inputs[0].data(), sink.data(), n_head, n_embd);
+
+            // ---- attention ----
+            std::vector<float> attn(n_head*hd, 0.f);
+            float scale = 1.f/std::sqrt((float)hd);
+            int swa_start = is_swa ? std::max(0, n_cached - cfg.n_swa) : 0;
+            for (int h=0;h<n_head;++h) {
+                int kh = h / (n_head/n_kv);
+                const float* qh = Q.data()+(size_t)h*hd;
+                std::vector<float> scores(n_cached);
+                float mx=-1e30f;
+                for (int t=0;t<n_cached;++t) {
+                    if (t<swa_start) { scores[t]=-1e9f; continue; }
+                    const float* kt = st.k_cache.data()+(size_t)t*n_kv*hd+kh*hd;
+                    float s=0.f; for(int j=0;j<hd;++j) s+=qh[j]*kt[j];
+                    s*=scale;
+                    int dist = pos - (pos - n_cached + 1 + t);
+                    int di = std::min(std::max(dist,0), rel_extent-1);
+                    s += table[h*rel_extent+di];
+                    if (s>mx) mx=s;
+                    scores[t]=s;
+                }
+                float denom=std::exp(sink[h]-mx);
+                for (int t=0;t<n_cached;++t) { if(scores[t]<-1e8f) continue; denom+=std::exp(scores[t]-mx); }
+                for (int t=0;t<n_cached;++t) {
+                    if(scores[t]<-1e8f) continue;
+                    float p=std::exp(scores[t]-mx)/denom;
+                    const float* vt=st.v_cache.data()+(size_t)t*n_kv*hd+kh*hd;
+                    float* ah=attn.data()+(size_t)h*hd;
+                    for(int j=0;j<hd;++j) ah[j]+=p*vt[j];
+                }
+            }
+
+            // output gate: wqkv_gate projects to n_head*head_dim (same as attn output)
+            const int n_qout = n_head*hd;
+            std::vector<float> g(n_qout,0.f);
+            if(!lc.gate.empty()) gemv_f32(lc.gate.data(), mixed_inputs[0].data(), g.data(), n_qout, n_embd);
+            for(int i=0;i<n_qout;++i) attn[i]*=sigmoid_f(g[i]);
+            // wo projection: attn output [n_head*hd] -> n_embd
+            std::vector<float> wo(n_embd,0.f);
+            if(!lc.wo.empty()) gemv_f32(lc.wo.data(), attn.data(), wo.data(), n_embd, n_qout);
+            // post conv on wo (depthwise, n_embd channels)
+            if (st.post_conv_state.empty()) st.post_conv_state.assign((lcache-1)*n_embd, 0.f);
+            depthwise_conv(wo.data(), lc.postconv.empty()?nullptr:lc.postconv.data(),
+                           st.post_conv_state, n_embd, lcache, false);
+
+            // ---- residual ----
+            if (ip % block_size == 0) {
+                current_blocks.push_back(inp);  // block starts a new residual stream
+                x = wo;
+            } else {
+                for(int i=0;i<n_embd;++i) x[i]+=wo[i];
+            }
+
+            // ---- MoE ----
+            std::vector<float> ffn_in = x;
+            // llama.cpp: cur = mix(blocks, cur, layer.ffn_res_query)
+            auto frq_t = weights_.layers[ip].get("ffn_res_query");
+            if (frq_t && !current_blocks.empty()) {
+                auto frq = to_f32(frq_t);
+                std::vector<std::vector<float>> fmix;
+                if (!frq.empty()) depth_mix(current_blocks, x, frq, 1, n_embd, fmix);
+                if (!fmix.empty()) ffn_in = fmix[0];
+            }
+            if (!msg_mlp.empty()) {
+                auto dn=to_f32(weights_.layers[ip].get("loop_mlp_down"));
+                auto gn=to_f32(weights_.layers[ip].get("loop_mlp_gain"));
+                auto fn=to_f32(weights_.layers[ip].get("loop_mlp_forget"));
+                loop_control(ffn_in.data(), msg_mlp, dn, gn, fn, n_embd, cfg.loop_gate_rank);
+            }
+            std::vector<float> fnorm(n_embd);
+            rmsnorm_vec(ffn_in.data(), fnorm.data(), n_embd, lc.ffnnorm.empty()?nullptr:lc.ffnnorm.data(), kEps);
+            std::vector<float> logits(n_exp,0.f);
+            if(!lc.gate_inp.empty()) gemv_f32(lc.gate_inp.data(), fnorm.data(), logits.data(), n_exp, n_embd);
+            for(int e=0;e<n_exp;++e) logits[e]=sigmoid_f(logits[e])+(e<(int)lc.exp_b.size()?lc.exp_b[e]:0.f);
+            std::vector<int> sel(n_exp); for(int e=0;e<n_exp;++e) sel[e]=e;
+            std::partial_sort(sel.begin(), sel.begin()+n_used, sel.end(),
+                [&](int a,int b){return logits[a]>logits[b];});
+            float wsum=0.f; for(int i=0;i<n_used;++i) wsum+=logits[sel[i]];
+            if(wsum<=0.f) wsum=1.f;
+            std::vector<float> moe(n_embd,0.f);
+            const int up_out = 2*n_ff;
+            auto up_t = weights_.layers[ip].get("ffn_gate_up_exps");
+            auto down_t = weights_.layers[ip].get("ffn_down_exps");
+            for(int i=0;i<n_used;++i){
+                int e=sel[i]; float w=logits[e]/wsum*cfg.moe_weights_scale;
+                std::vector<float> Wup = dequant_expert(up_t, e, up_out, n_embd);
+                std::vector<float> Wdn = dequant_expert(down_t, e, n_embd, n_ff);
+                std::vector<float> up(up_out), act(n_ff), dn(n_embd);
+                gemv_f32(Wup.data(), fnorm.data(), up.data(), up_out, n_embd);
+                float us = lc.up_s.empty()?1.f:lc.up_s[e];
+                for(int j=0;j<up_out;++j) up[j]*=us;
+                for(int j=0;j<n_ff;++j){
+                    float gt=cfg.situ_beta*std::tanh(up[j]/cfg.situ_beta)/(1.f+std::exp(-up[j]));
+                    float ut=cfg.situ_linear_beta*std::tanh(up[n_ff+j]/cfg.situ_linear_beta);
+                    act[j]=gt*ut;
+                }
+                gemv_f32(Wdn.data(), act.data(), dn.data(), n_embd, n_ff);
+                float scale=lc.down_s.empty()?1.f:lc.down_s[e];
+                for(int j=0;j<n_embd;++j) moe[j]+=w*scale*dn[j];
+            }
+            if (st.ffn_conv_state.empty()) st.ffn_conv_state.assign((lcache-1)*n_embd, 0.f);
+            depthwise_conv(moe.data(), lc.ffnpostconv.empty()?nullptr:lc.ffnpostconv.data(),
+                           st.ffn_conv_state, n_embd, lcache, false);
+            for(int i=0;i<n_embd;++i) x[i]+=moe[i];
+
+            if (const char* ld = std::getenv("INK_DUMP_LAYER")) {
+                char fn[256]; snprintf(fn, sizeof(fn), "%s/DUMP_L%02d.step%d.bin", ld, il, ti);
+                FILE* df = fopen(fn, "wb");
+                if (df) { fwrite(x.data(), sizeof(float), x.size(), df); fclose(df); }
+            }
+            if (in_core && ip > core_start && pass==0) prev_pass_blocks.push_back(x);
+        }
+
+        // ---- output ----
+        rmsnorm_vec(x.data(), x.data(), n_embd, out_norm.empty()?nullptr:out_norm.data(), kEps);
+        std::vector<float> logits(vocab,0.f);
+        if(!out_w.empty()) gemv_f32(out_w.data(), x.data(), logits.data(), vocab, n_embd);
+        float cap=cfg.f_final_logit_softcapping;
+        if(cap>0.f) for(float& v:logits) v=cap*std::tanh(v/cap);
+        result=logits;
+    }
+
+    if (const char* dump = std::getenv("INK_DUMP")) {
+        FILE* tf = fopen("/tmp/ink_forge_tokens.txt", "w");
+        if (tf) { for (int t : toks) fprintf(tf, "%d ", t); fclose(tf); }
+        FILE* f = fopen(dump, "wb");
+        if (f) { fwrite(result.data(), sizeof(float), result.size(), f); fclose(f); }
+    }
+
+    auto out = std::make_shared<Tensor>(DataType::FP32,
+        std::vector<int64_t>{(int64_t)n_tokens, (int64_t)cfg.vocab_size}, DeviceType::CPU);
+    std::memcpy(out->data(), result.data(), result.size()*sizeof(float));
+    return out;
+}
+}  // namespace forge

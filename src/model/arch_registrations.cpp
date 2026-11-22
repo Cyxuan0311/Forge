@@ -22,6 +22,7 @@
 #include "forge/engines/dflash_engine.h"
 #include "forge/engines/gemma4_engine.h"
 #include "forge/engines/gemma_embedding2_engine.h"
+#include "forge/engines/inkling_engine.h"
 #include "forge/engines/generic_engine.h"
 #include "forge/engines/flint_engine.h"
 #include "forge/engines/lfm2_engine.h"
@@ -291,9 +292,13 @@ static WeightInitAutoRegister _winit_olala("olala", init_olala_layer_weights);
 static ArchCapabilityAutoRegister _cap_olala("olala",
                                     ArchCapability{.use_gqa = true, .use_ssm = true});
 
-// Inkling-2-Mini (looped MoE transformer). Config parser and GGUF weight mapping
-// only for now; the dedicated engine is added in a later stage.
+// Inkling-2-Mini (looped MoE transformer, CPU path).
 static ConfigParserAutoRegister _cfg_inkling2("inkling2", parse_inkling2_config);
+static WeightInitAutoRegister _winit_inkling2("inkling2", init_inkling2_layer_weights);
+static EngineAutoRegister _eng_inkling2("inkling2",
+    [](Model& m, InferenceContext& c) -> std::unique_ptr<InferenceEngine> {
+        return std::make_unique<InklingEngine>(m, c);
+    });
 
 // ============================================================================
 // Spark-X2.5 (iFlytek SparkLLM: mixed SWA/full attention, dual RoPE,

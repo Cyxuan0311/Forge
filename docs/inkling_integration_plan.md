@@ -53,12 +53,26 @@ Source: downloaded via codeload tarball to `/tmp/ink_ref` (git clone times out o
 
 ## Status
 - [x] Golden toolchain established and validated (sensible output)
-- [x] Q2_0 + NVFP4 DataType / GGUF loader / CPU dequant added (committed TBD)
-- [ ] Config parser + weight init + engine registration
-- [ ] CPU operators (attention, shortconv, MoE, loop control, output)
-- [ ] CPU numerical validation vs golden (layer dumps)
+- [x] Q2_0 + NVFP4 DataType / GGUF loader / CPU dequant added (commit 5e156ac)
+- [x] Config parser + weight init + engine registration (commit e0443e3)
+- [x] CPU engine skeleton: embedding, norms, depth-mix, hybrid attention with
+      relative-position bias + learned sinks + output gate, shortconv (+dynamic
+      taps), SiTU MoE with per-expert scales, loop control/messages, output head.
+- [~] CPU numerical validation vs golden: logit corr ~0.62 on "Hi", golden top-1
+      ranked #3; layer dumps show L0 attention path is close. Still diverging in
+      MoE/loop details — work in progress.
 - [ ] CUDA operators + validation
 - [ ] End-to-end forge-cli CPU + CUDA
+
+## Debugging notes
+- Forge reverses GGUF tensor dims; data stays [out, in] row-major. gemv must
+  index W[o*in + k]. attn_gate projects to n_head*head_dim (3072), NOT n_embd.
+- attn_rel_bias Forge layout is [extent, rel_len] (reversed GGUF [rel_len, extent]).
+- conv weights Forge layout [chans, lcache]; convolve applies residual+scale.
+- Forge token embedding / IQ4_XS dequant verified bit-exact vs golden (corr 1.0).
+- Golden layer dump: `INK_DUMP_LAYER=1 ./ink_dump ...`, writes /tmp/ink_g_layers.
+  Forge analog: `INK_DUMP_LAYER=/tmp/ink_f_layers forge-cli ...`.
+  NOTE: forge-cli runs a warmup forward first, so step0/step1 may be warmup/real.
 
 ## Notes
 - 7.2 GB model > 6 GB RTX 4050 VRAM: CUDA will be partial offload.

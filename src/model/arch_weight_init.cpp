@@ -397,6 +397,62 @@ void init_xing4_0_layer_weights(LayerWeightInitContext& ctx) {
 
 // Olala 7A1B: every block has geodesic scalars + latent MoE; the mixer is
 // Mamba3-MIMO ('M', recurrent) or Diff-TPA-V2 ('V', attention) per layer_types.
+void init_inkling2_layer_weights(LayerWeightInitContext& ctx) {
+    const auto& store = ctx.store;
+    auto& lw = ctx.lw;
+    std::string base = "layers." + std::to_string(ctx.layer_idx);
+    const auto& cfg = ctx.config;
+    const bool is_swa = (ctx.layer_idx < (int)cfg.swa_layers.size()) && cfg.swa_layers[ctx.layer_idx] == 1;
+
+    lw.layer_type = is_swa ? LayerType::LinearAttention : LayerType::FullAttention;
+
+    // Norms
+    if (is_swa) load_if_present(store, lw, "attn_norm", base + ".attn_norm");
+    else {
+        load_if_present(store, lw, "attn_q_norm", base + ".attn_q_norm");
+        load_if_present(store, lw, "attn_k_norm", base + ".attn_k_norm");
+        load_if_present(store, lw, "attn_v_norm", base + ".attn_v_norm");
+    }
+    load_if_present(store, lw, "ffn_norm", base + ".ffn_norm");
+
+    // Attention
+    load_if_present(store, lw, "wq", base + ".wq");
+    load_if_present(store, lw, "wk", base + ".wk");
+    load_if_present(store, lw, "wv", base + ".wv");
+    load_if_present(store, lw, "wo", base + ".wo");
+    load_if_present(store, lw, "attn_gate", base + ".attn_gate");
+    load_if_present(store, lw, "attn_q_clip", base + ".attn_q_clip");
+    load_if_present(store, lw, "attn_rel", base + ".attn_rel");
+    load_if_present(store, lw, "attn_rel_bias", base + ".attn_rel_bias");
+    load_if_present(store, lw, "attn_rel_clip", base + ".attn_rel_clip");
+    load_if_present(store, lw, "attn_sink_proj", base + ".attn_sink_proj");
+    load_if_present(store, lw, "attn_k_conv", base + ".attn_k_conv");
+    load_if_present(store, lw, "attn_v_conv", base + ".attn_v_conv");
+    load_if_present(store, lw, "attn_post_conv", base + ".attn_post_conv");
+    load_if_present(store, lw, "attn_k_conv_proj", base + ".attn_k_conv_proj");
+    load_if_present(store, lw, "attn_v_conv_proj", base + ".attn_v_conv_proj");
+    load_if_present(store, lw, "attn_res_query", base + ".attn_res_query");
+    load_if_present(store, lw, "ffn_res_query", base + ".ffn_res_query");
+    load_if_present(store, lw, "ffn_post_conv", base + ".ffn_post_conv");
+
+    // MoE
+    load_if_present(store, lw, "ffn_gate_inp", base + ".ffn_gate_inp");
+    load_if_present(store, lw, "ffn_exp_probs_b", base + ".ffn_exp_probs_b");
+    load_if_present(store, lw, "ffn_gate_up_exps", base + ".ffn_gate_up_exps");
+    load_if_present(store, lw, "ffn_gate_up_exps_s", base + ".ffn_gate_up_exps_s");
+    load_if_present(store, lw, "ffn_down_exps", base + ".ffn_down_exps");
+    load_if_present(store, lw, "ffn_down_exps_s", base + ".ffn_down_exps_s");
+
+    // Loop controllers
+    static const char* mods[4] = {"attn", "k", "v", "mlp"};
+    for (int m = 0; m < 4; ++m) {
+        std::string p = std::string(".loop_") + mods[m] + "_";
+        load_if_present(store, lw, std::string("loop_") + mods[m] + "_down", base + p + "down");
+        load_if_present(store, lw, std::string("loop_") + mods[m] + "_gain", base + p + "gain");
+        load_if_present(store, lw, std::string("loop_") + mods[m] + "_forget", base + p + "forget");
+    }
+}
+
 void init_olala_layer_weights(LayerWeightInitContext& ctx) {
     const auto& store = ctx.store;
     auto& lw = ctx.lw;

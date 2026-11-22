@@ -294,6 +294,7 @@ add_library(
   src/inference/engines/gemma4_engine.cpp
   src/inference/engines/mellum_engine.cpp
   src/inference/engines/gemma_embedding2_engine.cpp
+  src/inference/engines/inkling_engine.cpp
   src/inference/engines/spark25_engine.cpp
   src/inference/engines/phimoe_engine.cpp
   src/inference/engines/bailingmoe3_engine.cpp
