@@ -9,6 +9,8 @@
 namespace forge {
 namespace ops {
 
+void dequantize_nvfp4_row(const uint8_t* q_data, float* out, int K, int row);
+void dequantize_q2_0_row(const uint8_t* q_data, float* out, int K, int row);
 void dequantize_q4_0_row(const uint8_t* q_data, float* out, int K, int row);
 void dequantize_q4_1_row(const uint8_t* q_data, float* out, int K, int row);
 void dequantize_q4_k_row(const uint8_t* q_data, float* out, int K, int row);

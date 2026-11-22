@@ -35,6 +35,61 @@ static inline float fp16_to_fp32(uint16_t bits) {
     return sign ? -v : v;
 }
 
+// E2M1 FP4 values (doubled), shared by MXFP4/NVFP4: kvalues = 2 * E2M1_float.
+static const float kvalues_fp4[16] = {
+    0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f,
+    0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f
+};
+
+// Unsigned E4M3 scale (bias 7, 3 mantissa bits); returns value * 0.5 to match
+// the doubled kvalues_fp4 convention (product = real_scale * real_E2M1_value).
+static inline float ue4m3_to_fp32(uint8_t x) {
+    if (x == 0 || x == 0x7F) return 0.0f;
+    int exp = (x >> 3) & 0xF, man = x & 0x7;
+    float raw = (exp == 0) ? std::ldexp((float)man, -9)
+                           : std::ldexp(1.0f + (float)man/8.0f, exp - 7);
+    return raw * 0.5f;
+}
+
+// GGML NVFP4: 64 elements per 36-byte block: 4 UE4M3 scales (one per 16-element
+// sub-block) + 32 bytes of E2M1 nibbles (low nibble first, two per byte).
+void dequantize_nvfp4_row(const uint8_t* q_data, float* out, int K, int row) {
+    const int BLOCK = 36;
+    int blocks_per_row = (K + 63) / 64;
+    const uint8_t* row_ptr = q_data + (size_t)row * blocks_per_row * BLOCK;
+    for (int bi = 0; bi < blocks_per_row; ++bi) {
+        const uint8_t* b = row_ptr + bi * BLOCK;
+        int base = bi * 64;
+        for (int s = 0; s < 4; ++s) {
+            float d = ue4m3_to_fp32(b[s]);
+            for (int j = 0; j < 8; ++j) {
+                uint8_t qv = b[4 + s*8 + j];
+                int lo = base + s*16 + j, hi = lo + 8;
+                if (lo < K) out[lo] = d * kvalues_fp4[qv & 0xF];
+                if (hi < K) out[hi] = d * kvalues_fp4[qv >> 4];
+            }
+        }
+    }
+}
+
+// GGML Q2_0: 64 elements per 18-byte block (fp16 scale d + 16 bytes of 2-bit values).
+// Packed 4 values per byte, low bits first; 2-bit code {0,1,2,3} maps to {-1,0,1,2}.
+void dequantize_q2_0_row(const uint8_t* q_data, float* out, int K, int row) {
+    const int Q2_0_BLOCK_SIZE = 18;
+    int blocks_per_row = (K + 63) / 64;
+    const uint8_t* row_ptr = q_data + (size_t)row * blocks_per_row * Q2_0_BLOCK_SIZE;
+    for (int bi = 0; bi < blocks_per_row; ++bi) {
+        const uint8_t* block_ptr = row_ptr + bi * Q2_0_BLOCK_SIZE;
+        float scale = fp16_to_fp32(*reinterpret_cast<const uint16_t*>(block_ptr));
+        const uint8_t* qs = block_ptr + 2;
+        int base = bi * 64;
+        for (int j = 0; j < 64 && base + j < K; ++j) {
+            int code = (qs[j >> 2] >> ((j & 3) * 2)) & 3;
+            out[base + j] = static_cast<float>(code - 1) * scale;
+        }
+    }
+}
+
 void dequantize_q4_0_row(const uint8_t* q_data, float* out, int K, int row) {
     const int Q4_0_BLOCK_SIZE = 18;
     int blocks_per_row = (K + 31) / 32;

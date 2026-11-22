@@ -16,6 +16,18 @@ namespace forge {
 // ---- Compile-time traits (for CUDA templates) ----
 template <DataType DT> struct QuantTraits;
 
+template <> struct QuantTraits<DataType::NVFP4> {
+    static constexpr int block_elements = 64;
+    static constexpr int block_size    = 36;
+    static constexpr const char* name  = "nvfp4";
+};
+
+template <> struct QuantTraits<DataType::Q2_0> {
+    static constexpr int block_elements = 64;
+    static constexpr int block_size    = 18;
+    static constexpr const char* name  = "q2_0";
+};
+
 template <> struct QuantTraits<DataType::Q4_0> {
     static constexpr int block_elements = 32;
     static constexpr int block_size    = 18;

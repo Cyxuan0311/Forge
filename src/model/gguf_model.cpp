@@ -48,6 +48,8 @@ static const char* ggml_dtype_name(GgmlDType dt) {
     case GgmlDType::IQ4_XS:  return "IQ4_XS";
     case GgmlDType::IQ1_M:   return "IQ1_M";
     case GgmlDType::BF16:    return "BF16";
+    case GgmlDType::NVFP4:   return "NVFP4";
+    case GgmlDType::Q2_0:    return "Q2_0";
     case GgmlDType::PTQ1_0:  return "PTQ1_0";
     case GgmlDType::I8:      return "I8";
     case GgmlDType::I16:     return "I16";
@@ -107,6 +109,10 @@ static DataType ggml_dtype_to_dtype(GgmlDType dt) {
         return DataType::IQ1_M;
     case GgmlDType::BF16:
         return DataType::BF16;
+    case GgmlDType::NVFP4:
+        return DataType::NVFP4;
+    case GgmlDType::Q2_0:
+        return DataType::Q2_0;
     case GgmlDType::PTQ1_0:
         return DataType::PTQ1_0;
     default:

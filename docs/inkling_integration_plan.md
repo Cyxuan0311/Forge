@@ -1,0 +1,66 @@
+# Inkling-2-Mini (inkling2) Integration Plan
+
+## Target model
+- `/mnt/g/AI/Inkling 2 Mini/Inkling-2-Mini-UD-IQ1_S.gguf` (GGUF v3, 7.2 GB, 734 tensors)
+- `general.architecture = inkling2` (looped / Unsloth-Dynamic layout)
+
+## Golden toolchain (CRITICAL — established, keep it)
+Upstream master cannot load this GGUF: it expects 48 physical blocks while the file stores
+24 physical blocks + looped visits. The correct reference is draft PR #32695
+(`danielhanchen/llama.cpp` branch `repeating-layers`, head
+`6196d9802e0757a5218f16f91d9a6830793ba800`), which implements generic looped layers
+via `hparams.loop_n_pass` and the `loop_{attn,k,v,mlp}_{down,gain,forget}` tensors.
+
+Source: downloaded via codeload tarball to `/tmp/ink_ref` (git clone times out on this network).
+
+### Local fixes needed to make the golden binary produce sensible output
+1. `LLM_KV_LOOP_CORE_START/END/GATE_RANK` keys already match the model (`inkling2.loop.core_start` etc.).
+2. `ffn_gate_up_exps.scale` (20 tensors) was unconsumed → added a load in `llama-model.cpp`
+   using `ffn_up_exps_s` field (temporarily; see #3).
+3. **Ported commit 19bc41d `w_scales` auto-application** to the PR branch (PR branch is based
+   on an older commit): `llama-model.h` adds `w_scales` + `get_w_scale`; `llama-model.cpp`
+   builds `<name>.weight -> <name>.scale` map at end of `load_tensors`; `llama-graph.cpp`
+   `build_lora_mm_id` does `if (!w_s) w_s = model.get_w_scale(w)`. Without this the MoE
+   expert scales are silently ignored and output is gibberish.
+4. Build: `cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=ON -DLLAMA_BUILD_SERVER=OFF -DLLAMA_USE_PREBUILT_UI=OFF && cmake --build build --target llama-completion -j$(nproc)`
+5. Run: `printf '\n' | ./build/bin/llama-completion -m <model> -p "The capital of France is" -n 16 -t 8 --jinja --no-warmup`
+   - Output (golden): `The user asks: "The capital of France is". This is a simple factual question. I need answer. Candidate answer: Paris.`
+
+## Architecture (from PR #32695 `src/models/inkling2.cpp`)
+- **24 physical layers**, 48 logical slots: layers [6,18) run 3 passes (`num_loops=3`,
+  `core_start=6`, `core_end=18`, `attn_res.block_size=6`).
+- Cross-pass messages: pass>0 restarts from prelude state; `mix(bank, bank_last, query)`
+  attends over previous-pass block outputs; `control()` gates message into q/k/v/mlp inputs
+  with `h = D[rms(cur); rms(msg)]`, `gain=tanh(G h)`, `forget=tanh(F h)`,
+  out = (1-forget)*cur + gain*msg. Rank 64.
+- **Attention**: hybrid SWA/full (`sliding_window_pattern`; block of 6 has 5 SWA + 1 full).
+  No RoPE (`rope.dimension_count=0`). Q/K L2-clipped (qk_clip=22.6274), V RMSNorm,
+  relative-position logits R=attn_rel(input) clipped (relative_clip=8), bias table
+  `R @ attn_rel_bias`, gathered by relative distance, minus learned sink logits.
+  SWA layers share one normalized input for Q/K/V; full layers use separate norms.
+  Output gate `sigmoid(wqkv_gate(input))`, post shortconv `attn_post_conv`.
+- **MoE**: 128 experts, top-8, SiTU activation (situ_beta=4, situ_linear_beta=25),
+  `ffn_gate_up_exps` (IQ1_S) + `ffn_down_exps` (23 layers Q2_0, layer 9 NVFP4),
+  per-expert F32 `.scale` applied automatically (w_scales).
+- shortconv l_cache=4, final logit softcap=30, expert_weights_scale=8.
+
+## Quantization formats (newly added to Forge)
+- `Q2_0` (GGML dtype 42, DataType 26): 18 bytes / 64 elements = fp16 d + 16 bytes
+  of 2-bit codes; code {0,1,2,3} -> {-1,0,1,2}, value = d * (code-1).
+- `NVFP4` (GGML dtype 40, DataType 27): 36 bytes / 64 elements = 4 UE4M3 scales
+  (one per 16 elems) + 32 bytes E2M1 nibbles (low nibble first). Dequant:
+  `ue4m3(d) * kvalues_fp4[nibble]` with kvalues = 2*E2M1 and ue4m3 returns raw*0.5.
+
+## Status
+- [x] Golden toolchain established and validated (sensible output)
+- [x] Q2_0 + NVFP4 DataType / GGUF loader / CPU dequant added (committed TBD)
+- [ ] Config parser + weight init + engine registration
+- [ ] CPU operators (attention, shortconv, MoE, loop control, output)
+- [ ] CPU numerical validation vs golden (layer dumps)
+- [ ] CUDA operators + validation
+- [ ] End-to-end forge-cli CPU + CUDA
+
+## Notes
+- 7.2 GB model > 6 GB RTX 4050 VRAM: CUDA will be partial offload.
+- Do NOT touch user-unrelated `src/operators/cpu/arch/x86/vec_dot.h` or `report/tts_demo/`.
+- Commit messages in English. Baseline 83/83 ctest.

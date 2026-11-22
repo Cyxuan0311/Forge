@@ -37,6 +37,8 @@ enum class GgmlDType : uint32_t {
     F64     = 28,
     IQ1_M   = 29,
     BF16    = 30,
+    NVFP4   = 40,   // GGML NVFP4 (4-bit, 64 elements/block)
+    Q2_0    = 42,   // GGML Q2_0 (2-bit, 64 elements/block)
     PTQ1_0  = 143,  // Prism private GGUF dialect (ternary, Hadamard-folded)
 };
 
