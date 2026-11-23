@@ -366,6 +366,19 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
         }
     }
 
+    // A fresh sequence (start_pos 0) must clear all recurrent state. Warmup
+    // leaves stale shortconv KV state behind (reset_kv_cache only clears KV),
+    // which would corrupt the first real forward.
+    if (req.start_pos == 0) {
+        for (auto& s : layers_) {
+            s.k_cache.clear(); s.v_cache.clear(); s.n_tokens = 0;
+            s.k_conv_state.assign((lcache-1)*n_kv*hd, 0.f);
+            s.v_conv_state.assign((lcache-1)*n_kv*hd, 0.f);
+            s.post_conv_state.assign((lcache-1)*n_embd, 0.f);
+            s.ffn_conv_state.assign((lcache-1)*n_embd, 0.f);
+        }
+    }
+
     std::vector<float> result;
     for (int ti = 0; ti < n_tokens; ++ti) {
         int token = toks[ti];
