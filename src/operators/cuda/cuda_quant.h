@@ -21,6 +21,8 @@ void launch_dequant_q4_k_matrix(const void* q_data, float* out, int N, int K,
                                 cudaStream_t stream = 0);
 void launch_dequant_q6_k_matrix(const void* q_data, float* out, int N, int K,
                                 cudaStream_t stream = 0);
+void launch_dequant_iq1_s_matrix(const void* q_data, float* out, int N, int K,
+                                 cudaStream_t stream = 0);
 void launch_dequant_q2_0_matrix(const void* q_data, float* out, int N, int K,
                                 cudaStream_t stream = 0);
 void launch_dequant_nvfp4_matrix(const void* q_data, float* out, int N, int K,

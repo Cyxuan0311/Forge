@@ -420,6 +420,8 @@ void launch_dequant_q6_k_matrix(const void* q_data, float* out, int N, int K,
 void launch_dequant_q2_k_matrix(const void* q_data, float* out, int N, int K,
                                 cudaStream_t stream = 0);
 // inkling2 MoE down experts: Q2_0 (18B/64elem) and NVFP4 (36B/64elem).
+void launch_dequant_iq1_s_matrix(const void* q_data, float* out, int N, int K,
+                                 cudaStream_t stream = 0);
 void launch_dequant_q2_0_matrix(const void* q_data, float* out, int N, int K,
                                 cudaStream_t stream = 0);
 void launch_dequant_nvfp4_matrix(const void* q_data, float* out, int N, int K,

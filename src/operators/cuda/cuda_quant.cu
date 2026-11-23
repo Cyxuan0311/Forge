@@ -9,7 +9,8 @@
 #include "forge/fp8_utils.h"
 #include "forge/quant_traits.h"
 #include "forge/cuda_stream_route.h"  // CUDA Graph capture stream routing
-#include "cuda_gemv_common.cuh"      // Q8_1 block layout + vec_dot infra (dp4a)
+#include "cuda_gemv_common.cuh"
+#include "../cpu/common/quant_tables_iq13.h"  // forge::ops::iq1s_grid (host table)      // Q8_1 block layout + vec_dot infra (dp4a)
 
 namespace forge {
 
@@ -725,6 +726,53 @@ void launch_dequant_q2_k_matrix(const void* q_data, float* out, int N, int K, cu
                                                                out, N, K);
 }
 
+
+// ============================================================================
+// IQ1_S matrix dequantization for inkling2 MoE gate/up experts.
+// 50 bytes / 64 elements: fp16 d + qs[32] + qh[8 x uint16].
+// Grid table (2048 x uint64) uploaded to __constant__ memory once.
+// ============================================================================
+__constant__ uint64_t c_iq1s_grid[2048];
+static bool iq1s_table_uploaded = false;
+static void ensure_iq1s_table() {
+    if (iq1s_table_uploaded) return;
+    cudaMemcpyToSymbol(c_iq1s_grid, forge::ops::iq1s_grid, sizeof(forge::ops::iq1s_grid));
+    iq1s_table_uploaded = true;
+}
+
+__global__ void dequant_iq1_s_matrix_kernel(const uint8_t* __restrict__ q_data,
+                                            float* __restrict__ out, int N, int K) {
+    const int QK_K = 256, BLK_BYTES = 50, DELTA_BITS = 8;
+    int blocks_per_row = (K + QK_K - 1) / QK_K;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = N * K;
+    if (idx >= total) return;
+    int row = idx / K, col = idx % K;
+    int bi = col / QK_K, j = col % QK_K;
+    const uint8_t* bp = q_data + (size_t)row * blocks_per_row * BLK_BYTES + bi * BLK_BYTES;
+    uint16_t d_bits; memcpy(&d_bits, bp, 2);
+    float d = __half2float(reinterpret_cast<const __half&>(d_bits));
+    const uint8_t* qs = bp + 2;
+    const uint16_t* qh = reinterpret_cast<const uint16_t*>(bp + 2 + 32);
+    int sib = j >> 5;          // 0..7
+    int l = (j >> 3) & 3;      // 0..3
+    int sub = j & 7;           // 0..7 (8 values per grid)
+    float dl = d * (2.f * (float)((qh[sib] >> 12) & 7) + 1.f);
+    float delta = (qh[sib] & 0x8000) ? -0.125f : 0.125f;
+    int grid = qs[4 * sib + l] | (((qh[sib] >> (3 * l)) & 7) << 8);
+    uint64_t packed = c_iq1s_grid[grid];
+    int8_t gv = (int8_t)((packed >> (8 * sub)) & 0xFF);
+    out[idx] = dl * ((float)gv + delta);
+}
+
+void launch_dequant_iq1_s_matrix(const void* q_data, float* out, int N, int K, cudaStream_t stream) {
+    ensure_iq1s_table();
+    int total = N * K;
+    int threads = 256;
+    int blocks = (total + threads - 1) / threads;
+    dequant_iq1_s_matrix_kernel<<<blocks, threads, 0, stream>>>(
+        static_cast<const uint8_t*>(q_data), out, N, K);
+}
 
 // ============================================================================
 // Q2_0 / NVFP4 matrix dequantization for inkling2 MoE down experts.

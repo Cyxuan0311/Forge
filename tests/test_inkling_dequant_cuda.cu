@@ -14,6 +14,7 @@
 #include "forge/operator_matmul.h"
 #include "forge/tensor.h"
 #include "forge/types.h"
+#include "../src/operators/cpu/common/quant_tables_iq13.h"
 
 // CPU reference (mirrors src/operators/cpu/common/dequant.cpp).
 static const float k_kvalues_fp4[16] = {
@@ -57,6 +58,29 @@ static void ref_nvfp4(const uint8_t* q, float* out, int K) {
                 int lo=base+s*16+j, hi=lo+8;
                 if(lo<K) out[lo]=d*k_kvalues_fp4[qv&0xF];
                 if(hi<K) out[hi]=d*k_kvalues_fp4[qv>>4];
+            }
+        }
+    }
+}
+
+static void ref_iq1_s(const uint8_t* q, float* out, int K) {
+    int nb=(K+255)/256;
+    for(int bi=0;bi<nb;++bi){
+        const uint8_t* b=q+bi*50;
+        uint16_t d; std::memcpy(&d,b,2); float ds=half2f(d);
+        const uint8_t* qs=b+2;
+        const uint16_t* qh=(const uint16_t*)(b+2+32);
+        for(int sib=0;sib<8;++sib){
+            float dl=ds*(2.f*(float)((qh[sib]>>12)&7)+1.f);
+            float delta=(qh[sib]&0x8000)?-0.125f:0.125f;
+            for(int l=0;l<4;++l){
+                int grid=qs[4*sib+l]|(((qh[sib]>>(3*l))&7)<<8);
+                uint64_t packed=forge::ops::iq1s_grid[grid];
+                for(int j=0;j<8;++j){
+                    int8_t gv=(int8_t)((packed>>(8*j))&0xFF);
+                    int outidx=bi*256+sib*32+l*8+j;
+                    if(outidx<K) out[outidx]=dl*((float)gv+delta);
+                }
             }
         }
     }
@@ -122,6 +146,29 @@ int main(){
     maxerr=0;
     for(size_t i=0;i<got.size();++i) maxerr=std::max(maxerr,std::fabs(got[i]-ref[i]));
     check(maxerr<1e-4,"NVFP4 CUDA dequant matches CPU reference");
+    // IQ1_S
+    {
+
+        const int iq_bpr=(K+255)/256; const size_t iq_bytes = (size_t)N*iq_bpr*50;
+        std::vector<uint8_t> iq(iq_bytes);
+        for(auto& b:iq) b=(uint8_t)(rng()&0xFF);
+        // normalize fp16 scales
+        for(int i=0;i<N;++i) for(int bi=0;bi<iq_bpr;++bi){
+            uint16_t h; std::memcpy(&h,iq.data()+(size_t)(i*iq_bpr+bi)*50,2);
+            uint16_t e=(h>>10)&0x1Fu; if(e==0) e=15; if(e==31) e=30;
+            h=(h&0x8000u)|(e<<10)|(h&0x3FFu);
+            std::memcpy(iq.data()+(size_t)(i*iq_bpr+bi)*50,&h,2);
+        }
+        for(int i=0;i<N;++i) ref_iq1_s(iq.data()+(size_t)i*iq_bpr*50, ref.data()+(size_t)i*K, K);
+        uint8_t* diq=nullptr; cudaMalloc(&diq,iq_bytes);
+        cudaMemcpy(diq,iq.data(),iq_bytes,cudaMemcpyHostToDevice);
+        forge::cuda::launch_dequant_iq1_s_matrix(diq,dout,N,K);
+        cudaMemcpy(got.data(),dout,N*K*sizeof(float),cudaMemcpyDeviceToHost);
+        maxerr=0;
+        for(size_t i=0;i<got.size();++i) maxerr=std::max(maxerr,std::fabs(got[i]-ref[i]));
+        check(maxerr<1e-4,"IQ1_S CUDA dequant matches CPU reference");
+        cudaFree(diq);
+    }
 
     cudaFree(dq2); cudaFree(dnv); cudaFree(dout);
 
