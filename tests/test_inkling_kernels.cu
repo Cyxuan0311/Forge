@@ -97,6 +97,50 @@ int main(){
         cudaFree(dst);cudaFree(dq);cudaFree(dout);
     }
 
+    // --- attention_rel ---
+    {
+        const int H=4,KV=2,HD=8,NC=3,RE=4,pos=2,swa=0;
+        std::vector<float> Q(H*HD),K(NC*KV*HD),V(NC*KV*HD),tb(H*RE),sk(H),ref(H*HD),got(H*HD);
+        for(auto& v:Q)v=sinf(v*0.0f+0.3f); // placeholder fill below
+        for(int i=0;i<H*HD;++i)Q[i]=sinf(i*0.5f);
+        for(int i=0;i<NC*KV*HD;++i){K[i]=cosf(i*0.4f);V[i]=sinf(i*0.3f);}
+        for(int i=0;i<H*RE;++i)tb[i]=cosf(i*0.2f);
+        for(int i=0;i<H;++i)sk[i]=0.1f*i;
+        // CPU ref
+        float scale=1.0f/sqrtf((float)HD);
+        for(int h=0;h<H;++h){
+            int kh=h/(H/KV);
+            std::vector<float> scores(NC); float mx=-1e30f;
+            for(int t=0;t<NC;++t){
+                const float* kt=K.data()+t*KV*HD+kh*HD;
+                float s=0;for(int j=0;j<HD;++j)s+=Q[h*HD+j]*kt[j];
+                s*=scale;
+                int dist=pos-(pos-NC+1+t),di=fminf(fmaxf(dist,0),RE-1);
+                s+=tb[h*RE+di];
+                scores[t]=s;mx=fmaxf(mx,s);
+            }
+            float denom=expf(sk[h]-mx);
+            for(int t=0;t<NC;++t)denom+=expf(scores[t]-mx);
+            for(int t=0;t<NC;++t){
+                float p=expf(scores[t]-mx)/denom;
+                const float* vt=V.data()+t*KV*HD+kh*HD;
+                for(int j=0;j<HD;++j)ref[h*HD+j]+=p*vt[j];
+            }
+        }
+        float *dQ,*dK,*dV,*dt,*ds,*dout;
+        cudaMalloc(&dQ,H*HD*4);cudaMalloc(&dK,NC*KV*HD*4);cudaMalloc(&dV,NC*KV*HD*4);
+        cudaMalloc(&dt,H*RE*4);cudaMalloc(&ds,H*4);cudaMalloc(&dout,H*HD*4);
+        cudaMemcpy(dQ,Q.data(),H*HD*4,cudaMemcpyHostToDevice);
+        cudaMemcpy(dK,K.data(),NC*KV*HD*4,cudaMemcpyHostToDevice);
+        cudaMemcpy(dV,V.data(),NC*KV*HD*4,cudaMemcpyHostToDevice);
+        cudaMemcpy(dt,tb.data(),H*RE*4,cudaMemcpyHostToDevice);
+        cudaMemcpy(ds,sk.data(),H*4,cudaMemcpyHostToDevice);
+        forge::cuda::launch_attention_rel(dQ,dK,dV,dt,ds,dout,H,KV,HD,NC,RE,pos,swa);
+        cudaMemcpy(got.data(),dout,H*HD*4,cudaMemcpyDeviceToHost);
+        check(maxerr(ref,got)<1e-4,"attention_rel matches CPU");
+        cudaFree(dQ);cudaFree(dK);cudaFree(dV);cudaFree(dt);cudaFree(ds);cudaFree(dout);
+    }
+
     std::printf("%s\n",g_fail?"FAILED":"ALL PASSED");
     return g_fail?1:0;
 }

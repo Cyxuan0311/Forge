@@ -159,8 +159,9 @@ __global__ void attention_rel_kernel(const float* __restrict__ Q,
     float acc[256];  // hd=128 max; assume hd<=256
     for (int j = 0; j < hd; ++j) acc[j] = 0.f;
     // We'll do a simple two-pass since n_cached is small in prefill, avoid oversized stack.
-    // Pass 1: find max including sink=0
-    float mx = 0.f;
+    // Pass 1: find max over KV scores (sink handled separately in denominator,
+    // matching the CPU path: denom = exp(sink[h]-mx) + sum exp(s-mx)).
+    float mx = -1e30f;
     for (int t = swa_start; t < n_cached; ++t) {
         const float* kt = K + (size_t)t*n_kv*hd + kh*hd;
         float s = 0.f;
@@ -171,8 +172,8 @@ __global__ void attention_rel_kernel(const float* __restrict__ Q,
         s += table[(size_t)h*rel_extent + di];
         mx = fmaxf(mx, s);
     }
-    // Pass 2: weights with sink
-    float denom = expf(-mx);  // sink logit 0
+    // Pass 2: weights with sink logit from sink[h]
+    float denom = sink ? expf(sink[h]-mx) : 0.f;
     for (int t = swa_start; t < n_cached; ++t) {
         const float* kt = K + (size_t)t*n_kv*hd + kh*hd;
         float s = 0.f;
