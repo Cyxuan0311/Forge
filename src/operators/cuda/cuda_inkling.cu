@@ -4,6 +4,7 @@
 
 #include "cuda_common.h"
 #include "cuda_inkling.h"
+#include "forge/cuda_kernels.h"
 #include "forge/cuda_stream_route.h"
 
 namespace forge {
@@ -202,24 +203,13 @@ void launch_attention_rel(const float* Q, const float* K, const float* V,
 }
 
 // ---- Loop control ----
-__global__ void loop_control_kernel(float* __restrict__ cur, const float* __restrict__ msg,
-                                    const float* __restrict__ down,
-                                    const float* __restrict__ gain,
-                                    const float* __restrict__ forget,
-                                    float* __restrict__ tmp_h, float* __restrict__ tmp_hd,
-                                    float* __restrict__ tmp_g, float* __restrict__ tmp_f,
-                                    int n_embd, int rank) {
-    int i = threadIdx.x;
-    // tmp_h = [rms(cur); rms(msg)] then rms over 2*n_embd
-    for (int j = i; j < n_embd; j += blockDim.x) {
-        float cs=0.f, ms=0.f;
-        for (int k=0;k<n_embd;++k){ cs+=cur[k]*cur[k]; ms+=msg[k]*msg[k]; }
-        tmp_h[j] = cur[j]/(sqrtf(cs/n_embd+1e-6f));
-        tmp_h[n_embd+j] = msg[j]/(sqrtf(ms/n_embd+1e-6f));
-    }
-    __syncthreads();
-    // this kernel is a fused placeholder; full path uses separate matmul for down/gain/forget
-    (void)down;(void)gain;(void)forget;(void)tmp_hd;(void)tmp_g;(void)tmp_f;(void)rank;
+// Final update: cur = (1 - tanh(f))*cur + tanh(g)*msg (matches CPU loop_control).
+__global__ void loop_control_update_kernel(float* __restrict__ cur,
+                                           const float* __restrict__ msg,
+                                           const float* __restrict__ g,
+                                           const float* __restrict__ f, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) cur[i] = (1.f - tanhf(f[i])) * cur[i] + tanhf(g[i]) * msg[i];
 }
 
 void launch_loop_control(float* cur, const float* msg,
@@ -227,7 +217,22 @@ void launch_loop_control(float* cur, const float* msg,
                          float* tmp_h, float* tmp_hd, float* tmp_g, float* tmp_f,
                          int n_embd, int rank, cudaStream_t stream) {
     stream = forge::cuda::route(stream);
-    loop_control_kernel<<<1,256,0,stream>>>(cur,msg,down,gain,forget,tmp_h,tmp_hd,tmp_g,tmp_f,n_embd,rank);
+
+    // h = [rms(cur); rms(msg)]  (n_embd + n_embd)
+    launch_rms_norm_unweighted(cur, tmp_h, 1, n_embd, 1e-6f, stream);
+    launch_rms_norm_unweighted(msg, tmp_h + n_embd, 1, n_embd, 1e-6f, stream);
+    // h = rms(h) over 2*n_embd (in-place is safe: reduction precedes write)
+    launch_rms_norm_unweighted(tmp_h, tmp_h, 1, 2*n_embd, 1e-6f, stream);
+
+    // down : [rank, 2*n_embd] -> hd [rank]
+    launch_gemv_transB(tmp_h, down, tmp_hd, 2*n_embd, rank, stream);
+    // gain / forget : [n_embd, rank] -> g/f [n_embd]
+    launch_gemv_transB(tmp_hd, gain, tmp_g, rank, n_embd, stream);
+    launch_gemv_transB(tmp_hd, forget, tmp_f, rank, n_embd, stream);
+
+    int threads = 256;
+    int blocks = (n_embd + threads - 1) / threads;
+    loop_control_update_kernel<<<blocks, threads, 0, stream>>>(cur, msg, tmp_g, tmp_f, n_embd);
 }
 
 }  // namespace cuda

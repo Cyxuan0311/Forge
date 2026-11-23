@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <vector>
 #include "forge/cuda_kernels.h"
+#include "../src/operators/cuda/cuda_inkling.h"
 
 static int g_fail=0;
 static void check(bool ok,const char* w){ std::printf("  [%s] %s\n",ok?"PASS":"FAIL",w); if(!ok)++g_fail; }
@@ -139,6 +140,38 @@ int main(){
         cudaMemcpy(got.data(),dout,H*HD*4,cudaMemcpyDeviceToHost);
         check(maxerr(ref,got)<1e-4,"attention_rel matches CPU");
         cudaFree(dQ);cudaFree(dK);cudaFree(dV);cudaFree(dt);cudaFree(ds);cudaFree(dout);
+    }
+
+    // --- loop_control (down/gain/forget matmuls) ---
+    {
+        const int E=256, R=4;
+        std::vector<float> cur(E), ref(E), got(E), msg(E);
+        std::vector<float> down(R*2*E), gain(E*R), forget(E*R);
+        for(int i=0;i<E;++i){cur[i]=sinf(i*0.7f);msg[i]=cosf(i*0.5f);}
+        for(size_t i=0;i<down.size();++i)down[i]=sinf(i*0.3f)*0.2f;
+        for(size_t i=0;i<gain.size();++i)gain[i]=cosf(i*0.4f)*0.2f;
+        for(size_t i=0;i<forget.size();++i)forget[i]=sinf(i*0.6f)*0.2f;
+        // CPU ref (matches inkling_engine.cpp loop_control)
+        auto rms=[&](const float* x,float* y,int n){float ss=0;for(int i=0;i<n;++i)ss+=x[i]*x[i];float iv=1/sqrtf(ss/n+1e-6f);for(int i=0;i<n;++i)y[i]=x[i]*iv;};
+        std::vector<float> h(2*E), hd(R), g(E), f(E);
+        rms(cur.data(),h.data(),E); rms(msg.data(),h.data()+E,E); rms(h.data(),h.data(),2*E);
+        auto gemv=[](const float* W,const float* x,float* y,int o,int in){for(int r=0;r<o;++r){float s=0;for(int k=0;k<in;++k)s+=W[r*in+k]*x[k];y[r]=s;}};
+        gemv(down.data(),h.data(),hd.data(),R,2*E);
+        gemv(gain.data(),hd.data(),g.data(),E,R);
+        gemv(forget.data(),hd.data(),f.data(),E,R);
+        for(int i=0;i<E;++i)ref[i]=(1.f-tanhf(f[i]))*cur[i]+tanhf(g[i])*msg[i];
+        // GPU
+        float *dcur,*dmsg,*dd,*dg,*df,*dth,*dtd,*dtg,*dtf;
+        auto mk=[&](size_t n){float* p;cudaMalloc(&p,n*4);return p;};
+        dcur=mk(E);dmsg=mk(E);dd=mk(R*2*E);dg=mk(E*R);df=mk(E*R);
+        dth=mk(2*E);dtd=mk(R);dtg=mk(E);dtf=mk(E);
+        auto cp=[&](float* d,const std::vector<float>& v){cudaMemcpy(d,v.data(),v.size()*4,cudaMemcpyHostToDevice);};
+        cp(dcur,cur);cp(dmsg,msg);cp(dd,down);cp(dg,gain);cp(df,forget);
+        forge::cuda::launch_loop_control(dcur,dmsg,dd,dg,df,dth,dtd,dtg,dtf,E,R);
+        cudaMemcpy(got.data(),dcur,E*4,cudaMemcpyDeviceToHost);
+        check(maxerr(ref,got)<2e-4,"loop_control matches CPU");
+        cudaFree(dcur);cudaFree(dmsg);cudaFree(dd);cudaFree(dg);cudaFree(df);
+        cudaFree(dth);cudaFree(dtd);cudaFree(dtg);cudaFree(dtf);
     }
 
     std::printf("%s\n",g_fail?"FAILED":"ALL PASSED");
