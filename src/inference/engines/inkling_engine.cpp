@@ -999,8 +999,11 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
         std::fprintf(stderr, "[EXPERT_TIMING] calls=%.0f alloc=%.0f copy=%.0f dequant=%.0f matmul=%.0f d2h=%.0f\n",
                      g_et.calls, g_et.alloc, g_et.copy, g_et.dequant, g_et.matmul, g_et.d2h);
     }
+    // Sparse logits: only the final prompt token's logits are meaningful. The
+    // generator samples from the LAST row; returning a [n_tokens, vocab] tensor
+    // with only one row filled would make it read zeros (token 0 == "!").
     auto out = std::make_shared<Tensor>(DataType::FP32,
-        std::vector<int64_t>{(int64_t)n_tokens, (int64_t)cfg.vocab_size}, DeviceType::CPU);
+        std::vector<int64_t>{1, (int64_t)cfg.vocab_size}, DeviceType::CPU);
     std::memcpy(out->data(), result.data(), result.size()*sizeof(float));
     return out;
 }
@@ -1401,7 +1404,7 @@ TensorPtr InklingEngine::forward_request_gpu(const ForwardRequest& req) {
         FILE* f = fopen(dump, "wb");
         if (f) { fwrite(result.data(), sizeof(float), result.size(), f); fclose(f); }
     }
-    auto out=std::make_shared<Tensor>(DataType::FP32,std::vector<int64_t>{(int64_t)NT,(int64_t)vocab},DeviceType::CPU);
+    auto out=std::make_shared<Tensor>(DataType::FP32,std::vector<int64_t>{1,(int64_t)vocab},DeviceType::CPU);
     std::memcpy(out->data(),result.data(),result.size()*sizeof(float));
     return out;
 }
