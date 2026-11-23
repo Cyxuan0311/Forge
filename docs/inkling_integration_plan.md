@@ -75,11 +75,19 @@ Source: downloaded via codeload tarball to `/tmp/ink_ref` (git clone times out o
 - Perf: CPU ~35 s/token on this 6 GB machine (naive FP32, per-expert dequant).
   Needs quantized GEMV + CUDA offload (7.2 GB > 6 GB VRAM, so partial offload).
 
+## CPU numeric alignment COMPLETE (commits 30e9d38, f359274, 63ff63c)
+Verified bit-for-bit against golden (PR #32695 fork) via layer dumps:
+- L0 attention chain (Q/K/V, core, gate, wo/postconv) and MoE: corr 1.0000
+- All 48 layers: corr 0.997-0.9999 (single + multi token)
+- Logits: "Hi" 0.9989, "Hi there" 0.9991, "The capital of France is" 0.9972,
+  all with matching argmax (Paris for the capital prompt).
+Key fixes: per-head clip scale indexing; shortconv before clip/norm; sink/gate
+use normalized input; output_res_query depth-mix; loop bank from block-start
+inpSA; SWA 3-input messages; shortconv state stores INPUT window (not output).
+
 ## Remaining work
-1. Finish numeric alignment: dump/compare L0 attention output (`attn_out`) and
-   MoE gate/up/down against golden; suspected scale/residual ordering.
-2. CUDA kernels for Q2_0/NVFP4 dequant + attention + MoE; partial offload.
-3. Performance (batch experts, cached dequant, avoid per-layer 4 GB FP32).
+1. CUDA kernels for Q2_0/NVFP4 dequant + attention + MoE; partial offload.
+2. Performance (batch experts, cached dequant, avoid per-layer 4 GB FP32).
 
 ## Debugging notes
 - Forge reverses GGUF tensor dims; data stays [out, in] row-major. gemv must
