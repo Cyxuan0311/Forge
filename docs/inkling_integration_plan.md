@@ -85,9 +85,23 @@ Key fixes: per-head clip scale indexing; shortconv before clip/norm; sink/gate
 use normalized input; output_res_query depth-mix; loop bank from block-start
 inpSA; SWA 3-input messages; shortconv state stores INPUT window (not output).
 
+## CUDA support (commits 1041c28, 1225889, 6ed6f59)
+- Q2_0/NVFP4 CUDA whole-matrix dequant kernels + dispatch tables extended 26->28;
+  `ops::matmul_transB` routes these types through the dequant fallback on device.
+  Unit test `forge-inkling-dequant-test` validates against CPU reference.
+- `set_gpu_layers()` delegates to TransformerEngine (partial offload: first N
+  physical layers' weights move to CUDA). A device-aware `project()` runs the
+  2D projections (wq/wk/wv/wo/gate/rel/sink/router) via cuBLAS on CUDA layers,
+  copying FP32 results back to the host scalar loop.
+- Verified: -ngl 0 corr 0.9972, -ngl 4 corr 0.9947, -ngl 16 corr 0.9971,
+  -ngl 24 corr 0.9974 — all with argmax ' Paris'. Fits in 6 GB (only 2D weights
+  on GPU).
+
 ## Remaining work
-1. CUDA kernels for Q2_0/NVFP4 dequant + attention + MoE; partial offload.
-2. Performance (batch experts, cached dequant, avoid per-layer 4 GB FP32).
+1. **MoE CUDA** (biggest gap: MoE is ~95% of runtime, still on CPU). Needs
+   IQ1_S CUDA dequant (gate/up) + Q2_0/NVFP4 expert GEMV on device, with
+   on-demand per-expert weight pages to stay under 6 GB.
+2. Reduce H2D/D2H per-projection overhead; consider fusing stateful ops.
 
 ## Debugging notes
 - Forge reverses GGUF tensor dims; data stays [out, in] row-major. gemv must
