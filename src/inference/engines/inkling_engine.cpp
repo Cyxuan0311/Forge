@@ -253,8 +253,11 @@ TensorPtr InklingEngine::forward_layer(const TensorPtr& hidden,
 }
 
 void InklingEngine::set_gpu_layers(int layers) {
-    gpu_layers_ = layers;
-    // CPU-only for now; ignore offload request but report gracefully.
+    // Delegate to base: builds layer_devices_ (first N physical layers on GPU)
+    // and moves those layers' weights to CUDA. The scalar forward loop below
+    // queries layer_device_target() per visit to decide where to compute.
+    n_gpu_layers_ = layers;
+    TransformerEngine::set_gpu_layers(layers);
 }
 
 }  // namespace forge
@@ -355,6 +358,29 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
         return v;
     };
 
+
+    // Device-aware projection: y = x @ W^T. Returns host FP32 vector.
+    auto project = [&](const TensorPtr& w_dev, const std::vector<float>& x,
+                       const std::vector<float>& w_cpu, int out_dim, int in_dim,
+                       DeviceType dev) -> std::vector<float> {
+        std::vector<float> y(out_dim, 0.f);
+#ifdef USE_CUDA
+        if (dev == DeviceType::CUDA && w_dev && w_dev->device() == DeviceType::CUDA) {
+            auto xt = std::make_shared<Tensor>(DataType::FP32,
+                std::vector<int64_t>{1, in_dim}, DeviceType::CUDA);
+            cudaMemcpy(xt->data(), x.data(), in_dim*sizeof(float), cudaMemcpyHostToDevice);
+            auto ot = ops::matmul_transB(xt, w_dev);
+            if (ot && ot->device() == DeviceType::CUDA) {
+                cudaMemcpy(y.data(), ot->data(), out_dim*sizeof(float), cudaMemcpyDeviceToHost);
+                return y;
+            }
+        }
+#endif
+        (void)w_dev; (void)dev;
+        if (!w_cpu.empty()) gemv_f32(w_cpu.data(), x.data(), y.data(), out_dim, in_dim);
+        return y;
+    };
+
     int n_tokens = req.n_tokens;
     if (n_tokens <= 0) n_tokens = 1;
     std::vector<int> toks(n_tokens, 0);
@@ -410,6 +436,10 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
             int pass = in_core ? (il - core_start) / n_core : 0;
             auto& lc = g_cache[ip];
             auto& st = layers_[il];
+            // Device for this physical layer (all loop visits of a physical
+            // layer share the same device/weights).
+            DeviceType dev = layer_device_target(ip).type;
+            const auto& lw_ip = weights_.layers[ip];
 
             // ---- capture prelude / restart at first core layer ----
             if (in_core && ip == core_start) {
@@ -505,10 +535,10 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
 
             // ---- Q/K/V + R projections ----
             std::vector<float> Q(n_head*hd), K(n_kv*hd), V(n_kv*hd), R(n_head*rel_len);
-            gemv_f32(lc.wq.data(), xq.data(), Q.data(), n_head*hd, n_embd);
-            gemv_f32(lc.wk.data(), xk.data(), K.data(), n_kv*hd, n_embd);
-            gemv_f32(lc.wv.data(), xv.data(), V.data(), n_kv*hd, n_embd);
-            gemv_f32(lc.rel.data(), xq.data(), R.data(), n_head*rel_len, n_embd);
+            Q = project(lw_ip.get("wq"), xq, lc.wq, n_head*hd, n_embd, dev);
+            K = project(lw_ip.get("wk"), xk, lc.wk, n_kv*hd, n_embd, dev);
+            V = project(lw_ip.get("wv"), xv, lc.wv, n_kv*hd, n_embd, dev);
+            R = project(lw_ip.get("attn_rel"), xq, lc.rel, n_head*rel_len, n_embd, dev);
 
             // ---- shortconv on K/V BEFORE clip/norm (llama.cpp order) ----
             if (st.k_conv_state.empty()) st.k_conv_state.assign((lcache-1)*n_kv*hd, 0.f);
@@ -573,7 +603,7 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
             }
             // sink logits
             std::vector<float> sink(n_head,0.f);
-            if (!lc.sink.empty()) gemv_f32(lc.sink.data(), xq.data(), sink.data(), n_head, n_embd);
+            if (!lc.sink.empty()) sink = project(lw_ip.get("attn_sink_proj"), xq, lc.sink, n_head, n_embd, dev);
 
             // ---- attention ----
             std::vector<float> attn(n_head*hd, 0.f);
@@ -614,7 +644,7 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
             // output gate: wqkv_gate projects to n_head*head_dim (same as attn output)
             const int n_qout = n_head*hd;
             std::vector<float> g(n_qout,0.f);
-            if(!lc.gate.empty()) gemv_f32(lc.gate.data(), xq.data(), g.data(), n_qout, n_embd);
+            if(!lc.gate.empty()) g = project(lw_ip.get("attn_gate"), xq, lc.gate, n_qout, n_embd, dev);
             for(int i=0;i<n_qout;++i) attn[i]*=sigmoid_f(g[i]);
             if (il == 0 && std::getenv("INK_DUMP_L0")) {
                 FILE* f = fopen("/tmp/align_f/F_GATED_L0.bin", "wb");
@@ -622,7 +652,7 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
             }
             // wo projection: attn output [n_head*hd] -> n_embd
             std::vector<float> wo(n_embd,0.f);
-            if(!lc.wo.empty()) gemv_f32(lc.wo.data(), attn.data(), wo.data(), n_embd, n_qout);
+            if(!lc.wo.empty()) wo = project(lw_ip.get("wo"), attn, lc.wo, n_embd, n_qout, dev);
             // post conv on wo (depthwise, n_embd channels)
             if (st.post_conv_state.empty()) st.post_conv_state.assign((lcache-1)*n_embd, 0.f);
             depthwise_conv(wo.data(), lc.postconv.empty()?nullptr:lc.postconv.data(),
@@ -663,7 +693,7 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
                 if (f) { fwrite(fnorm.data(), sizeof(float), fnorm.size(), f); fclose(f); }
             }
             std::vector<float> logits(n_exp,0.f);
-            if(!lc.gate_inp.empty()) gemv_f32(lc.gate_inp.data(), fnorm.data(), logits.data(), n_exp, n_embd);
+            if(!lc.gate_inp.empty()) logits = project(lw_ip.get("ffn_gate_inp"), fnorm, lc.gate_inp, n_exp, n_embd, dev);
             for(int e=0;e<n_exp;++e) logits[e]=sigmoid_f(logits[e])+(e<(int)lc.exp_b.size()?lc.exp_b[e]:0.f);
             std::vector<int> sel(n_exp); for(int e=0;e<n_exp;++e) sel[e]=e;
             std::partial_sort(sel.begin(), sel.begin()+n_used, sel.end(),

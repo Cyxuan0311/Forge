@@ -39,7 +39,6 @@ private:
     std::vector<std::vector<TensorPtr>> prev_bank_;  // [core layer][block]
     TensorPtr prev_bank_last_;
 
-    ModelWeights weights_;
     int n_gpu_layers_ = 0;
 
     static constexpr float kEps = 1e-6f;
