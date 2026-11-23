@@ -1,0 +1,102 @@
+// Inkling2 device-resident kernel correctness tests vs CPU scalar reference.
+#include <cuda_runtime.h>
+#include <cmath>
+#include <cstdio>
+#include <vector>
+#include "forge/cuda_kernels.h"
+
+static int g_fail=0;
+static void check(bool ok,const char* w){ std::printf("  [%s] %s\n",ok?"PASS":"FAIL",w); if(!ok)++g_fail; }
+static float maxerr(const std::vector<float>& a,const std::vector<float>& b){
+    float e=0; for(size_t i=0;i<a.size()&&i<b.size();++i) e=fmaxf(e,fabsf(a[i]-b[i])); return e;
+}
+
+int main(){
+    int dev=0; if(cudaGetDeviceCount(&dev)!=cudaSuccess||dev==0){ std::printf("[SKIP] no CUDA\n"); return 0; }
+
+    // --- l2_clip_rows ---
+    {
+        const int H=4, D=8; float thr=2.0f;
+        std::vector<float> x(H*D), sc(H*D), ref(H*D), got(H*D);
+        for(int i=0;i<H*D;++i){ x[i]=sinf(i*0.7f)*3; sc[i]=0.5f+0.1f*(i%D); }
+        for(int h=0;h<H;++h){
+            float ss=0; for(int j=0;j<D;++j){ float v=x[h*D+j]*sc[h*D+j]; ref[h*D+j]=v; ss+=v*v; }
+            float norm=sqrtf(ss)+1e-6f, f=fminf(1.0f,thr/norm);
+            for(int j=0;j<D;++j) ref[h*D+j]*=f;
+        }
+        float *dx,*ds,*dy;
+        cudaMalloc(&dx,H*D*4); cudaMalloc(&ds,H*D*4); cudaMalloc(&dy,H*D*4);
+        cudaMemcpy(dx,x.data(),H*D*4,cudaMemcpyHostToDevice);
+        cudaMemcpy(ds,sc.data(),H*D*4,cudaMemcpyHostToDevice);
+        forge::cuda::launch_l2_clip_rows(dx,ds,dy,H,D,thr);
+        cudaMemcpy(got.data(),dy,H*D*4,cudaMemcpyDeviceToHost);
+        check(maxerr(ref,got)<1e-4,"l2_clip_rows matches CPU");
+        cudaFree(dx);cudaFree(ds);cudaFree(dy);
+    }
+
+    // --- shortconv (no dyn) ---
+    {
+        const int C=8, LC=4; float inv=1.0f/sqrtf(LC+1.0f);
+        std::vector<float> x(C), st((LC-1)*C,0.f), w(C*LC), ref(C), got(C);
+        for(int i=0;i<C;++i) x[i]=cosf(i*0.5f);
+        for(int i=0;i<C*LC;++i) w[i]=sinf(i*0.3f)*0.5f;
+        for(int c=0;c<C;++c){
+            float conv=0;
+            for(int t=0;t<LC-1;++t) conv+=st[t*C+c]*w[c*LC+t];
+            conv+=x[c]*w[c*LC+LC-1];
+            ref[c]=(x[c]+conv)*inv;
+            for(int t=0;t<LC-2;++t) st[t*C+c]=st[(t+1)*C+c];
+            st[(LC-2)*C+c]=x[c];
+        }
+        float *dx,*dw,*ds;
+        cudaMalloc(&dx,C*4);cudaMalloc(&dw,C*LC*4);cudaMalloc(&ds,(LC-1)*C*4);
+        cudaMemcpy(dx,x.data(),C*4,cudaMemcpyHostToDevice);
+        cudaMemcpy(dw,w.data(),C*LC*4,cudaMemcpyHostToDevice);
+        cudaMemcpy(ds,std::vector<float>((LC-1)*C,0.f).data(),(LC-1)*C*4,cudaMemcpyHostToDevice);
+        forge::cuda::launch_shortconv(dx,dw,ds,C,LC,inv,nullptr,0);
+        cudaMemcpy(got.data(),dx,C*4,cudaMemcpyDeviceToHost);
+        check(maxerr(ref,got)<1e-4,"shortconv matches CPU");
+        cudaFree(dx);cudaFree(dw);cudaFree(ds);
+    }
+
+    // --- depth_mix ---
+    {
+        const int NS=3,NQ=1,E=8;
+        std::vector<float> st(NS*E),q(NQ*E),ref(NQ*E),got(NQ*E);
+        for(int i=0;i<NS*E;++i) st[i]=sinf(i*0.4f);
+        for(int i=0;i<NQ*E;++i) q[i]=cosf(i*0.6f);
+        // CPU ref
+        std::vector<float> scores(NS);
+        for(int qi=0;qi<NQ;++qi){
+            for(int i=0;i<NS;++i){
+                float ss=0; for(int k=0;k<E;++k) ss+=st[i*E+k]*st[i*E+k];
+                float inv=1/sqrtf(ss/E+1e-6f),d=0;
+                for(int k=0;k<E;++k) d+=q[qi*E+k]*st[i*E+k]*inv;
+                scores[i]=d/sqrtf((float)E);
+            }
+            float mx=scores[0];for(int i=1;i<NS;++i)mx=fmaxf(mx,scores[i]);
+            float sum=0;for(int i=0;i<NS;++i){scores[i]=expf(scores[i]-mx);sum+=scores[i];}
+            for(int i=0;i<NS;++i)scores[i]/=sum;
+            for(int k=0;k<E;++k){
+                float v=0;
+                for(int i=0;i<NS;++i){
+                    float ss=0;for(int j=0;j<E;++j)ss+=st[i*E+j]*st[i*E+j];
+                    float inv=1/sqrtf(ss/E+1e-6f);
+                    v+=scores[i]*st[i*E+k]*inv;
+                }
+                ref[qi*E+k]=v;
+            }
+        }
+        float *dst,*dq,*dout;
+        cudaMalloc(&dst,NS*E*4);cudaMalloc(&dq,NQ*E*4);cudaMalloc(&dout,NQ*E*4);
+        cudaMemcpy(dst,st.data(),NS*E*4,cudaMemcpyHostToDevice);
+        cudaMemcpy(dq,q.data(),NQ*E*4,cudaMemcpyHostToDevice);
+        forge::cuda::launch_depth_mix(dst,dq,dout,NS,NQ,E);
+        cudaMemcpy(got.data(),dout,NQ*E*4,cudaMemcpyDeviceToHost);
+        check(maxerr(ref,got)<1e-4,"depth_mix matches CPU");
+        cudaFree(dst);cudaFree(dq);cudaFree(dout);
+    }
+
+    std::printf("%s\n",g_fail?"FAILED":"ALL PASSED");
+    return g_fail?1:0;
+}

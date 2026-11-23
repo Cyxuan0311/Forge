@@ -1299,5 +1299,19 @@ FORGE_DECLARE_PAGED_MIXED_PREFILL(launch_paged_flash_attention_gqa_prefill_q4_0_
 FORGE_DECLARE_PAGED_MIXED_PREFILL(launch_paged_flash_attention_gqa_prefill_f16_q4_0)
 #undef FORGE_DECLARE_PAGED_MIXED_PREFILL
 
+// ---- Inkling2 device-resident forward kernels ----
+void launch_l2_clip_rows(const float* x, const float* scale, float* y,
+                         int n_heads, int head_dim, float threshold,
+                         cudaStream_t stream = 0);
+void launch_shortconv(float* x, const float* weight, float* state,
+                      int n_chans, int lcache, float inv_scale,
+                      const float* dyn_w, int head_dim, cudaStream_t stream = 0);
+void launch_depth_mix(const float* states, const float* query, float* out,
+                      int n_states, int n_q, int n_embd, cudaStream_t stream = 0);
+void launch_attention_rel(const float* Q, const float* K, const float* V,
+                          const float* table, const float* sink, float* out,
+                          int n_head, int n_kv, int hd, int n_cached,
+                          int rel_extent, int pos, int swa_start, cudaStream_t stream = 0);
+
 }  // namespace cuda
 }  // namespace forge

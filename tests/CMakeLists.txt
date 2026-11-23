@@ -713,6 +713,9 @@ if(CUDAToolkit_FOUND)
   add_executable(forge-inkling-dequant-test test_inkling_dequant_cuda.cu)
   forge_link_native(forge-inkling-dequant-test)
   add_test(NAME inkling-dequant COMMAND forge-inkling-dequant-test)
+  add_executable(forge-inkling-kernels-test test_inkling_kernels.cu)
+  forge_link_native(forge-inkling-kernels-test)
+  add_test(NAME inkling-kernels COMMAND forge-inkling-kernels-test)
 
   # Phase 6-C-5.6: minimal deterministic W8A8 FP8 E2E chain (producer -> FP8
   # GEMM/GEMV -> FP32) driven through the ops boundary. Gates: FP32-out parity vs

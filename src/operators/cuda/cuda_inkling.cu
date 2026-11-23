@@ -1,0 +1,233 @@
+// Inkling2-specific fused CUDA kernels for device-resident forward.
+#include <cmath>
+#include <cstdint>
+
+#include "cuda_common.h"
+#include "cuda_inkling.h"
+#include "forge/cuda_stream_route.h"
+
+namespace forge {
+namespace cuda {
+
+// ---- L2 clip per head ----
+__global__ void l2_clip_rows_kernel(const float* __restrict__ x,
+                                    const float* __restrict__ scale,
+                                    float* __restrict__ y,
+                                    int n_heads, int head_dim, float threshold) {
+    int h = blockIdx.x;
+    int j = threadIdx.x;
+    if (h >= n_heads) return;
+    // one block per head, threads cover head_dim; compute scaled values + sum of squares
+    extern __shared__ float sdata[];
+    float v = 0.f;
+    if (j < head_dim) {
+        v = x[(size_t)h*head_dim + j] * (scale ? scale[(size_t)h*head_dim + j] : 1.f);
+        y[(size_t)h*head_dim + j] = v;
+    }
+    sdata[j] = v*v;
+    __syncthreads();
+    // deterministic tree reduction
+    for (int stride = blockDim.x/2; stride > 0; stride >>= 1) {
+        if (j < stride) sdata[j] += sdata[j+stride];
+        __syncthreads();
+    }
+    float norm = sqrtf(sdata[0]) + 1e-6f;
+    float factor = fminf(1.0f, threshold / norm);
+    if (j < head_dim) y[(size_t)h*head_dim + j] *= factor;
+}
+
+void launch_l2_clip_rows(const float* x, const float* scale, float* y,
+                         int n_heads, int head_dim, float threshold,
+                         cudaStream_t stream) {
+    stream = forge::cuda::route(stream);
+    int threads = 1;
+    while (threads < head_dim && threads < 1024) threads <<= 1;
+    l2_clip_rows_kernel<<<n_heads, threads, threads*sizeof(float), stream>>>(
+        x, scale, y, n_heads, head_dim, threshold);
+}
+
+// ---- Causal depthwise shortconv with residual/scale + dynamic taps ----
+__global__ void shortconv_kernel(float* __restrict__ x,
+                                 const float* __restrict__ weight,
+                                 float* __restrict__ state,
+                                 int n_chans, int lcache, float inv_scale,
+                                 const float* __restrict__ dyn_w, int head_dim) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= n_chans) return;
+    float cur = x[c];
+    float conv = 0.f;
+    // state holds last (lcache-1) input rows: [lcache-1, n_chans]
+    for (int t = 0; t < lcache-1; ++t)
+        conv += state[(size_t)t*n_chans + c] * weight[(size_t)c*lcache + t];
+    conv += cur * weight[(size_t)c*lcache + (lcache-1)];
+    // dynamic input-dependent taps (full-attention layers)
+    if (dyn_w && head_dim > 0) {
+        int h = c / head_dim;
+        for (int lag = 0; lag < lcache; ++lag) {
+            float w = dyn_w[(size_t)h*lcache + lag];
+            float val = (lag == lcache-1) ? cur : state[(size_t)(lcache-2-lag)*n_chans + c];
+            conv += val * w;
+        }
+    }
+    x[c] = (cur + conv) * inv_scale;
+    // shift state: input window = past[1..] + current input
+    for (int t = 0; t < lcache-2; ++t)
+        state[(size_t)t*n_chans + c] = state[(size_t)(t+1)*n_chans + c];
+    state[(size_t)(lcache-2)*n_chans + c] = cur;
+}
+
+void launch_shortconv(float* x, const float* weight, float* state,
+                      int n_chans, int lcache, float inv_scale,
+                      const float* dyn_w, int head_dim, cudaStream_t stream) {
+    stream = forge::cuda::route(stream);
+    int threads = 256, blocks = (n_chans + threads - 1)/threads;
+    shortconv_kernel<<<blocks, threads, 0, stream>>>(
+        x, weight, state, n_chans, lcache, inv_scale, dyn_w, head_dim);
+}
+
+// ---- Depth residual mix ----
+__global__ void depth_mix_kernel(const float* __restrict__ states,
+                                 const float* __restrict__ query,
+                                 float* __restrict__ out,
+                                 int n_states, int n_q, int n_embd) {
+    int q = blockIdx.x;
+    if (q >= n_q) return;
+    int tid = threadIdx.x;
+    extern __shared__ float s[];
+    float* scores = s;                       // [n_states]
+    float* acc = s + n_states;               // [n_embd]
+    // compute scores[i] = dot(query[q], rms(states[i]))/sqrt(n_embd)
+    for (int i = tid; i < n_states; i += blockDim.x) {
+        float ss = 0.f;
+        for (int k = 0; k < n_embd; ++k) { float v = states[(size_t)i*n_embd+k]; ss += v*v; }
+        float inv = 1.f/sqrtf(ss/n_embd + 1e-6f);
+        float dot = 0.f;
+        for (int k = 0; k < n_embd; ++k) {
+            float v = states[(size_t)i*n_embd+k]*inv;
+            dot += query[(size_t)q*n_embd+k]*v;
+        }
+        scores[i] = dot / sqrtf((float)n_embd);
+    }
+    __syncthreads();
+    // softmax over n_states (serial, n_states small)
+    if (tid == 0) {
+        float mx = scores[0];
+        for (int i = 1; i < n_states; ++i) mx = fmaxf(mx, scores[i]);
+        float sum = 0.f;
+        for (int i = 0; i < n_states; ++i) { scores[i] = expf(scores[i]-mx); sum += scores[i]; }
+        for (int i = 0; i < n_states; ++i) scores[i] /= sum;
+    }
+    __syncthreads();
+    // weighted sum of rms(states[i])
+    for (int k = tid; k < n_embd; k += blockDim.x) {
+        float v = 0.f;
+        for (int i = 0; i < n_states; ++i) {
+            float ss = 0.f;
+            for (int j = 0; j < n_embd; ++j) { float x = states[(size_t)i*n_embd+j]; ss += x*x; }
+            float inv = 1.f/sqrtf(ss/n_embd + 1e-6f);
+            v += scores[i] * states[(size_t)i*n_embd+k] * inv;
+        }
+        out[(size_t)q*n_embd+k] = v;
+    }
+}
+
+void launch_depth_mix(const float* states, const float* query, float* out,
+                      int n_states, int n_q, int n_embd, cudaStream_t stream) {
+    stream = forge::cuda::route(stream);
+    int threads = 256;
+    size_t shmem = (n_states + n_embd)*sizeof(float);
+    depth_mix_kernel<<<n_q, threads, shmem, stream>>>(states, query, out, n_states, n_q, n_embd);
+}
+
+// ---- Attention with relative-position bias + sinks + SWA ----
+__global__ void attention_rel_kernel(const float* __restrict__ Q,
+                                     const float* __restrict__ K,
+                                     const float* __restrict__ V,
+                                     const float* __restrict__ table,
+                                     const float* __restrict__ sink,
+                                     float* __restrict__ out,
+                                     int n_head, int n_kv, int hd, int n_cached,
+                                     int rel_extent, int pos, int swa_start) {
+    int h = blockIdx.x;
+    if (h >= n_head) return;
+    int kh = h / (n_head/n_kv);
+    const float* qh = Q + (size_t)h*hd;
+    float* oh = out + (size_t)h*hd;
+    float scale = 1.f/sqrtf((float)hd);
+    // online softmax with sink as virtual position (logit 0)
+    float m = -1e30f, l = 1.0f;  // l starts with sink exp(0-m) handled below
+    float acc[256];  // hd=128 max; assume hd<=256
+    for (int j = 0; j < hd; ++j) acc[j] = 0.f;
+    // We'll do a simple two-pass since n_cached is small in prefill, avoid oversized stack.
+    // Pass 1: find max including sink=0
+    float mx = 0.f;
+    for (int t = swa_start; t < n_cached; ++t) {
+        const float* kt = K + (size_t)t*n_kv*hd + kh*hd;
+        float s = 0.f;
+        for (int j = 0; j < hd; ++j) s += qh[j]*kt[j];
+        s *= scale;
+        int dist = pos - (pos - n_cached + 1 + t);
+        int di = fminf(fmaxf(dist,0), rel_extent-1);
+        s += table[(size_t)h*rel_extent + di];
+        mx = fmaxf(mx, s);
+    }
+    // Pass 2: weights with sink
+    float denom = expf(-mx);  // sink logit 0
+    for (int t = swa_start; t < n_cached; ++t) {
+        const float* kt = K + (size_t)t*n_kv*hd + kh*hd;
+        float s = 0.f;
+        for (int j = 0; j < hd; ++j) s += qh[j]*kt[j];
+        s *= scale;
+        int dist = pos - (pos - n_cached + 1 + t);
+        int di = fminf(fmaxf(dist,0), rel_extent-1);
+        s += table[(size_t)h*rel_extent + di];
+        float p = expf(s - mx);
+        denom += p;
+        const float* vt = V + (size_t)t*n_kv*hd + kh*hd;
+        for (int j = 0; j < hd; ++j) acc[j] += p*vt[j];
+    }
+    (void)sink;
+    for (int j = 0; j < hd; ++j) out[(size_t)h*hd+j] = acc[j]/denom;
+}
+
+void launch_attention_rel(const float* Q, const float* K, const float* V,
+                          const float* table, const float* sink, float* out,
+                          int n_head, int n_kv, int hd, int n_cached,
+                          int rel_extent, int pos, int swa_start,
+                          cudaStream_t stream) {
+    stream = forge::cuda::route(stream);
+    attention_rel_kernel<<<n_head, 1, 0, stream>>>(
+        Q, K, V, table, sink, out, n_head, n_kv, hd, n_cached, rel_extent, pos, swa_start);
+}
+
+// ---- Loop control ----
+__global__ void loop_control_kernel(float* __restrict__ cur, const float* __restrict__ msg,
+                                    const float* __restrict__ down,
+                                    const float* __restrict__ gain,
+                                    const float* __restrict__ forget,
+                                    float* __restrict__ tmp_h, float* __restrict__ tmp_hd,
+                                    float* __restrict__ tmp_g, float* __restrict__ tmp_f,
+                                    int n_embd, int rank) {
+    int i = threadIdx.x;
+    // tmp_h = [rms(cur); rms(msg)] then rms over 2*n_embd
+    for (int j = i; j < n_embd; j += blockDim.x) {
+        float cs=0.f, ms=0.f;
+        for (int k=0;k<n_embd;++k){ cs+=cur[k]*cur[k]; ms+=msg[k]*msg[k]; }
+        tmp_h[j] = cur[j]/(sqrtf(cs/n_embd+1e-6f));
+        tmp_h[n_embd+j] = msg[j]/(sqrtf(ms/n_embd+1e-6f));
+    }
+    __syncthreads();
+    // this kernel is a fused placeholder; full path uses separate matmul for down/gain/forget
+    (void)down;(void)gain;(void)forget;(void)tmp_hd;(void)tmp_g;(void)tmp_f;(void)rank;
+}
+
+void launch_loop_control(float* cur, const float* msg,
+                         const float* down, const float* gain, const float* forget,
+                         float* tmp_h, float* tmp_hd, float* tmp_g, float* tmp_f,
+                         int n_embd, int rank, cudaStream_t stream) {
+    stream = forge::cuda::route(stream);
+    loop_control_kernel<<<1,256,0,stream>>>(cur,msg,down,gain,forget,tmp_h,tmp_hd,tmp_g,tmp_f,n_embd,rank);
+}
+
+}  // namespace cuda
+}  // namespace forge

@@ -41,6 +41,21 @@ private:
 
     int n_gpu_layers_ = 0;
 
+    // Device-resident forward state: all hidden/state live on GPU across the
+    // 48 visits; only the final logits are copied to host.
+    struct DevLayerState {
+        TensorPtr k_cache;       // [max_seq, n_kv*hd] FP32 CUDA
+        TensorPtr v_cache;
+        TensorPtr k_conv_state;  // [(lcache-1)*n_kv*hd]
+        TensorPtr v_conv_state;
+        TensorPtr post_conv_state;   // [(lcache-1)*n_embd]
+        TensorPtr ffn_conv_state;
+        int n_tokens = 0;
+    };
+    std::vector<DevLayerState> dev_layers_;
+    TensorPtr forward_request_gpu(const ForwardRequest& req);
+    bool gpu_resident_ready_ = false;
+
     static constexpr float kEps = 1e-6f;
 };
 
