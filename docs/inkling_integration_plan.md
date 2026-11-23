@@ -97,11 +97,30 @@ inpSA; SWA 3-input messages; shortconv state stores INPUT window (not output).
   -ngl 24 corr 0.9974 — all with argmax ' Paris'. Fits in 6 GB (only 2D weights
   on GPU).
 
+## CUDA MoE (commits 39d9c18, ab1aacd)
+- Added IQ1_S CUDA dequant (2048-entry grid in constant memory); all three
+  expert formats (IQ1_S/Q2_0/NVFP4) now have verified CUDA dequant kernels.
+- `expert_gemv_cuda` streams each selected expert's quantized slab host->device,
+  dequantizes on device, and runs cuBLAS GEMV. Numerically identical to CPU
+  (ngl4 corr 0.9947, argmax ' Paris').
+
+## Performance reality (important)
+The fused scalar forward loop copies every projection/expert result back to the
+host for scalar ops (shortconv, clip, sink, loop control). With more layers
+offloaded, H2D/D2H round-trips dominate:
+- -ngl 0:  ~250s prefill (CPU baseline, but numerically best corr 0.9972)
+- -ngl 4:  ~49-64s prefill (best config; CUDA MoE ~1.3x on offloaded layers)
+- -ngl 24: ~157s prefill (slower — transfer overhead dominates)
+
+There is no net speedup for full offload. Meaningful acceleration requires a
+rewrite of the scalar loop into device-resident Tensor ops + grouped/batched
+expert kernels (like bailingmoe3's `_dt` path), keeping hidden on GPU across
+all layers. This is a substantial future task.
+
 ## Remaining work
-1. **MoE CUDA** (biggest gap: MoE is ~95% of runtime, still on CPU). Needs
-   IQ1_S CUDA dequant (gate/up) + Q2_0/NVFP4 expert GEMV on device, with
-   on-demand per-expert weight pages to stay under 6 GB.
-2. Reduce H2D/D2H per-projection overhead; consider fusing stateful ops.
+1. **Device-resident rewrite**: keep hidden/state on GPU, fuse scalar ops into
+   CUDA kernels, use grouped MoE kernels to eliminate per-expert round-trips.
+2. Only then will full offload beat CPU.
 
 ## Debugging notes
 - Forge reverses GGUF tensor dims; data stays [out, in] row-major. gemv must
