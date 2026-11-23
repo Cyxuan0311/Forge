@@ -472,6 +472,37 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
         return y;
     };
 
+    // Device-returning expert GEMV: returns GPU FP32 [out_dim] with no D2H.
+    // Returns nullptr on unsupported dtype (caller falls back to host path).
+    auto expert_gemv_dev = [&](const TensorPtr& w3d, int expert, const TensorPtr& x_dev,
+                               int out_dim, int in_dim, DataType dt) -> TensorPtr {
+#ifdef USE_CUDA
+        if (!w3d || !x_dev) return nullptr;
+        const size_t slab_bytes = compute_quantized_bytes((int64_t)out_dim*in_dim, dt);
+        auto w2 = std::make_shared<Tensor>(dt, std::vector<int64_t>{out_dim, in_dim}, DeviceType::CUDA);
+        cudaMemcpyKind kind = (w3d->device() == DeviceType::CUDA)
+            ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice;
+        cudaMemcpy(w2->data(), (const uint8_t*)w3d->data()+expert*slab_bytes, slab_bytes, kind);
+        auto f32 = std::make_shared<Tensor>(DataType::FP32,
+            std::vector<int64_t>{out_dim, in_dim}, DeviceType::CUDA);
+        switch (dt) {
+            case DataType::IQ1_S:   forge::cuda::launch_dequant_iq1_s_matrix(w2->data(), (float*)f32->data(), out_dim, in_dim); break;
+            case DataType::IQ2_S:   forge::cuda::launch_dequant_iq2_s_matrix(w2->data(), (float*)f32->data(), out_dim, in_dim); break;
+            case DataType::IQ2_XXS: forge::cuda::launch_dequant_iq2_xxs_matrix(w2->data(), (float*)f32->data(), out_dim, in_dim); break;
+            case DataType::IQ2_XS:  forge::cuda::launch_dequant_iq2_xs_matrix(w2->data(), (float*)f32->data(), out_dim, in_dim); break;
+            case DataType::IQ3_S:   forge::cuda::launch_dequant_iq3_s_matrix(w2->data(), (float*)f32->data(), out_dim, in_dim); break;
+            case DataType::IQ4_NL:  forge::cuda::launch_dequant_iq4_nl_matrix(w2->data(), (float*)f32->data(), out_dim, in_dim); break;
+            case DataType::Q2_0:    forge::cuda::launch_dequant_q2_0_matrix(w2->data(), (float*)f32->data(), out_dim, in_dim); break;
+            case DataType::NVFP4:   forge::cuda::launch_dequant_nvfp4_matrix(w2->data(), (float*)f32->data(), out_dim, in_dim); break;
+            default: return nullptr;
+        }
+        return ops::matmul_transB(x_dev, f32);
+#else
+        (void)w3d;(void)expert;(void)x_dev;(void)out_dim;(void)in_dim;(void)dt;
+        return nullptr;
+#endif
+    };
+
     int n_tokens = req.n_tokens;
     if (n_tokens <= 0) n_tokens = 1;
     std::vector<int> toks(n_tokens, 0);
@@ -776,11 +807,16 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
                 auto fn=to_f32(weights_.layers[ip].get("loop_mlp_forget"));
                 loop_control(ffn_in.data(), msg_mlp, dn, gn, fn, n_embd, cfg.loop_gate_rank);
             }
+#ifdef USE_CUDA
+            const bool moe_cuda = (gpu_layers_ != 0);
+#else
+            const bool moe_cuda = false;
+#endif
             std::vector<float> fnorm(n_embd);
             rmsnorm_vec(ffn_in.data(), fnorm.data(), n_embd, lc.ffnnorm.empty()?nullptr:lc.ffnnorm.data(), kEps);
 #ifdef USE_CUDA
             TensorPtr fnorm_dev;
-            if (dev == DeviceType::CUDA) {
+            if (dev == DeviceType::CUDA || moe_cuda) {
                 fnorm_dev = std::make_shared<Tensor>(DataType::FP32,
                     std::vector<int64_t>{1, n_embd}, DeviceType::CUDA);
                 cudaMemcpy(fnorm_dev->data(), fnorm.data(), n_embd*sizeof(float), cudaMemcpyHostToDevice);
@@ -798,53 +834,61 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
             const int up_out = 2*n_ff;
             auto up_t = weights_.layers[ip].get("ffn_gate_up_exps");
             auto down_t = weights_.layers[ip].get("ffn_down_exps");
-            // MoE experts are streamed per-expert from host to device (not
-            // resident), so they can run on CUDA even for CPU layers. Enable
-            // whenever any layer is offloaded (gpu_layers_ != 0).
-#ifdef USE_CUDA
-            const bool moe_cuda = (gpu_layers_ != 0);
-#else
-            const bool moe_cuda = false;
-#endif
             DataType up_dt = up_t ? up_t->dtype() : DataType::FP32;
             DataType dn_dt = down_t ? down_t->dtype() : DataType::FP32;
+#ifdef USE_CUDA
+            TensorPtr moe_dev;
+            if (moe_cuda) {
+                moe_dev = std::make_shared<Tensor>(DataType::FP32,
+                    std::vector<int64_t>{n_embd}, DeviceType::CUDA);
+                cudaMemset(moe_dev->data(), 0, n_embd*sizeof(float));
+            }
+#endif
             for(int i=0;i<n_used;++i){
                 int e=sel[i]; float w=logits[e]/wsum*cfg.moe_weights_scale;
-                std::vector<float> up(up_out), act(n_ff), dn(n_embd);
 #ifdef USE_CUDA
                 if (moe_cuda) {
-                    { double _t0=do_timing?now_ms():0;
-                    up = expert_gemv_cuda(up_t, e, fnorm, up_out, n_embd, up_dt, fnorm_dev);
-                    if(do_timing)t_moe_up+=now_ms()-_t0; }
+                    double _t0=do_timing?now_ms():0;
+                    auto up_dev = expert_gemv_dev(up_t, e, fnorm_dev, up_out, n_embd, up_dt);
+                    if (up_dev) {
+                        float us = lc.up_s.empty()?1.f:lc.up_s[e];
+                        if (us != 1.f) forge::cuda::launch_scale((float*)up_dev->data(), us, up_out);
+                        auto act_dev = std::make_shared<Tensor>(DataType::FP32,
+                            std::vector<int64_t>{1, n_ff}, DeviceType::CUDA);
+                        forge::cuda::launch_situ_multiply((const float*)up_dev->data(),
+                            (const float*)up_dev->data()+n_ff, (float*)act_dev->data(),
+                            cfg.situ_beta, cfg.situ_linear_beta, n_ff);
+                        auto dn_dev = expert_gemv_dev(down_t, e, act_dev, n_embd, n_ff, dn_dt);
+                        if (dn_dev) {
+                            float sc=lc.down_s.empty()?1.f:lc.down_s[e];
+                            forge::cuda::launch_scale_accumulate((const float*)dn_dev->data(),
+                                (float*)moe_dev->data(), w*sc, n_embd);
+                        }
+                    }
+                    if(do_timing)t_moe_up+=now_ms()-_t0;
                 } else
 #endif
                 {
+                    std::vector<float> up(up_out), act(n_ff), dn(n_embd);
                     auto Wup = dequant_expert(up_t, e, up_out, n_embd);
                     gemv_f32(Wup.data(), fnorm.data(), up.data(), up_out, n_embd);
-                }
-                double _ts=do_timing?now_ms():0;
-                float us = lc.up_s.empty()?1.f:lc.up_s[e];
-                for(int j=0;j<up_out;++j) up[j]*=us;
-                for(int j=0;j<n_ff;++j){
-                    float gt=cfg.situ_beta*std::tanh(up[j]/cfg.situ_beta)/(1.f+std::exp(-up[j]));
-                    float ut=cfg.situ_linear_beta*std::tanh(up[n_ff+j]/cfg.situ_linear_beta);
-                    act[j]=gt*ut;
-                }
-#ifdef USE_CUDA
-                if (moe_cuda) {
-                    { double _t0=do_timing?now_ms():0;
-                    dn = expert_gemv_cuda(down_t, e, act, n_embd, n_ff, dn_dt);
-                    if(do_timing)t_moe_dn+=now_ms()-_t0; }
-                } else
-#endif
-                {
+                    float us = lc.up_s.empty()?1.f:lc.up_s[e];
+                    for(int j=0;j<up_out;++j) up[j]*=us;
+                    for(int j=0;j<n_ff;++j){
+                        float gt=cfg.situ_beta*std::tanh(up[j]/cfg.situ_beta)/(1.f+std::exp(-up[j]));
+                        float ut=cfg.situ_linear_beta*std::tanh(up[n_ff+j]/cfg.situ_linear_beta);
+                        act[j]=gt*ut;
+                    }
                     auto Wdn = dequant_expert(down_t, e, n_embd, n_ff);
                     gemv_f32(Wdn.data(), act.data(), dn.data(), n_embd, n_ff);
+                    float sc=lc.down_s.empty()?1.f:lc.down_s[e];
+                    for(int j=0;j<n_embd;++j) moe[j]+=w*sc*dn[j];
                 }
-                if(do_timing)t_situ+=now_ms()-_ts;
-                float scale=lc.down_s.empty()?1.f:lc.down_s[e];
-                for(int j=0;j<n_embd;++j) moe[j]+=w*scale*dn[j];
             }
+#ifdef USE_CUDA
+            if (moe_cuda && moe_dev)
+                cudaMemcpy(moe.data(), moe_dev->data(), n_embd*sizeof(float), cudaMemcpyDeviceToHost);
+#endif
             if (st.ffn_conv_state.empty()) st.ffn_conv_state.assign((lcache-1)*n_embd, 0.f);
             depthwise_conv(moe.data(), lc.ffnpostconv.empty()?nullptr:lc.ffnpostconv.data(),
                            st.ffn_conv_state, n_embd, lcache, false);
