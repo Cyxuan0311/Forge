@@ -180,10 +180,11 @@ void depthwise_conv(float* cur, const float* w, std::vector<float>& state,
     // llama.cpp convolve(): out = scale(cur + conv, 1/sqrt((dynamic?2:1)*n_conv+1))
     float inv = 1.0f/std::sqrt((float)((dynamic?2:1)*lcache + 1));
     for (int c = 0; c < chans; ++c) cur[c] = (cur[c] + out[c]) * inv;
+    // llama.cpp build_conv_state_store(): state keeps the last (n_conv-1)
+    // INPUT rows of x (past[1..] + current input), not the conv output.
     for (int t = 0; t < lcache-2; ++t)
-        for (int c = 0; c < chans; ++c) state[(size_t)t*chans+c] = state[(size_t)(t+1)*chans+c];
-    for (int c = 0; c < chans; ++c) state[(size_t)(lcache-2)*chans+c] = out[c];
-    (void)cur_input;
+        for (int c = 0; c < chans; ++c) state[(size_t)t*chans+c] = seq[(size_t)(t+1)*chans+c];
+    for (int c = 0; c < chans; ++c) state[(size_t)(lcache-2)*chans+c] = cur_input[c];
 }
 
 static bool stored_has_arq(int p) { return p > 0; }
@@ -593,7 +594,8 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
             }
 
             if (il == 0 && std::getenv("INK_DUMP_L0")) {
-                FILE* f = fopen("/tmp/align_f/F_ATTNCORE_L0.bin", "wb");
+                char fn[256]; snprintf(fn, sizeof(fn), "/tmp/align_f/F_ATTNCORE_L0.t%d.bin", ti);
+                FILE* f = fopen(fn, "wb");
                 if (f) { fwrite(attn.data(), sizeof(float), attn.size(), f); fclose(f); }
             }
             // output gate: wqkv_gate projects to n_head*head_dim (same as attn output)
