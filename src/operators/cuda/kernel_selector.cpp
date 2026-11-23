@@ -105,6 +105,10 @@ DequantMatrixFn lookup_dequant_matrix(DataType dt) {
         return cuda::launch_dequant_iq3_s_matrix;
     case DataType::IQ4_NL:
         return cuda::launch_dequant_iq4_nl_matrix;
+    case DataType::Q2_0:
+        return cuda::launch_dequant_q2_0_matrix;
+    case DataType::NVFP4:
+        return cuda::launch_dequant_nvfp4_matrix;
     default:
         return nullptr;
     }

@@ -709,6 +709,11 @@ if(CUDAToolkit_FOUND)
   forge_link_native(forge-q3k-dequant-fp16-test)
   add_test(NAME q3k-dequant-fp16 COMMAND forge-q3k-dequant-fp16-test)
 
+  # Inkling2 Q2_0 / NVFP4 CUDA whole-matrix dequant parity vs CPU reference.
+  add_executable(forge-inkling-dequant-test test_inkling_dequant_cuda.cu)
+  forge_link_native(forge-inkling-dequant-test)
+  add_test(NAME inkling-dequant COMMAND forge-inkling-dequant-test)
+
   # Phase 6-C-5.6: minimal deterministic W8A8 FP8 E2E chain (producer -> FP8
   # GEMM/GEMV -> FP32) driven through the ops boundary. Gates: FP32-out parity vs
   # decode golden, bitwise determinism, scale source counters (registry == 0,

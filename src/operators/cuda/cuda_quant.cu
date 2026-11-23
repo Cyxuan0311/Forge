@@ -725,6 +725,80 @@ void launch_dequant_q2_k_matrix(const void* q_data, float* out, int N, int K, cu
                                                                out, N, K);
 }
 
+
+// ============================================================================
+// Q2_0 / NVFP4 matrix dequantization for inkling2 MoE down experts.
+// Q2_0: 18 bytes / 64 elements = fp16 scale + 16 bytes 2-bit codes {-1,0,1,2}.
+// NVFP4: 36 bytes / 64 elements = 4 UE4M3 scales + 32 bytes E2M1 nibbles.
+// ============================================================================
+
+__constant__ float c_kvalues_fp4[16] = {
+    0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f,
+    0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f
+};
+
+__device__ __forceinline__ float ue4m3_to_fp32_cuda(uint8_t x) {
+    if (x == 0 || x == 0x7F) return 0.0f;
+    int e = (x >> 3) & 0xF, m = x & 0x7;
+    float raw = (e == 0) ? ldexpf((float)m, -9)
+                         : ldexpf(1.0f + (float)m/8.0f, e - 7);
+    return raw * 0.5f;
+}
+
+__global__ void dequant_q2_0_matrix_kernel(const uint8_t* __restrict__ q_data,
+                                           float* __restrict__ out, int N, int K) {
+    const int BLK = 64, BLK_BYTES = 18;
+    int blocks_per_row = (K + BLK - 1) / BLK;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = N * K;
+    if (idx >= total) return;
+    int row = idx / K, col = idx % K;
+    int bi = col / BLK, j = col % BLK;
+    const uint8_t* bp = q_data + (size_t)row * blocks_per_row * BLK_BYTES + bi * BLK_BYTES;
+    uint16_t d_bits; memcpy(&d_bits, bp, 2);
+    float d = __half2float(reinterpret_cast<const __half&>(d_bits));
+    const uint8_t* qs = bp + 2;
+    int code = (qs[j >> 2] >> ((j & 3) * 2)) & 3;
+    out[idx] = (float)(code - 1) * d;
+}
+
+__global__ void dequant_nvfp4_matrix_kernel(const uint8_t* __restrict__ q_data,
+                                            float* __restrict__ out, int N, int K) {
+    const int BLK = 64, BLK_BYTES = 36;
+    int blocks_per_row = (K + BLK - 1) / BLK;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = N * K;
+    if (idx >= total) return;
+    int row = idx / K, col = idx % K;
+    int bi = col / BLK, j = col % BLK;
+    const uint8_t* bp = q_data + (size_t)row * blocks_per_row * BLK_BYTES + bi * BLK_BYTES;
+    // 4 sub-blocks of 16 elements; sub-block s covers cols [s*16, s*16+16)
+    int s = j >> 4;              // 0..3
+    int jj = j & 15;             // 0..15 within sub-block
+    float d = ue4m3_to_fp32_cuda(bp[s]);
+    // qs packed: byte q holds elements (s*8+q) low nibble and (s*8+q+8) high nibble
+    int qbyte = jj & 7;
+    uint8_t qv = bp[4 + s*8 + qbyte];
+    uint8_t nib = (jj < 8) ? (qv & 0xF) : (qv >> 4);
+    out[idx] = d * c_kvalues_fp4[nib];
+}
+
+void launch_dequant_q2_0_matrix(const void* q_data, float* out, int N, int K, cudaStream_t stream) {
+    int total = N * K;
+    int threads = 256;
+    int blocks = (total + threads - 1) / threads;
+    dequant_q2_0_matrix_kernel<<<blocks, threads, 0, stream>>>(
+        static_cast<const uint8_t*>(q_data), out, N, K);
+}
+
+void launch_dequant_nvfp4_matrix(const void* q_data, float* out, int N, int K, cudaStream_t stream) {
+    int total = N * K;
+    int threads = 256;
+    int blocks = (total + threads - 1) / threads;
+    dequant_nvfp4_matrix_kernel<<<blocks, threads, 0, stream>>>(
+        static_cast<const uint8_t*>(q_data), out, N, K);
+}
+
 // ---- Q3_K Matrix Dequantization ----
 // Block layout: hmask[32] + qs[64] + scales[12] + d(f16,2B) = 110 bytes
 

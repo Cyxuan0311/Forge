@@ -66,7 +66,7 @@ INST_GEMV(DataType::Q6_K)
 // ============================================================================
 
 
-const GemvFn gemv_dispatch[26] = {
+const GemvFn gemv_dispatch[28] = {
     /* FP32=0 */ nullptr,
     /* FP16=1 */ nullptr,
     /* Q4_0=2 */ launch_gemv_q4_0_q8_1,         // Q8_1+dp4a
@@ -93,9 +93,11 @@ const GemvFn gemv_dispatch[26] = {
     /* IQ3_XXS=23 */ launch_gemv_iq3_xxs_q8_1,  // Q8_1+dp4a (98B/256elem block)
     /* IQ1_M=24 */ launch_gemv_iq1_m_q8_1,      // Q8_1+dp4a (56B/256elem block)
     /* PTQ1_0=25 */ launch_gemv_ptq1_0,         // fused WHT+sign+GDN GEMV (no FP32 materialization)
+    /* Q2_0=26 */ nullptr,                      // inkling2 MoE down expert; dequant fallback (18B/64elem)
+    /* NVFP4=27 */ nullptr,                     // inkling2 layer9 MoE down; dequant fallback (36B/64elem)
 };
 
-const GemvBatchFn gemv_batch_dispatch[26] = {
+const GemvBatchFn gemv_batch_dispatch[28] = {
     /* FP32=0 */ nullptr,
     /* FP16=1 */ nullptr,
     /* Q4_0=2 */ launch_gemv_q4_0_q8_1_batch,         // Q8_1+dp4a
@@ -122,9 +124,11 @@ const GemvBatchFn gemv_batch_dispatch[26] = {
     /* IQ3_XXS=23 */ launch_gemv_iq3_xxs_q8_1_batch,  // Q8_1+dp4a (98B/256elem block)
     /* IQ1_M=24 */ launch_gemv_iq1_m_q8_1_batch,      // Q8_1+dp4a (56B/256elem block)
     /* PTQ1_0=25 */ launch_gemv_ptq1_0_batch,         // fused WHT+sign+GDN GEMV (no FP32 materialization)
+    /* Q2_0=26 */ nullptr,                            // inkling2 MoE down expert; dequant fallback (18B/64elem)
+    /* NVFP4=27 */ nullptr,                           // inkling2 layer9 MoE down; dequant fallback (36B/64elem)
 };
 
-const MmqFn mmq_dispatch[26] = {
+const MmqFn mmq_dispatch[28] = {
     /* FP32=0 */ nullptr,
     /* FP16=1 */ nullptr,
     /* Q4_0=2 */ launch_mmq_q4_0,   // Q8_1+dp4a
@@ -151,6 +155,8 @@ const MmqFn mmq_dispatch[26] = {
     /* IQ3_XXS=23 */ nullptr,       // Q8_1+dp4a (98B/256elem block)
     /* IQ1_M=24 */ nullptr,         // Q8_1+dp4a (56B/256elem block)
     /* PTQ1_0=25 */ nullptr,        // fused WHT+sign+GDN GEMV (no FP32 materialization)
+    /* Q2_0=26 */ nullptr,          // inkling2 MoE down expert; dequant fallback (18B/64elem)
+    /* NVFP4=27 */ nullptr,         // inkling2 layer9 MoE down; dequant fallback (36B/64elem)
 };
 
 extern const std::size_t mmq_dispatch_size =

@@ -323,8 +323,8 @@ void launch_gemv(const float* x, const float* W, float* out, int K, int N, cudaS
 using GemvFn = void (*)(const float*, const void*, float*, int, int, cudaStream_t);
 using GemvBatchFn = void (*)(const float*, const void*, float*, int, int, int, cudaStream_t);
 
-extern const GemvFn gemv_dispatch[26];
-extern const GemvBatchFn gemv_batch_dispatch[26];
+extern const GemvFn gemv_dispatch[28];
+extern const GemvBatchFn gemv_batch_dispatch[28];
 
 // ---- Phase 6: MMQ (Matrix-Matrix Quantized) ----
 // For large M (>32), replaces dequantize-to-FP32 + cuBLAS with dp4a.
@@ -419,6 +419,11 @@ void launch_dequant_q6_k_matrix(const void* q_data, float* out, int N, int K,
 
 void launch_dequant_q2_k_matrix(const void* q_data, float* out, int N, int K,
                                 cudaStream_t stream = 0);
+// inkling2 MoE down experts: Q2_0 (18B/64elem) and NVFP4 (36B/64elem).
+void launch_dequant_q2_0_matrix(const void* q_data, float* out, int N, int K,
+                                cudaStream_t stream = 0);
+void launch_dequant_nvfp4_matrix(const void* q_data, float* out, int N, int K,
+                                 cudaStream_t stream = 0);
 
 void launch_dequant_q3_k_matrix(const void* q_data, float* out, int N, int K,
                                 cudaStream_t stream = 0);
