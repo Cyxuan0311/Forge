@@ -132,11 +132,42 @@ Explored but rejected (no net benefit, reverted):
   pressure; hit rate low (each expert usually used once), perf regressed.
 - Adding more offloaded layers: H2D/D2H grows superlinearly, `-ngl 24` slower.
 
+## Pipelined weight streaming (Nov 2026, commits d0a2cb3..577825c)
+Phase-1 device kernels (l2_clip/shortconv/depth_mix/attention_rel) were added
+and unit-tested, but integrating `launch_attention_rel` made prefill slower
+(66s vs 55s) — launch overhead dominates on tiny per-token data — so that
+integration was reverted. The kernel itself is numerically correct (sink-logit
+bug fixed in 3da6d14).
+
+The real bottleneck was found by timing: ~42% of expert GEMV calls silently
+fell back to CPU because the CUDA dequant switch only handled IQ1_S/Q2_0/NVFP4
+while the model also uses IQ2_S/IQ2_XXS/IQ2_XS. Routing all six dtypes through
+their existing CUDA kernels exposed a 2x scale bug in IQ2_XXS dequant
+(`d*(2s+1)*0.25` vs correct `d*(0.5+s)*0.25`); all six now match CPU bit-exact
+(verify with INK_DEQUANT_DEBUG). Sequential wins, each validated corr 0.994745 /
+argmax 152717:
+
+| Step | Commit | 5-token prefill |
+|------|--------|-----------------|
+| Baseline (ngl4) | — | ~68s |
+| All experts on GPU + IQ2_XXS fix | 7725627 | 37.6s |
+| GPU-resident MoE intermediates (one D2H per visit, not per expert) | 53f0333 | 25.4s |
+| Batched pinned-H2D of expert slabs + 2D dequant grids | acf9c51 | 25.1s |
+| Cache per-layer control weights (no re-dequant per visit) | 577825c | 23.5s |
+
+Net: **68s -> 23.5s (~2.9x)**. Profiling with INK_NO_MOE showed MoE and the
+remaining scalar loop each cost ~12s. The scalar/control-flow half is now the
+limiting factor; fusing it into a device-resident forward remains the next
+big lever. A fused quantized-GEMV experiment (passing quantized views to
+matmul_transB) was numerically close but not faster, and was reverted.
+
 ## Remaining work
-1. **Device-resident rewrite** (the only path to real speedup): keep hidden and
-   all state on GPU, fuse scalar ops (shortconv/clip/sink/SiTU/loop-control)
-   into CUDA kernels, and use grouped/batched MoE kernels so no per-expert
-   round-trip. This is a substantial rewrite of the scalar forward loop.
+1. **Device-resident control flow**: keep hidden and all state on GPU across the
+   48 visits, fusing the scalar ops (shortconv/clip/sink/SiTU/loop-control) so
+   the remaining ~12s of host loop + per-projection round-trips disappear. The
+   phase-1 kernels are ready building blocks. Now the primary remaining lever.
+2. **Fused dequant+GEMV for IQ1_S/Q2_0/NVFP4** (no dedicated single-row GEMV
+   exists) to remove the 18.9 MB FP32 intermediate per expert.
 
 ## Debugging notes
 - Forge reverses GGUF tensor dims; data stays [out, in] row-major. gemv must
