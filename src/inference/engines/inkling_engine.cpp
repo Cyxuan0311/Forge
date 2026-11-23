@@ -571,14 +571,6 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
                 float inv=1.f/std::sqrt(ss/hd+kEps);
                 for (int j=0;j<hd;++j) vh[j]*=inv;
             }
-            if (il == 0 && std::getenv("INK_DUMP_L0")) {
-                FILE* f = fopen("/tmp/align_f/F_Q_L0.bin", "wb");
-                if (f) { fwrite(Q.data(), sizeof(float), Q.size(), f); fclose(f); }
-                f = fopen("/tmp/align_f/F_K_L0.bin", "wb");
-                if (f) { fwrite(K.data(), sizeof(float), K.size(), f); fclose(f); }
-                f = fopen("/tmp/align_f/F_V_L0.bin", "wb");
-                if (f) { fwrite(V.data(), sizeof(float), V.size(), f); fclose(f); }
-            }
 
             // ---- write KV cache ----
             st.k_cache.insert(st.k_cache.end(), K.begin(), K.end());
@@ -635,21 +627,11 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
                     for(int j=0;j<hd;++j) ah[j]+=p*vt[j];
                 }
             }
-
-            if (il == 0 && std::getenv("INK_DUMP_L0")) {
-                char fn[256]; snprintf(fn, sizeof(fn), "/tmp/align_f/F_ATTNCORE_L0.t%d.bin", ti);
-                FILE* f = fopen(fn, "wb");
-                if (f) { fwrite(attn.data(), sizeof(float), attn.size(), f); fclose(f); }
-            }
             // output gate: wqkv_gate projects to n_head*head_dim (same as attn output)
             const int n_qout = n_head*hd;
             std::vector<float> g(n_qout,0.f);
             if(!lc.gate.empty()) g = project(lw_ip.get("attn_gate"), xq, lc.gate, n_qout, n_embd, dev);
             for(int i=0;i<n_qout;++i) attn[i]*=sigmoid_f(g[i]);
-            if (il == 0 && std::getenv("INK_DUMP_L0")) {
-                FILE* f = fopen("/tmp/align_f/F_GATED_L0.bin", "wb");
-                if (f) { fwrite(attn.data(), sizeof(float), attn.size(), f); fclose(f); }
-            }
             // wo projection: attn output [n_head*hd] -> n_embd
             std::vector<float> wo(n_embd,0.f);
             if(!lc.wo.empty()) wo = project(lw_ip.get("wo"), attn, lc.wo, n_embd, n_qout, dev);
@@ -657,10 +639,6 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
             if (st.post_conv_state.empty()) st.post_conv_state.assign((lcache-1)*n_embd, 0.f);
             depthwise_conv(wo.data(), lc.postconv.empty()?nullptr:lc.postconv.data(),
                            st.post_conv_state, n_embd, lcache, false);
-            if (il == 0 && std::getenv("INK_DUMP_L0")) {
-                FILE* f = fopen("/tmp/align_f/F_ATTN_L0.bin", "wb");
-                if (f) { fwrite(wo.data(), sizeof(float), wo.size(), f); fclose(f); }
-            }
 
             // ---- residual ----
             if (ip % block_size == 0) {
@@ -688,10 +666,6 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
             }
             std::vector<float> fnorm(n_embd);
             rmsnorm_vec(ffn_in.data(), fnorm.data(), n_embd, lc.ffnnorm.empty()?nullptr:lc.ffnnorm.data(), kEps);
-            if (il == 0 && std::getenv("INK_DUMP_L0")) {
-                FILE* f = fopen("/tmp/align_f/F_MOEIN_L0.bin", "wb");
-                if (f) { fwrite(fnorm.data(), sizeof(float), fnorm.size(), f); fclose(f); }
-            }
             std::vector<float> logits(n_exp,0.f);
             if(!lc.gate_inp.empty()) logits = project(lw_ip.get("ffn_gate_inp"), fnorm, lc.gate_inp, n_exp, n_embd, dev);
             for(int e=0;e<n_exp;++e) logits[e]=sigmoid_f(logits[e])+(e<(int)lc.exp_b.size()?lc.exp_b[e]:0.f);
@@ -720,10 +694,6 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
                 gemv_f32(Wdn.data(), act.data(), dn.data(), n_embd, n_ff);
                 float scale=lc.down_s.empty()?1.f:lc.down_s[e];
                 for(int j=0;j<n_embd;++j) moe[j]+=w*scale*dn[j];
-            }
-            if (il == 0 && std::getenv("INK_DUMP_L0")) {
-                FILE* f = fopen("/tmp/align_f/F_MOE_L0.bin", "wb");
-                if (f) { fwrite(moe.data(), sizeof(float), moe.size(), f); fclose(f); }
             }
             if (st.ffn_conv_state.empty()) st.ffn_conv_state.assign((lcache-1)*n_embd, 0.f);
             depthwise_conv(moe.data(), lc.ffnpostconv.empty()?nullptr:lc.ffnpostconv.data(),
