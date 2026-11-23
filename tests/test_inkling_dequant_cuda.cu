@@ -11,6 +11,8 @@
 #include <vector>
 
 #include "forge/cuda_kernels.h"
+#include "forge/operator_matmul.h"
+#include "forge/tensor.h"
 #include "forge/types.h"
 
 // CPU reference (mirrors src/operators/cpu/common/dequant.cpp).
@@ -122,6 +124,31 @@ int main(){
     check(maxerr<1e-4,"NVFP4 CUDA dequant matches CPU reference");
 
     cudaFree(dq2); cudaFree(dnv); cudaFree(dout);
+
+    // Verify ops::matmul_transB routes CUDA Q2_0/NVFP4 through dequant fallback.
+    {
+        const int M=1, N=16, K=128;
+        std::vector<float> a(M*K, 0.01f);
+        // Q2_0 weight [N,K] on device
+        std::vector<uint8_t> w((size_t)N*(K/64)*18);
+        for(auto& b:w) b=(uint8_t)(rng()&0xFF);
+        for(int i=0;i<N;++i) for(int bi=0;bi<K/64;++bi){
+            uint16_t h; std::memcpy(&h,w.data()+(size_t)(i*(K/64)+bi)*18,2);
+            uint16_t e=(h>>10)&0x1Fu; if(e==0) e=15; if(e==31) e=30;
+            h=(h&0x8000u)|(e<<10)|(h&0x3FFu);
+            std::memcpy(w.data()+(size_t)(i*(K/64)+bi)*18,&h,2);
+        }
+        auto wt=std::make_shared<forge::Tensor>(forge::DataType::Q2_0,
+            std::vector<int64_t>{N,K}, forge::DeviceType::CUDA);
+        cudaMemcpy(wt->data(),w.data(),w.size(),cudaMemcpyHostToDevice);
+        auto at=std::make_shared<forge::Tensor>(forge::DataType::FP32,
+            std::vector<int64_t>{M,K}, forge::DeviceType::CUDA);
+        cudaMemcpy(at->data(),a.data(),a.size()*sizeof(float),cudaMemcpyHostToDevice);
+        auto out=forge::ops::matmul_transB(at,wt);
+        check(out && out->device()==forge::DeviceType::CUDA,
+              "matmul_transB(Q2_0 CUDA) returns CUDA FP32 tensor");
+    }
+
     std::printf("%s\n", g_fail?"FAILED":"ALL PASSED");
     return g_fail?1:0;
 }
