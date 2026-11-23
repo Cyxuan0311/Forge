@@ -63,6 +63,11 @@ std::vector<float> to_f32(const TensorPtr& t) {
 
 inline float sigmoid_f(float x) { return 1.0f / (1.0f + std::exp(-x)); }
 
+// Fine-grained expert-GEMV timing (INK_TIMING=1).
+struct ExpertTiming { double copy=0, dequant=0, matmul=0, d2h=0, alloc=0, calls=0; };
+inline ExpertTiming g_et;
+
+
 // Dequantize one expert slab [out, in] of a Forge 3D [n_expert, out, in] tensor.
 std::vector<float> dequant_expert(const TensorPtr& t, int expert, int out, int in) {
     std::vector<float> v((size_t)out * in);
@@ -303,6 +308,12 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
     const int core_start = cfg.loop_start, core_end = cfg.loop_end, n_core = core_end - core_start;
     const int n_phys = cfg.loop_phys_layers ? cfg.loop_phys_layers : cfg.num_layers;
 
+    // Optional per-phase timing instrumentation (INK_TIMING=1).
+    const bool do_timing = std::getenv("INK_TIMING") != nullptr;
+    double t_moe_up = 0, t_moe_dn = 0, t_proj = 0, t_other = 0, t_situ = 0;
+    auto now_ms = [](){ return std::chrono::duration<double,std::milli>(
+        std::chrono::steady_clock::now().time_since_epoch()).count(); };
+
     if (g_cache.size() < (size_t)n_phys) g_cache.resize(n_phys);
 
     // Prepare dequantized weights per physical layer (once).
@@ -396,21 +407,47 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
         std::vector<float> y(out_dim, 0.f);
 #ifdef USE_CUDA
         if (w3d) {
+            auto T0 = g_et.calls==0 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::now();
             const size_t slab_bytes = compute_quantized_bytes((int64_t)out_dim*in_dim, dt);
             auto w2 = std::make_shared<Tensor>(dt, std::vector<int64_t>{out_dim, in_dim}, DeviceType::CUDA);
+            auto T1 = std::chrono::steady_clock::now();
             cudaMemcpyKind kind = (w3d->device() == DeviceType::CUDA)
                 ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice;
             cudaMemcpy(w2->data(), (const uint8_t*)w3d->data()+expert*slab_bytes,
                        slab_bytes, kind);
+            auto T2 = std::chrono::steady_clock::now();
             auto f32 = std::make_shared<Tensor>(DataType::FP32,
                 std::vector<int64_t>{out_dim, in_dim}, DeviceType::CUDA);
+            if (std::getenv("INK_DTYPE_DEBUG")) {
+                static int seen[64]={0};
+                if (seen[(int)dt]++==0) std::fprintf(stderr,"[DTYPE_DEBUG] dt=%u (%.0fMB slab)\n",
+                    (unsigned)dt, slab_bytes/1048576.0);
+            }
             bool dq_ok = true;
             switch (dt) {
-                case DataType::IQ1_S: forge::cuda::launch_dequant_iq1_s_matrix(w2->data(), (float*)f32->data(), out_dim, in_dim); break;
-                case DataType::Q2_0:  forge::cuda::launch_dequant_q2_0_matrix(w2->data(), (float*)f32->data(), out_dim, in_dim); break;
-                case DataType::NVFP4: forge::cuda::launch_dequant_nvfp4_matrix(w2->data(), (float*)f32->data(), out_dim, in_dim); break;
+                case DataType::IQ1_S:   forge::cuda::launch_dequant_iq1_s_matrix(w2->data(), (float*)f32->data(), out_dim, in_dim); break;
+                case DataType::IQ2_S:   forge::cuda::launch_dequant_iq2_s_matrix(w2->data(), (float*)f32->data(), out_dim, in_dim); break;
+                case DataType::IQ2_XXS: forge::cuda::launch_dequant_iq2_xxs_matrix(w2->data(), (float*)f32->data(), out_dim, in_dim); break;
+                case DataType::IQ2_XS:  forge::cuda::launch_dequant_iq2_xs_matrix(w2->data(), (float*)f32->data(), out_dim, in_dim); break;
+                case DataType::IQ3_S:   forge::cuda::launch_dequant_iq3_s_matrix(w2->data(), (float*)f32->data(), out_dim, in_dim); break;
+                case DataType::IQ4_NL:  forge::cuda::launch_dequant_iq4_nl_matrix(w2->data(), (float*)f32->data(), out_dim, in_dim); break;
+                case DataType::Q2_0:    forge::cuda::launch_dequant_q2_0_matrix(w2->data(), (float*)f32->data(), out_dim, in_dim); break;
+                case DataType::NVFP4:   forge::cuda::launch_dequant_nvfp4_matrix(w2->data(), (float*)f32->data(), out_dim, in_dim); break;
                 default: dq_ok = false; break;
             }
+            if (dq_ok && std::getenv("INK_DEQUANT_DEBUG")) {
+                static int seen[64]={0};
+                if (seen[(int)dt]++==0) {
+                    auto ref = dequant_expert(w3d, expert, out_dim, in_dim);
+                    std::vector<float> got((size_t)out_dim*in_dim);
+                    cudaMemcpy(got.data(), f32->data(), got.size()*sizeof(float), cudaMemcpyDeviceToHost);
+                    float mx=0; double se=0;
+                    for(size_t i=0;i<ref.size();++i){float e=fabsf(ref[i]-got[i]);mx=fmaxf(mx,e);se+=e;}
+                    std::fprintf(stderr,"[DEQUANT_DEBUG] dt=%u maxerr=%.5f meanerr=%.6f ref[0]=%.4f got[0]=%.4f\n",
+                        (unsigned)dt,mx,se/ref.size(),ref[0],got[0]);
+                }
+            }
+            auto T3 = std::chrono::steady_clock::now();
             if (dq_ok) {
                 TensorPtr xt = x_dev_override;
                 if (!xt) {
@@ -418,8 +455,14 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
                         std::vector<int64_t>{1, in_dim}, DeviceType::CUDA);
                     cudaMemcpy(xt->data(), x.data(), in_dim*sizeof(float), cudaMemcpyHostToDevice);
                 }
+                auto T4 = std::chrono::steady_clock::now();
                 auto ot = ops::matmul_transB(xt, f32);
-                if (ot) { cudaMemcpy(y.data(), ot->data(), out_dim*sizeof(float), cudaMemcpyDeviceToHost); return y; }
+                auto T5 = std::chrono::steady_clock::now();
+                if (ot) { cudaMemcpy(y.data(), ot->data(), out_dim*sizeof(float), cudaMemcpyDeviceToHost); auto T6=std::chrono::steady_clock::now();
+                    auto ms=[](auto a,auto b){return std::chrono::duration<double,std::milli>(b-a).count();};
+                    g_et.alloc+=ms(T0,T1); g_et.copy+=ms(T1,T2); g_et.dequant+=ms(T2,T3);
+                    g_et.matmul+=(ms(T3,T4)+ms(T4,T5)); g_et.d2h+=ms(T5,T6); g_et.calls++;
+                    return y; }
             }
         }
 #endif
@@ -770,13 +813,16 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
                 std::vector<float> up(up_out), act(n_ff), dn(n_embd);
 #ifdef USE_CUDA
                 if (moe_cuda) {
+                    { double _t0=do_timing?now_ms():0;
                     up = expert_gemv_cuda(up_t, e, fnorm, up_out, n_embd, up_dt, fnorm_dev);
+                    if(do_timing)t_moe_up+=now_ms()-_t0; }
                 } else
 #endif
                 {
                     auto Wup = dequant_expert(up_t, e, up_out, n_embd);
                     gemv_f32(Wup.data(), fnorm.data(), up.data(), up_out, n_embd);
                 }
+                double _ts=do_timing?now_ms():0;
                 float us = lc.up_s.empty()?1.f:lc.up_s[e];
                 for(int j=0;j<up_out;++j) up[j]*=us;
                 for(int j=0;j<n_ff;++j){
@@ -786,13 +832,16 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
                 }
 #ifdef USE_CUDA
                 if (moe_cuda) {
+                    { double _t0=do_timing?now_ms():0;
                     dn = expert_gemv_cuda(down_t, e, act, n_embd, n_ff, dn_dt);
+                    if(do_timing)t_moe_dn+=now_ms()-_t0; }
                 } else
 #endif
                 {
                     auto Wdn = dequant_expert(down_t, e, n_embd, n_ff);
                     gemv_f32(Wdn.data(), act.data(), dn.data(), n_embd, n_ff);
                 }
+                if(do_timing)t_situ+=now_ms()-_ts;
                 float scale=lc.down_s.empty()?1.f:lc.down_s[e];
                 for(int j=0;j<n_embd;++j) moe[j]+=w*scale*dn[j];
             }
@@ -831,6 +880,12 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
         if (f) { fwrite(result.data(), sizeof(float), result.size(), f); fclose(f); }
     }
 
+    if (do_timing) {
+        std::fprintf(stderr, "[INK_TIMING] moe_up=%.0fms moe_dn=%.0fms situ=%.0fms\n",
+                     t_moe_up, t_moe_dn, t_situ);
+        std::fprintf(stderr, "[EXPERT_TIMING] calls=%.0f alloc=%.0f copy=%.0f dequant=%.0f matmul=%.0f d2h=%.0f\n",
+                     g_et.calls, g_et.alloc, g_et.copy, g_et.dequant, g_et.matmul, g_et.d2h);
+    }
     auto out = std::make_shared<Tensor>(DataType::FP32,
         std::vector<int64_t>{(int64_t)n_tokens, (int64_t)cfg.vocab_size}, DeviceType::CPU);
     std::memcpy(out->data(), result.data(), result.size()*sizeof(float));

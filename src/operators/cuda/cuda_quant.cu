@@ -2462,8 +2462,9 @@ __global__ void dequant_iq2_xxs_matrix_kernel(const uint8_t* __restrict__ q_data
     memcpy(aux32, q2, 2 * sizeof(uint32_t));
     const uint8_t* aux8 = reinterpret_cast<const uint8_t*>(aux32);
 
-    const uint32_t ls = 2 * (aux32[1] >> 28) + 1;
-    const float db = d * ls * 0.25f;
+    // Must match CPU dequantize_iq2_xxs_row(): db = d*(0.5+s)*0.25 where
+    // s = aux32[1]>>28. The old `d*(2s+1)*0.25` form was exactly 2x too large.
+    const float db = d * (0.5f + (float)(aux32[1] >> 28)) * 0.25f;
 
     const uint8_t* grid = reinterpret_cast<const uint8_t*>(&c_iq2xxs_grid[aux8[l]]);
     const uint8_t signs = c_ksigns_iq2xs[(aux32[1] >> 7 * l) & 127];
