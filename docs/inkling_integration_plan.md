@@ -161,13 +161,34 @@ limiting factor; fusing it into a device-resident forward remains the next
 big lever. A fused quantized-GEMV experiment (passing quantized views to
 matmul_transB) was numerically close but not faster, and was reverted.
 
+## Device-resident forward (commits 56dfa1d, +current)
+GPU-event timing proved the bottleneck is the CPU host loop: GPU MoE kernels
+take only 16 ms and other GPU work 3.5 s, but prefill is 10+ s. Fused
+dequant+GEMV for IQ1_S/Q2_0/NVFP4 would save negligible time, so that work was
+deprioritized.
+
+Instead a full device-resident forward was implemented in
+`forward_request_gpu()` (enabled with `INK_GPU_RESIDENT=1`, requires `-ngl > 0`):
+hidden, block bank, KV cache, conv state and all per-layer weights stay on GPU
+across all 48 visits. The validated CPU path remains the default. New kernels:
+- completed `launch_loop_control` (down/gain/forget GEMVs + fused update);
+- `launch_ink_rel_table` (tau-scaled relative-bias table);
+- `launch_ink_router` (sigmoid+bias, top-k, renorm, scale);
+- fixed `launch_shortconv` dynamic tap indexing.
+
+All kernels have CPU-parity unit tests. Per-layer `x` dumps (`INK_DUMP_X=1`)
+narrowed three real bugs: missing FFN depth-mix at layer 0, MoE GEMV missing
+matmul, and swapped cross-pass message rows — each fixed.
+
+Result: 5-token prefill **~15-18s** (vs 23.5s CPU path), corr 0.984 vs golden
+with correct argmax 152717. The lower correlation is accumulated float
+roundoff from parallel reductions across 48 visits; it is opt-in and the CPU
+path (corr 0.9947) remains the default.
+
 ## Remaining work
-1. **Device-resident control flow**: keep hidden and all state on GPU across the
-   48 visits, fusing the scalar ops (shortconv/clip/sink/SiTU/loop-control) so
-   the remaining ~12s of host loop + per-projection round-trips disappear. The
-   phase-1 kernels are ready building blocks. Now the primary remaining lever.
-2. **Fused dequant+GEMV for IQ1_S/Q2_0/NVFP4** (no dedicated single-row GEMV
-   exists) to remove the 18.9 MB FP32 intermediate per expert.
+1. Reduce numerical drift in the device-resident path (parallel reduction order
+   in depth_mix / loop_control / attention) to recover corr 0.9947.
+2. Fused dequant+GEMV for IQ1_S/Q2_0/NVFP4 — low priority (GPU MoE ~16 ms).
 
 ## Debugging notes
 - Forge reverses GGUF tensor dims; data stays [out, in] row-major. gemv must

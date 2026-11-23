@@ -66,7 +66,9 @@ __global__ void shortconv_kernel(float* __restrict__ x,
         int h = c / head_dim;
         for (int lag = 0; lag < lcache; ++lag) {
             float w = dyn_w[(size_t)h*lcache + lag];
-            float val = (lag == lcache-1) ? cur : state[(size_t)(lcache-2-lag)*n_chans + c];
+            // CPU seq[lag]: lag=0 is the current input, lag>=1 reads state rows
+            // in reverse order (seq[lcache-1-lag] == state[lcache-1-lag]).
+            float val = (lag == 0) ? cur : state[(size_t)(lcache-1-lag)*n_chans + c];
             conv += val * w;
         }
     }
@@ -203,6 +205,67 @@ void launch_attention_rel(const float* Q, const float* K, const float* V,
 }
 
 // ---- Loop control ----
+// Relative-position bias table: table[h,d] = tau * sum_l R[h,l]*relbias[d,l].
+// R [H, RL], relbias [RE, RL] (Forge layout [extent, rel_len]), table [H, RE].
+__global__ void ink_rel_table_kernel(const float* __restrict__ R,
+                                     const float* __restrict__ rb,
+                                     float* __restrict__ table,
+                                     int RL, int RE, float tau) {
+    int h = blockIdx.y;
+    int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= RE) return;
+    float s = 0.f;
+    const float* r = R + (size_t)h * RL;
+    const float* b = rb + (size_t)d * RL;
+    for (int l = 0; l < RL; ++l) s += b[l] * r[l];
+    table[(size_t)h * RE + d] = s * tau;
+}
+
+void launch_ink_rel_table(const float* R, const float* rb, float* table,
+                          int H, int RL, int RE, float tau, cudaStream_t stream) {
+    stream = forge::cuda::route(stream);
+    int threads = 256;
+    dim3 grid((RE + threads - 1) / threads, H);
+    ink_rel_table_kernel<<<grid, threads, 0, stream>>>(R, rb, table, RL, RE, tau);
+}
+
+// Router: sigmoid(logits)+bias, top-k by that value, renorm, scale.
+// Matches inkling_engine.cpp host router exactly. NE <= 1024.
+__global__ void ink_router_kernel(const float* __restrict__ logits,
+                                  const float* __restrict__ bias,
+                                  int* __restrict__ sel, float* __restrict__ w,
+                                  int NE, int NU, float scale) {
+    __shared__ float s_sel[1024];
+    __shared__ bool s_used[1024];
+    int tid = threadIdx.x;
+    if (tid < NE) {
+        float p = 1.f / (1.f + expf(-logits[tid]));
+        s_sel[tid] = p + (bias ? bias[tid] : 0.f);
+        s_used[tid] = false;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float wsum = 0.f;
+        for (int k = 0; k < NU; ++k) {
+            int best = -1; float bv = -1e30f;
+            for (int e = 0; e < NE; ++e)
+                if (!s_used[e] && s_sel[e] > bv) { bv = s_sel[e]; best = e; }
+            s_used[best] = true;
+            sel[k] = best;
+            wsum += s_sel[best];
+        }
+        float denom = wsum > 0.f ? wsum : 1.f;
+        for (int k = 0; k < NU; ++k) w[k] = s_sel[sel[k]] / denom * scale;
+    }
+}
+
+void launch_ink_router(const float* logits, const float* bias,
+                       int* sel, float* w, int NE, int NU, float scale,
+                       cudaStream_t stream) {
+    stream = forge::cuda::route(stream);
+    ink_router_kernel<<<1, 1024, 0, stream>>>(logits, bias, sel, w, NE, NU, scale);
+}
+
 // Final update: cur = (1 - tanh(f))*cur + tanh(g)*msg (matches CPU loop_control).
 __global__ void loop_control_update_kernel(float* __restrict__ cur,
                                            const float* __restrict__ msg,

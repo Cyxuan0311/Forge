@@ -60,6 +60,35 @@ int main(){
         cudaFree(dx);cudaFree(dw);cudaFree(ds);
     }
 
+    // --- shortconv with dynamic taps ---
+    {
+        const int C=8, LC=4, HD=2; int nh=C/HD; float inv=1.f/sqrtf(2.f*LC+1.f);
+        std::vector<float> x(C), st((LC-1)*C,0.3f), w(C*LC), dyn(nh*LC), ref(C), got(C);
+        for(int i=0;i<C;++i)x[i]=cosf(i*0.5f);
+        for(int i=0;i<C*LC;++i)w[i]=sinf(i*0.3f)*0.5f;
+        for(int i=0;i<nh*LC;++i)dyn[i]=cosf(i*0.7f)*0.4f;
+        // CPU ref replicating depthwise_conv with dynamic
+        std::vector<float> seq(LC*C);
+        for(int t=0;t<LC-1;++t)for(int c=0;c<C;++c)seq[t*C+c]=st[t*C+c];
+        for(int c=0;c<C;++c)seq[(LC-1)*C+c]=x[c];
+        for(int c=0;c<C;++c){
+            float o=0;
+            for(int t=0;t<LC;++t)o+=seq[t*C+c]*w[c*LC+t];
+            for(int lag=0;lag<LC;++lag)o+=seq[(LC-1-lag)*C+c]*dyn[(c/HD)*LC+lag];
+            ref[c]=(x[c]+o)*inv;
+        }
+        float *dx,*dw,*ds,*dd;
+        cudaMalloc(&dx,C*4);cudaMalloc(&dw,C*LC*4);cudaMalloc(&ds,(LC-1)*C*4);cudaMalloc(&dd,nh*LC*4);
+        cudaMemcpy(dx,x.data(),C*4,cudaMemcpyHostToDevice);
+        cudaMemcpy(dw,w.data(),C*LC*4,cudaMemcpyHostToDevice);
+        cudaMemcpy(ds,st.data(),(LC-1)*C*4,cudaMemcpyHostToDevice);
+        cudaMemcpy(dd,dyn.data(),nh*LC*4,cudaMemcpyHostToDevice);
+        forge::cuda::launch_shortconv(dx,dw,ds,C,LC,inv,dd,HD);
+        cudaMemcpy(got.data(),dx,C*4,cudaMemcpyDeviceToHost);
+        check(maxerr(ref,got)<1e-4,"shortconv dynamic taps match CPU");
+        cudaFree(dx);cudaFree(dw);cudaFree(ds);cudaFree(dd);
+    }
+
     // --- depth_mix ---
     {
         const int NS=3,NQ=1,E=8;

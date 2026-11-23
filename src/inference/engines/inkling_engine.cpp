@@ -17,6 +17,7 @@
 #ifdef USE_CUDA
 #include <cuda_runtime.h>
 #include "forge/cuda_kernels.h"
+#include "../../operators/cuda/cuda_inkling.h"
 #endif
 
 namespace forge {
@@ -294,6 +295,10 @@ struct InkLayerCache {
 static std::vector<InkLayerCache> g_cache;
 
 TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
+#ifdef USE_CUDA
+    if (gpu_layers_ != 0 && std::getenv("INK_GPU_RESIDENT"))
+        return forward_request_gpu(req);
+#endif
     const auto& cfg = model_.config();
     const int n_embd = cfg.hidden_dim;
     const int n_head = cfg.num_heads;
@@ -709,6 +714,12 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
             K = project(lw_ip.get("wk"), xk, lc.wk, n_kv*hd, n_embd, dev, xk_dev);
             V = project(lw_ip.get("wv"), xv, lc.wv, n_kv*hd, n_embd, dev, xv_dev);
             R = project(lw_ip.get("attn_rel"), xq, lc.rel, n_head*rel_len, n_embd, dev, xq_dev);
+            if (il==0 && std::getenv("INK_DUMP_DETAIL")) {
+                const char* names[5]={"xq","Q","K","V","R"};
+                const std::vector<float>* arrs[5]={&xq,&Q,&K,&V,&R};
+                for(int z=0;z<5;++z){char fn[128];snprintf(fn,sizeof(fn),"/tmp/d_cpu_%s.bin",names[z]);
+                    FILE* f=fopen(fn,"wb");if(f){fwrite(arrs[z]->data(),4,arrs[z]->size(),f);fclose(f);}}
+            }
 
             // ---- shortconv on K/V BEFORE clip/norm (llama.cpp order) ----
             if (st.k_conv_state.empty()) st.k_conv_state.assign((lcache-1)*n_kv*hd, 0.f);
@@ -723,6 +734,8 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
             }
             depthwise_conv(K.data(), lc.kconv.empty()?nullptr:lc.kconv.data(), st.k_conv_state, n_kv*hd, lcache, !is_swa, kdyn, hd);
             depthwise_conv(V.data(), lc.vconv.empty()?nullptr:lc.vconv.data(), st.v_conv_state, n_kv*hd, lcache, !is_swa, vdyn, hd);
+            if(il==0&&std::getenv("INK_DUMP_DETAIL")){for(int z=0;z<2;++z){char fn[128];snprintf(fn,sizeof(fn),"/tmp/d_cpu_%s.bin",z?"Vconv":"Kconv");
+                const std::vector<float>* a=z?&V:&K;FILE*f=fopen(fn,"wb");if(f){fwrite(a->data(),4,a->size(),f);fclose(f);}}}
 
             // ---- clip Q/K/R and RMSNorm V AFTER conv (llama.cpp order) ----
             l2_clip_rows(Q.data(), Q.data(), n_head, hd, lc.qclip.empty()?nullptr:lc.qclip.data(), cfg.qk_clip);
@@ -764,6 +777,8 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
             // sink logits
             std::vector<float> sink(n_head,0.f);
             if (!lc.sink.empty()) sink = project(lw_ip.get("attn_sink_proj"), xq, lc.sink, n_head, n_embd, dev);
+            if(il==0&&std::getenv("INK_DUMP_DETAIL")){for(int z=0;z<2;++z){char fn[128];snprintf(fn,sizeof(fn),"/tmp/d_cpu_%s.bin",z?"sink":"table");
+                const std::vector<float>* a=z?&sink:&table;FILE*f=fopen(fn,"wb");if(f){fwrite(a->data(),4,a->size(),f);fclose(f);}}}
 
             // ---- attention ----
             std::vector<float> attn(n_head*hd, 0.f);
@@ -795,6 +810,7 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
                     for(int j=0;j<hd;++j) ah[j]+=p*vt[j];
                 }
             }
+            if(il==0&&std::getenv("INK_DUMP_DETAIL")){FILE*f=fopen("/tmp/d_cpu_attn.bin","wb");if(f){fwrite(attn.data(),4,attn.size(),f);fclose(f);}}
             // output gate: wqkv_gate projects to n_head*head_dim (same as attn output)
             const int n_qout = n_head*hd;
             std::vector<float> g(n_qout,0.f);
@@ -811,6 +827,7 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
             }
 #endif
             if(!lc.wo.empty()) wo = project(lw_ip.get("wo"), attn, lc.wo, n_embd, n_qout, dev, attn_dev);
+            if(il==0&&std::getenv("INK_DUMP_DETAIL")){FILE*f=fopen("/tmp/d_cpu_wo.bin","wb");if(f){fwrite(wo.data(),4,wo.size(),f);fclose(f);}}
             // post conv on wo (depthwise, n_embd channels)
             if (st.post_conv_state.empty()) st.post_conv_state.assign((lcache-1)*n_embd, 0.f);
             depthwise_conv(wo.data(), lc.postconv.empty()?nullptr:lc.postconv.data(),
@@ -824,6 +841,7 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
                 for(int i=0;i<n_embd;++i) x[i]+=wo[i];
             }
 
+            if(il==0&&std::getenv("INK_DUMP_DETAIL")){FILE*f=fopen("/tmp/d_cpu_xattn.bin","wb");if(f){fwrite(x.data(),4,x.size(),f);fclose(f);}}
             // ---- MoE ----
             std::vector<float> ffn_in = x;
             // llama.cpp: cur = mix(blocks, cur, layer.ffn_res_query)
@@ -847,6 +865,8 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
 #endif
             std::vector<float> fnorm(n_embd);
             rmsnorm_vec(ffn_in.data(), fnorm.data(), n_embd, lc.ffnnorm.empty()?nullptr:lc.ffnnorm.data(), kEps);
+            if(il==0&&std::getenv("INK_DUMP_DETAIL")){for(int z=0;z<2;++z){char fn[128];snprintf(fn,sizeof(fn),"/tmp/d_cpu_%s.bin",z?"fnorm":"ffnin");
+                const std::vector<float>* a=z?&fnorm:&ffn_in;FILE*f=fopen(fn,"wb");if(f){fwrite(a->data(),4,a->size(),f);fclose(f);}}}
 #ifdef USE_CUDA
             TensorPtr fnorm_dev;
             if (dev == DeviceType::CUDA || moe_cuda) {
@@ -890,6 +910,7 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
                         up_slab, fnorm_dev, up_out, n_embd, up_dt);
                     if (up_dev) {
                         float us = lc.up_s.empty()?1.f:lc.up_s[e];
+                        if(il==0&&i==0&&std::getenv("INK_DUMP_DETAIL")){std::vector<float> t(up_dev->numel());cudaMemcpy(t.data(),up_dev->data(),t.size()*4,cudaMemcpyDeviceToHost);FILE*f=fopen("/tmp/d_cpu_up0.bin","wb");if(f){fwrite(t.data(),4,t.size(),f);fclose(f);}}
                         if (us != 1.f) forge::cuda::launch_scale((float*)up_dev->data(), us, up_out);
                         auto act_dev = std::make_shared<Tensor>(DataType::FP32,
                             std::vector<int64_t>{1, n_ff}, DeviceType::CUDA);
@@ -900,6 +921,8 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
                             dn_slab, act_dev, n_embd, n_ff, dn_dt);
                         if (dn_dev) {
                             float sc=lc.down_s.empty()?1.f:lc.down_s[e];
+                            if(il==0&&i==0&&std::getenv("INK_DUMP_DETAIL")){std::vector<float> t(act_dev->numel());cudaMemcpy(t.data(),act_dev->data(),t.size()*4,cudaMemcpyDeviceToHost);FILE*f=fopen("/tmp/d_cpu_act0.bin","wb");if(f){fwrite(t.data(),4,t.size(),f);fclose(f);}
+                                std::vector<float> t2(dn_dev->numel());cudaMemcpy(t2.data(),dn_dev->data(),t2.size()*4,cudaMemcpyDeviceToHost);FILE*f2=fopen("/tmp/d_cpu_dn0.bin","wb");if(f2){fwrite(t2.data(),4,t2.size(),f2);fclose(f2);}}
                             forge::cuda::launch_scale_accumulate((const float*)dn_dev->data(),
                                 (float*)moe_dev->data(), w*sc, n_embd);
                         }
@@ -928,6 +951,9 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
             if (moe_cuda && moe_dev)
                 cudaMemcpy(moe.data(), moe_dev->data(), n_embd*sizeof(float), cudaMemcpyDeviceToHost);
 #endif
+            if(il==0&&std::getenv("INK_DUMP_DETAIL")){FILE*f=fopen("/tmp/d_cpu_moe.bin","wb");if(f){fwrite(moe.data(),4,moe.size(),f);fclose(f);}
+                FILE*f2=fopen("/tmp/d_cpu_sel.bin","wb");if(f2){fwrite(sel.data(),4,n_used,f2);fclose(f2);}
+                FILE*f3=fopen("/tmp/d_cpu_w.bin","wb");if(f3){fwrite(logits.data(),4,n_exp,f3);fclose(f3);}}
             if (st.ffn_conv_state.empty()) st.ffn_conv_state.assign((lcache-1)*n_embd, 0.f);
             depthwise_conv(moe.data(), lc.ffnpostconv.empty()?nullptr:lc.ffnpostconv.data(),
                            st.ffn_conv_state, n_embd, lcache, false);
@@ -938,6 +964,10 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
                 if (df) { fwrite(moe.data(), sizeof(float), moe.size(), df); fclose(df); }
             }
             for(int i=0;i<n_embd;++i) x[i]+=moe[i];
+            if (std::getenv("INK_DUMP_X")) {
+                char fn[256]; snprintf(fn,sizeof(fn),"/tmp/x_cpu_L%02d_t%d.bin",il,ti);
+                FILE* df=fopen(fn,"wb"); if(df){fwrite(x.data(),sizeof(float),x.size(),df);fclose(df);}
+            }
 
         }
 
@@ -974,4 +1004,407 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
     std::memcpy(out->data(), result.data(), result.size()*sizeof(float));
     return out;
 }
+
+// ============================================================================
+// Device-resident forward: hidden, block bank, KV cache and conv state stay on
+// GPU across all 48 visits. Enabled with INK_GPU_RESIDENT=1; the validated CPU
+// path above remains the fallback.
+// ============================================================================
+#ifdef USE_CUDA
+
+// Per-physical-layer device weights (FP32 control tensors + quantized proj weights).
+struct DevLayerW {
+    TensorPtr wq, wk, wv, wo, gate, rel, sink, gate_inp;   // device (quantized)
+    TensorPtr qclip, relclip, relbias, anorm, qnorm, knorm, vnorm, ffnnorm;
+    TensorPtr kconv, vconv, postconv, ffnpostconv;
+    TensorPtr loop_down[4], loop_gain[4], loop_forget[4];
+    TensorPtr arq, frq, kdyn, vdyn;
+    TensorPtr exp_b, up_s, down_s;
+};
+
+static TensorPtr dev_f32(const std::vector<float>& v, int64_t n) {
+    auto t = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{n}, DeviceType::CUDA);
+    if (n > 0) cudaMemcpy(t->data(), v.data(), (size_t)n*sizeof(float), cudaMemcpyHostToDevice);
+    return t;
+}
+static TensorPtr dev_zeros(int64_t n) {
+    auto t = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1,n}, DeviceType::CUDA);
+    cudaMemset(t->data(), 0, (size_t)n*sizeof(float));
+    return t;
+}
+static TensorPtr dev_copy_new(const TensorPtr& src, int64_t n) {
+    auto t = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{n}, DeviceType::CUDA);
+    cudaMemcpy(t->data(), src->data(), (size_t)n*sizeof(float), cudaMemcpyDeviceToDevice);
+    return t;
+}
+// device tensor view [rows, cols] -> re-shaped [1, rows*cols] for GEMV callers
+static TensorPtr dev_flat(const TensorPtr& t, int64_t n) {
+    return std::make_shared<Tensor>(t->dtype(), std::vector<int64_t>{1, n}, DeviceType::CUDA);
+}
+
+TensorPtr InklingEngine::forward_request_gpu(const ForwardRequest& req) {
+    const auto& cfg = model_.config();
+    const int E = cfg.hidden_dim, H = cfg.num_heads, KV = cfg.num_kv_heads;
+    const int HD = cfg.head_dim, NF = cfg.expert_feed_forward_length;
+    const int NE = cfg.n_expert, NU = cfg.n_expert_used;
+    const int RL = cfg.relative_length, RE = cfg.relative_extent;
+    const int LC = cfg.shortconv_l_cache;
+    const int BS = cfg.attn_res_block_size ? cfg.attn_res_block_size : 6;
+    const int CS = cfg.loop_start, CE = cfg.loop_end, NC = CE-CS;
+    const int NP = cfg.loop_phys_layers ? cfg.loop_phys_layers : cfg.num_layers;
+    const int NL = cfg.num_layers;
+    const int vocab = cfg.vocab_size;
+    const int max_seq = std::max(64, (int)req.start_pos + (int)req.n_tokens + 8);
+    const int max_blocks = NL + 2;
+
+    // Ensure the CPU-side dequant cache is populated (shared with CPU path).
+    if (g_cache.size() < (size_t)NP) g_cache.resize(NP);
+    for (int p = 0; p < NP; ++p) {
+        auto& c = g_cache[p];
+        if (c.ready) continue;
+        const auto& lw = weights_.layers[p];
+        c.wq=to_f32(lw.get("wq")); c.wk=to_f32(lw.get("wk")); c.wv=to_f32(lw.get("wv")); c.wo=to_f32(lw.get("wo"));
+        c.gate=to_f32(lw.get("attn_gate")); c.qclip=to_f32(lw.get("attn_q_clip"));
+        c.rel=to_f32(lw.get("attn_rel")); c.relbias=to_f32(lw.get("attn_rel_bias"));
+        c.relclip=to_f32(lw.get("attn_rel_clip")); c.sink=to_f32(lw.get("attn_sink_proj"));
+        c.kconv=to_f32(lw.get("attn_k_conv")); c.vconv=to_f32(lw.get("attn_v_conv"));
+        c.postconv=to_f32(lw.get("attn_post_conv")); c.ffnpostconv=to_f32(lw.get("ffn_post_conv"));
+        c.anorm=to_f32(lw.get("attn_norm")); c.qnorm=to_f32(lw.get("attn_q_norm"));
+        c.knorm=to_f32(lw.get("attn_k_norm")); c.vnorm=to_f32(lw.get("attn_v_norm"));
+        c.ffnnorm=to_f32(lw.get("ffn_norm"));
+        c.gate_inp=to_f32(lw.get("ffn_gate_inp")); c.exp_b=to_f32(lw.get("ffn_exp_probs_b"));
+        c.up_s=to_f32(lw.get("ffn_gate_up_exps_s")); c.down_s=to_f32(lw.get("ffn_down_exps_s"));
+        static const char* mods[4]={"attn","k","v","mlp"};
+        for(int m=0;m<4;++m){std::string pre=std::string("loop_")+mods[m]+"_";
+            c.loop_down[m]=to_f32(lw.get(pre+"down")); c.loop_gain[m]=to_f32(lw.get(pre+"gain"));
+            c.loop_forget[m]=to_f32(lw.get(pre+"forget"));}
+        c.arq=to_f32(lw.get("attn_res_query")); c.frq=to_f32(lw.get("ffn_res_query"));
+        c.kdyn_proj=to_f32(lw.get("attn_k_conv_proj")); c.vdyn_proj=to_f32(lw.get("attn_v_conv_proj"));
+        c.ready=true;
+    }
+
+    // ---- device weight cache (uploaded once) ----
+    static std::vector<DevLayerW> dw;
+    static TensorPtr d_tok_norm, d_out_norm, d_out_res_q, d_emb, d_out_w;
+    static TensorPtr d_lrq, d_lkvq;
+    if (dw.empty()) {
+        dw.resize(NP);
+        for (int p=0;p<NP;++p) {
+            auto& d=dw[p]; const auto& c=g_cache[p]; const auto& lw=weights_.layers[p];
+            auto q=[&](const char* k)->TensorPtr{auto t=lw.get(k); if(!t)return nullptr;
+                auto d=std::make_shared<Tensor>(t->dtype(),t->shape(),DeviceType::CUDA);
+                cudaMemcpy(d->data(),t->data(),t->nbytes(),t->device()==DeviceType::CUDA?cudaMemcpyDeviceToDevice:cudaMemcpyHostToDevice);
+                return d;};
+            auto reshape=[&](const char* k,int64_t o,int64_t in)->TensorPtr{
+                auto t=q(k); if(!t)return nullptr;
+                if(t->ndim()==2&&t->shape()[0]==o&&t->shape()[1]==in)return t;
+                auto r=std::make_shared<Tensor>(t->dtype(),std::vector<int64_t>{o,in},DeviceType::CUDA);
+                cudaMemcpy(r->data(),t->data(),t->nbytes(),cudaMemcpyDeviceToDevice);
+                return r;};
+            d.wq=reshape("wq",(int64_t)H*HD,E); d.wk=reshape("wk",(int64_t)KV*HD,E); d.wv=reshape("wv",(int64_t)KV*HD,E);
+            d.wo=reshape("wo",E,(int64_t)H*HD);
+            d.gate=reshape("attn_gate",(int64_t)H*HD,E); d.rel=reshape("attn_rel",(int64_t)H*RL,E);
+            d.sink=reshape("attn_sink_proj",H,E); d.gate_inp=reshape("ffn_gate_inp",NE,E);
+            d.qclip=dev_f32(c.qclip,c.qclip.size()); d.relclip=dev_f32(c.relclip,c.relclip.size());
+            d.relbias=dev_f32(c.relbias,c.relbias.size());
+            d.anorm=dev_f32(c.anorm,c.anorm.size()); d.qnorm=dev_f32(c.qnorm,c.qnorm.size());
+            d.knorm=dev_f32(c.knorm,c.knorm.size()); d.vnorm=dev_f32(c.vnorm,c.vnorm.size());
+            d.ffnnorm=dev_f32(c.ffnnorm,c.ffnnorm.size());
+            d.kconv=dev_f32(c.kconv,c.kconv.size()); d.vconv=dev_f32(c.vconv,c.vconv.size());
+            d.postconv=dev_f32(c.postconv,c.postconv.size()); d.ffnpostconv=dev_f32(c.ffnpostconv,c.ffnpostconv.size());
+            for(int m=0;m<4;++m){d.loop_down[m]=dev_f32(c.loop_down[m],c.loop_down[m].size());
+                d.loop_gain[m]=dev_f32(c.loop_gain[m],c.loop_gain[m].size());
+                d.loop_forget[m]=dev_f32(c.loop_forget[m],c.loop_forget[m].size());}
+            d.arq=dev_f32(c.arq,c.arq.size()); d.frq=dev_f32(c.frq,c.frq.size());
+            d.kdyn=std::make_shared<Tensor>(DataType::FP32,std::vector<int64_t>{(int64_t)KV*LC,(int64_t)E},DeviceType::CUDA);
+            cudaMemcpy(d.kdyn->data(),c.kdyn_proj.data(),c.kdyn_proj.size()*sizeof(float),cudaMemcpyHostToDevice);
+            d.vdyn=std::make_shared<Tensor>(DataType::FP32,std::vector<int64_t>{(int64_t)KV*LC,(int64_t)E},DeviceType::CUDA);
+            cudaMemcpy(d.vdyn->data(),c.vdyn_proj.data(),c.vdyn_proj.size()*sizeof(float),cudaMemcpyHostToDevice);
+            d.exp_b=dev_f32(c.exp_b,c.exp_b.size()); d.up_s=dev_f32(c.up_s,c.up_s.size()); d.down_s=dev_f32(c.down_s,c.down_s.size());
+        }
+        auto tok=to_f32(model_.weights().get("token_embd_norm")); d_tok_norm=dev_f32(tok,tok.size());
+        auto on=to_f32(weights_.output_norm); d_out_norm=dev_f32(on,on.size());
+        auto oq=to_f32(model_.weights().get("output_res_query")); d_out_res_q=dev_f32(oq,oq.size());
+        auto lr=to_f32(model_.weights().get("loop_res_query")); d_lrq=dev_f32(lr,lr.size());
+        auto lk=to_f32(model_.weights().get("loop_kv_res_query")); d_lkvq=dev_f32(lk,lk.size());
+        auto ew=to_f32(weights_.token_embedding); d_emb=dev_f32(ew,ew.size());
+        auto ow=to_f32(weights_.output_weight);
+        d_out_w=std::make_shared<Tensor>(DataType::FP32,std::vector<int64_t>{(int64_t)vocab,(int64_t)E},DeviceType::CUDA);
+        cudaMemcpy(d_out_w->data(),ow.data(),ow.size()*sizeof(float),cudaMemcpyHostToDevice);
+    }
+
+    // ---- persistent per-visit device state ----
+    if (!gpu_resident_ready_ || (int)dev_layers_.size()!=NL) {
+        dev_layers_.resize(NL);
+        for(int il=0;il<NL;++il){auto& d=dev_layers_[il];
+            d.k_cache=std::make_shared<Tensor>(DataType::FP32,std::vector<int64_t>{max_seq,KV*HD},DeviceType::CUDA);
+            d.v_cache=std::make_shared<Tensor>(DataType::FP32,std::vector<int64_t>{max_seq,KV*HD},DeviceType::CUDA);
+            d.k_conv_state=dev_zeros((LC-1)*KV*HD); d.v_conv_state=dev_zeros((LC-1)*KV*HD);
+            d.post_conv_state=dev_zeros((LC-1)*E); d.ffn_conv_state=dev_zeros((LC-1)*E);
+            d.k_cache->zero_(); d.v_cache->zero_(); d.n_tokens=0;
+        }
+        gpu_resident_ready_=true;
+    }
+    if (req.start_pos==0) for(auto& d:dev_layers_){d.k_cache->zero_();d.v_cache->zero_();
+        d.k_conv_state->zero_();d.v_conv_state->zero_();d.post_conv_state->zero_();d.ffn_conv_state->zero_();d.n_tokens=0;}
+
+    // ---- scratch ----
+    auto mk=[&](int64_t n){return std::make_shared<Tensor>(DataType::FP32,std::vector<int64_t>{1,n},DeviceType::CUDA);};
+    auto rms=[&](const TensorPtr& x,const TensorPtr& w,TensorPtr out,int rows,int cols){
+        forge::cuda::launch_rms_norm((const float*)x->data(),w?(const float*)w->data():nullptr,(float*)out->data(),rows,cols,kEps); return out;};
+    auto mm=[&](const TensorPtr& x,const TensorPtr& w){return ops::matmul_transB(x,w);};
+    auto tau_at=[&](int pos){double p=(double)(pos+1)/(double)std::max(1.0f,cfg.log_scale_floor);if(p<1)p=1;return 1.0f+cfg.log_scale_alpha*(float)std::log(p);};
+
+    int NT=req.n_tokens>0?req.n_tokens:1;
+    std::vector<int> toks(NT,0);
+    if(req.input_ids){auto ic=ensure_cpu(req.input_ids);if(ic){const int32_t* p=(const int32_t*)ic->data();for(int i=0;i<NT;++i)toks[i]=p[i];}}
+
+    std::vector<float> result;
+    for(int ti=0;ti<NT;++ti){
+        int pos=(int)req.start_pos+ti;
+        // embedding + token norm
+        auto x=std::make_shared<Tensor>(DataType::FP32,std::vector<int64_t>{1,E},DeviceType::CUDA);
+        cudaMemcpy(x->data(),(const float*)d_emb->data()+(size_t)toks[ti]*E,E*sizeof(float),cudaMemcpyDeviceToDevice);
+        rms(x,d_tok_norm,x,1,E);
+
+        TensorPtr blocks=mk((int64_t)max_blocks*E), prelude=mk((int64_t)max_blocks*E);
+        TensorPtr prev_blk=mk((int64_t)max_blocks*E);
+        TensorPtr prelude_cur=mk(E), prev_last=mk(E);
+        int nb=0,npre=0,nprev=0;
+
+        for(int il=0;il<NL;++il){
+            TensorPtr msg_q,msg_k,msg_v,msg_mlp;  // per-visit, as in the CPU path
+            int ip=ink_phys_layer(il,CS,CE,NP);
+            bool core=(ip>=CS&&ip<CE);
+            int pass=core?(il-CS)/NC:0;
+            auto& ds=dev_layers_[il]; auto& d=dw[ip];
+
+            if(core&&ip==CS){
+                if(pass==0){cudaMemcpy(prelude_cur->data(),x->data(),E*4,cudaMemcpyDeviceToDevice);
+                    cudaMemcpy(prelude->data(),blocks->data(),(size_t)nb*E*4,cudaMemcpyDeviceToDevice);npre=nb;}
+                else{cudaMemcpy(prev_last->data(),x->data(),E*4,cudaMemcpyDeviceToDevice);
+                    int skip=npre+1;nprev=nb>skip?nb-skip:0;
+                    if(nprev>0)cudaMemcpy(prev_blk->data(),(const float*)blocks->data()+(size_t)skip*E,(size_t)nprev*E*4,cudaMemcpyDeviceToDevice);
+                    cudaMemcpy(x->data(),prelude_cur->data(),E*4,cudaMemcpyDeviceToDevice);
+                    cudaMemcpy(blocks->data(),prelude->data(),(size_t)npre*E*4,cudaMemcpyDeviceToDevice);nb=npre;}
+            }
+
+            bool is_swa=(ip<(int)cfg.swa_layers.size()&&cfg.swa_layers[ip]==1);
+            bool has_msg=msg_q!=nullptr;
+            // ---- cross-pass messages ----
+            if(core&&pass>0&&nprev>0&&d_lrq&&d_lkvq){
+                int row=2*(ip-CS);
+                auto states=mk((int64_t)(nprev+1)*E);
+                cudaMemcpy(states->data(),prev_blk->data(),(size_t)nprev*E*4,cudaMemcpyDeviceToDevice);
+                cudaMemcpy((float*)states->data()+(size_t)nprev*E,prev_last->data(),E*4,cudaMemcpyDeviceToDevice);
+                auto qa=mk(2*(int64_t)E),qk=mk(2*(int64_t)E);
+                cudaMemcpy(qa->data(),(const float*)d_lrq->data()+(size_t)row*E,2*E*4,cudaMemcpyDeviceToDevice);
+                cudaMemcpy(qk->data(),(const float*)d_lkvq->data()+(size_t)row*E,2*E*4,cudaMemcpyDeviceToDevice);
+                auto ma=mk(2*(int64_t)E),mkv=mk(2*(int64_t)E);
+                forge::cuda::launch_depth_mix((const float*)states->data(),(const float*)qa->data(),(float*)ma->data(),nprev+1,2,E);
+                forge::cuda::launch_depth_mix((const float*)states->data(),(const float*)qk->data(),(float*)mkv->data(),nprev+1,2,E);
+                {float* p=(float*)ma->data();msg_q=std::make_shared<Tensor>(DataType::FP32,std::vector<int64_t>{1,E},DeviceType::CUDA);
+                 float* p2=(float*)mkv->data();msg_mlp=std::make_shared<Tensor>(DataType::FP32,std::vector<int64_t>{1,E},DeviceType::CUDA);
+                 cudaMemcpy(msg_q->data(),p,E*4,cudaMemcpyDeviceToDevice);cudaMemcpy(msg_mlp->data(),p+E,E*4,cudaMemcpyDeviceToDevice);
+                 msg_k=std::make_shared<Tensor>(DataType::FP32,std::vector<int64_t>{1,E},DeviceType::CUDA);
+                 msg_v=std::make_shared<Tensor>(DataType::FP32,std::vector<int64_t>{1,E},DeviceType::CUDA);
+                 cudaMemcpy(msg_k->data(),p2,E*4,cudaMemcpyDeviceToDevice);cudaMemcpy(msg_v->data(),p2+E,E*4,cudaMemcpyDeviceToDevice);}
+            }
+
+            // ---- attention-input depth mix ----
+            int nq=(is_swa&&!has_msg)?1:3;
+            auto mixed=mk((int64_t)nq*E);
+            if(ip>0&&nb>0&&d.arq){
+                int arqnq=is_swa?1:3;
+                auto states=mk((int64_t)(nb+1)*E);
+                cudaMemcpy(states->data(),blocks->data(),(size_t)nb*E*4,cudaMemcpyDeviceToDevice);
+                cudaMemcpy((float*)states->data()+(size_t)nb*E,x->data(),E*4,cudaMemcpyDeviceToDevice);
+                forge::cuda::launch_depth_mix((const float*)states->data(),(const float*)d.arq->data(),(float*)mixed->data(),nb+1,arqnq,E);
+                if(is_swa){for(int j=1;j<nq;++j)cudaMemcpy((float*)mixed->data()+(size_t)j*E,mixed->data(),E*4,cudaMemcpyDeviceToDevice);}
+            } else {
+                for(int j=0;j<nq;++j)cudaMemcpy((float*)mixed->data()+(size_t)j*E,x->data(),E*4,cudaMemcpyDeviceToDevice);
+            }
+
+            // ---- loop control (3 attention inputs) ----
+            static const char* mods3[3]={"attn","k","v"};
+            TensorPtr ictl[3]={msg_q,msg_k,msg_v};
+            auto h1=mk(2*(int64_t)E),hd=mk(std::max(E,cfg.loop_gate_rank)),g=mk(E),f=mk(E);
+            for(int j=0;j<3&&j<nq;++j){
+                if(ictl[j]) forge::cuda::launch_loop_control((float*)mixed->data()+(size_t)j*E,(const float*)ictl[j]->data(),
+                    (const float*)d.loop_down[j]->data(),(const float*)d.loop_gain[j]->data(),(const float*)d.loop_forget[j]->data(),
+                    (float*)h1->data(),(float*)hd->data(),(float*)g->data(),(float*)f->data(),E,cfg.loop_gate_rank);
+            }
+
+            // ---- input norms ----
+            auto xq=mk(E),xk=mk(E),xv=mk(E);
+            {
+                const TensorPtr norms[3]={d.anorm,d.anorm,d.anorm};
+                const TensorPtr fullnorm[3]={d.qnorm,d.knorm,d.vnorm};
+                TensorPtr dsts[3]={xq,xk,xv};
+                int nj=(is_swa&&!has_msg)?1:3;
+                for(int j=0;j<nj;++j){
+                    auto row=std::make_shared<Tensor>(DataType::FP32,std::vector<int64_t>{1,E},DeviceType::CUDA);
+                    cudaMemcpy(row->data(),(const float*)mixed->data()+(size_t)j*E,E*4,cudaMemcpyDeviceToDevice);
+                    rms(row,is_swa?norms[j]:fullnorm[j],dsts[j],1,E);
+                }
+                if(nj==1){cudaMemcpy(xk->data(),xq->data(),E*4,cudaMemcpyDeviceToDevice);cudaMemcpy(xv->data(),xq->data(),E*4,cudaMemcpyDeviceToDevice);}
+            }
+
+            // ---- projections ----
+            auto Q=mm(xq,d.wq),Kp=mm(xk,d.wk),V=mm(xv,d.wv),R=mm(xq,d.rel);
+            if (il==0 && std::getenv("INK_DUMP_DETAIL")) {
+                const char* names[5]={"xq","Q","K","V","R"};
+                const TensorPtr arrs[5]={xq,Q,Kp,V,R};
+                for(int z=0;z<5;++z){char fn[128];snprintf(fn,sizeof(fn),"/tmp/d_gpu_%s.bin",names[z]);
+                    std::vector<float> tmp(arrs[z]->numel());cudaMemcpy(tmp.data(),arrs[z]->data(),tmp.size()*4,cudaMemcpyDeviceToHost);
+                    FILE* f=fopen(fn,"wb");if(f){fwrite(tmp.data(),4,tmp.size(),f);fclose(f);}}
+            }
+            // dynamic conv taps = xk/xv @ proj^T (only full-attention layers)
+            TensorPtr kdyn_t, vdyn_t;
+            if(!is_swa&&d.kdyn) kdyn_t=mm(xk,d.kdyn);
+            if(!is_swa&&d.vdyn) vdyn_t=mm(xv,d.vdyn);
+            float invconv=1.f/sqrtf((float)((is_swa?1:2)*LC+1));
+            forge::cuda::launch_shortconv((float*)Kp->data(),(const float*)d.kconv->data(),(float*)ds.k_conv_state->data(),KV*HD,LC,invconv,kdyn_t?(const float*)kdyn_t->data():nullptr,HD);
+            forge::cuda::launch_shortconv((float*)V->data(),(const float*)d.vconv->data(),(float*)ds.v_conv_state->data(),KV*HD,LC,invconv,vdyn_t?(const float*)vdyn_t->data():nullptr,HD);
+            if(il==0&&std::getenv("INK_DUMP_DETAIL")){TensorPtr ar[2]={Kp,V};const char* nm[2]={"Kconv","Vconv"};for(int z=0;z<2;++z){char fn[128];snprintf(fn,sizeof(fn),"/tmp/d_gpu_%s.bin",nm[z]);std::vector<float> t(ar[z]->numel());cudaMemcpy(t.data(),ar[z]->data(),t.size()*4,cudaMemcpyDeviceToHost);FILE*f=fopen(fn,"wb");if(f){fwrite(t.data(),4,t.size(),f);fclose(f);}}}
+            // clip
+            forge::cuda::launch_l2_clip_rows((const float*)Q->data(),(const float*)d.qclip->data(),(float*)Q->data(),H,HD,cfg.qk_clip);
+            forge::cuda::launch_l2_clip_rows((const float*)Kp->data(),nullptr,(float*)Kp->data(),KV,HD,cfg.qk_clip);
+            forge::cuda::launch_l2_clip_rows((const float*)R->data(),(const float*)d.relclip->data(),(float*)R->data(),H,RL,cfg.relative_clip);
+            float tau=is_swa?1.f:tau_at(pos);
+            forge::cuda::launch_scale((float*)Q->data(),tau,H*HD);
+            forge::cuda::launch_scale((float*)R->data(),tau,H*RL);
+            forge::cuda::launch_rms_norm_unweighted((const float*)V->data(),(float*)V->data(),KV,HD,kEps);
+            // KV cache write
+            cudaMemcpy((float*)ds.k_cache->data()+(size_t)pos*KV*HD,Kp->data(),(size_t)KV*HD*4,cudaMemcpyDeviceToDevice);
+            cudaMemcpy((float*)ds.v_cache->data()+(size_t)pos*KV*HD,V->data(),(size_t)KV*HD*4,cudaMemcpyDeviceToDevice);
+            ds.n_tokens=std::max(ds.n_tokens,pos+1);
+            int n_cached=ds.n_tokens;
+            // rel table
+            auto table=mk((int64_t)H*RE);
+            forge::cuda::launch_ink_rel_table((const float*)R->data(),(const float*)d.relbias->data(),(float*)table->data(),H,RL,RE,1.f);
+            // sink
+            auto sink=mm(xq,d.sink);
+            if(il==0&&std::getenv("INK_DUMP_DETAIL")){TensorPtr ar[2]={table,sink};const char* nm[2]={"table","sink"};for(int z=0;z<2;++z){char fn[128];snprintf(fn,sizeof(fn),"/tmp/d_gpu_%s.bin",nm[z]);std::vector<float> t(ar[z]->numel());cudaMemcpy(t.data(),ar[z]->data(),t.size()*4,cudaMemcpyDeviceToHost);FILE*f=fopen(fn,"wb");if(f){fwrite(t.data(),4,t.size(),f);fclose(f);}}}
+            // attention
+            auto attn=mk((int64_t)H*HD);
+            int swa_start=is_swa?std::max(0,n_cached-cfg.n_swa):0;
+            forge::cuda::launch_attention_rel((const float*)Q->data(),(const float*)ds.k_cache->data(),(const float*)ds.v_cache->data(),(const float*)table->data(),(const float*)sink->data(),(float*)attn->data(),H,KV,HD,n_cached,RE,pos,swa_start);
+            if(il==0&&std::getenv("INK_DUMP_DETAIL")){std::vector<float> t(attn->numel());cudaMemcpy(t.data(),attn->data(),t.size()*4,cudaMemcpyDeviceToHost);FILE*f=fopen("/tmp/d_gpu_attn.bin","wb");if(f){fwrite(t.data(),4,t.size(),f);fclose(f);}}
+            // gate
+            auto gg=mm(xq,d.gate);
+            forge::cuda::launch_sigmoid_mul((const float*)gg->data(),(float*)attn->data(),(float*)attn->data(),H*HD);
+            // wo + postconv
+            auto wo=mm(attn,d.wo);
+            if(il==0&&std::getenv("INK_DUMP_DETAIL")){std::vector<float> t(wo->numel());cudaMemcpy(t.data(),wo->data(),t.size()*4,cudaMemcpyDeviceToHost);FILE*f=fopen("/tmp/d_gpu_wo.bin","wb");if(f){fwrite(t.data(),4,t.size(),f);fclose(f);}}
+            forge::cuda::launch_shortconv((float*)wo->data(),(const float*)d.postconv->data(),(float*)ds.post_conv_state->data(),E,LC,1.f/sqrtf(LC+1.f),nullptr,0);
+            if(il==0&&std::getenv("INK_DUMP_DETAIL")){std::vector<float> t(E);cudaMemcpy(t.data(),x->data(),E*4,cudaMemcpyDeviceToHost);FILE*f=fopen("/tmp/d_gpu_xattn.bin","wb");if(f){fwrite(t.data(),4,E,f);fclose(f);}}
+            // residual
+            if(ip%BS==0){cudaMemcpy((float*)blocks->data()+(size_t)nb*E,(const float*)x->data(),E*4,cudaMemcpyDeviceToDevice);nb++;cudaMemcpy(x->data(),wo->data(),E*4,cudaMemcpyDeviceToDevice);}
+            else forge::cuda::launch_scale_accumulate((const float*)wo->data(),(float*)x->data(),1.f,E);
+
+            // ---- FFN ----
+            auto ffn_in=mk(E);
+            if(nb>0&&d.frq){auto states=mk((int64_t)(nb+1)*E);
+                cudaMemcpy(states->data(),blocks->data(),(size_t)nb*E*4,cudaMemcpyDeviceToDevice);
+                cudaMemcpy((float*)states->data()+(size_t)nb*E,x->data(),E*4,cudaMemcpyDeviceToDevice);
+                forge::cuda::launch_depth_mix((const float*)states->data(),(const float*)d.frq->data(),(float*)ffn_in->data(),nb+1,1,E);}
+            else cudaMemcpy(ffn_in->data(),x->data(),E*4,cudaMemcpyDeviceToDevice);
+            if(msg_mlp) forge::cuda::launch_loop_control((float*)ffn_in->data(),(const float*)msg_mlp->data(),(const float*)d.loop_down[3]->data(),(const float*)d.loop_gain[3]->data(),(const float*)d.loop_forget[3]->data(),(float*)h1->data(),(float*)hd->data(),(float*)g->data(),(float*)f->data(),E,cfg.loop_gate_rank);
+            auto fnorm=rms(ffn_in,d.ffnnorm,mk(E),1,E);
+            if(il==0&&std::getenv("INK_DUMP_DETAIL")){TensorPtr ar[2]={ffn_in,fnorm};const char* nm[2]={"ffnin","fnorm"};for(int z=0;z<2;++z){char fn[128];snprintf(fn,sizeof(fn),"/tmp/d_gpu_%s.bin",nm[z]);std::vector<float> t(ar[z]->numel());cudaMemcpy(t.data(),ar[z]->data(),t.size()*4,cudaMemcpyDeviceToHost);FILE*f=fopen(fn,"wb");if(f){fwrite(t.data(),4,t.size(),f);fclose(f);}}}
+            // router (device) -> sel/w to host
+            auto lg=mm(fnorm,d.gate_inp);
+            std::vector<int> sel(NU);std::vector<float> ww(NU);
+            auto dsel=std::make_shared<Tensor>(DataType::INT32,std::vector<int64_t>{NU},DeviceType::CUDA);
+            auto dwt=mk(NU);
+            forge::cuda::launch_ink_router((const float*)lg->data(),d.exp_b?(const float*)d.exp_b->data():nullptr,(int*)dsel->data(),(float*)dwt->data(),NE,NU,cfg.moe_weights_scale);
+            cudaMemcpy(sel.data(),dsel->data(),NU*sizeof(int),cudaMemcpyDeviceToHost);
+            cudaMemcpy(ww.data(),dwt->data(),NU*sizeof(float),cudaMemcpyDeviceToHost);
+            if(il==0&&std::getenv("INK_DUMP_DETAIL")){FILE*f=fopen("/tmp/d_gpu_sel.bin","wb");if(f){fwrite(sel.data(),4,NU,f);fclose(f);}
+                std::vector<float> lgh(lg->numel());cudaMemcpy(lgh.data(),lg->data(),lgh.size()*4,cudaMemcpyDeviceToHost);
+                FILE*f2=fopen("/tmp/d_gpu_lg.bin","wb");if(f2){fwrite(lgh.data(),4,lgh.size(),f2);fclose(f2);}}
+
+            // ---- MoE (same batched device path as CPU-forward) ----
+            auto moe=dev_zeros(E);
+            const int up_out=2*NF;
+            auto up_t=weights_.layers[ip].get("ffn_gate_up_exps"), down_t=weights_.layers[ip].get("ffn_down_exps");
+            DataType up_dt=up_t?up_t->dtype():DataType::FP32, dn_dt=down_t?down_t->dtype():DataType::FP32;
+            const size_t up_slab=compute_quantized_bytes((int64_t)up_out*E,up_dt);
+            const size_t dn_slab=compute_quantized_bytes((int64_t)E*NF,dn_dt);
+            // gather slabs (pinned staging) - duplicate of CPU path logic
+            auto gather=[&](const TensorPtr& w3d,size_t slab)->TensorPtr{
+                if(!w3d)return nullptr;const size_t total=(size_t)NU*slab;
+                static uint8_t* pinned=nullptr;static size_t cap=0;
+                if(!pinned||cap<total){if(pinned)cudaFreeHost(pinned);cudaHostAlloc(&pinned,total,cudaHostAllocDefault);cap=total;}
+                const uint8_t* src=(const uint8_t*)w3d->data();
+                if(w3d->device()==DeviceType::CUDA)for(int i=0;i<NU;++i)cudaMemcpy(pinned+i*slab,src+(size_t)sel[i]*slab,slab,cudaMemcpyDeviceToHost);
+                else for(int i=0;i<NU;++i)std::memcpy(pinned+i*slab,src+(size_t)sel[i]*slab,slab);
+                auto dv=std::make_shared<Tensor>(DataType::INT8,std::vector<int64_t>{(int64_t)total},DeviceType::CUDA);
+                cudaMemcpy(dv->data(),pinned,total,cudaMemcpyHostToDevice);return dv;};
+            auto up_slabs=gather(up_t,up_slab),dn_slabs=gather(down_t,dn_slab);
+            auto f32up=[&](const uint8_t* src,int o,int icol,DataType dt,const TensorPtr& xv){auto t=std::make_shared<Tensor>(DataType::FP32,std::vector<int64_t>{o,icol},DeviceType::CUDA);
+                switch(dt){case DataType::IQ1_S:forge::cuda::launch_dequant_iq1_s_matrix(src,(float*)t->data(),o,icol);break;
+                case DataType::IQ2_S:forge::cuda::launch_dequant_iq2_s_matrix(src,(float*)t->data(),o,icol);break;
+                case DataType::IQ2_XXS:forge::cuda::launch_dequant_iq2_xxs_matrix(src,(float*)t->data(),o,icol);break;
+                case DataType::IQ2_XS:forge::cuda::launch_dequant_iq2_xs_matrix(src,(float*)t->data(),o,icol);break;
+                case DataType::IQ3_S:forge::cuda::launch_dequant_iq3_s_matrix(src,(float*)t->data(),o,icol);break;
+                case DataType::IQ4_NL:forge::cuda::launch_dequant_iq4_nl_matrix(src,(float*)t->data(),o,icol);break;
+                case DataType::Q2_0:forge::cuda::launch_dequant_q2_0_matrix(src,(float*)t->data(),o,icol);break;
+                case DataType::NVFP4:forge::cuda::launch_dequant_nvfp4_matrix(src,(float*)t->data(),o,icol);break;
+                default:return TensorPtr();}
+                return ops::matmul_transB(xv,t);};
+            if(up_slabs&&dn_slabs){
+                for(int i=0;i<NU;++i){
+                    const uint8_t* ub=(const uint8_t*)up_slabs->data()+(size_t)i*up_slab;
+                    const uint8_t* db2=(const uint8_t*)dn_slabs->data()+(size_t)i*dn_slab;
+                    auto u=f32up(ub,up_out,E,up_dt,fnorm);if(!u)continue;
+                    if(il==0&&i==0&&std::getenv("INK_DUMP_DETAIL")){std::vector<float> t(u->numel());cudaMemcpy(t.data(),u->data(),t.size()*4,cudaMemcpyDeviceToHost);FILE*f=fopen("/tmp/d_gpu_up0.bin","wb");if(f){fwrite(t.data(),4,t.size(),f);fclose(f);}}
+                    float usc=1.f;if(g_cache[ip].up_s.size()>(size_t)sel[i])usc=g_cache[ip].up_s[sel[i]];
+                    if(usc!=1.f)forge::cuda::launch_scale((float*)u->data(),usc,up_out);
+                    auto ac=mk(NF);
+                    forge::cuda::launch_situ_multiply((const float*)u->data(),(const float*)u->data()+NF,(float*)ac->data(),cfg.situ_beta,cfg.situ_linear_beta,NF);
+                    auto dnw=f32up(db2,E,NF,dn_dt,ac);if(!dnw)continue;
+                    if(il==0&&i==0&&std::getenv("INK_DUMP_DETAIL")){std::vector<float> t(ac->numel());cudaMemcpy(t.data(),ac->data(),t.size()*4,cudaMemcpyDeviceToHost);FILE*f=fopen("/tmp/d_gpu_act0.bin","wb");if(f){fwrite(t.data(),4,t.size(),f);fclose(f);}
+                        std::vector<float> t2(dnw->numel());cudaMemcpy(t2.data(),dnw->data(),t2.size()*4,cudaMemcpyDeviceToHost);FILE*f2=fopen("/tmp/d_gpu_dn0.bin","wb");if(f2){fwrite(t2.data(),4,t2.size(),f2);fclose(f2);}}
+                    float dsc=1.f;if(g_cache[ip].down_s.size()>(size_t)sel[i])dsc=g_cache[ip].down_s[sel[i]];
+                    forge::cuda::launch_scale_accumulate((const float*)dnw->data(),(float*)moe->data(),ww[i]*dsc,E);
+                }
+            }
+            if(il==0&&std::getenv("INK_DUMP_DETAIL")){std::vector<float> t(moe->numel());cudaMemcpy(t.data(),moe->data(),t.size()*4,cudaMemcpyDeviceToHost);FILE*f=fopen("/tmp/d_gpu_moe.bin","wb");if(f){fwrite(t.data(),4,t.size(),f);fclose(f);}}
+            forge::cuda::launch_shortconv((float*)moe->data(),(const float*)d.ffnpostconv->data(),(float*)ds.ffn_conv_state->data(),E,LC,1.f/sqrtf(LC+1.f),nullptr,0);
+            forge::cuda::launch_scale_accumulate((const float*)moe->data(),(float*)x->data(),1.f,E);
+            if (std::getenv("INK_DUMP_X")) {
+                char fn[256]; snprintf(fn,sizeof(fn),"/tmp/x_gpu_L%02d_t%d.bin",il,ti);
+                std::vector<float> tmp(E); cudaMemcpy(tmp.data(),x->data(),E*4,cudaMemcpyDeviceToHost);
+                FILE* df=fopen(fn,"wb"); if(df){fwrite(tmp.data(),sizeof(float),E,df);fclose(df);}
+            }
+        }
+
+        // ---- output ----
+        auto omix=mk(E);
+        if(d_out_res_q){auto states=mk((int64_t)(nb+1)*E);
+            cudaMemcpy(states->data(),blocks->data(),(size_t)nb*E*4,cudaMemcpyDeviceToDevice);
+            cudaMemcpy((float*)states->data()+(size_t)nb*E,x->data(),E*4,cudaMemcpyDeviceToDevice);
+            forge::cuda::launch_depth_mix((const float*)states->data(),(const float*)d_out_res_q->data(),(float*)omix->data(),nb+1,1,E);}
+        else cudaMemcpy(omix->data(),x->data(),E*4,cudaMemcpyDeviceToDevice);
+        rms(omix,d_out_norm,omix,1,E);
+        auto logits_dev=mm(omix,d_out_w);
+        float cap=cfg.f_final_logit_softcapping;
+        std::vector<float> logits(vocab);
+        cudaMemcpy(logits.data(),logits_dev->data(),(size_t)vocab*sizeof(float),cudaMemcpyDeviceToHost);
+        if(cap>0.f)for(float& v:logits)v=cap*std::tanh(v/cap);
+        result=logits;
+    }
+
+    if (const char* dump = std::getenv("INK_DUMP")) {
+        FILE* f = fopen(dump, "wb");
+        if (f) { fwrite(result.data(), sizeof(float), result.size(), f); fclose(f); }
+    }
+    auto out=std::make_shared<Tensor>(DataType::FP32,std::vector<int64_t>{(int64_t)NT,(int64_t)vocab},DeviceType::CPU);
+    std::memcpy(out->data(),result.data(),result.size()*sizeof(float));
+    return out;
+}
+#endif
+
 }  // namespace forge
