@@ -472,33 +472,63 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
         return y;
     };
 
-    // Device-returning expert GEMV: returns GPU FP32 [out_dim] with no D2H.
-    // Returns nullptr on unsupported dtype (caller falls back to host path).
-    auto expert_gemv_dev = [&](const TensorPtr& w3d, int expert, const TensorPtr& x_dev,
-                               int out_dim, int in_dim, DataType dt) -> TensorPtr {
+    // Gather n_used expert slabs from w3d into one pinned host buffer, then a
+    // single H2D into a GPU byte buffer. Slots are laid out contiguously.
+    auto gather_slabs = [&](const TensorPtr& w3d, const std::vector<int>& sel,
+                            int n_used, size_t slab_bytes) -> TensorPtr {
 #ifdef USE_CUDA
-        if (!w3d || !x_dev) return nullptr;
-        const size_t slab_bytes = compute_quantized_bytes((int64_t)out_dim*in_dim, dt);
-        auto w2 = std::make_shared<Tensor>(dt, std::vector<int64_t>{out_dim, in_dim}, DeviceType::CUDA);
-        cudaMemcpyKind kind = (w3d->device() == DeviceType::CUDA)
-            ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice;
-        cudaMemcpy(w2->data(), (const uint8_t*)w3d->data()+expert*slab_bytes, slab_bytes, kind);
+        if (!w3d) return nullptr;
+        const size_t total = (size_t)n_used * slab_bytes;
+        static uint8_t* pinned = nullptr;
+        static size_t pinned_cap = 0;
+        if (!pinned || pinned_cap < total) {
+            if (pinned) cudaFreeHost(pinned);
+            cudaHostAlloc(&pinned, total, cudaHostAllocDefault);
+            pinned_cap = total;
+        }
+        const uint8_t* src = (const uint8_t*)w3d->data();
+        if (w3d->device() == DeviceType::CUDA) {
+            for (int i = 0; i < n_used; ++i)
+                cudaMemcpy(pinned + i*slab_bytes, src + (size_t)sel[i]*slab_bytes,
+                           slab_bytes, cudaMemcpyDeviceToHost);
+        } else {
+            for (int i = 0; i < n_used; ++i)
+                std::memcpy(pinned + i*slab_bytes, src + (size_t)sel[i]*slab_bytes, slab_bytes);
+        }
+        auto dev = std::make_shared<Tensor>(DataType::INT8,
+            std::vector<int64_t>{(int64_t)total}, DeviceType::CUDA);
+        cudaMemcpy(dev->data(), pinned, total, cudaMemcpyHostToDevice);
+        return dev;
+#else
+        (void)w3d;(void)sel;(void)n_used;(void)slab_bytes;
+        return nullptr;
+#endif
+    };
+
+    // Dequantize one slot of a gathered slab buffer and run GEMV on the device.
+    // Returns GPU FP32 [out_dim], or nullptr on unsupported dtype.
+    auto gemv_from_slabs = [&](const uint8_t* gpu_slabs, int slot, size_t slab_bytes,
+                               const TensorPtr& x_dev, int out_dim, int in_dim,
+                               DataType dt) -> TensorPtr {
+#ifdef USE_CUDA
+        if (!gpu_slabs || !x_dev) return nullptr;
+        const uint8_t* src = gpu_slabs + (size_t)slot*slab_bytes;
         auto f32 = std::make_shared<Tensor>(DataType::FP32,
             std::vector<int64_t>{out_dim, in_dim}, DeviceType::CUDA);
         switch (dt) {
-            case DataType::IQ1_S:   forge::cuda::launch_dequant_iq1_s_matrix(w2->data(), (float*)f32->data(), out_dim, in_dim); break;
-            case DataType::IQ2_S:   forge::cuda::launch_dequant_iq2_s_matrix(w2->data(), (float*)f32->data(), out_dim, in_dim); break;
-            case DataType::IQ2_XXS: forge::cuda::launch_dequant_iq2_xxs_matrix(w2->data(), (float*)f32->data(), out_dim, in_dim); break;
-            case DataType::IQ2_XS:  forge::cuda::launch_dequant_iq2_xs_matrix(w2->data(), (float*)f32->data(), out_dim, in_dim); break;
-            case DataType::IQ3_S:   forge::cuda::launch_dequant_iq3_s_matrix(w2->data(), (float*)f32->data(), out_dim, in_dim); break;
-            case DataType::IQ4_NL:  forge::cuda::launch_dequant_iq4_nl_matrix(w2->data(), (float*)f32->data(), out_dim, in_dim); break;
-            case DataType::Q2_0:    forge::cuda::launch_dequant_q2_0_matrix(w2->data(), (float*)f32->data(), out_dim, in_dim); break;
-            case DataType::NVFP4:   forge::cuda::launch_dequant_nvfp4_matrix(w2->data(), (float*)f32->data(), out_dim, in_dim); break;
+            case DataType::IQ1_S:   forge::cuda::launch_dequant_iq1_s_matrix(src, (float*)f32->data(), out_dim, in_dim); break;
+            case DataType::IQ2_S:   forge::cuda::launch_dequant_iq2_s_matrix(src, (float*)f32->data(), out_dim, in_dim); break;
+            case DataType::IQ2_XXS: forge::cuda::launch_dequant_iq2_xxs_matrix(src, (float*)f32->data(), out_dim, in_dim); break;
+            case DataType::IQ2_XS:  forge::cuda::launch_dequant_iq2_xs_matrix(src, (float*)f32->data(), out_dim, in_dim); break;
+            case DataType::IQ3_S:   forge::cuda::launch_dequant_iq3_s_matrix(src, (float*)f32->data(), out_dim, in_dim); break;
+            case DataType::IQ4_NL:  forge::cuda::launch_dequant_iq4_nl_matrix(src, (float*)f32->data(), out_dim, in_dim); break;
+            case DataType::Q2_0:    forge::cuda::launch_dequant_q2_0_matrix(src, (float*)f32->data(), out_dim, in_dim); break;
+            case DataType::NVFP4:   forge::cuda::launch_dequant_nvfp4_matrix(src, (float*)f32->data(), out_dim, in_dim); break;
             default: return nullptr;
         }
         return ops::matmul_transB(x_dev, f32);
 #else
-        (void)w3d;(void)expert;(void)x_dev;(void)out_dim;(void)in_dim;(void)dt;
+        (void)gpu_slabs;(void)slot;(void)slab_bytes;(void)x_dev;(void)out_dim;(void)in_dim;(void)dt;
         return nullptr;
 #endif
     };
@@ -836,20 +866,25 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
             auto down_t = weights_.layers[ip].get("ffn_down_exps");
             DataType up_dt = up_t ? up_t->dtype() : DataType::FP32;
             DataType dn_dt = down_t ? down_t->dtype() : DataType::FP32;
+            const size_t up_slab = compute_quantized_bytes((int64_t)up_out*n_embd, up_dt);
+            const size_t dn_slab = compute_quantized_bytes((int64_t)n_embd*n_ff, dn_dt);
 #ifdef USE_CUDA
-            TensorPtr moe_dev;
+            TensorPtr moe_dev, up_slabs_dev, dn_slabs_dev;
             if (moe_cuda) {
                 moe_dev = std::make_shared<Tensor>(DataType::FP32,
                     std::vector<int64_t>{n_embd}, DeviceType::CUDA);
                 cudaMemset(moe_dev->data(), 0, n_embd*sizeof(float));
+                up_slabs_dev = gather_slabs(up_t, sel, n_used, up_slab);
+                dn_slabs_dev = gather_slabs(down_t, sel, n_used, dn_slab);
             }
 #endif
             for(int i=0;i<n_used;++i){
                 int e=sel[i]; float w=logits[e]/wsum*cfg.moe_weights_scale;
 #ifdef USE_CUDA
-                if (moe_cuda) {
+                if (moe_cuda && up_slabs_dev && dn_slabs_dev) {
                     double _t0=do_timing?now_ms():0;
-                    auto up_dev = expert_gemv_dev(up_t, e, fnorm_dev, up_out, n_embd, up_dt);
+                    auto up_dev = gemv_from_slabs((const uint8_t*)up_slabs_dev->data(), i,
+                        up_slab, fnorm_dev, up_out, n_embd, up_dt);
                     if (up_dev) {
                         float us = lc.up_s.empty()?1.f:lc.up_s[e];
                         if (us != 1.f) forge::cuda::launch_scale((float*)up_dev->data(), us, up_out);
@@ -858,7 +893,8 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
                         forge::cuda::launch_situ_multiply((const float*)up_dev->data(),
                             (const float*)up_dev->data()+n_ff, (float*)act_dev->data(),
                             cfg.situ_beta, cfg.situ_linear_beta, n_ff);
-                        auto dn_dev = expert_gemv_dev(down_t, e, act_dev, n_embd, n_ff, dn_dt);
+                        auto dn_dev = gemv_from_slabs((const uint8_t*)dn_slabs_dev->data(), i,
+                            dn_slab, act_dev, n_embd, n_ff, dn_dt);
                         if (dn_dev) {
                             float sc=lc.down_s.empty()?1.f:lc.down_s[e];
                             forge::cuda::launch_scale_accumulate((const float*)dn_dev->data(),

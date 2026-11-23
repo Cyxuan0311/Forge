@@ -158,13 +158,12 @@ __global__ void dequant_q4_0_matrix_kernel(const uint8_t* __restrict__ q_data,
     const int BLOCK_ELEMS = 32;
     int num_blocks_row = (K + BLOCK_ELEMS - 1) / BLOCK_ELEMS;
 
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = N * K;
-    if (idx >= total)
-        return;
-
-    int row = idx / K;
-    int col = idx % K;
+    // 2D grid: row = blockIdx.y, col = blockIdx.x*blockDim.x+tid.
+    // Avoids int division by K (non-power-of-two, e.g. 2304) per element.
+    int row = blockIdx.y;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= K || row >= N) return;
+    int idx = row * K + col;
 
     int bi = col / BLOCK_ELEMS;
     int j = col % BLOCK_ELEMS;
@@ -183,9 +182,8 @@ __global__ void dequant_q4_0_matrix_kernel(const uint8_t* __restrict__ q_data,
 }
 
 void launch_dequant_q4_0_matrix(const void* q_data, float* out, int N, int K, cudaStream_t stream) {
-    int total = N * K;
     int threads = 256;
-    int blocks = (total + threads - 1) / threads;
+    dim3 blocks((K + threads - 1) / threads, N);
     dequant_q4_0_matrix_kernel<<<blocks, threads, 0, stream>>>(static_cast<const uint8_t*>(q_data),
                                                                out, N, K);
 }
@@ -198,13 +196,12 @@ __global__ void dequant_q4_0_matrix_fp16_kernel(const uint8_t* __restrict__ q_da
     const int BLOCK_ELEMS = 32;
     int num_blocks_row = (K + BLOCK_ELEMS - 1) / BLOCK_ELEMS;
 
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = N * K;
-    if (idx >= total)
-        return;
-
-    int row = idx / K;
-    int col = idx % K;
+    // 2D grid: row = blockIdx.y, col = blockIdx.x*blockDim.x+tid.
+    // Avoids int division by K (non-power-of-two, e.g. 2304) per element.
+    int row = blockIdx.y;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= K || row >= N) return;
+    int idx = row * K + col;
 
     int bi = col / BLOCK_ELEMS;
     int j = col % BLOCK_ELEMS;
@@ -224,9 +221,8 @@ __global__ void dequant_q4_0_matrix_fp16_kernel(const uint8_t* __restrict__ q_da
 
 void launch_dequant_q4_0_matrix_fp16(const void* q_data, void* out, int N, int K,
                                      cudaStream_t stream) {
-    int total = N * K;
     int threads = 256;
-    int blocks = (total + threads - 1) / threads;
+    dim3 blocks((K + threads - 1) / threads, N);
     dequant_q4_0_matrix_fp16_kernel<<<blocks, threads, 0, stream>>>(
         static_cast<const uint8_t*>(q_data), static_cast<__half*>(out), N, K);
 }
@@ -239,13 +235,12 @@ __global__ void dequant_q4_1_matrix_kernel(const uint8_t* __restrict__ q_data,
     const int BLOCK_ELEMS = 32;
     int num_blocks_row = (K + BLOCK_ELEMS - 1) / BLOCK_ELEMS;
 
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = N * K;
-    if (idx >= total)
-        return;
-
-    int row = idx / K;
-    int col = idx % K;
+    // 2D grid: row = blockIdx.y, col = blockIdx.x*blockDim.x+tid.
+    // Avoids int division by K (non-power-of-two, e.g. 2304) per element.
+    int row = blockIdx.y;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= K || row >= N) return;
+    int idx = row * K + col;
 
     int bi = col / BLOCK_ELEMS;
     int j = col % BLOCK_ELEMS;
@@ -266,9 +261,8 @@ __global__ void dequant_q4_1_matrix_kernel(const uint8_t* __restrict__ q_data,
 }
 
 void launch_dequant_q4_1_matrix(const void* q_data, float* out, int N, int K, cudaStream_t stream) {
-    int total = N * K;
     int threads = 256;
-    int blocks = (total + threads - 1) / threads;
+    dim3 blocks((K + threads - 1) / threads, N);
     dequant_q4_1_matrix_kernel<<<blocks, threads, 0, stream>>>(static_cast<const uint8_t*>(q_data),
                                                                out, N, K);
 }
@@ -281,13 +275,12 @@ __global__ void dequant_q4_k_matrix_kernel(const uint8_t* __restrict__ q_data,
     const int Q4_K_BLOCK_SIZE = 144;
     int blocks_per_row = (K + QK_K - 1) / QK_K;
 
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = N * K;
-    if (idx >= total)
-        return;
-
-    int row = idx / K;
-    int col = idx % K;
+    // 2D grid: row = blockIdx.y, col = blockIdx.x*blockDim.x+tid.
+    // Avoids int division by K (non-power-of-two, e.g. 2304) per element.
+    int row = blockIdx.y;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= K || row >= N) return;
+    int idx = row * K + col;
 
     int bi = col / QK_K;
     int j_in_block = col % QK_K;
@@ -326,9 +319,8 @@ __global__ void dequant_q4_k_matrix_kernel(const uint8_t* __restrict__ q_data,
 }
 
 void launch_dequant_q4_k_matrix(const void* q_data, float* out, int N, int K, cudaStream_t stream) {
-    int total = N * K;
     int threads = 256;
-    int blocks = (total + threads - 1) / threads;
+    dim3 blocks((K + threads - 1) / threads, N);
     dequant_q4_k_matrix_kernel<<<blocks, threads, 0, stream>>>(static_cast<const uint8_t*>(q_data),
                                                                out, N, K);
 }
@@ -341,13 +333,12 @@ __global__ void dequant_q4_k_matrix_fp16_kernel(const uint8_t* __restrict__ q_da
     const int Q4_K_BLOCK_SIZE = 144;
     int blocks_per_row = (K + QK_K - 1) / QK_K;
 
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = N * K;
-    if (idx >= total)
-        return;
-
-    int row = idx / K;
-    int col = idx % K;
+    // 2D grid: row = blockIdx.y, col = blockIdx.x*blockDim.x+tid.
+    // Avoids int division by K (non-power-of-two, e.g. 2304) per element.
+    int row = blockIdx.y;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= K || row >= N) return;
+    int idx = row * K + col;
 
     int bi = col / QK_K;
     int j = col % QK_K;
@@ -391,9 +382,8 @@ __global__ void dequant_q4_k_matrix_fp16_kernel(const uint8_t* __restrict__ q_da
 
 void launch_dequant_q4_k_matrix_fp16(const void* q_data, void* out, int N, int K,
                                      cudaStream_t stream) {
-    int total = N * K;
     int threads = 256;
-    int blocks = (total + threads - 1) / threads;
+    dim3 blocks((K + threads - 1) / threads, N);
     dequant_q4_k_matrix_fp16_kernel<<<blocks, threads, 0, stream>>>(
         static_cast<const uint8_t*>(q_data), static_cast<__half*>(out), N, K);
 }
@@ -406,13 +396,12 @@ __global__ void dequant_q5_k_matrix_kernel(const uint8_t* __restrict__ q_data,
     const int Q5_K_BLOCK_SIZE = 176;
     int blocks_per_row = (K + QK_K - 1) / QK_K;
 
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = N * K;
-    if (idx >= total)
-        return;
-
-    int row = idx / K;
-    int col = idx % K;
+    // 2D grid: row = blockIdx.y, col = blockIdx.x*blockDim.x+tid.
+    // Avoids int division by K (non-power-of-two, e.g. 2304) per element.
+    int row = blockIdx.y;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= K || row >= N) return;
+    int idx = row * K + col;
 
     int bi = col / QK_K;
     int j_in_block = col % QK_K;
@@ -459,9 +448,8 @@ __global__ void dequant_q5_k_matrix_kernel(const uint8_t* __restrict__ q_data,
 }
 
 void launch_dequant_q5_k_matrix(const void* q_data, float* out, int N, int K, cudaStream_t stream) {
-    int total = N * K;
     int threads = 256;
-    int blocks = (total + threads - 1) / threads;
+    dim3 blocks((K + threads - 1) / threads, N);
     dequant_q5_k_matrix_kernel<<<blocks, threads, 0, stream>>>(static_cast<const uint8_t*>(q_data),
                                                                out, N, K);
 }
@@ -476,13 +464,12 @@ __global__ void dequant_q5_k_matrix_fp16_kernel(const uint8_t* __restrict__ q_da
     const int Q5_K_BLOCK_SIZE = 176;
     int blocks_per_row = (K + QK_K - 1) / QK_K;
 
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = N * K;
-    if (idx >= total)
-        return;
-
-    int row = idx / K;
-    int col = idx % K;
+    // 2D grid: row = blockIdx.y, col = blockIdx.x*blockDim.x+tid.
+    // Avoids int division by K (non-power-of-two, e.g. 2304) per element.
+    int row = blockIdx.y;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= K || row >= N) return;
+    int idx = row * K + col;
 
     int bi = col / QK_K;
     int j_in_block = col % QK_K;
@@ -530,9 +517,8 @@ __global__ void dequant_q5_k_matrix_fp16_kernel(const uint8_t* __restrict__ q_da
 
 void launch_dequant_q5_k_matrix_fp16(const void* q_data, void* out, int N, int K,
                                      cudaStream_t stream) {
-    int total = N * K;
     int threads = 256;
-    int blocks = (total + threads - 1) / threads;
+    dim3 blocks((K + threads - 1) / threads, N);
     dequant_q5_k_matrix_fp16_kernel<<<blocks, threads, 0, stream>>>(
         static_cast<const uint8_t*>(q_data), static_cast<__half*>(out), N, K);
 }
@@ -545,13 +531,12 @@ __global__ void dequant_q6_k_matrix_kernel(const uint8_t* __restrict__ q_data,
     const int Q6_K_BLOCK_SIZE = 210;
     int blocks_per_row = (K + QK_K - 1) / QK_K;
 
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = N * K;
-    if (idx >= total)
-        return;
-
-    int row = idx / K;
-    int col = idx % K;
+    // 2D grid: row = blockIdx.y, col = blockIdx.x*blockDim.x+tid.
+    // Avoids int division by K (non-power-of-two, e.g. 2304) per element.
+    int row = blockIdx.y;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= K || row >= N) return;
+    int idx = row * K + col;
 
     int bi = col / QK_K;
     int j_in_block = col % QK_K;
@@ -596,9 +581,8 @@ __global__ void dequant_q6_k_matrix_kernel(const uint8_t* __restrict__ q_data,
 }
 
 void launch_dequant_q6_k_matrix(const void* q_data, float* out, int N, int K, cudaStream_t stream) {
-    int total = N * K;
     int threads = 256;
-    int blocks = (total + threads - 1) / threads;
+    dim3 blocks((K + threads - 1) / threads, N);
     dequant_q6_k_matrix_kernel<<<blocks, threads, 0, stream>>>(static_cast<const uint8_t*>(q_data),
                                                                out, N, K);
 }
@@ -611,13 +595,12 @@ __global__ void dequant_q6_k_matrix_fp16_kernel(const uint8_t* __restrict__ q_da
     const int Q6_K_BLOCK_SIZE = 210;
     int blocks_per_row = (K + QK_K - 1) / QK_K;
 
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = N * K;
-    if (idx >= total)
-        return;
-
-    int row = idx / K;
-    int col = idx % K;
+    // 2D grid: row = blockIdx.y, col = blockIdx.x*blockDim.x+tid.
+    // Avoids int division by K (non-power-of-two, e.g. 2304) per element.
+    int row = blockIdx.y;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= K || row >= N) return;
+    int idx = row * K + col;
 
     int bi = col / QK_K;
     int j_in_block = col % QK_K;
@@ -663,9 +646,8 @@ __global__ void dequant_q6_k_matrix_fp16_kernel(const uint8_t* __restrict__ q_da
 
 void launch_dequant_q6_k_matrix_fp16(const void* q_data, void* out, int N, int K,
                                      cudaStream_t stream) {
-    int total = N * K;
     int threads = 256;
-    int blocks = (total + threads - 1) / threads;
+    dim3 blocks((K + threads - 1) / threads, N);
     dequant_q6_k_matrix_fp16_kernel<<<blocks, threads, 0, stream>>>(
         static_cast<const uint8_t*>(q_data), static_cast<__half*>(out), N, K);
 }
@@ -679,13 +661,12 @@ __global__ void dequant_q2_k_matrix_kernel(const uint8_t* __restrict__ q_data,
     const int Q2_K_BLOCK_SIZE = 84;
     int blocks_per_row = (K + QK_K - 1) / QK_K;
 
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = N * K;
-    if (idx >= total)
-        return;
-
-    int row = idx / K;
-    int col = idx % K;
+    // 2D grid: row = blockIdx.y, col = blockIdx.x*blockDim.x+tid.
+    // Avoids int division by K (non-power-of-two, e.g. 2304) per element.
+    int row = blockIdx.y;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= K || row >= N) return;
+    int idx = row * K + col;
 
     int bi = col / QK_K;
     int j_in_block = col % QK_K;
@@ -719,9 +700,8 @@ __global__ void dequant_q2_k_matrix_kernel(const uint8_t* __restrict__ q_data,
 }
 
 void launch_dequant_q2_k_matrix(const void* q_data, float* out, int N, int K, cudaStream_t stream) {
-    int total = N * K;
     int threads = 256;
-    int blocks = (total + threads - 1) / threads;
+    dim3 blocks((K + threads - 1) / threads, N);
     dequant_q2_k_matrix_kernel<<<blocks, threads, 0, stream>>>(static_cast<const uint8_t*>(q_data),
                                                                out, N, K);
 }
@@ -744,10 +724,12 @@ __global__ void dequant_iq1_s_matrix_kernel(const uint8_t* __restrict__ q_data,
                                             float* __restrict__ out, int N, int K) {
     const int QK_K = 256, BLK_BYTES = 50, DELTA_BITS = 8;
     int blocks_per_row = (K + QK_K - 1) / QK_K;
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = N * K;
-    if (idx >= total) return;
-    int row = idx / K, col = idx % K;
+    // 2D grid: row = blockIdx.y, col = blockIdx.x*blockDim.x+tid.
+    // Avoids int division by K (non-power-of-two, e.g. 2304) per element.
+    int row = blockIdx.y;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= K || row >= N) return;
+    int idx = row * K + col;
     int bi = col / QK_K, j = col % QK_K;
     const uint8_t* bp = q_data + (size_t)row * blocks_per_row * BLK_BYTES + bi * BLK_BYTES;
     uint16_t d_bits; memcpy(&d_bits, bp, 2);
@@ -767,9 +749,8 @@ __global__ void dequant_iq1_s_matrix_kernel(const uint8_t* __restrict__ q_data,
 
 void launch_dequant_iq1_s_matrix(const void* q_data, float* out, int N, int K, cudaStream_t stream) {
     ensure_iq1s_table();
-    int total = N * K;
     int threads = 256;
-    int blocks = (total + threads - 1) / threads;
+    dim3 blocks((K + threads - 1) / threads, N);
     dequant_iq1_s_matrix_kernel<<<blocks, threads, 0, stream>>>(
         static_cast<const uint8_t*>(q_data), out, N, K);
 }
@@ -797,10 +778,12 @@ __global__ void dequant_q2_0_matrix_kernel(const uint8_t* __restrict__ q_data,
                                            float* __restrict__ out, int N, int K) {
     const int BLK = 64, BLK_BYTES = 18;
     int blocks_per_row = (K + BLK - 1) / BLK;
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = N * K;
-    if (idx >= total) return;
-    int row = idx / K, col = idx % K;
+    // 2D grid: row = blockIdx.y, col = blockIdx.x*blockDim.x+tid.
+    // Avoids int division by K (non-power-of-two, e.g. 2304) per element.
+    int row = blockIdx.y;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= K || row >= N) return;
+    int idx = row * K + col;
     int bi = col / BLK, j = col % BLK;
     const uint8_t* bp = q_data + (size_t)row * blocks_per_row * BLK_BYTES + bi * BLK_BYTES;
     uint16_t d_bits; memcpy(&d_bits, bp, 2);
@@ -814,10 +797,12 @@ __global__ void dequant_nvfp4_matrix_kernel(const uint8_t* __restrict__ q_data,
                                             float* __restrict__ out, int N, int K) {
     const int BLK = 64, BLK_BYTES = 36;
     int blocks_per_row = (K + BLK - 1) / BLK;
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = N * K;
-    if (idx >= total) return;
-    int row = idx / K, col = idx % K;
+    // 2D grid: row = blockIdx.y, col = blockIdx.x*blockDim.x+tid.
+    // Avoids int division by K (non-power-of-two, e.g. 2304) per element.
+    int row = blockIdx.y;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= K || row >= N) return;
+    int idx = row * K + col;
     int bi = col / BLK, j = col % BLK;
     const uint8_t* bp = q_data + (size_t)row * blocks_per_row * BLK_BYTES + bi * BLK_BYTES;
     // 4 sub-blocks of 16 elements; sub-block s covers cols [s*16, s*16+16)
@@ -832,17 +817,15 @@ __global__ void dequant_nvfp4_matrix_kernel(const uint8_t* __restrict__ q_data,
 }
 
 void launch_dequant_q2_0_matrix(const void* q_data, float* out, int N, int K, cudaStream_t stream) {
-    int total = N * K;
     int threads = 256;
-    int blocks = (total + threads - 1) / threads;
+    dim3 blocks((K + threads - 1) / threads, N);
     dequant_q2_0_matrix_kernel<<<blocks, threads, 0, stream>>>(
         static_cast<const uint8_t*>(q_data), out, N, K);
 }
 
 void launch_dequant_nvfp4_matrix(const void* q_data, float* out, int N, int K, cudaStream_t stream) {
-    int total = N * K;
     int threads = 256;
-    int blocks = (total + threads - 1) / threads;
+    dim3 blocks((K + threads - 1) / threads, N);
     dequant_nvfp4_matrix_kernel<<<blocks, threads, 0, stream>>>(
         static_cast<const uint8_t*>(q_data), out, N, K);
 }
@@ -856,13 +839,12 @@ __global__ void dequant_q3_k_matrix_kernel(const uint8_t* __restrict__ q_data,
     const int Q3_K_BLOCK_SIZE = 110;
     int blocks_per_row = (K + QK_K - 1) / QK_K;
 
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = N * K;
-    if (idx >= total)
-        return;
-
-    int row = idx / K;
-    int col = idx % K;
+    // 2D grid: row = blockIdx.y, col = blockIdx.x*blockDim.x+tid.
+    // Avoids int division by K (non-power-of-two, e.g. 2304) per element.
+    int row = blockIdx.y;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= K || row >= N) return;
+    int idx = row * K + col;
 
     int bi = col / QK_K;
     int j_in_block = col % QK_K;
@@ -900,9 +882,8 @@ __global__ void dequant_q3_k_matrix_kernel(const uint8_t* __restrict__ q_data,
 }
 
 void launch_dequant_q3_k_matrix(const void* q_data, float* out, int N, int K, cudaStream_t stream) {
-    int total = N * K;
     int threads = 256;
-    int blocks = (total + threads - 1) / threads;
+    dim3 blocks((K + threads - 1) / threads, N);
     dequant_q3_k_matrix_kernel<<<blocks, threads, 0, stream>>>(static_cast<const uint8_t*>(q_data),
                                                                out, N, K);
 }
@@ -923,13 +904,12 @@ __global__ void dequant_q3_k_matrix_fp16_kernel(const uint8_t* __restrict__ q_da
     const int Q3_K_BLOCK_SIZE = 110;
     int blocks_per_row = (K + QK_K - 1) / QK_K;
 
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = N * K;
-    if (idx >= total)
-        return;
-
-    int row = idx / K;
-    int col = idx % K;
+    // 2D grid: row = blockIdx.y, col = blockIdx.x*blockDim.x+tid.
+    // Avoids int division by K (non-power-of-two, e.g. 2304) per element.
+    int row = blockIdx.y;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= K || row >= N) return;
+    int idx = row * K + col;
 
     int bi = col / QK_K;
     int j_in_block = col % QK_K;
@@ -968,9 +948,8 @@ __global__ void dequant_q3_k_matrix_fp16_kernel(const uint8_t* __restrict__ q_da
 
 void launch_dequant_q3_k_matrix_fp16(const void* q_data, void* out, int N, int K,
                                      cudaStream_t stream) {
-    int total = N * K;
     int threads = 256;
-    int blocks = (total + threads - 1) / threads;
+    dim3 blocks((K + threads - 1) / threads, N);
     dequant_q3_k_matrix_fp16_kernel<<<blocks, threads, 0, stream>>>(
         static_cast<const uint8_t*>(q_data), static_cast<__half*>(out), N, K);
 }
@@ -984,13 +963,12 @@ __global__ void dequant_q5_0_matrix_kernel(const uint8_t* __restrict__ q_data,
     const int BLOCK_ELEMS = 32;
     int num_blocks_row = (K + BLOCK_ELEMS - 1) / BLOCK_ELEMS;
 
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = N * K;
-    if (idx >= total)
-        return;
-
-    int row = idx / K;
-    int col = idx % K;
+    // 2D grid: row = blockIdx.y, col = blockIdx.x*blockDim.x+tid.
+    // Avoids int division by K (non-power-of-two, e.g. 2304) per element.
+    int row = blockIdx.y;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= K || row >= N) return;
+    int idx = row * K + col;
 
     int bi = col / BLOCK_ELEMS;
     int j = col % BLOCK_ELEMS;
@@ -1019,9 +997,8 @@ __global__ void dequant_q5_0_matrix_kernel(const uint8_t* __restrict__ q_data,
 }
 
 void launch_dequant_q5_0_matrix(const void* q_data, float* out, int N, int K, cudaStream_t stream) {
-    int total = N * K;
     int threads = 256;
-    int blocks = (total + threads - 1) / threads;
+    dim3 blocks((K + threads - 1) / threads, N);
     dequant_q5_0_matrix_kernel<<<blocks, threads, 0, stream>>>(static_cast<const uint8_t*>(q_data),
                                                                out, N, K);
 }
@@ -1035,13 +1012,12 @@ __global__ void dequant_q5_1_matrix_kernel(const uint8_t* __restrict__ q_data,
     const int BLOCK_ELEMS = 32;
     int num_blocks_row = (K + BLOCK_ELEMS - 1) / BLOCK_ELEMS;
 
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = N * K;
-    if (idx >= total)
-        return;
-
-    int row = idx / K;
-    int col = idx % K;
+    // 2D grid: row = blockIdx.y, col = blockIdx.x*blockDim.x+tid.
+    // Avoids int division by K (non-power-of-two, e.g. 2304) per element.
+    int row = blockIdx.y;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= K || row >= N) return;
+    int idx = row * K + col;
 
     int bi = col / BLOCK_ELEMS;
     int j = col % BLOCK_ELEMS;
@@ -1072,9 +1048,8 @@ __global__ void dequant_q5_1_matrix_kernel(const uint8_t* __restrict__ q_data,
 }
 
 void launch_dequant_q5_1_matrix(const void* q_data, float* out, int N, int K, cudaStream_t stream) {
-    int total = N * K;
     int threads = 256;
-    int blocks = (total + threads - 1) / threads;
+    dim3 blocks((K + threads - 1) / threads, N);
     dequant_q5_1_matrix_kernel<<<blocks, threads, 0, stream>>>(static_cast<const uint8_t*>(q_data),
                                                                out, N, K);
 }
@@ -2191,13 +2166,12 @@ __global__ void dequant_q8_0_matrix_fp16_kernel(const uint8_t* __restrict__ q_da
     const int BLOCK_ELEMS = 32;
     int num_blocks_row = (K + BLOCK_ELEMS - 1) / BLOCK_ELEMS;
 
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = N * K;
-    if (idx >= total)
-        return;
-
-    int row = idx / K;
-    int col = idx % K;
+    // 2D grid: row = blockIdx.y, col = blockIdx.x*blockDim.x+tid.
+    // Avoids int division by K (non-power-of-two, e.g. 2304) per element.
+    int row = blockIdx.y;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= K || row >= N) return;
+    int idx = row * K + col;
 
     int bi = col / BLOCK_ELEMS;
     int j = col % BLOCK_ELEMS;
@@ -2215,9 +2189,8 @@ __global__ void dequant_q8_0_matrix_fp16_kernel(const uint8_t* __restrict__ q_da
 
 void launch_dequant_q8_0_matrix_fp16(const void* q_data, void* out, int N, int K,
                                      cudaStream_t stream) {
-    int total = N * K;
     int threads = 256;
-    int blocks = (total + threads - 1) / threads;
+    dim3 blocks((K + threads - 1) / threads, N);
     dequant_q8_0_matrix_fp16_kernel<<<blocks, threads, 0, stream>>>(
         static_cast<const uint8_t*>(q_data), static_cast<__half*>(out), N, K);
 }
@@ -2435,13 +2408,10 @@ __global__ void dequant_iq2_xxs_matrix_kernel(const uint8_t* __restrict__ q_data
     const int IQ2_XXS_BLOCK_SIZE = 66;
     int blocks_per_row = (K + QK_K - 1) / QK_K;
 
-    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    int64_t total = (int64_t)N * K;
-    if (idx >= total)
-        return;
-
-    int row = idx / K;
-    int col = idx % K;
+    int row = blockIdx.y;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= K || row >= N) return;
+    int64_t idx = (int64_t)row * K + col;
 
     int bi = col / QK_K;
     int col_in_block = col % QK_K;
@@ -2475,10 +2445,9 @@ __global__ void dequant_iq2_xxs_matrix_kernel(const uint8_t* __restrict__ q_data
 void launch_dequant_iq2_xxs_matrix(const void* q_data, float* out, int N, int K,
                                    cudaStream_t stream) {
     ensure_iq2_xxs_tables();
-    int64_t total = (int64_t)N * K;
     int threads = 256;
-    int64_t blocks = (total + threads - 1) / threads;
-    dequant_iq2_xxs_matrix_kernel<<<(int)blocks, threads, 0, stream>>>(
+    dim3 blocks((int)((K + threads - 1) / threads), N);
+    dequant_iq2_xxs_matrix_kernel<<<blocks, threads, 0, stream>>>(
         static_cast<const uint8_t*>(q_data), out, N, K);
 }
 
@@ -2509,13 +2478,10 @@ __global__ void dequant_iq2_s_matrix_kernel(const uint8_t* __restrict__ q_data,
     const int IQ2_S_BLOCK_SIZE = 82;
     int blocks_per_row = (K + QK_K - 1) / QK_K;
 
-    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    int64_t total = (int64_t)N * K;
-    if (idx >= total)
-        return;
-
-    int row = idx / K;
-    int col = idx % K;
+    int row = blockIdx.y;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= K || row >= N) return;
+    int64_t idx = (int64_t)row * K + col;
 
     int bi = col / QK_K;
     int col_in_block = col % QK_K;
@@ -2553,10 +2519,9 @@ __global__ void dequant_iq2_s_matrix_kernel(const uint8_t* __restrict__ q_data,
 void launch_dequant_iq2_s_matrix(const void* q_data, float* out, int N, int K,
                                  cudaStream_t stream) {
     ensure_iq2_s_tables();
-    int64_t total = (int64_t)N * K;
     int threads = 256;
-    int64_t blocks = (total + threads - 1) / threads;
-    dequant_iq2_s_matrix_kernel<<<(int)blocks, threads, 0, stream>>>(
+    dim3 blocks((int)((K + threads - 1) / threads), N);
+    dequant_iq2_s_matrix_kernel<<<blocks, threads, 0, stream>>>(
         static_cast<const uint8_t*>(q_data), out, N, K);
 }
 
@@ -2586,13 +2551,10 @@ __global__ void dequant_iq2_xs_matrix_kernel(const uint8_t* __restrict__ q_data,
     const int IQ2_XS_BLOCK_SIZE = 74;
     int blocks_per_row = (K + QK_K - 1) / QK_K;
 
-    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    int64_t total = (int64_t)N * K;
-    if (idx >= total)
-        return;
-
-    int row = idx / K;
-    int col = idx % K;
+    int row = blockIdx.y;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= K || row >= N) return;
+    int64_t idx = (int64_t)row * K + col;
 
     int bi = col / QK_K;
     int col_in_block = col % QK_K;
@@ -2623,10 +2585,9 @@ __global__ void dequant_iq2_xs_matrix_kernel(const uint8_t* __restrict__ q_data,
 void launch_dequant_iq2_xs_matrix(const void* q_data, float* out, int N, int K,
                                   cudaStream_t stream) {
     ensure_iq2_xs_tables();
-    int64_t total = (int64_t)N * K;
     int threads = 256;
-    int64_t blocks = (total + threads - 1) / threads;
-    dequant_iq2_xs_matrix_kernel<<<(int)blocks, threads, 0, stream>>>(
+    dim3 blocks((int)((K + threads - 1) / threads), N);
+    dequant_iq2_xs_matrix_kernel<<<blocks, threads, 0, stream>>>(
         static_cast<const uint8_t*>(q_data), out, N, K);
 }
 
@@ -2657,13 +2618,10 @@ __global__ void dequant_iq3_s_matrix_kernel(const uint8_t* __restrict__ q_data,
     const int IQ3_S_BLOCK_SIZE = 110;
     int blocks_per_row = (K + QK_K - 1) / QK_K;
 
-    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    int64_t total = (int64_t)N * K;
-    if (idx >= total)
-        return;
-
-    int row = idx / K;
-    int col = idx % K;
+    int row = blockIdx.y;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= K || row >= N) return;
+    int64_t idx = (int64_t)row * K + col;
 
     int bi = col / QK_K;
     int col_in_block = col % QK_K;
@@ -2712,10 +2670,9 @@ __global__ void dequant_iq3_s_matrix_kernel(const uint8_t* __restrict__ q_data,
 void launch_dequant_iq3_s_matrix(const void* q_data, float* out, int N, int K,
                                  cudaStream_t stream) {
     ensure_iq3_s_tables();
-    int64_t total = (int64_t)N * K;
     int threads = 256;
-    int64_t blocks = (total + threads - 1) / threads;
-    dequant_iq3_s_matrix_kernel<<<(int)blocks, threads, 0, stream>>>(
+    dim3 blocks((int)((K + threads - 1) / threads), N);
+    dequant_iq3_s_matrix_kernel<<<blocks, threads, 0, stream>>>(
         static_cast<const uint8_t*>(q_data), out, N, K);
 }
 
@@ -2795,7 +2752,7 @@ void launch_embedding_iq3_s(const void* q_weight, const int32_t* indices, float*
     int64_t total = (int64_t)num_indices * embed_dim;
     int threads = 256;
     int64_t blocks = (total + threads - 1) / threads;
-    embedding_iq3_s_kernel<<<(int)blocks, threads, 0, stream>>>(
+    embedding_iq3_s_kernel<<<blocks, threads, 0, stream>>>(
         static_cast<const uint8_t*>(q_weight), indices, out, num_indices, embed_dim,
         vocab_size, row_len, transposed);
 }
@@ -2825,13 +2782,12 @@ __global__ void dequant_iq4_nl_matrix_kernel(const uint8_t* __restrict__ q_data,
     const int IQ4_NL_BLOCK_SIZE = 18;
     int blocks_per_row = (K + 31) / 32;
 
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = N * K;
-    if (idx >= total)
-        return;
-
-    int row = idx / K;
-    int col = idx % K;
+    // 2D grid: row = blockIdx.y, col = blockIdx.x*blockDim.x+tid.
+    // Avoids int division by K (non-power-of-two, e.g. 2304) per element.
+    int row = blockIdx.y;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= K || row >= N) return;
+    int idx = row * K + col;
 
     int bi = col / 32;
     int col_in_block = col % 32;
@@ -2857,9 +2813,8 @@ __global__ void dequant_iq4_nl_matrix_kernel(const uint8_t* __restrict__ q_data,
 void launch_dequant_iq4_nl_matrix(const void* q_data, float* out, int N, int K,
                                   cudaStream_t stream) {
     ensure_iq4_nl_tables();
-    int total = N * K;
     int threads = 256;
-    int blocks = (total + threads - 1) / threads;
+    dim3 blocks((K + threads - 1) / threads, N);
     dequant_iq4_nl_matrix_kernel<<<blocks, threads, 0, stream>>>(
         static_cast<const uint8_t*>(q_data), out, N, K);
 }
