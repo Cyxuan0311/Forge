@@ -117,10 +117,26 @@ rewrite of the scalar loop into device-resident Tensor ops + grouped/batched
 expert kernels (like bailingmoe3's `_dt` path), keeping hidden on GPU across
 all layers. This is a substantial future task.
 
+## GPU perf profiling (Nov 2026, nsys)
+nsys profile of `-ngl 4` showed **cudaMemcpy = 97.7% of CUDA API time**
+(~14s / 6970 calls, avg ~2ms), kernel launch only ~1%. The bottleneck is
+H2D/D2H round-trips in the fused scalar loop, not GPU compute.
+
+Applied optimization (commit 51b5755): reuse the uploaded activation tensor
+across the projections that share it (xq for Q/R/sink/gate, xk, xv, attn for
+wo, fnorm for router/MoE-up) instead of re-uploading per projection.
+Numerically identical (corr 0.994745). `-ngl 4` prefill 64s -> 55s.
+
+Explored but rejected (no net benefit, reverted):
+- Expert dequant cache keyed by (weight,expert): added map overhead + VRAM
+  pressure; hit rate low (each expert usually used once), perf regressed.
+- Adding more offloaded layers: H2D/D2H grows superlinearly, `-ngl 24` slower.
+
 ## Remaining work
-1. **Device-resident rewrite**: keep hidden/state on GPU, fuse scalar ops into
-   CUDA kernels, use grouped MoE kernels to eliminate per-expert round-trips.
-2. Only then will full offload beat CPU.
+1. **Device-resident rewrite** (the only path to real speedup): keep hidden and
+   all state on GPU, fuse scalar ops (shortconv/clip/sink/SiTU/loop-control)
+   into CUDA kernels, and use grouped/batched MoE kernels so no per-expert
+   round-trip. This is a substantial rewrite of the scalar forward loop.
 
 ## Debugging notes
 - Forge reverses GGUF tensor dims; data stays [out, in] row-major. gemv must
