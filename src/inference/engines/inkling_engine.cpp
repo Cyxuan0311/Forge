@@ -288,6 +288,7 @@ struct InkLayerCache {
     std::vector<float> anorm, qnorm, knorm, vnorm, ffnnorm;
     std::vector<float> gate_inp, exp_b, up_exps, up_s, down_exps, down_s;
     std::vector<float> loop_down[4], loop_gain[4], loop_forget[4];
+    std::vector<float> arq, frq, kdyn_proj, vdyn_proj;
     bool ready = false;
 };
 static std::vector<InkLayerCache> g_cache;
@@ -342,6 +343,10 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
             c.loop_gain[m] = to_f32(lw.get(pre+"gain"));
             c.loop_forget[m] = to_f32(lw.get(pre+"forget"));
         }
+        c.arq = to_f32(lw.get("attn_res_query"));
+        c.frq = to_f32(lw.get("ffn_res_query"));
+        c.kdyn_proj = to_f32(lw.get("attn_k_conv_proj"));
+        c.vdyn_proj = to_f32(lw.get("attn_v_conv_proj"));
         c.ready = true;
     }
 
@@ -645,7 +650,7 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
             std::vector<std::vector<float>> mixed_inputs(n_q, inp);
             auto arq_t = weights_.layers[ip].get("attn_res_query");
             if (stored_has_arq(ip) && !current_blocks.empty()) {
-                auto arq = to_f32(arq_t);
+                const auto& arq = lc.arq;
                 if (!arq.empty()) {
                     // gold: SWA uses view index 0 for all j; full uses 0/1/2
                     int arq_nq = is_swa ? 1 : 3;
@@ -661,9 +666,9 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
             static const char* mods3[3] = {"attn","k","v"};
             for (int j=0; j<3 && j<(int)mixed_inputs.size(); ++j) {
                 if (!ictl[j].empty()) {
-                    auto dn=to_f32(weights_.layers[ip].get((std::string("loop_")+mods3[j]+"_down")));
-                    auto gn=to_f32(weights_.layers[ip].get((std::string("loop_")+mods3[j]+"_gain")));
-                    auto fn=to_f32(weights_.layers[ip].get((std::string("loop_")+mods3[j]+"_forget")));
+                    const auto& dn=lc.loop_down[j];
+                    const auto& gn=lc.loop_gain[j];
+                    const auto& fn=lc.loop_forget[j];
                     loop_control(mixed_inputs[j].data(), ictl[j], dn, gn, fn, n_embd, cfg.loop_gate_rank);
                 }
             }
@@ -711,11 +716,9 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
             static std::vector<float> s_kdyn, s_vdyn;
             const float* kdyn = nullptr, *vdyn = nullptr;
             if (!is_swa) {
-                auto kdp = weights_.layers[ip].get("attn_k_conv_proj");
-                auto vdp = weights_.layers[ip].get("attn_v_conv_proj");
-                if (kdp) { s_kdyn = to_f32(kdp); std::vector<float> o(n_kv*lcache,0.f);
+                if (!lc.kdyn_proj.empty()) { s_kdyn = lc.kdyn_proj; std::vector<float> o(n_kv*lcache,0.f);
                     gemv_f32(s_kdyn.data(), xk.data(), o.data(), n_kv*lcache, n_embd); s_kdyn = o; kdyn = s_kdyn.data(); }
-                if (vdp) { s_vdyn = to_f32(vdp); std::vector<float> o(n_kv*lcache,0.f);
+                if (!lc.vdyn_proj.empty()) { s_vdyn = lc.vdyn_proj; std::vector<float> o(n_kv*lcache,0.f);
                     gemv_f32(s_vdyn.data(), xv.data(), o.data(), n_kv*lcache, n_embd); s_vdyn = o; vdyn = s_vdyn.data(); }
             }
             depthwise_conv(K.data(), lc.kconv.empty()?nullptr:lc.kconv.data(), st.k_conv_state, n_kv*hd, lcache, !is_swa, kdyn, hd);
@@ -826,15 +829,15 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
             // llama.cpp: cur = mix(blocks, cur, layer.ffn_res_query)
             auto frq_t = weights_.layers[ip].get("ffn_res_query");
             if (frq_t && !current_blocks.empty()) {
-                auto frq = to_f32(frq_t);
+                const auto& frq = lc.frq;
                 std::vector<std::vector<float>> fmix;
                 if (!frq.empty()) depth_mix(current_blocks, x, frq, 1, n_embd, fmix);
                 if (!fmix.empty()) ffn_in = fmix[0];
             }
             if (!msg_mlp.empty()) {
-                auto dn=to_f32(weights_.layers[ip].get("loop_mlp_down"));
-                auto gn=to_f32(weights_.layers[ip].get("loop_mlp_gain"));
-                auto fn=to_f32(weights_.layers[ip].get("loop_mlp_forget"));
+                const auto& dn=lc.loop_down[3];
+                const auto& gn=lc.loop_gain[3];
+                const auto& fn=lc.loop_forget[3];
                 loop_control(ffn_in.data(), msg_mlp, dn, gn, fn, n_embd, cfg.loop_gate_rank);
             }
 #ifdef USE_CUDA
