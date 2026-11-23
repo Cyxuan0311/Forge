@@ -366,13 +366,16 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
     // Device-aware projection: y = x @ W^T. Returns host FP32 vector.
     auto project = [&](const TensorPtr& w_dev, const std::vector<float>& x,
                        const std::vector<float>& w_cpu, int out_dim, int in_dim,
-                       DeviceType dev) -> std::vector<float> {
+                       DeviceType dev, const TensorPtr& x_dev_override = nullptr) -> std::vector<float> {
         std::vector<float> y(out_dim, 0.f);
 #ifdef USE_CUDA
         if (dev == DeviceType::CUDA && w_dev && w_dev->device() == DeviceType::CUDA) {
-            auto xt = std::make_shared<Tensor>(DataType::FP32,
-                std::vector<int64_t>{1, in_dim}, DeviceType::CUDA);
-            cudaMemcpy(xt->data(), x.data(), in_dim*sizeof(float), cudaMemcpyHostToDevice);
+            TensorPtr xt = x_dev_override;
+            if (!xt) {
+                xt = std::make_shared<Tensor>(DataType::FP32,
+                    std::vector<int64_t>{1, in_dim}, DeviceType::CUDA);
+                cudaMemcpy(xt->data(), x.data(), in_dim*sizeof(float), cudaMemcpyHostToDevice);
+            }
             auto ot = ops::matmul_transB(xt, w_dev);
             if (ot && ot->device() == DeviceType::CUDA) {
                 cudaMemcpy(y.data(), ot->data(), out_dim*sizeof(float), cudaMemcpyDeviceToHost);
@@ -389,7 +392,7 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
     // device), dequantize on device, then cuBLAS GEMV. Returns host FP32.
     auto expert_gemv_cuda = [&](const TensorPtr& w3d, int expert,
                                 const std::vector<float>& x, int out_dim, int in_dim,
-                                DataType dt) -> std::vector<float> {
+                                DataType dt, const TensorPtr& x_dev_override = nullptr) -> std::vector<float> {
         std::vector<float> y(out_dim, 0.f);
 #ifdef USE_CUDA
         if (w3d) {
@@ -409,9 +412,12 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
                 default: dq_ok = false; break;
             }
             if (dq_ok) {
-                auto xt = std::make_shared<Tensor>(DataType::FP32,
-                    std::vector<int64_t>{1, in_dim}, DeviceType::CUDA);
-                cudaMemcpy(xt->data(), x.data(), in_dim*sizeof(float), cudaMemcpyHostToDevice);
+                TensorPtr xt = x_dev_override;
+                if (!xt) {
+                    xt = std::make_shared<Tensor>(DataType::FP32,
+                        std::vector<int64_t>{1, in_dim}, DeviceType::CUDA);
+                    cudaMemcpy(xt->data(), x.data(), in_dim*sizeof(float), cudaMemcpyHostToDevice);
+                }
                 auto ot = ops::matmul_transB(xt, f32);
                 if (ot) { cudaMemcpy(y.data(), ot->data(), out_dim*sizeof(float), cudaMemcpyDeviceToHost); return y; }
             }
@@ -576,11 +582,24 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
             }
 
             // ---- Q/K/V + R projections ----
+#ifdef USE_CUDA
+            // Upload shared activations once per layer; reuse across projections.
+            TensorPtr xq_dev, xk_dev, xv_dev;
+            if (dev == DeviceType::CUDA) {
+                auto mk = [&](const std::vector<float>& v) {
+                    auto t = std::make_shared<Tensor>(DataType::FP32,
+                        std::vector<int64_t>{1, n_embd}, DeviceType::CUDA);
+                    cudaMemcpy(t->data(), v.data(), n_embd*sizeof(float), cudaMemcpyHostToDevice);
+                    return t;
+                };
+                xq_dev = mk(xq); xk_dev = mk(xk); xv_dev = mk(xv);
+            }
+#endif
             std::vector<float> Q(n_head*hd), K(n_kv*hd), V(n_kv*hd), R(n_head*rel_len);
-            Q = project(lw_ip.get("wq"), xq, lc.wq, n_head*hd, n_embd, dev);
-            K = project(lw_ip.get("wk"), xk, lc.wk, n_kv*hd, n_embd, dev);
-            V = project(lw_ip.get("wv"), xv, lc.wv, n_kv*hd, n_embd, dev);
-            R = project(lw_ip.get("attn_rel"), xq, lc.rel, n_head*rel_len, n_embd, dev);
+            Q = project(lw_ip.get("wq"), xq, lc.wq, n_head*hd, n_embd, dev, xq_dev);
+            K = project(lw_ip.get("wk"), xk, lc.wk, n_kv*hd, n_embd, dev, xk_dev);
+            V = project(lw_ip.get("wv"), xv, lc.wv, n_kv*hd, n_embd, dev, xv_dev);
+            R = project(lw_ip.get("attn_rel"), xq, lc.rel, n_head*rel_len, n_embd, dev, xq_dev);
 
             // ---- shortconv on K/V BEFORE clip/norm (llama.cpp order) ----
             if (st.k_conv_state.empty()) st.k_conv_state.assign((lcache-1)*n_kv*hd, 0.f);
@@ -672,11 +691,19 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
             // output gate: wqkv_gate projects to n_head*head_dim (same as attn output)
             const int n_qout = n_head*hd;
             std::vector<float> g(n_qout,0.f);
-            if(!lc.gate.empty()) g = project(lw_ip.get("attn_gate"), xq, lc.gate, n_qout, n_embd, dev);
+            if(!lc.gate.empty()) g = project(lw_ip.get("attn_gate"), xq, lc.gate, n_qout, n_embd, dev, xq_dev);
             for(int i=0;i<n_qout;++i) attn[i]*=sigmoid_f(g[i]);
             // wo projection: attn output [n_head*hd] -> n_embd
             std::vector<float> wo(n_embd,0.f);
-            if(!lc.wo.empty()) wo = project(lw_ip.get("wo"), attn, lc.wo, n_embd, n_qout, dev);
+#ifdef USE_CUDA
+            TensorPtr attn_dev;
+            if (dev == DeviceType::CUDA) {
+                attn_dev = std::make_shared<Tensor>(DataType::FP32,
+                    std::vector<int64_t>{1, n_qout}, DeviceType::CUDA);
+                cudaMemcpy(attn_dev->data(), attn.data(), n_qout*sizeof(float), cudaMemcpyHostToDevice);
+            }
+#endif
+            if(!lc.wo.empty()) wo = project(lw_ip.get("wo"), attn, lc.wo, n_embd, n_qout, dev, attn_dev);
             // post conv on wo (depthwise, n_embd channels)
             if (st.post_conv_state.empty()) st.post_conv_state.assign((lcache-1)*n_embd, 0.f);
             depthwise_conv(wo.data(), lc.postconv.empty()?nullptr:lc.postconv.data(),
@@ -708,8 +735,16 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
             }
             std::vector<float> fnorm(n_embd);
             rmsnorm_vec(ffn_in.data(), fnorm.data(), n_embd, lc.ffnnorm.empty()?nullptr:lc.ffnnorm.data(), kEps);
+#ifdef USE_CUDA
+            TensorPtr fnorm_dev;
+            if (dev == DeviceType::CUDA) {
+                fnorm_dev = std::make_shared<Tensor>(DataType::FP32,
+                    std::vector<int64_t>{1, n_embd}, DeviceType::CUDA);
+                cudaMemcpy(fnorm_dev->data(), fnorm.data(), n_embd*sizeof(float), cudaMemcpyHostToDevice);
+            }
+#endif
             std::vector<float> logits(n_exp,0.f);
-            if(!lc.gate_inp.empty()) logits = project(lw_ip.get("ffn_gate_inp"), fnorm, lc.gate_inp, n_exp, n_embd, dev);
+            if(!lc.gate_inp.empty()) logits = project(lw_ip.get("ffn_gate_inp"), fnorm, lc.gate_inp, n_exp, n_embd, dev, fnorm_dev);
             for(int e=0;e<n_exp;++e) logits[e]=sigmoid_f(logits[e])+(e<(int)lc.exp_b.size()?lc.exp_b[e]:0.f);
             std::vector<int> sel(n_exp); for(int e=0;e<n_exp;++e) sel[e]=e;
             std::partial_sort(sel.begin(), sel.begin()+n_used, sel.end(),
@@ -735,7 +770,7 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
                 std::vector<float> up(up_out), act(n_ff), dn(n_embd);
 #ifdef USE_CUDA
                 if (moe_cuda) {
-                    up = expert_gemv_cuda(up_t, e, fnorm, up_out, n_embd, up_dt);
+                    up = expert_gemv_cuda(up_t, e, fnorm, up_out, n_embd, up_dt, fnorm_dev);
                 } else
 #endif
                 {
