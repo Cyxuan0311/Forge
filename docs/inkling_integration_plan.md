@@ -185,10 +185,37 @@ with correct argmax 152717. The lower correlation is accumulated float
 roundoff from parallel reductions across 48 visits; it is opt-in and the CPU
 path (corr 0.9947) remains the default.
 
+## CUDA performance profiling & optimization (Nov 2026, commits 5273ba7..d2b61df)
+nsys + internal phase timing of the device-resident path (`-ngl 4`):
+- One-time startup ~7.5s: CPU dequant of control weights 2.1s + uploading
+  embedding/output as FP32 (1.8GB each) 5.2s.
+- Per-token ~540ms: expert-slab gather ~210ms (39%), matmul ~180ms. The
+  actual GPU MoE dequant+GEMV is only ~20ms — memory movement dominates.
+
+Applied (each validated corr 0.9840 / argmax 152717):
+- 5273ba7: return sparse `[1,vocab]` logits (generator was reading an
+  uninitialized row → token 0 "!"; text generation was broken on BOTH paths).
+- 130b916: embedding/output are IQ4_XS (246MB quantized vs 1.8GB FP32).
+  Upload only the one dequantized embedding row per token (9KB); use fused
+  `launch_gemv_iq4_xs_q8_1` for the output head. Prefill 10.4s -> 5.3s.
+- d2b61df: for the 4 offloaded layers the expert weights are already on device;
+  dequantize directly from the device tensor instead of a D2H->H2D round-trip.
+  Decode 466 -> 377ms/tok (2.1 -> 2.7 tok/s).
+
+`-ngl` sweep: 4=8.4s, 12=26s, 20=31s, 24=32s, 48=39s — higher offload thrashes
+the 6GB VRAM. `-ngl 4` is optimal.
+
+Measured a single host-layer slab gather at only 7.5ms (44 host visits ~330ms),
+so async double-buffered H2D would save at most ~100ms with high complexity —
+not pursued. GPU compute is ~5% of CUDA API time; further speedups require
+reducing weight movement (e.g. keeping more expert slabs resident, which VRAM
+does not allow) rather than fusing kernels.
+
 ## Remaining work
 1. Reduce numerical drift in the device-resident path (parallel reduction order
    in depth_mix / loop_control / attention) to recover corr 0.9947.
-2. Fused dequant+GEMV for IQ1_S/Q2_0/NVFP4 — low priority (GPU MoE ~16 ms).
+2. Resident-expert cache on device for the hottest experts (VRAM budget ~6GB) —
+   the only remaining large lever, but limited headroom.
 
 ## Debugging notes
 - Forge reverses GGUF tensor dims; data stays [out, in] row-major. gemv must
