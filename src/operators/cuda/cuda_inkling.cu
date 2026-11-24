@@ -157,41 +157,40 @@ __global__ void attention_rel_kernel(const float* __restrict__ Q,
     const float* qh = Q + (size_t)h*hd;
     float* oh = out + (size_t)h*hd;
     float scale = 1.f/sqrtf((float)hd);
-    // online softmax with sink as virtual position (logit 0)
-    float m = -1e30f, l = 1.0f;  // l starts with sink exp(0-m) handled below
-    float acc[256];  // hd=128 max; assume hd<=256
-    for (int j = 0; j < hd; ++j) acc[j] = 0.f;
-    // We'll do a simple two-pass since n_cached is small in prefill, avoid oversized stack.
-    // Pass 1: find max over KV scores (sink handled separately in denominator,
-    // matching the CPU path: denom = exp(sink[h]-mx) + sum exp(s-mx)).
-    float mx = -1e30f;
-    for (int t = swa_start; t < n_cached; ++t) {
+    // Store per-position scores in shared memory (n_cached small for decode).
+    extern __shared__ float smem[];
+    float* scores = smem;
+    int lane = threadIdx.x;
+    // Phase 1: compute each score in parallel across t, then find max.
+    for (int t = swa_start+lane; t < n_cached; t += blockDim.x) {
         const float* kt = K + (size_t)t*n_kv*hd + kh*hd;
         float s = 0.f;
         for (int j = 0; j < hd; ++j) s += qh[j]*kt[j];
         s *= scale;
         int dist = pos - (pos - n_cached + 1 + t);
         int di = fminf(fmaxf(dist,0), rel_extent-1);
-        s += table[(size_t)h*rel_extent + di];
-        mx = fmaxf(mx, s);
+        scores[t] = s + table[(size_t)h*rel_extent + di];
     }
-    // Pass 2: weights with sink logit from sink[h]
+    __syncthreads();
+    float mx = -1e30f;  // max over KV scores only (sink handled in denom)
+    for (int t = swa_start; t < n_cached; ++t) mx = fmaxf(mx, scores[t]);
+    // Phase 2: parallel exp + weighted accumulate into shared output.
+    float* acc = smem + n_cached;  // [hd]
+    for (int j = lane; j < hd; j += blockDim.x) acc[j] = 0.f;
     float denom = sink ? expf(sink[h]-mx) : 0.f;
+    __syncthreads();
     for (int t = swa_start; t < n_cached; ++t) {
-        const float* kt = K + (size_t)t*n_kv*hd + kh*hd;
-        float s = 0.f;
-        for (int j = 0; j < hd; ++j) s += qh[j]*kt[j];
-        s *= scale;
-        int dist = pos - (pos - n_cached + 1 + t);
-        int di = fminf(fmaxf(dist,0), rel_extent-1);
-        s += table[(size_t)h*rel_extent + di];
-        float p = expf(s - mx);
-        denom += p;
+        float p = (scores[t] <= -1e29f) ? 0.f : expf(scores[t]-mx);
+        if (lane == 0) denom += p;  // single writer to avoid a data race
         const float* vt = V + (size_t)t*n_kv*hd + kh*hd;
-        for (int j = 0; j < hd; ++j) acc[j] += p*vt[j];
+        for (int j = lane; j < hd; j += blockDim.x) acc[j] += p*vt[j];
+        __syncthreads();
     }
-    (void)sink;
-    for (int j = 0; j < hd; ++j) out[(size_t)h*hd+j] = acc[j]/denom;
+    // broadcast denom from lane 0
+    if (lane == 0) smem[n_cached+hd] = denom;
+    __syncthreads();
+    float d = smem[n_cached+hd];
+    for (int j = lane; j < hd; j += blockDim.x) oh[j] = acc[j]/d;
 }
 
 void launch_attention_rel(const float* Q, const float* K, const float* V,
@@ -200,7 +199,9 @@ void launch_attention_rel(const float* Q, const float* K, const float* V,
                           int rel_extent, int pos, int swa_start,
                           cudaStream_t stream) {
     stream = forge::cuda::route(stream);
-    attention_rel_kernel<<<n_head, 1, 0, stream>>>(
+    size_t shmem = ((size_t)n_cached + hd + 1)*sizeof(float);
+    int threads = 32;
+    attention_rel_kernel<<<n_head, threads, shmem, stream>>>(
         Q, K, V, table, sink, out, n_head, n_kv, hd, n_cached, rel_extent, pos, swa_start);
 }
 
