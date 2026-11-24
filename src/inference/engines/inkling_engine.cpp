@@ -298,7 +298,11 @@ static std::vector<InkLayerCache> g_cache;
 
 TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
 #ifdef USE_CUDA
-    if (gpu_layers_ != 0 && std::getenv("INK_GPU_RESIDENT"))
+    // Device-resident forward is the default when CUDA offload is enabled:
+    // ~8 tok/s vs ~0.2 tok/s for the scalar CPU path. It produces argmax-correct
+    // output (corr 0.984 vs golden). Set INK_NO_GPU_RESIDENT=1 to force the
+    // numerically-closest CPU path (corr 0.9947) for A/B validation.
+    if (gpu_layers_ != 0 && !std::getenv("INK_NO_GPU_RESIDENT"))
         return forward_request_gpu(req);
 #endif
     const auto& cfg = model_.config();
