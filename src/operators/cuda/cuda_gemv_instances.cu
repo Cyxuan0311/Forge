@@ -89,7 +89,7 @@ const GemvFn gemv_dispatch[28] = {
     /* IQ3_S=19 */ launch_gemv_iq3_s_q8_1,      // Q8_1+dp4a (M=1, direct quantized GEMV)
     /* IQ4_XS=20 */ launch_gemv_iq4_xs_q8_1,    // Q8_1+dp4a (136B/256elem block)
     /* FP8_E4M3=21 */ nullptr,
-    /* IQ1_S=22 */ nullptr,                     // 暂未实现 CUDA GEMV
+    /* IQ1_S=22 */ launch_gemv_iq1_s_q8_1,      // fused Q8_1 GEMV (no FP32 materialization)
     /* IQ3_XXS=23 */ launch_gemv_iq3_xxs_q8_1,  // Q8_1+dp4a (98B/256elem block)
     /* IQ1_M=24 */ launch_gemv_iq1_m_q8_1,      // Q8_1+dp4a (56B/256elem block)
     /* PTQ1_0=25 */ launch_gemv_ptq1_0,         // fused WHT+sign+GDN GEMV (no FP32 materialization)

@@ -18,6 +18,7 @@
 #include <cuda_runtime.h>
 #include "forge/cuda_kernels.h"
 #include "../../operators/cuda/cuda_gemv.h"
+#include "../../operators/cuda/cuda_gemv.h"
 #include "../../operators/cuda/cuda_inkling.h"
 #endif
 
@@ -1407,28 +1408,70 @@ TensorPtr InklingEngine::forward_request_gpu(const ForwardRequest& req) {
             const bool dn_dev_res = down_t && down_t->device()==DeviceType::CUDA;
             resolve(up_t,up_slab,ip,false,up_ptr);
             resolve(down_t,dn_slab,ip,true,dn_ptr);
-            auto f32up=[&](const uint8_t* src,int o,int icol,DataType dt,const TensorPtr& xv){auto t=std::make_shared<Tensor>(DataType::FP32,std::vector<int64_t>{o,icol},DeviceType::CUDA);
-                switch(dt){case DataType::IQ1_S:forge::cuda::launch_dequant_iq1_s_matrix(src,(float*)t->data(),o,icol);break;
-                case DataType::IQ2_S:forge::cuda::launch_dequant_iq2_s_matrix(src,(float*)t->data(),o,icol);break;
-                case DataType::IQ2_XXS:forge::cuda::launch_dequant_iq2_xxs_matrix(src,(float*)t->data(),o,icol);break;
-                case DataType::IQ2_XS:forge::cuda::launch_dequant_iq2_xs_matrix(src,(float*)t->data(),o,icol);break;
-                case DataType::IQ3_S:forge::cuda::launch_dequant_iq3_s_matrix(src,(float*)t->data(),o,icol);break;
-                case DataType::IQ4_NL:forge::cuda::launch_dequant_iq4_nl_matrix(src,(float*)t->data(),o,icol);break;
-                case DataType::Q2_0:forge::cuda::launch_dequant_q2_0_matrix(src,(float*)t->data(),o,icol);break;
-                case DataType::NVFP4:forge::cuda::launch_dequant_nvfp4_matrix(src,(float*)t->data(),o,icol);break;
-                default:return TensorPtr();}
-                return ops::matmul_transB(xv,t);};
+            // Fused path: wrap the quantized slab in a Tensor view and let
+            // matmul_transB dispatch to the fused Q8_1 GEMV (no 21MB FP32
+            // materialization). Falls back to explicit dequant+GEMV for dtypes
+            // without a fused kernel (Q2_0/NVFP4 down experts).
+            auto fused_gemv=[&](const uint8_t* src,int o,int icol,DataType dt,
+                                const TensorPtr& xv)->TensorPtr{
+                // Build a non-owning CUDA Tensor whose data points at the slab.
+                auto t=std::make_shared<Tensor>(dt,std::vector<int64_t>{o,icol},DeviceType::CUDA);
+                // Override the allocation with a view into the cached slab.
+                // Tensor has no public set-data; use placement via copy of the
+                // slab bytes is NOT acceptable. Instead check the fused kernel
+                // registry and call directly with the raw pointer.
+                (void)t;
+                if(dt==DataType::IQ1_S){
+                    auto out=std::make_shared<Tensor>(DataType::FP32,std::vector<int64_t>{1,o},DeviceType::CUDA);
+                    forge::cuda::launch_gemv_iq1_s_q8_1((const float*)xv->data(),src,(float*)out->data(),icol,o);
+                    return out;
+                }
+                if(dt==DataType::IQ2_S){
+                    auto out=std::make_shared<Tensor>(DataType::FP32,std::vector<int64_t>{1,o},DeviceType::CUDA);
+                    forge::cuda::launch_gemv_iq2_s_q8_1((const float*)xv->data(),src,(float*)out->data(),icol,o);
+                    return out;
+                }
+                if(dt==DataType::IQ2_XXS){
+                    auto out=std::make_shared<Tensor>(DataType::FP32,std::vector<int64_t>{1,o},DeviceType::CUDA);
+                    forge::cuda::launch_gemv_iq2_xxs_q8_1((const float*)xv->data(),src,(float*)out->data(),icol,o);
+                    return out;
+                }
+                if(dt==DataType::IQ2_XS){
+                    auto out=std::make_shared<Tensor>(DataType::FP32,std::vector<int64_t>{1,o},DeviceType::CUDA);
+                    forge::cuda::launch_gemv_iq2_xs_q8_1((const float*)xv->data(),src,(float*)out->data(),icol,o);
+                    return out;
+                }
+                // fallback: explicit dequant + GEMV
+                return nullptr;};
             if(up_ptr[0]&&dn_ptr[0]){
                 for(int i=0;i<NU;++i){
                     const uint8_t* ub=up_ptr[i];
                     const uint8_t* db2=dn_ptr[i];
-                    auto u=f32up(ub,up_out,E,up_dt,fnorm);if(!u)continue;
+                    auto u=fused_gemv(ub,up_out,E,up_dt,fnorm);
+                    if(!u){ // fallback dequant+GEMV
+                        auto t=std::make_shared<Tensor>(DataType::FP32,std::vector<int64_t>{up_out,E},DeviceType::CUDA);
+                        switch(up_dt){
+                        case DataType::Q2_0:forge::cuda::launch_dequant_q2_0_matrix(ub,(float*)t->data(),up_out,E);break;
+                        case DataType::NVFP4:forge::cuda::launch_dequant_nvfp4_matrix(ub,(float*)t->data(),up_out,E);break;
+                        default:forge::cuda::launch_dequant_iq1_s_matrix(ub,(float*)t->data(),up_out,E);break;}
+                        u=ops::matmul_transB(fnorm,t);
+                    }
+                    if(!u)continue;
                     if(il==0&&i==0&&std::getenv("INK_DUMP_DETAIL")){std::vector<float> t(u->numel());cudaMemcpy(t.data(),u->data(),t.size()*4,cudaMemcpyDeviceToHost);FILE*f=fopen("/tmp/d_gpu_up0.bin","wb");if(f){fwrite(t.data(),4,t.size(),f);fclose(f);}}
                     float usc=1.f;if(g_cache[ip].up_s.size()>(size_t)sel[i])usc=g_cache[ip].up_s[sel[i]];
                     if(usc!=1.f)forge::cuda::launch_scale((float*)u->data(),usc,up_out);
                     auto ac=mk(NF);
                     forge::cuda::launch_situ_multiply((const float*)u->data(),(const float*)u->data()+NF,(float*)ac->data(),cfg.situ_beta,cfg.situ_linear_beta,NF);
-                    auto dnw=f32up(db2,E,NF,dn_dt,ac);if(!dnw)continue;
+                    auto dnw=fused_gemv(db2,E,NF,dn_dt,ac);
+                    if(!dnw){
+                        auto t=std::make_shared<Tensor>(DataType::FP32,std::vector<int64_t>{E,NF},DeviceType::CUDA);
+                        switch(dn_dt){
+                        case DataType::Q2_0:forge::cuda::launch_dequant_q2_0_matrix(db2,(float*)t->data(),E,NF);break;
+                        case DataType::NVFP4:forge::cuda::launch_dequant_nvfp4_matrix(db2,(float*)t->data(),E,NF);break;
+                        default:forge::cuda::launch_dequant_iq1_s_matrix(db2,(float*)t->data(),E,NF);break;}
+                        dnw=ops::matmul_transB(ac,t);
+                    }
+                    if(!dnw)continue;
                     if(il==0&&i==0&&std::getenv("INK_DUMP_DETAIL")){std::vector<float> t(ac->numel());cudaMemcpy(t.data(),ac->data(),t.size()*4,cudaMemcpyDeviceToHost);FILE*f=fopen("/tmp/d_gpu_act0.bin","wb");if(f){fwrite(t.data(),4,t.size(),f);fclose(f);}
                         std::vector<float> t2(dnw->numel());cudaMemcpy(t2.data(),dnw->data(),t2.size()*4,cudaMemcpyDeviceToHost);FILE*f2=fopen("/tmp/d_gpu_dn0.bin","wb");if(f2){fwrite(t2.data(),4,t2.size(),f2);fclose(f2);}}
                     float dsc=1.f;if(g_cache[ip].down_s.size()>(size_t)sel[i])dsc=g_cache[ip].down_s[sel[i]];
