@@ -98,12 +98,14 @@ __global__ void depth_mix_kernel(const float* __restrict__ states,
     int tid = threadIdx.x;
     extern __shared__ float s[];
     float* scores = s;                       // [n_states]
-    float* acc = s + n_states;               // [n_embd]
+    float* invs = s + n_states;              // [n_states] cached RMS scales
+    float* acc = s + 2*n_states;             // [n_embd] (unused, over-allocated)
     // compute scores[i] = dot(query[q], rms(states[i]))/sqrt(n_embd)
     for (int i = tid; i < n_states; i += blockDim.x) {
         float ss = 0.f;
         for (int k = 0; k < n_embd; ++k) { float v = states[(size_t)i*n_embd+k]; ss += v*v; }
         float inv = 1.f/sqrtf(ss/n_embd + 1e-6f);
+        invs[i] = inv;
         float dot = 0.f;
         for (int k = 0; k < n_embd; ++k) {
             float v = states[(size_t)i*n_embd+k]*inv;
@@ -120,16 +122,14 @@ __global__ void depth_mix_kernel(const float* __restrict__ states,
         for (int i = 0; i < n_states; ++i) { scores[i] = expf(scores[i]-mx); sum += scores[i]; }
         for (int i = 0; i < n_states; ++i) scores[i] /= sum;
     }
+    // Cache each state's RMS scale once (was recomputed for every output k:
+    // n_embd*n_states*n_embd work). Phase 1 already computed the sum; store it
+    // there so the weighted-sum phase can reuse it without recomputation.
     __syncthreads();
-    // weighted sum of rms(states[i])
     for (int k = tid; k < n_embd; k += blockDim.x) {
         float v = 0.f;
-        for (int i = 0; i < n_states; ++i) {
-            float ss = 0.f;
-            for (int j = 0; j < n_embd; ++j) { float x = states[(size_t)i*n_embd+j]; ss += x*x; }
-            float inv = 1.f/sqrtf(ss/n_embd + 1e-6f);
-            v += scores[i] * states[(size_t)i*n_embd+k] * inv;
-        }
+        for (int i = 0; i < n_states; ++i)
+            v += scores[i] * states[(size_t)i*n_embd+k] * invs[i];
         out[(size_t)q*n_embd+k] = v;
     }
 }
@@ -138,7 +138,7 @@ void launch_depth_mix(const float* states, const float* query, float* out,
                       int n_states, int n_q, int n_embd, cudaStream_t stream) {
     stream = forge::cuda::route(stream);
     int threads = 256;
-    size_t shmem = (n_states + n_embd)*sizeof(float);
+    size_t shmem = (2*n_states + n_embd)*sizeof(float);
     depth_mix_kernel<<<n_q, threads, shmem, stream>>>(states, query, out, n_states, n_q, n_embd);
 }
 
