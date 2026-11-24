@@ -220,6 +220,15 @@ Applied (each validated corr 0.9840 / argmax 152717):
   n_embd*n_states*n_embd work). Decode 183 -> 129ms/tok (5.5 -> 7.8 tok/s).
 - ab12df0: warp-per-head attention_rel (parallel scores + weighted sum).
   Marginal for short decode (~127ms/tok), helps long contexts.
+- 35f0f9b: fuse loop_control gain/forget GEMV + update into one kernel.
+  Decode 129 -> 125ms/tok (7.8 -> 8.0 tok/s).
+
+CUDA-event profiling: GPU work ~125-150ms/token matches the end-to-end decode
+rate, so the path is now GPU-bound (not host-bound as earlier). Current 8.0
+tok/s is close to golden llama.cpp's ~9 tok/s on this GPU.
+
+Rejected (numeric corruption): limiting ink_rel_table to n_cached columns —
+attention reads di beyond n_cached for some positions; reverted.
 
 Per-visit profile after fused GEMV: ctrl ~6ms, proj ~150ms, moe ~45ms per
 token (48 visits). proj is mostly many small kernel launches, not matmul
@@ -250,10 +259,17 @@ does not allow) rather than fusing kernels.
 1. Reduce numerical drift in the device-resident path (parallel reduction order
    in depth_mix / loop_control / attention) to recover corr 0.9947 — enables
    making the fast GPU path the default.
-2. Remaining per-token cost is now the 48-visit control flow's ~15 small
-   kernel launches per visit (shortconv/clip/scale/rms/rel-table/attention/
-   gate/sigmoid/postconv). Fusing those into fewer kernels is the next
-   structural lever but a large engineering effort.
+2. Performance is now GPU-bound at ~8 tok/s (close to golden's ~9 tok/s).
+   Further gains need either (a) keeping more expert slabs resident (VRAM
+   limited, 768-entry cache is the ceiling), or (b) fusing the remaining
+   small kernels in each visit into a single mega-kernel — large engineering
+   effort with diminishing returns.
+
+## Measurement caveat
+Several times a "numeric corruption" (corr 0.71) appeared when a previous
+forge-cli process was still alive (OOM-killed run leaving GPU state). Always
+`pkill -9 -x forge-cli; sleep 5` before a validation run. Clean baseline is
+corr 0.9842 / argmax 152717.
 
 ## Debugging notes
 - Forge reverses GGUF tensor dims; data stays [out, in] row-major. gemv must
