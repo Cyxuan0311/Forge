@@ -230,6 +230,22 @@ Rejected (no gain): batching the 8 down GEMVs into a fused Q2_0 kernel —
 down projections have K=1152 (half of up K=2304), so the launch savings are
 negligible (120.0 -> 119.9ms/tok, within noise). Reverted.
 
+## Full-device MoE routing: REJECTED (measured infeasible)
+Goal: keep router sel/w on device (avoid 2 D2H syncs per visit = 96/token),
+then use grouped MoE kernels with device-side expert_indices. Investigation:
+- Device-resident experts only for `-ngl N` layers. `-ngl 4` covers 4/48
+  visits (8.3%) — negligible gain.
+- `-ngl 18` would cover 42/48 visits (87.5%), but MEASURED: VRAM fully
+  exhausted (`headroom=0MB vram_free=0MB`), decode 120 -> 390ms/tok (3x
+  SLOWER). `-ngl 24` is even worse. The 6GB card cannot hold 18+ layers of
+  expert weights (5.1GiB for 24 layers) plus output/KV/scratch.
+- SlabCache metadata is host-side; miss H2D needs host sel — fundamentally
+  incompatible with full-device routing for host-resident layers.
+- Existing grouped kernels cover up (IQ1_S) but not down (Q2_0), so even a
+  hybrid path needs a new Q2_0 grouped down kernel — high effort, low payoff.
+
+Conclusion: not viable on RTX 4050 6GB. Do not retry.
+
 CUDA-event profiling: GPU work ~125-150ms/token matches the end-to-end decode
 rate, so the path is now GPU-bound (not host-bound as earlier). Current 8.0
 tok/s is close to golden llama.cpp's ~9 tok/s on this GPU.
