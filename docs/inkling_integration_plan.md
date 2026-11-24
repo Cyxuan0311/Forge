@@ -246,6 +246,17 @@ then use grouped MoE kernels with device-side expert_indices. Investigation:
 
 Conclusion: not viable on RTX 4050 6GB. Do not retry.
 
+## cudaMemcpy breakdown (INK_MEMCPY_PROF, per decode token)
+- H2D: 195 calls, 32ms, 201MB — expert slab LRU misses (VRAM-limited, cannot reduce)
+- D2H: 97 calls, 78ms, 1MB — router sel/w syncs (48 visits x 2)
+- D2D: 651 calls, 4ms, 7MB — negligible
+
+Key insight: D2H is 78ms despite only 1MB — the cost is the synchronous
+pipeline drain (waiting for ~15 GPU kernels/visit), not the copy bandwidth.
+- d10f935: packed sel+w into one device buffer, one D2H per visit (96->48
+  syncs). Saved ~2ms/token (120 -> 118ms/tok). Most D2H cost is unavoidable
+  GPU work, so further D2H reduction has diminishing returns.
+
 CUDA-event profiling: GPU work ~125-150ms/token matches the end-to-end decode
 rate, so the path is now GPU-bound (not host-bound as earlier). Current 8.0
 tok/s is close to golden llama.cpp's ~9 tok/s on this GPU.
