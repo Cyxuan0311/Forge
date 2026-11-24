@@ -1447,11 +1447,25 @@ TensorPtr InklingEngine::forward_request_gpu(const ForwardRequest& req) {
                 }
                 // fallback: explicit dequant + GEMV
                 return nullptr;};
+            // Batch the 8 up GEMVs into 2 fused launches (4 segments each):
+            // activation is q8-quantized once, 4 expert slabs computed per launch.
+            const bool up_fused = (up_dt==DataType::IQ1_S||up_dt==DataType::IQ2_S||
+                                   up_dt==DataType::IQ2_XXS||up_dt==DataType::IQ3_S);
+            TensorPtr up_batch[8];
+            if(up_ptr[0]&&up_fused){
+                const void* wseg[4]; float* oseg[4]; int ns[4]={up_out,up_out,up_out,up_out};
+                for(int i=0;i<NU;i+=4){
+                    for(int j=0;j<4;++j){wseg[j]=up_ptr[i+j];
+                        up_batch[i+j]=mk(up_out);oseg[j]=(float*)up_batch[i+j]->data();}
+                    forge::cuda::launch_gdn_proj_fused_dt(up_dt,(const float*)fnorm->data(),
+                        wseg,oseg,ns,4,E);
+                }
+            }
             if(up_ptr[0]&&dn_ptr[0]){
                 for(int i=0;i<NU;++i){
                     const uint8_t* ub=up_ptr[i];
                     const uint8_t* db2=dn_ptr[i];
-                    auto u=fused_gemv(ub,up_out,E,up_dt,fnorm);
+                    auto u=up_fused?up_batch[i]:fused_gemv(ub,up_out,E,up_dt,fnorm);
                     if(!u){ // fallback dequant+GEMV
                         auto t=std::make_shared<Tensor>(DataType::FP32,std::vector<int64_t>{up_out,E},DeviceType::CUDA);
                         switch(up_dt){

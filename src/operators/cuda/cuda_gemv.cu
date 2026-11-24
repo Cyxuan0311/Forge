@@ -4193,7 +4193,8 @@ __global__ void gdn_proj_fused_kernel(
     constexpr int BE = 256;
     constexpr int BS = MoeIqTraits<DT>::BS;
     constexpr int QI = MoeIqTraits<DT>::QI;
-    constexpr int STEP = (DT == DataType::IQ1_M) ? 1 : 2;
+    constexpr int STEP = (DT == DataType::IQ1_M || DT == DataType::IQ1_S ||
+                         DT == DataType::IQ4_XS) ? 1 : 2;
     const int num_blocks_row = (K + BE - 1) / BE;
     const int q8_stride = 8;
     const int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
@@ -4271,6 +4272,9 @@ void launch_gdn_proj_fused_dt(
             break;
         case DataType::IQ1_M:
             launch_gdn_proj_fused_impl<DataType::IQ1_M>(x, w, outs, Ns, K, stream);
+            break;
+        case DataType::IQ1_S:
+            launch_gdn_proj_fused_impl<DataType::IQ1_S>(x, w, outs, Ns, K, stream);
             break;
         default:
             // Caller must fall back to per-weight matmul_transB for other dtypes.
