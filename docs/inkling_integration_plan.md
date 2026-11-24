@@ -201,6 +201,10 @@ Applied (each validated corr 0.9840 / argmax 152717):
 - d2b61df: for the 4 offloaded layers the expert weights are already on device;
   dequantize directly from the device tensor instead of a D2H->H2D round-trip.
   Decode 466 -> 377ms/tok (2.1 -> 2.7 tok/s).
+- c83bfe3: device LRU cache (512 entries, ~1GB) of quantized expert slabs for
+  host-resident layers. Trace analysis: ~74% of (layer,expert) pairs repeat
+  within a token; H2D only on cache miss. Decode 377 -> 299ms/tok
+  (2.7 -> 3.3 tok/s). Fixed stride avoids up/down reallocation churn.
 
 `-ngl` sweep: 4=8.4s, 12=26s, 20=31s, 24=32s, 48=39s — higher offload thrashes
 the 6GB VRAM. `-ngl 4` is optimal.
@@ -225,11 +229,9 @@ does not allow) rather than fusing kernels.
 ## Remaining work
 1. Reduce numerical drift in the device-resident path (parallel reduction order
    in depth_mix / loop_control / attention) to recover corr 0.9947.
-2. Resident-expert LRU cache on device: with `-ngl 4` the 2D weights occupy
-   ~3.5GB, leaving ~2.5GB VRAM — enough for ~10 layers' worth of expert slabs
-   (256MB/layer). Caching slabs across the 48 visits could cut the 210ms/token
-   host H2D by ~40%. This is the only remaining large lever, but VRAM-limited
-   and requires careful eviction.
+2. Expert-cache tuning: 512 entries gave 73.7% simulated hit rate; a larger
+   cache (1024 entries) simulates 78.5% but costs ~2GB VRAM. VRAM headroom is
+   limited (~2.5GB), so headroom vs hit-rate trade-off remains.
 
 ## Debugging notes
 - Forge reverses GGUF tensor dims; data stays [out, in] row-major. gemv must
