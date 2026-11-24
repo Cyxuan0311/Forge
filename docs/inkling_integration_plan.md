@@ -215,6 +215,16 @@ Applied (each validated corr 0.9840 / argmax 152717):
   This was the largest single win — the earlier "GPU compute is only 5%"
   conclusion was wrong because the FP32 dequant materialization was counted
   as memory traffic, not compute.
+- e559e55: depth_mix cached per-state RMS scales in shared memory instead of
+  recomputing the n_embd-wide sum for every output element (was
+  n_embd*n_states*n_embd work). Decode 183 -> 129ms/tok (5.5 -> 7.8 tok/s).
+- ab12df0: warp-per-head attention_rel (parallel scores + weighted sum).
+  Marginal for short decode (~127ms/tok), helps long contexts.
+
+Per-visit profile after fused GEMV: ctrl ~6ms, proj ~150ms, moe ~45ms per
+token (48 visits). proj is mostly many small kernel launches, not matmul
+(mm itself only ~6ms/token) — further gains require fusing those small ops,
+a larger engineering effort.
 
 `-ngl` sweep: 4=8.4s, 12=26s, 20=31s, 24=32s, 48=39s — higher offload thrashes
 the 6GB VRAM. `-ngl 4` is optimal.
@@ -240,10 +250,10 @@ does not allow) rather than fusing kernels.
 1. Reduce numerical drift in the device-resident path (parallel reduction order
    in depth_mix / loop_control / attention) to recover corr 0.9947 — enables
    making the fast GPU path the default.
-2. Remaining per-token cost is now the 48-visit control flow (matrix projections
-   for Q/K/V/R + depth-mix + loop-control + attention). Each visit launches
-   ~10 small matmuls/kernels; fusing those is the next structural lever but
-   a large engineering effort.
+2. Remaining per-token cost is now the 48-visit control flow's ~15 small
+   kernel launches per visit (shortconv/clip/scale/rms/rel-table/attention/
+   gate/sigmoid/postconv). Fusing those into fewer kernels is the next
+   structural lever but a large engineering effort.
 
 ## Debugging notes
 - Forge reverses GGUF tensor dims; data stays [out, in] row-major. gemv must
