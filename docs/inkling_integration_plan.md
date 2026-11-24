@@ -205,6 +205,10 @@ Applied (each validated corr 0.9840 / argmax 152717):
   host-resident layers. Trace analysis: ~74% of (layer,expert) pairs repeat
   within a token; H2D only on cache miss. Decode 377 -> 299ms/tok
   (2.7 -> 3.3 tok/s). Fixed stride avoids up/down reallocation churn.
+- 71f44fd: cache returns device pointers directly (no D2D gather copies),
+  capacity 512 -> 768 (77.8% hit rate). Decode 299 -> 282ms/tok
+  (3.3 -> 3.5 tok/s). CAP=1024 caused numeric corruption (VRAM pressure) —
+  768 is the safe ceiling on the 6GB card.
 
 `-ngl` sweep: 4=8.4s, 12=26s, 20=31s, 24=32s, 48=39s — higher offload thrashes
 the 6GB VRAM. `-ngl 4` is optimal.
@@ -229,9 +233,9 @@ does not allow) rather than fusing kernels.
 ## Remaining work
 1. Reduce numerical drift in the device-resident path (parallel reduction order
    in depth_mix / loop_control / attention) to recover corr 0.9947.
-2. Expert-cache tuning: 512 entries gave 73.7% simulated hit rate; a larger
-   cache (1024 entries) simulates 78.5% but costs ~2GB VRAM. VRAM headroom is
-   limited (~2.5GB), so headroom vs hit-rate trade-off remains.
+2. Expert-cache ceiling reached: 768 entries (77.8% hit) is the largest safe
+   size; 1024 corrupts numerics under VRAM pressure. Further decode gains need
+   a different lever (e.g. reducing the 48-visit scalar overhead).
 
 ## Debugging notes
 - Forge reverses GGUF tensor dims; data stays [out, in] row-major. gemv must
