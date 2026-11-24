@@ -1464,12 +1464,16 @@ TensorPtr InklingEngine::forward_request_gpu(const ForwardRequest& req) {
                     forge::cuda::launch_situ_multiply((const float*)u->data(),(const float*)u->data()+NF,(float*)ac->data(),cfg.situ_beta,cfg.situ_linear_beta,NF);
                     auto dnw=fused_gemv(db2,E,NF,dn_dt,ac);
                     if(!dnw){
-                        auto t=std::make_shared<Tensor>(DataType::FP32,std::vector<int64_t>{E,NF},DeviceType::CUDA);
-                        switch(dn_dt){
-                        case DataType::Q2_0:forge::cuda::launch_dequant_q2_0_matrix(db2,(float*)t->data(),E,NF);break;
-                        case DataType::NVFP4:forge::cuda::launch_dequant_nvfp4_matrix(db2,(float*)t->data(),E,NF);break;
-                        default:forge::cuda::launch_dequant_iq1_s_matrix(db2,(float*)t->data(),E,NF);break;}
-                        dnw=ops::matmul_transB(ac,t);
+                        if(dn_dt==DataType::Q2_0){
+                            dnw=std::make_shared<Tensor>(DataType::FP32,std::vector<int64_t>{1,E},DeviceType::CUDA);
+                            forge::cuda::launch_gemv_q2_0((const float*)ac->data(),db2,(float*)dnw->data(),NF,E);
+                        } else {
+                            auto t=std::make_shared<Tensor>(DataType::FP32,std::vector<int64_t>{E,NF},DeviceType::CUDA);
+                            switch(dn_dt){
+                            case DataType::NVFP4:forge::cuda::launch_dequant_nvfp4_matrix(db2,(float*)t->data(),E,NF);break;
+                            default:forge::cuda::launch_dequant_iq1_s_matrix(db2,(float*)t->data(),E,NF);break;}
+                            dnw=ops::matmul_transB(ac,t);
+                        }
                     }
                     if(!dnw)continue;
                     if(il==0&&i==0&&std::getenv("INK_DUMP_DETAIL")){std::vector<float> t(ac->numel());cudaMemcpy(t.data(),ac->data(),t.size()*4,cudaMemcpyDeviceToHost);FILE*f=fopen("/tmp/d_gpu_act0.bin","wb");if(f){fwrite(t.data(),4,t.size(),f);fclose(f);}

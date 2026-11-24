@@ -3365,6 +3365,52 @@ void launch_gemv_iq1_m_q8_1_batch(const float* x, const void* q_weight, float* o
 }
 
 // ============================================================================
+// Q2_0 GEMV — fused dequant + dot for inkling2 MoE down experts.
+// Q2_0 block: 64 elements, 18 bytes = fp16 d + 16 bytes of 2-bit codes.
+// Each warp handles one output row; lanes iterate over 64-element blocks.
+// No FP32 weight materialization: values (code-1)*d are computed on the fly.
+// ============================================================================
+__global__ void gemv_q2_0_kernel(const float* __restrict__ x,
+                                 const uint8_t* __restrict__ q_weight,
+                                 float* __restrict__ out, int K, int N) {
+    constexpr int BLK = 64, BLK_BYTES = 18;
+    int num_blocks_row = (K + BLK - 1) / BLK;
+    int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    int lane = threadIdx.x % 32;
+    if (warp_id >= N) return;
+    const uint8_t* row = q_weight + (size_t)warp_id * num_blocks_row * BLK_BYTES;
+    float sum = 0.f;
+    int blocks_per_thread = (num_blocks_row + 31) / 32;
+    for (int b = 0; b < blocks_per_thread; ++b) {
+        int bi = b * 32 + lane;
+        if (bi >= num_blocks_row) break;
+        const uint8_t* bp = row + (size_t)bi * BLK_BYTES;
+        uint16_t db; memcpy(&db, bp, 2);
+        float d = __half2float(reinterpret_cast<const __half&>(db));
+        const uint8_t* qs = bp + 2;
+        const float* xb = x + (size_t)bi * BLK;
+        for (int j = 0; j < BLK; ++j) {
+            int code = (qs[j >> 2] >> ((j & 3) * 2)) & 3;
+            sum += xb[j] * ((float)(code - 1) * d);
+        }
+    }
+    sum += __shfl_down_sync(0xFFFFFFFF, sum, 16);
+    sum += __shfl_down_sync(0xFFFFFFFF, sum, 8);
+    sum += __shfl_down_sync(0xFFFFFFFF, sum, 4);
+    sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
+    sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
+    if (lane == 0) out[warp_id] = sum;
+}
+
+void launch_gemv_q2_0(const float* x, const void* q_weight, float* out,
+                      int K, int N, cudaStream_t stream) {
+    int warps_per_block = 8, threads = warps_per_block * 32;
+    int grid_blocks = (N + warps_per_block - 1) / warps_per_block;
+    gemv_q2_0_kernel<<<grid_blocks, threads, 0, stream>>>(
+        x, static_cast<const uint8_t*>(q_weight), out, K, N);
+}
+
+// ============================================================================
 // IQ1_S GEMV — Q8_1 + 1-bit grid lookup (256 elem/block, 50 bytes). One
 // 50-byte block = 8 × 32-element sub-blocks (iqs 0..7); no cross-block scale
 // sharing, so each sub-block uses qh[iqs] for its own scale/delta.

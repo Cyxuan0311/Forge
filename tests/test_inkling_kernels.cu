@@ -5,6 +5,7 @@
 #include <vector>
 #include "forge/cuda_kernels.h"
 #include "../src/operators/cuda/cuda_inkling.h"
+#include "../src/operators/cuda/cuda_gemv.h"
 
 static int g_fail=0;
 static void check(bool ok,const char* w){ std::printf("  [%s] %s\n",ok?"PASS":"FAIL",w); if(!ok)++g_fail; }
@@ -201,6 +202,25 @@ int main(){
         check(maxerr(ref,got)<2e-4,"loop_control matches CPU");
         cudaFree(dcur);cudaFree(dmsg);cudaFree(dd);cudaFree(dg);cudaFree(df);
         cudaFree(dth);cudaFree(dtd);cudaFree(dtg);cudaFree(dtf);
+    }
+
+    // --- fused Q2_0 GEMV vs CPU dequant+dot ---
+    {
+        const int N=8, K=256, NB=K/64, RB=NB*18; // row bytes = 4*18
+        std::vector<uint8_t> q(N*RB, 0);
+        for(int r=0;r<N;++r)for(int b=0;b<NB;++b){
+            uint8_t* bp=q.data()+r*RB+b*18;
+            bp[0]=0x00; bp[1]=0x3c;  // d=1.0 fp16
+        }
+        std::vector<float> x(K,0.5f),ref(N,0),got(N,0);
+        for(int r=0;r<N;++r)for(int k=0;k<K;++k) ref[r]+=x[k]*-1.f; // code 0 -> -1*d
+        void* dq;cudaMalloc(&dq,N*RB);cudaMemcpy(dq,q.data(),N*RB,cudaMemcpyHostToDevice);
+        float* dx;cudaMalloc(&dx,K*4);cudaMemcpy(dx,x.data(),K*4,cudaMemcpyHostToDevice);
+        float* dout;cudaMalloc(&dout,N*4);
+        forge::cuda::launch_gemv_q2_0(dx,dq,dout,K,N);
+        cudaMemcpy(got.data(),dout,N*4,cudaMemcpyDeviceToHost);
+        check(maxerr(ref,got)<1e-3,"fused Q2_0 GEMV matches CPU dequant+dot");
+        cudaFree(dq);cudaFree(dx);cudaFree(dout);
     }
 
     std::printf("%s\n",g_fail?"FAILED":"ALL PASSED");

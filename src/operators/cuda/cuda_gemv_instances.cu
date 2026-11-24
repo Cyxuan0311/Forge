@@ -93,7 +93,7 @@ const GemvFn gemv_dispatch[28] = {
     /* IQ3_XXS=23 */ launch_gemv_iq3_xxs_q8_1,  // Q8_1+dp4a (98B/256elem block)
     /* IQ1_M=24 */ launch_gemv_iq1_m_q8_1,      // Q8_1+dp4a (56B/256elem block)
     /* PTQ1_0=25 */ launch_gemv_ptq1_0,         // fused WHT+sign+GDN GEMV (no FP32 materialization)
-    /* Q2_0=26 */ nullptr,                      // inkling2 MoE down expert; dequant fallback (18B/64elem)
+    /* Q2_0=26 */ launch_gemv_q2_0,             // fused dequant+dot (18B/64elem)
     /* NVFP4=27 */ nullptr,                     // inkling2 layer9 MoE down; dequant fallback (36B/64elem)
 };
 
