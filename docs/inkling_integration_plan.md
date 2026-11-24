@@ -222,6 +222,13 @@ Applied (each validated corr 0.9840 / argmax 152717):
   Marginal for short decode (~127ms/tok), helps long contexts.
 - 35f0f9b: fuse loop_control gain/forget GEMV + update into one kernel.
   Decode 129 -> 125ms/tok (7.8 -> 8.0 tok/s).
+- 5ddc37f: batch the 8 MoE up GEMVs into 2 fused launches via
+  launch_gdn_proj_fused_dt (added IQ1_S to its dispatch, fixed STEP=1).
+  Decode 125 -> 120ms/tok (8.0 -> 8.3 tok/s), numerically identical top-5.
+
+Rejected (no gain): batching the 8 down GEMVs into a fused Q2_0 kernel —
+down projections have K=1152 (half of up K=2304), so the launch savings are
+negligible (120.0 -> 119.9ms/tok, within noise). Reverted.
 
 CUDA-event profiling: GPU work ~125-150ms/token matches the end-to-end decode
 rate, so the path is now GPU-bound (not host-bound as earlier). Current 8.0
