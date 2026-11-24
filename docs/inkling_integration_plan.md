@@ -255,10 +255,17 @@ does not allow) rather than fusing kernels.
   selected experts are not known until the router runs, so prefetch is not
   possible.
 
+## Default path (commit 9e53984)
+Device-resident forward is now the default whenever `-ngl>0` (no env var needed).
+`INK_NO_GPU_RESIDENT=1` restores the old CPU path (corr 0.9947) for A/B. The
+previous `INK_GPU_RESIDENT=1` opt-in is obsolete. With warmup priming the static
+caches, prefill drops to ~0.76s and decode ~128ms/tok (7.8 tok/s) from a warm
+process.
+
 ## Remaining work
 1. Reduce numerical drift in the device-resident path (parallel reduction order
-   in depth_mix / loop_control / attention) to recover corr 0.9947 — enables
-   making the fast GPU path the default.
+   in depth_mix / loop_control / attention) to recover corr 0.9947 — would let
+   the fastest path also be numerically closest to golden.
 2. Performance is now GPU-bound at ~8 tok/s (close to golden's ~9 tok/s).
    Further gains need either (a) keeping more expert slabs resident (VRAM
    limited, 768-entry cache is the ceiling), or (b) fusing the remaining
