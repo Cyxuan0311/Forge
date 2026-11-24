@@ -267,13 +267,21 @@ void launch_ink_router(const float* logits, const float* bias,
     ink_router_kernel<<<1, 1024, 0, stream>>>(logits, bias, sel, w, NE, NU, scale);
 }
 
-// Final update: cur = (1 - tanh(f))*cur + tanh(g)*msg (matches CPU loop_control).
-__global__ void loop_control_update_kernel(float* __restrict__ cur,
-                                           const float* __restrict__ msg,
-                                           const float* __restrict__ g,
-                                           const float* __restrict__ f, int n) {
+// Fused gain/forget GEMV + update: each output element i is independent:
+//   g[i] = sum_r gain[i*rank+r]*hd[r];  f[i] = sum_r forget[i*rank+r]*hd[r]
+//   cur[i] = (1-tanh(f[i]))*cur[i] + tanh(g[i])*msg[i]
+// Replaces 3 kernels (2x gemv_transB + update) with 1.
+__global__ void loop_control_gain_forget_update_kernel(
+    float* __restrict__ cur, const float* __restrict__ msg,
+    const float* __restrict__ hd, const float* __restrict__ gain,
+    const float* __restrict__ forget, int n, int rank) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) cur[i] = (1.f - tanhf(f[i])) * cur[i] + tanhf(g[i]) * msg[i];
+    if (i >= n) return;
+    float g = 0.f, f = 0.f;
+    const float* gr = gain + (size_t)i*rank;
+    const float* fr = forget + (size_t)i*rank;
+    for (int r = 0; r < rank; ++r) { g += gr[r]*hd[r]; f += fr[r]*hd[r]; }
+    cur[i] = (1.f - tanhf(f))*cur[i] + tanhf(g)*msg[i];
 }
 
 void launch_loop_control(float* cur, const float* msg,
@@ -290,13 +298,11 @@ void launch_loop_control(float* cur, const float* msg,
 
     // down : [rank, 2*n_embd] -> hd [rank]
     launch_gemv_transB(tmp_h, down, tmp_hd, 2*n_embd, rank, stream);
-    // gain / forget : [n_embd, rank] -> g/f [n_embd]
-    launch_gemv_transB(tmp_hd, gain, tmp_g, rank, n_embd, stream);
-    launch_gemv_transB(tmp_hd, forget, tmp_f, rank, n_embd, stream);
-
+    // gain/forget GEMV + update fused into one kernel (was 3 launches)
     int threads = 256;
     int blocks = (n_embd + threads - 1) / threads;
-    loop_control_update_kernel<<<blocks, threads, 0, stream>>>(cur, msg, tmp_g, tmp_f, n_embd);
+    loop_control_gain_forget_update_kernel<<<blocks, threads, 0, stream>>>(
+        cur, msg, tmp_hd, gain, forget, n_embd, rank);
 }
 
 }  // namespace cuda
