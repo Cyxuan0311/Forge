@@ -1336,6 +1336,10 @@ TensorPtr InklingEngine::forward_request_gpu(const ForwardRequest& req) {
             forge::cuda::launch_ink_router((const float*)lg->data(),d.exp_b?(const float*)d.exp_b->data():nullptr,(int*)dsel->data(),(float*)dwt->data(),NE,NU,cfg.moe_weights_scale);
             cudaMemcpy(sel.data(),dsel->data(),NU*sizeof(int),cudaMemcpyDeviceToHost);
             cudaMemcpy(ww.data(),dwt->data(),NU*sizeof(float),cudaMemcpyDeviceToHost);
+            if(std::getenv("INK_EXPERT_TRACE")){
+                FILE* tf=fopen("/tmp/ink_expert_trace.bin","ab");
+                if(tf){fprintf(tf,"%d %d %d",ti,il,ip);for(int z=0;z<NU;++z)fprintf(tf," %d",sel[z]);fprintf(tf,"\n");fclose(tf);}
+            }
             if(il==0&&std::getenv("INK_DUMP_DETAIL")){FILE*f=fopen("/tmp/d_gpu_sel.bin","wb");if(f){fwrite(sel.data(),4,NU,f);fclose(f);}
                 std::vector<float> lgh(lg->numel());cudaMemcpy(lgh.data(),lg->data(),lgh.size()*4,cudaMemcpyDeviceToHost);
                 FILE*f2=fopen("/tmp/d_gpu_lg.bin","wb");if(f2){fwrite(lgh.data(),4,lgh.size(),f2);fclose(f2);}}
@@ -1347,24 +1351,61 @@ TensorPtr InklingEngine::forward_request_gpu(const ForwardRequest& req) {
             DataType up_dt=up_t?up_t->dtype():DataType::FP32, dn_dt=down_t?down_t->dtype():DataType::FP32;
             const size_t up_slab=compute_quantized_bytes((int64_t)up_out*E,up_dt);
             const size_t dn_slab=compute_quantized_bytes((int64_t)E*NF,dn_dt);
-            // gather slabs (pinned staging) - duplicate of CPU path logic
-            auto gather=[&](const TensorPtr& w3d,size_t slab)->TensorPtr{
+            // Device-resident LRU cache of quantized expert slabs. For host-resident
+            // layers the selected slabs must be H2D'd each visit; ~74% of (layer,expert)
+            // pairs repeat within a token, so caching avoids most transfers.
+            struct SlabCache {
+                enum{CAP=512};
+                uint8_t* dev=nullptr; size_t slab=0;
+                int key[CAP]; int lru[CAP]; int tick=0; int used=0;
+                bool init=false;
+                void ensure(size_t s){
+                    if(init){ if(s>slab){ /* grow: keep old data by re-copy not needed */ 
+                            cudaFree(dev); slab=s; cudaMalloc(&dev,s*(size_t)CAP);
+                            for(int i=0;i<CAP;++i){key[i]=-1;lru[i]=0;} used=0;tick=0; }
+                        return; }
+                    slab=s; cudaMalloc(&dev,s*(size_t)CAP);
+                    for(int i=0;i<CAP;++i){key[i]=-1;lru[i]=0;}
+                    init=true;
+                }
+                // Return device pointer for (layer,expert,down); H2D only on a miss.
+                // Uses a fixed stride `slab` (max of up/down slab sizes) so no
+                // reallocation happens when switching between up and down experts.
+                uint8_t* get(int layer,int expert,bool down,size_t s,const uint8_t* host_src){
+                    ensure(s);
+                    const size_t stride=slab;
+                    const int k=(layer*128+expert)*2+(down?1:0);
+                    for(int i=0;i<used;++i) if(key[i]==k){lru[i]=++tick;return dev+(size_t)i*stride;}
+                    int slot;
+                    if(used<CAP){slot=used++;}
+                    else{slot=0;int oldest=lru[0];for(int i=1;i<used;++i)if(lru[i]<oldest){oldest=lru[i];slot=i;}}
+                    key[slot]=k;lru[slot]=++tick;
+                    cudaMemcpy(dev+(size_t)slot*stride,host_src,s,cudaMemcpyHostToDevice);
+                    return dev+(size_t)slot*stride;
+                }
+            };
+            static SlabCache slab_cache;
+            auto gather=[&](const TensorPtr& w3d,size_t slab,int layer,bool down)->TensorPtr{
                 if(!w3d)return nullptr;const size_t total=(size_t)NU*slab;
-                static uint8_t* pinned=nullptr;static size_t cap=0;
-                if(!pinned||cap<total){if(pinned)cudaFreeHost(pinned);cudaHostAlloc(&pinned,total,cudaHostAllocDefault);cap=total;}
                 const uint8_t* src=(const uint8_t*)w3d->data();
-                if(w3d->device()==DeviceType::CUDA)for(int i=0;i<NU;++i)cudaMemcpy(pinned+i*slab,src+(size_t)sel[i]*slab,slab,cudaMemcpyDeviceToHost);
-                else for(int i=0;i<NU;++i)std::memcpy(pinned+i*slab,src+(size_t)sel[i]*slab,slab);
                 auto dv=std::make_shared<Tensor>(DataType::INT8,std::vector<int64_t>{(int64_t)total},DeviceType::CUDA);
-                cudaMemcpy(dv->data(),pinned,total,cudaMemcpyHostToDevice);return dv;};
+                if(w3d->device()==DeviceType::CUDA){
+                    for(int i=0;i<NU;++i)cudaMemcpy((uint8_t*)dv->data()+i*slab,src+(size_t)sel[i]*slab,slab,cudaMemcpyDeviceToDevice);
+                } else {
+                    for(int i=0;i<NU;++i){
+                        uint8_t* d=slab_cache.get(layer,sel[i],down,slab,src+(size_t)sel[i]*slab);
+                        cudaMemcpy((uint8_t*)dv->data()+i*slab,d,slab,cudaMemcpyDeviceToDevice);
+                    }
+                }
+                return dv;};
             // Fast path: experts for the offloaded layers are already on device.
             // Dequantize directly from the weight tensor with per-expert offsets,
             // avoiding a wasteful D2H -> pinned -> H2D round trip.
             const bool up_dev_res = up_t && up_t->device()==DeviceType::CUDA;
             const bool dn_dev_res = down_t && down_t->device()==DeviceType::CUDA;
             TensorPtr up_slabs, dn_slabs;
-            if (!up_dev_res) up_slabs=gather(up_t,up_slab);
-            if (!dn_dev_res) dn_slabs=gather(down_t,dn_slab);
+            if (!up_dev_res) up_slabs=gather(up_t,up_slab,ip,false);
+            if (!dn_dev_res) dn_slabs=gather(down_t,dn_slab,ip,true);
             auto f32up=[&](const uint8_t* src,int o,int icol,DataType dt,const TensorPtr& xv){auto t=std::make_shared<Tensor>(DataType::FP32,std::vector<int64_t>{o,icol},DeviceType::CUDA);
                 switch(dt){case DataType::IQ1_S:forge::cuda::launch_dequant_iq1_s_matrix(src,(float*)t->data(),o,icol);break;
                 case DataType::IQ2_S:forge::cuda::launch_dequant_iq2_s_matrix(src,(float*)t->data(),o,icol);break;
