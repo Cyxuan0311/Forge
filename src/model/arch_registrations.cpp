@@ -265,6 +265,12 @@ static WeightInitAutoRegister _winit_qwen35("qwen35", init_qwen35_layer_weights)
 static ArchCapabilityAutoRegister _cap_qwen35("qwen35",
                                               ArchCapability{.use_ssm = true, .use_mrope = true});
 
+// Aion: dense GQA + QK-norm + YaRN + SWA, standard GenericEngine path.
+static EngineAutoRegister _eng_aion("aion", make_generic);
+static ConfigParserAutoRegister _cfg_aion("aion", parse_aion_config);
+static WeightInitAutoRegister _winit_aion("aion", init_gqa_layer_weights);
+static ArchCapabilityAutoRegister _cap_aion("aion", ArchCapability{.use_gqa = true});
+
 // ============================================================================
 // SenseNova-Loop (looped block + two-stream mHC + hybrid GDN/full attention;
 // dedicated SensenovaLoopEngine). Reuses qwen35 weight layout for the trunk.

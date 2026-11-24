@@ -403,6 +403,67 @@ ModelConfig parse_qwen35_config(ModelLoader& loader, const std::string& arch) {
 }
 
 // ============================================================================
+// Aion (Aion-1.0-Instruct, Microsoft Edge on-device model):
+// dense GQA transformer with QK-norm, YaRN RoPE scaling and sliding-window
+// attention. Standard llama/qwen-style block layout (attn_q/k/v/output +
+// attn_norm/ffn_norm + ffn_gate/up/down), no custom kernels needed.
+// ============================================================================
+ModelConfig parse_aion_config(ModelLoader& loader, const std::string& arch) {
+    auto cfg = parse_common_gguf_config(loader, arch);
+    cfg.use_neox_rope = false;
+    cfg.rope_type = RopeType::Standard;
+    cfg.ffn_type = FFNType::SiLUGated;
+    cfg.ffn_activation = ActivationType::SiLU_GELU;
+    cfg.tie_embeddings = false;
+    cfg.use_qk_norm = true;  // blk.*.attn_q_norm / attn_k_norm
+
+    // Sliding window: pattern array marks which layers use SWA (1) vs full (0).
+    cfg.n_swa = static_cast<int>(loader.get_metadata_int(arch + ".attention.sliding_window", 0));
+    auto swa_pattern = loader.get_metadata_int_array(arch + ".attention.sliding_window_pattern", {});
+    cfg.swa_layers.assign(cfg.num_layers, 0);
+    if (!swa_pattern.empty()) {
+        for (size_t i = 0; i < swa_pattern.size() && i < (size_t)cfg.num_layers; ++i)
+            cfg.swa_layers[i] = static_cast<int>(swa_pattern[i]);
+    } else if (cfg.n_swa > 0) {
+        cfg.swa_layers.assign(cfg.num_layers, 1);
+    }
+
+    // Head geometry: key_length/value_length = 128, separate SWA rope base.
+    cfg.head_dim_swa = cfg.head_dim;
+    cfg.num_heads_swa = cfg.num_heads;
+    cfg.num_kv_heads_swa = cfg.num_kv_heads;
+    cfg.rope_theta_swa = static_cast<float>(
+        loader.get_metadata_float(arch + ".rope.freq_base_swa", cfg.rope_theta));
+    cfg.rope_dim_count = cfg.head_dim;
+    cfg.rope_dim_count_swa = cfg.head_dim;
+
+    // YaRN scaling applies to every layer (llama.cpp applies it at all positions).
+    const double yarn_factor = loader.get_metadata_float(arch + ".rope.scaling.factor", 0.0);
+    if (yarn_factor > 0.0) {
+        const float factor = static_cast<float>(yarn_factor);
+        cfg.rope_yarn_enabled = true;
+        cfg.rope_yarn_freq_scale = 1.0f / factor;
+        cfg.rope_yarn_orig_ctx = static_cast<int>(
+            loader.get_metadata_int(arch + ".rope.scaling.original_context_length", 2048));
+        cfg.rope_yarn_ext_factor = 1.0f;
+        cfg.rope_yarn_attn_factor =
+            static_cast<float>(loader.get_metadata_float(arch + ".rope.scaling.attn_factor", 1.0f));
+        cfg.rope_yarn_beta_fast = static_cast<float>(
+            loader.get_metadata_float(arch + ".rope.scaling.yarn_beta_fast", 32.0f));
+        cfg.rope_yarn_beta_slow = static_cast<float>(
+            loader.get_metadata_float(arch + ".rope.scaling.yarn_beta_slow", 1.0f));
+        cfg.rope_yarn_log_mul = static_cast<float>(
+            loader.get_metadata_float(arch + ".rope.scaling.yarn_log_multiplier", 0.0f));
+        cfg.rope_dimension_count = cfg.head_dim;
+    }
+
+    LOG_INFO("aion: layers=" + std::to_string(cfg.num_layers) + " hidden=" +
+             std::to_string(cfg.hidden_dim) + " heads=" + std::to_string(cfg.num_heads) +
+             "/" + std::to_string(cfg.num_kv_heads) + " n_swa=" + std::to_string(cfg.n_swa));
+    return cfg;
+}
+
+// ============================================================================
 // SenseNova-Loop: looped decoder block + two-stream mHC + hybrid GDN/full attn.
 // 32 stored blocks, 56 executed (layers [4,28) re-entered twice with shared
 // weights). Closely related to qwen35 (same GDN + QK-norm + MRoPE + MTP), plus
