@@ -209,6 +209,12 @@ Applied (each validated corr 0.9840 / argmax 152717):
   capacity 512 -> 768 (77.8% hit rate). Decode 299 -> 282ms/tok
   (3.3 -> 3.5 tok/s). CAP=1024 caused numeric corruption (VRAM pressure) —
   768 is the safe ceiling on the 6GB card.
+- 9621194 + bc57cf7: fused quantized GEMV directly on expert slabs, no 21MB
+  FP32 dequant per expert. Registered the existing IQ1_S fused kernel (stale
+  nullptr) and added Q2_0 fused GEMV. Decode 282 -> 183ms/tok (3.5 -> 5.5 tok/s).
+  This was the largest single win — the earlier "GPU compute is only 5%"
+  conclusion was wrong because the FP32 dequant materialization was counted
+  as memory traffic, not compute.
 
 `-ngl` sweep: 4=8.4s, 12=26s, 20=31s, 24=32s, 48=39s — higher offload thrashes
 the 6GB VRAM. `-ngl 4` is optimal.
@@ -232,10 +238,12 @@ does not allow) rather than fusing kernels.
 
 ## Remaining work
 1. Reduce numerical drift in the device-resident path (parallel reduction order
-   in depth_mix / loop_control / attention) to recover corr 0.9947.
-2. Expert-cache ceiling reached: 768 entries (77.8% hit) is the largest safe
-   size; 1024 corrupts numerics under VRAM pressure. Further decode gains need
-   a different lever (e.g. reducing the 48-visit scalar overhead).
+   in depth_mix / loop_control / attention) to recover corr 0.9947 — enables
+   making the fast GPU path the default.
+2. Remaining per-token cost is now the 48-visit control flow (matrix projections
+   for Q/K/V/R + depth-mix + loop-control + attention). Each visit launches
+   ~10 small matmuls/kernels; fusing those is the next structural lever but
+   a large engineering effort.
 
 ## Debugging notes
 - Forge reverses GGUF tensor dims; data stays [out, in] row-major. gemv must
