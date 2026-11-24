@@ -1336,11 +1336,24 @@ TensorPtr InklingEngine::forward_request_gpu(const ForwardRequest& req) {
             // router (device) -> sel/w to host
             auto lg=mm(fnorm,d.gate_inp);
             std::vector<int> sel(NU);std::vector<float> ww(NU);
-            auto dsel=std::make_shared<Tensor>(DataType::INT32,std::vector<int64_t>{NU},DeviceType::CUDA);
-            auto dwt=mk(NU);
-            forge::cuda::launch_ink_router((const float*)lg->data(),d.exp_b?(const float*)d.exp_b->data():nullptr,(int*)dsel->data(),(float*)dwt->data(),NE,NU,cfg.moe_weights_scale);
-            cudaMemcpy(sel.data(),dsel->data(),NU*sizeof(int),cudaMemcpyDeviceToHost);
-            cudaMemcpy(ww.data(),dwt->data(),NU*sizeof(float),cudaMemcpyDeviceToHost);
+            // One combined D2H instead of two: pack sel(int[NU]) + w(float[NU])
+            // into a single device buffer and copy in one synchronous transfer.
+            // Halves the 96 sync points per token (D2H was 78ms/token).
+            static std::vector<uint8_t> router_host;
+            static uint8_t* router_dev=nullptr; static size_t router_cap=0;
+            const size_t router_bytes=(size_t)NU*(sizeof(int)+sizeof(float));
+            if(router_cap<router_bytes){
+                if(router_dev)cudaFree(router_dev);
+                cudaMalloc(&router_dev,router_bytes);
+                router_host.resize(router_bytes);
+                router_cap=router_bytes;
+            }
+            int* dsel=(int*)router_dev;
+            float* dwt=(float*)(router_dev+(size_t)NU*sizeof(int));
+            forge::cuda::launch_ink_router((const float*)lg->data(),d.exp_b?(const float*)d.exp_b->data():nullptr,dsel,dwt,NE,NU,cfg.moe_weights_scale);
+            cudaMemcpy(router_host.data(),router_dev,router_bytes,cudaMemcpyDeviceToHost);
+            std::memcpy(sel.data(),router_host.data(),NU*sizeof(int));
+            std::memcpy(ww.data(),router_host.data()+NU*sizeof(int),NU*sizeof(float));
             if(std::getenv("INK_EXPERT_TRACE")){
                 FILE* tf=fopen("/tmp/ink_expert_trace.bin","ab");
                 if(tf){fprintf(tf,"%d %d %d",ti,il,ip);for(int z=0;z<NU;++z)fprintf(tf," %d",sel[z]);fprintf(tf,"\n");fclose(tf);}
