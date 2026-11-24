@@ -38,6 +38,13 @@ free), `headroom` down to 0, and boundary transfers grow.
    (309 -> 301 ms/tok, noise). The alloc churn is not simple cap thrashing.
    REVERTED.
 3. **Higher -ngl**: strictly worse for decode (see table). Do not retry.
+4. **Persistent scratch for GDN recurrence** (cache 7 per-token buffers +
+   4 FP32 weight mirrors in Qwen35LinearAttention, keyed by weight pointer):
+   302.6 -> 301.0 ms/tok — within noise. CUDA's memory pool already recycles
+   the freed Tensors, so avoiding the allocations buys nothing. REVERTED.
+5. **loop alias layers to GPU** (tried before this investigation): negative —
+   GDN single-token CUDA recurrence has many small kernels, slower than CPU
+   scalar loop. See sensenova_loop_integration_plan.md. Do not retry.
 
 ## Why further gains are hard
 - Model 5.8GB on a 6GB card: only ~2.2GB VRAM free at -ngl 8, so more
@@ -51,6 +58,11 @@ free), `headroom` down to 0, and boundary transfers grow.
 
 ## Recommendation
 - Use `-ngl 8` for decode, `-ngl 28` for long prefills.
-- Current ~296 ms/tok is the safe validated state (CPU/CUDA coherent text).
-- A device-resident + persistent-scratch rewrite is the only remaining big
-  lever, with high effort and no local golden reference for validation.
+- Current ~296-303 ms/tok is the safe validated state (CPU/CUDA coherent text).
+- The allocation-churn theory (21% malloc/free) is DISPROVEN as a fixable
+  bottleneck: both bigger pool caps and persistent scratch gave no gain — the
+  pool already recycles. The 41.6% cudaMemcpy and 20% launch are real
+  boundary/kernel work.
+- The ONLY remaining structural lever is fusing GDN's 7-kernel recurrence +
+  mHC route/merge into fewer kernels (true device-resident rewrite), which is
+  high effort with no local golden for numeric validation. Not pursued.
