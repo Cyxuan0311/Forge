@@ -17,6 +17,7 @@
 #ifdef USE_CUDA
 #include <cuda_runtime.h>
 #include "forge/cuda_kernels.h"
+#include "../../operators/cuda/cuda_gemv.h"
 #include "../../operators/cuda/cuda_inkling.h"
 #endif
 
@@ -1089,6 +1090,7 @@ TensorPtr InklingEngine::forward_request_gpu(const ForwardRequest& req) {
     // ---- device weight cache (uploaded once) ----
     static std::vector<DevLayerW> dw;
     static TensorPtr d_tok_norm, d_out_norm, d_out_res_q, d_emb, d_out_w;
+    static std::vector<float> s_emb_fp32;  // host FP32 embedding (built once)
     static TensorPtr d_lrq, d_lkvq;
     if (dw.empty()) {
         dw.resize(NP);
@@ -1130,10 +1132,20 @@ TensorPtr InklingEngine::forward_request_gpu(const ForwardRequest& req) {
         auto oq=to_f32(model_.weights().get("output_res_query")); d_out_res_q=dev_f32(oq,oq.size());
         auto lr=to_f32(model_.weights().get("loop_res_query")); d_lrq=dev_f32(lr,lr.size());
         auto lk=to_f32(model_.weights().get("loop_kv_res_query")); d_lkvq=dev_f32(lk,lk.size());
-        auto ew=to_f32(weights_.token_embedding); d_emb=dev_f32(ew,ew.size());
-        auto ow=to_f32(weights_.output_weight);
-        d_out_w=std::make_shared<Tensor>(DataType::FP32,std::vector<int64_t>{(int64_t)vocab,(int64_t)E},DeviceType::CUDA);
-        cudaMemcpy(d_out_w->data(),ow.data(),ow.size()*sizeof(float),cudaMemcpyHostToDevice);
+        // Startup optimization: embedding/output are IQ4_XS (246MB quantized,
+        // 1.8GB as FP32). Do NOT upload 1.8GB FP32 matrices. Instead:
+        //  - embedding: keep the host FP32 copy (already built for CPU path) and
+        //    upload only the one requested row per token (9KB) at lookup time.
+        //  - output: keep the quantized weight on device and use the fused
+        //    IQ4_XS GEMV, which dequantizes on the fly (no FP32 materialization).
+        d_emb = nullptr;  // per-token row uploaded in the loop
+        d_out_w = weights_.output_weight;
+        if (d_out_w && d_out_w->device()!=DeviceType::CUDA) {
+            auto c=std::make_shared<Tensor>(d_out_w->dtype(),d_out_w->shape(),DeviceType::CUDA);
+            cudaMemcpy(c->data(),d_out_w->data(),d_out_w->nbytes(),cudaMemcpyHostToDevice);
+            d_out_w=c;
+        }
+        if (s_emb_fp32.empty()) s_emb_fp32=to_f32(weights_.token_embedding);
     }
 
     // ---- persistent per-visit device state ----
@@ -1167,7 +1179,7 @@ TensorPtr InklingEngine::forward_request_gpu(const ForwardRequest& req) {
         int pos=(int)req.start_pos+ti;
         // embedding + token norm
         auto x=std::make_shared<Tensor>(DataType::FP32,std::vector<int64_t>{1,E},DeviceType::CUDA);
-        cudaMemcpy(x->data(),(const float*)d_emb->data()+(size_t)toks[ti]*E,E*sizeof(float),cudaMemcpyDeviceToDevice);
+        cudaMemcpy(x->data(),s_emb_fp32.data()+(size_t)toks[ti]*E,E*sizeof(float),cudaMemcpyHostToDevice);
         rms(x,d_tok_norm,x,1,E);
 
         TensorPtr blocks=mk((int64_t)max_blocks*E), prelude=mk((int64_t)max_blocks*E);
@@ -1392,7 +1404,11 @@ TensorPtr InklingEngine::forward_request_gpu(const ForwardRequest& req) {
             forge::cuda::launch_depth_mix((const float*)states->data(),(const float*)d_out_res_q->data(),(float*)omix->data(),nb+1,1,E);}
         else cudaMemcpy(omix->data(),x->data(),E*4,cudaMemcpyDeviceToDevice);
         rms(omix,d_out_norm,omix,1,E);
-        auto logits_dev=mm(omix,d_out_w);
+        auto logits_dev=std::make_shared<Tensor>(DataType::FP32,std::vector<int64_t>{1,(int64_t)vocab},DeviceType::CUDA);
+        if (d_out_w && d_out_w->dtype()==DataType::IQ4_XS)
+            forge::cuda::launch_gemv_iq4_xs_q8_1((const float*)omix->data(),d_out_w->data(),(float*)logits_dev->data(),E,vocab);
+        else
+            logits_dev=mm(omix,d_out_w);
         float cap=cfg.f_final_logit_softcapping;
         std::vector<float> logits(vocab);
         cudaMemcpy(logits.data(),logits_dev->data(),(size_t)vocab*sizeof(float),cudaMemcpyDeviceToHost);
