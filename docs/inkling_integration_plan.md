@@ -211,11 +211,25 @@ not pursued. GPU compute is ~5% of CUDA API time; further speedups require
 reducing weight movement (e.g. keeping more expert slabs resident, which VRAM
 does not allow) rather than fusing kernels.
 
+## Reverted experiments (no measurable gain — do not retry)
+- Persistent FP32 scratch / `Tensor::view()` reuse for expert dequant: the
+  CUDA caching allocator already recycles freed blocks, so avoiding the
+  per-expert `matmul_transB` allocation changed decode by <1%.
+- Direct `launch_gemv_transB` into persistent output buffers instead of
+  `ops::matmul_transB`: same (371ms vs 377ms/tok, within noise).
+- Async double-buffered H2D for expert slabs: host-layer gather is only
+  ~7.5ms/visit (44 visits = ~330ms/token); overlap saves little and the
+  selected experts are not known until the router runs, so prefetch is not
+  possible.
+
 ## Remaining work
 1. Reduce numerical drift in the device-resident path (parallel reduction order
    in depth_mix / loop_control / attention) to recover corr 0.9947.
-2. Resident-expert cache on device for the hottest experts (VRAM budget ~6GB) —
-   the only remaining large lever, but limited headroom.
+2. Resident-expert LRU cache on device: with `-ngl 4` the 2D weights occupy
+   ~3.5GB, leaving ~2.5GB VRAM — enough for ~10 layers' worth of expert slabs
+   (256MB/layer). Caching slabs across the 48 visits could cut the 210ms/token
+   host H2D by ~40%. This is the only remaining large lever, but VRAM-limited
+   and requires careful eviction.
 
 ## Debugging notes
 - Forge reverses GGUF tensor dims; data stays [out, in] row-major. gemv must
