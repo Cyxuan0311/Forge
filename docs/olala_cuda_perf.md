@@ -48,3 +48,20 @@ Longer 20-token decode: 59.4 ms/tok (CUDA) vs 249.8 ms/tok (CPU) = **4.2x**.
 ```
 ./forge-cli -m ".../Olala-v1.0-mini-7A1B-q5_k_m.gguf" -ngl 35 -c 128 ...
 ```
+
+## Operator-level profiling & optimization (commit 83f6117)
+With `FORGE_PROFILING=ON FORGE_PERF_CUDA_EVENTS=1` and added PERF_SCOPE
+markers, decode (9 tokens, -ngl 35) breaks down as:
+- `olala/mamba3` 233ms (~26ms/tok) — largest
+- `olala/moe` 180ms (~20ms/tok), of which expert_down 69ms
+- `cuda/gemv_q5_k` 85ms (q5_k projections distributed across layers)
+- CPU `q6_k_gemm_8x8_repacked` 40ms — the lm_head (last layer on CPU)
+
+Root cause of the mamba3 cost: `apply_cuda` re-dequantized and re-uploaded 9
+small helper weights to the device EVERY token (~14ms/token of pure H2D +
+dequant). Caching the FP32 device copies (keyed by source pointer) cut
+`olala/mamba3` from 233→113ms. A/B (10-token, same binary,
+`OLALA_NO_F32_CACHE` toggle): 53.8 → 41.5 ms/tok (**1.30x**), identical output.
+
+Note: moving lm_head to GPU (`FORGE_OUTPUT_HEAD_GPU`) was tried and REJECTED —
+it pushed VRAM over the limit and slowed mamba3 to ~116ms/tok.
