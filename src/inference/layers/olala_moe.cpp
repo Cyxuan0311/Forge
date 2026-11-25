@@ -375,9 +375,21 @@ TensorPtr olala_moe_cuda(const TensorPtr& x_in, const LayerExecutionContext& lct
     // 5) expert down (Q6_K): per-slot input, weighted accumulate into [L,n_lat]
     auto routed=mg({(int64_t)L,(int64_t)n_lat});
     cudaMemsetAsync(routed->data(),0,(size_t)L*n_lat*sizeof(float),stream);
-    cuda::launch_moe_expert_down_slots<DataType::Q6_K>(
-        (const float*)act->data(),(const void*)w_dn->data(),(float*)routed->data(),
-        (const int*)idx_t->data(),(const float*)wt->data(),n_ff,n_lat,ne,k,L,stream);
+    // Olala Q5_K_M mixes Q6_K (early blocks) and Q5_K (later blocks) expert
+    // down weights; dispatching by the actual dtype avoids reading a Q5_K
+    // weight matrix with the wider Q6_K block layout (illegal memory access).
+    if (w_dn->dtype() == DataType::Q6_K) {
+        cuda::launch_moe_expert_down_slots<DataType::Q6_K>(
+            (const float*)act->data(),(const void*)w_dn->data(),(float*)routed->data(),
+            (const int*)idx_t->data(),(const float*)wt->data(),n_ff,n_lat,ne,k,L,stream);
+    } else if (w_dn->dtype() == DataType::Q5_K) {
+        cuda::launch_moe_expert_down_slots<DataType::Q5_K>(
+            (const float*)act->data(),(const void*)w_dn->data(),(float*)routed->data(),
+            (const int*)idx_t->data(),(const float*)wt->data(),n_ff,n_lat,ne,k,L,stream);
+    } else {
+        std::fprintf(stderr, "[olala] unsupported MoE down dtype %u\n", (unsigned)w_dn->dtype());
+        return nullptr;
+    }
 
     // 6) latent up -> n_embd
     auto out=ops::matmul_transB(routed,on_gpu(w_lu));  // [L,n_embd]

@@ -380,6 +380,18 @@ __device__ __forceinline__ float moe_dot_q8_1<DataType::Q4_K>(
 }
 
 template <>
+__device__ __forceinline__ float moe_dot_q8_1<DataType::Q5_K>(
+    const uint8_t* __restrict__ row_ptr, int bi,
+    const block_q8_1_gemv* __restrict__ x_q8_token) {
+    constexpr int q8_stride = GEMV_QR5_K * GEMV_QI5_K / GEMV_QI8_1;  // 8
+    float sum = 0.0f;
+    const block_q8_1_gemv* row_q8 = x_q8_token + (size_t)bi * q8_stride;
+    for (int iqs = 0; iqs < GEMV_QI5_K; ++iqs)
+        sum += vec_dot_q5_K_q8_1(row_ptr, row_q8, bi, iqs);
+    return sum;
+}
+
+template <>
 __device__ __forceinline__ float moe_dot_q8_1<DataType::Q6_K>(
     const uint8_t* __restrict__ row_ptr, int bi,
     const block_q8_1_gemv* __restrict__ x_q8_token) {
@@ -740,6 +752,7 @@ FORGE_INSTANTIATE_MOE_SLOTS(DataType::Q4_0)
 FORGE_INSTANTIATE_MOE_SLOTS(DataType::Q4_K)
 FORGE_INSTANTIATE_MOE_SLOTS(DataType::Q5_0)
 FORGE_INSTANTIATE_MOE_SLOTS(DataType::Q6_K)
+FORGE_INSTANTIATE_MOE_SLOTS(DataType::Q5_K)
 FORGE_INSTANTIATE_MOE_SLOTS(DataType::Q8_0)
 // phimoe: gate/up = IQ2_XS, down = IQ4_NL
 FORGE_INSTANTIATE_MOE_SLOTS(DataType::IQ2_XS)

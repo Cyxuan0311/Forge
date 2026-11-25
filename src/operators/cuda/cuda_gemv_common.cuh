@@ -255,6 +255,57 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1(
     return dm4f.x * sumf_d - dm4f.y * sumf_m;
 }
 
+// Q5_K block (256 elems, 176 bytes) x 2 Q8_1 blocks per iqs step.
+// Weight = d*scale*(lo + hi*16) - dmin*min. Moved here from cuda_gemv.cu so
+// MoE slots kernels can use it for Q5_K expert weights (Olala Q5_K_M).
+static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
+    const void* __restrict__ vbq, const block_q8_1_gemv* __restrict__ bq8_1,
+    const int& kbx, const int& iqs)
+{
+    const uint8_t* bq5_K = (const uint8_t*)vbq + kbx * 176;
+    const int bq8_offset = GEMV_QR5_K * ((iqs / 2) / (GEMV_QI8_1 / 2));
+    const float2 dm5f = __half22float2(*(const half2*)bq5_K);
+    const int* ql = (const int*)(bq5_K + 48 + 16 * bq8_offset + 4 * ((iqs / 2) % 4));
+    int vl[2] = {ql[0], ql[4]};
+    const int* qh = (const int*)(bq5_K + 16 + 4 * ((iqs / 2) % 4));
+    int vh[2] = {qh[0] >> bq8_offset, qh[4] >> bq8_offset};
+    const uint16_t* scales = (const uint16_t*)(bq5_K + 4);
+    uint16_t aux[2];
+    const int j = bq8_offset / 2;
+    {
+        const int jm = j & 1;
+        const uint32_t s0 = scales[jm + 0];
+        const uint32_t s2 = scales[jm + 2];
+        const uint32_t s4 = scales[jm + 4];
+        const uint32_t hi = (uint32_t) - (int32_t)(j >= 2);
+        aux[0] = (uint16_t)(((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
+        aux[1] = (uint16_t)(((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
+    }
+    const uint8_t* sc = (const uint8_t*)aux;
+    const uint8_t* m = sc + 2;
+    int u[2 * GEMV_QR5_K];
+    float d8[GEMV_QR5_K];
+#pragma unroll
+    for (int i = 0; i < GEMV_QR5_K; ++i) {
+        const block_q8_1_gemv* bq8i = bq8_1 + bq8_offset + i;
+        d8[i] = bq8i->ds.x;
+        const int* q8 = (const int*)bq8i->qs + ((iqs / 2) % 4);
+        u[2 * i + 0] = q8[0];
+        u[2 * i + 1] = q8[4];
+    }
+    float sumf_d = 0.0f, sumf_m = 0.0f;
+#pragma unroll
+    for (int i = 0; i < GEMV_QR5_K; ++i) {
+        const int v0i = ((vl[0] >> (4 * i)) & 0x0F0F0F0F) | (((vh[0] >> i) << 4) & 0x10101010);
+        const int v1i = ((vl[1] >> (4 * i)) & 0x0F0F0F0F) | (((vh[1] >> i) << 4) & 0x10101010);
+        const int dot1 = forge::cuda::forge_dp4a(v1i, u[2 * i + 1], forge::cuda::forge_dp4a(v0i, u[2 * i + 0], 0));
+        const int dot2 = forge::cuda::forge_dp4a(0x01010101, u[2 * i + 1], forge::cuda::forge_dp4a(0x01010101, u[2 * i + 0], 0));
+        sumf_d += d8[i] * (dot1 * sc[i]);
+        sumf_m += d8[i] * (dot2 * m[i]);
+    }
+    return dm5f.x * sumf_d - dm5f.y * sumf_m;
+}
+
 // Q6_K block (256 elems, 210 bytes) × 8 Q8_1 blocks. One call covers one iqs
 // step (iqs in 0..31); the caller iterates the iqs steps within a block.
 static __device__ __forceinline__ float vec_dot_q6_K_q8_1(

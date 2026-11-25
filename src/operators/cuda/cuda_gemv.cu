@@ -1321,73 +1321,7 @@ void launch_gemv_q8_0_q8_1_batch(const float* x, const void* q_weight, float* ou
 // Weight = d * scale * (low_nibble + high_bit*16) - dmin * min
 // ============================================================================
 
-static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
-    const void* __restrict__ vbq, const block_q8_1_gemv* __restrict__ bq8_1,
-    const int& kbx, const int& iqs)
-{
-    const uint8_t* bq5_K = (const uint8_t*)vbq + kbx * 176;
-    const int bq8_offset = GEMV_QR5_K * ((iqs / 2) / (GEMV_QI8_1 / 2));
-
-    // Read d and dmin (first 4 bytes)
-    const float2 dm5f = __half22float2(*(const half2*)bq5_K);
-
-    // Read packed low nibbles from ql (offset 48 in Q5_K block), same layout as Q4_K qs
-    const int* ql = (const int*)(bq5_K + 48 + 16 * bq8_offset + 4 * ((iqs / 2) % 4));
-    int vl[2] = {ql[0], ql[4]};
-
-    // Read packed high bits from qh (offset 16)
-    const int* qh = (const int*)(bq5_K + 16 + 4 * ((iqs / 2) % 4));
-    int vh[2] = {qh[0] >> bq8_offset, qh[4] >> bq8_offset};
-
-    // Unpack scales — canonical ggml decode (same as q4_K; llama.cpp
-    // vecdotq.cuh vec_dot_q5_K_q8_1). See the comment in
-    // vec_dot_q4_K_q8_1 (cuda_gemv_common.cuh) for why the jm/hi form is
-    // required — the previous linear-index version cross-wired sc/m.
-    const uint16_t* scales = (const uint16_t*)(bq5_K + 4);
-    uint16_t aux[2];
-    const int j = bq8_offset / 2;
-    {
-        const int  jm = j & 1;
-        const uint32_t s0 = scales[jm + 0];
-        const uint32_t s2 = scales[jm + 2];
-        const uint32_t s4 = scales[jm + 4];
-        const uint32_t hi = (uint32_t) - (int32_t)(j >= 2);
-        aux[0] = (uint16_t)(((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
-        aux[1] = (uint16_t)(((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
-    }
-    const uint8_t* sc = (const uint8_t*)aux;
-    const uint8_t* m = sc + 2;
-
-    int u[2 * GEMV_QR5_K];
-    float d8[GEMV_QR5_K];
-
-#pragma unroll
-    for (int i = 0; i < GEMV_QR5_K; ++i) {
-        const block_q8_1_gemv* bq8i = bq8_1 + bq8_offset + i;
-        d8[i] = bq8i->ds.x;
-        const int* q8 = (const int*)bq8i->qs + ((iqs / 2) % 4);
-        u[2 * i + 0] = q8[0];
-        u[2 * i + 1] = q8[4];
-    }
-
-    float sumf_d = 0.0f;
-    float sumf_m = 0.0f;
-
-#pragma unroll
-    for (int i = 0; i < GEMV_QR5_K; ++i) {
-        const int v0i = ((vl[0] >> (4 * i)) & 0x0F0F0F0F) | (((vh[0] >> i) << 4) & 0x10101010);
-        const int v1i = ((vl[1] >> (4 * i)) & 0x0F0F0F0F) | (((vh[1] >> i) << 4) & 0x10101010);
-
-        const int dot1 = forge_dp4a(v1i, u[2 * i + 1], forge_dp4a(v0i, u[2 * i + 0], 0));
-        const int dot2 = forge_dp4a(0x01010101, u[2 * i + 1], forge_dp4a(0x01010101, u[2 * i + 0], 0));
-
-        sumf_d += d8[i] * (dot1 * sc[i]);
-        sumf_m += d8[i] * (dot2 * m[i]);
-    }
-
-    return dm5f.x * sumf_d - dm5f.y * sumf_m;
-}
-
+// vec_dot_q5_K_q8_1 now lives in cuda_gemv_common.cuh (shared with MoE slots).
 __global__ void gemv_q5_k_q8_1_kernel(
     const block_q8_1_gemv* __restrict__ x_q8,
     const uint8_t* __restrict__ q_weight, float* __restrict__ out, int K, int N)
