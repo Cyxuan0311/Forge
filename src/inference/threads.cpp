@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <thread>
 #include <vector>
 
@@ -42,8 +43,8 @@ namespace forge {
 
 static constexpr int kProbeRowsDefault = 14336;  // Llama-3.1-8B FFN intermediate
 static constexpr int kProbeKDefault = 4096;      // Llama-3.1-8B hidden dim
-static constexpr int kProbeReps = 20;            // bursts per candidate (median)
-static constexpr int kProbeRounds = 3;           // rounds per candidate
+static constexpr int kProbeReps = 64;            // bursts per candidate (median)
+static constexpr int kProbeRounds = 5;           // rounds per candidate
 // Prefer the full physical count when the half-count is not clearly faster
 // (>8%). Decode interleaves non-GEMV work (norms, attention, sampling, the
 // slower Q6_K output layer) that benefits from more threads, and prefill runs
@@ -139,33 +140,40 @@ static int allowed_cpu_count() {
 }
 #endif
 
-static double gemv_ms(int threads, TensorPtr& t_in, TensorPtr& t_gate,
-                      TensorPtr& t_up) {
+// Robust burst timing: median over all bursts (not best-of-rounds, which lets
+// one lucky round pick an oversubscribed count). An idle between bursts mimics
+// decode's non-GEMV work so wake/barrier cost is included.
+static double median_burst_ms(int threads, const std::function<void()>& fn) {
     forge::cpu::set_num_threads(threads);
-    // Each matmul in real decode is a fresh short OpenMP burst with other
-    // sequential work (norms, attention, sampling) in between. Sustained
-    // best-of-N timing hides the per-burst wake-up / HT-ramp cost and
-    // mis-ranks oversubscribed counts, so we idle the pool between bursts and
-    // report the median burst time per round, taking the best of two rounds to
-    // tolerate a single catastrophically-thrashed round.
-    double best = 1e30;
-    for (int round = 0; round < kProbeRounds; ++round) {
-        std::vector<double> bursts;
-        for (int r = 0; r < kProbeReps; ++r) {
-            double t0 = now_seconds();
-            auto out = ops::matmul_transB_fused_ffn_up_q4_0(t_in, t_gate, t_up);
-            double dt = now_seconds() - t0;
-            volatile float sink = *static_cast<const float*>(out->data());
-            (void)sink;
-            bursts.push_back(dt);
-            double t1 = now_seconds();
-            while (now_seconds() - t1 < 1.0e-3) {
-            }  // idle the team like decode's non-GEMV work
-        }
-        std::sort(bursts.begin(), bursts.end());
-        best = std::min(best, bursts[bursts.size() / 2]);
+    std::vector<double> bursts;
+    bursts.reserve(kProbeReps);
+    for (int r = 0; r < kProbeReps; ++r) {
+        double t0 = now_seconds();
+        fn();
+        double dt = now_seconds() - t0;
+        bursts.push_back(dt);
+        double t1 = now_seconds();
+        while (now_seconds() - t1 < 1.0e-3) {
+        }  // idle like decode's non-GEMV work
     }
-    return best;
+    std::sort(bursts.begin(), bursts.end());
+    return bursts[bursts.size() / 2];
+}
+
+// Two proxies: Q4_0 fused FFN-up (dominant for quantized FFN models) and FP32
+// GEMV (dominant for models with FP32 SSM/router projections, e.g. SenseNova).
+// Score is the sum of medians so a thread count good for only one class loses.
+static double gemv_ms(int threads, TensorPtr& t_in, TensorPtr& t_gate,
+                       TensorPtr& t_up, TensorPtr& t_fp32) {
+    double q4 = median_burst_ms(threads, [&]{
+        auto out = ops::matmul_transB_fused_ffn_up_q4_0(t_in, t_gate, t_up);
+        volatile float sink = *static_cast<const float*>(out->data()); (void)sink;
+    });
+    double fp32 = median_burst_ms(threads, [&]{
+        auto out = ops::matmul_transB(t_in, t_fp32);
+        volatile float sink = *static_cast<const float*>(out->data()); (void)sink;
+    });
+    return q4 + fp32;
 }
 
 int detect_best_cpu_threads() {
@@ -228,6 +236,12 @@ int detect_best_cpu_threads(int hidden, int intermediate) {
         std::memcpy(&up[off], &d_half, 2);
     }
     std::vector<float> in(hidden, 0.5f);
+    // FP32 proxy: same shape as one FFN weight, FP32 (SSM-style projection).
+    auto fp32_w = std::make_shared<Tensor>(DataType::FP32,
+        std::vector<int64_t>{(int64_t)intermediate, (int64_t)hidden}, DeviceType::CPU);
+    float* fp32_data = static_cast<float*>(fp32_w->data());
+    for (size_t i = 0; i < (size_t)intermediate * hidden; ++i)
+        fp32_data[i] = float(int(i % 251) - 125) / 125.0f;
 
     TensorPtr t_in = std::make_shared<Tensor>(Tensor::from_buffer(
         in.data(), DataType::FP32, std::vector<int64_t>{1, hidden}));
@@ -241,14 +255,15 @@ int detect_best_cpu_threads(int hidden, int intermediate) {
     int best_threads = physical;
     double best_ms = 1e30;
     for (int c : candidates) {
-        double ms = gemv_ms(c, t_in, t_gate, t_up);
+        double ms = gemv_ms(c, t_in, t_gate, t_up, fp32_w);
         // Prefer the full physical count unless the half-count is clearly
         // faster (see kPreferPhysicalMargin above).
-        if (ms < best_ms * kPreferPhysicalMargin || best_threads < c) {
+        if (ms < best_ms * kPreferPhysicalMargin) {
             best_ms = ms;
             best_threads = c;
         }
     }
+    if (best_threads <= 0) best_threads = physical;
 
     // Restore the logical default; engines set the real count per call from
     // ContextParams.
