@@ -46,6 +46,28 @@ static bool split_fused_cols(const TensorPtr& fused, int split,
         cpu->copy_from(*src);
         src = cpu;
     }
+    // Quantized fused weights (SenseNova qkv_gate / beta_alpha): each output
+    // row is an independent sequence of K-blocks. When `in` is block-aligned we
+    // can split by raw byte ranges and KEEP the quantized dtype — expanding
+    // Q6_K [12288,4096] to FP32 cost 202MB/layer (8.5GB/token over 42 layers)
+    // and forced the slow FP32 GEMV. Keeping Q4_K/Q6_K lets the fast fused
+    // K-quant GEMV run on ~41MB/layer. INK_NO_QUANT_GDN_SPLIT restores the old
+    // dequantize-to-FP32 behaviour for A/B comparison.
+    if (is_quantized_type(src->dtype()) && !std::getenv("INK_NO_QUANT_GDN_SPLIT")) {
+        const int64_t bel = dtype_block_elements(src->dtype());
+        if (bel > 0 && in % bel == 0) {
+            const size_t row_bytes = compute_quantized_bytes(in, src->dtype());
+            a = std::make_shared<Tensor>(src->dtype(), std::vector<int64_t>{split, in},
+                                         DeviceType::CPU);
+            b = std::make_shared<Tensor>(src->dtype(),
+                                         std::vector<int64_t>{out_total - split, in}, DeviceType::CPU);
+            const uint8_t* s = static_cast<const uint8_t*>(src->data());
+            std::memcpy(a->data(), s, static_cast<size_t>(split) * row_bytes);
+            std::memcpy(b->data(), s + static_cast<size_t>(split) * row_bytes,
+                        static_cast<size_t>(out_total - split) * row_bytes);
+            return true;
+        }
+    }
     if (src->dtype() != DataType::FP32) {
         src = dequant_norm_to_f32(src);
         if (src->dtype() != DataType::FP32) return false;
