@@ -63,6 +63,19 @@ A/B (6-token decode, same binary, `INK_NO_FUSED_FP32_GDN` toggle):
 - 4 separate GEMVs: 1982 ms/tok
 - fused AVX2: 1253 ms/tok (1.58x faster), text identical.
 
+## Output head investigation (NOT a bottleneck — do not optimize)
+Requested: apply the fused-GEMV method to the output head. Investigation:
+- `lm_head` = Q6_K (dtype 13), shape [248320, 4096] — NOT FP32. It already
+  uses the repacked 8x8 AVX2 GEMV (`gemv_q6_K_8x8_q8_K_avx2`), the fastest path.
+- Micro-benchmark: 4096 rows in 0.207ms = 66.5 GB/s (near memory bandwidth);
+  full 248320 rows ~13ms theoretical.
+- Direct chrono measurement (no profiler): steady-state output head = **16.5ms**
+  per token (~1% of decode). The first token is 7811ms (mmap cold page faults).
+- The earlier profiler figure of 1546ms was an artifact: FORGE_PROFILING=ON
+  inflated the whole decode from ~1253ms/tok to ~3462ms/tok.
+Conclusion: output head is already optimal; no change made. Real bottleneck is
+still the per-visit control flow / GDN recurrence.
+
 ## Conclusion
 - **CPU usage: `-ngl 0` with auto threads (now 4)** — no manual tuning needed.
 - Prefill ~8-10s and decode are dominated by memory bandwidth over a 5.8 GB
