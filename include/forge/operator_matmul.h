@@ -46,6 +46,10 @@ struct FusedQkvZAlphaBeta {
     TensorPtr alpha;
     TensorPtr beta;
 };
+FusedQkvZAlphaBeta matmul_transB_fused_qkv_z_ab_fp32(const TensorPtr& input,
+                                                       const TensorPtr& wqkv, const TensorPtr& wz,
+                                                       const TensorPtr& walpha, const TensorPtr& wbeta);
+
 FusedQkvZAlphaBeta matmul_transB_fused_qkv_z_ab(const TensorPtr& input,
                                                 const TensorPtr& wqkv,
                                                 const TensorPtr& wz,

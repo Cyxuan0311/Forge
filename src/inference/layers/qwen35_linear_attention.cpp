@@ -205,10 +205,24 @@ TensorPtr Qwen35LinearAttention::apply_cpu(const TensorPtr& normed,
         alpha = fused.alpha;
         beta = fused.beta;
     } else {
-        qkv_mixed = ensure_cpu(ops::matmul_transB(normed, lw.attn_qkv()));
-        z = ensure_cpu(ops::matmul_transB(normed, lw.attn_gate()));
-        alpha = ensure_cpu(ops::matmul_transB(normed, lw.ssm_alpha()));
-        beta = ensure_cpu(ops::matmul_transB(normed, lw.ssm_beta()));
+        // FP32 GDN projections: fuse 4 separate GEMV bursts into one thread-pool
+        // region (each was ~1ms of wake/barrier overhead in CPU decode).
+        bool all_fp32 = seq_len == 1 && lw.attn_qkv() && lw.attn_gate() &&
+                        lw.ssm_alpha() && lw.ssm_beta() &&
+                        lw.attn_qkv()->dtype()==DataType::FP32 &&
+                        lw.attn_gate()->dtype()==DataType::FP32 &&
+                        lw.ssm_alpha()->dtype()==DataType::FP32 &&
+                        lw.ssm_beta()->dtype()==DataType::FP32;
+        if (all_fp32 && !std::getenv("INK_NO_FUSED_FP32_GDN")) {
+            auto fused = ops::matmul_transB_fused_qkv_z_ab_fp32(
+                ensure_cpu(normed), lw.attn_qkv(), lw.attn_gate(), lw.ssm_alpha(), lw.ssm_beta());
+            qkv_mixed = fused.qkv; z = fused.z; alpha = fused.alpha; beta = fused.beta;
+        } else {
+            qkv_mixed = ensure_cpu(ops::matmul_transB(normed, lw.attn_qkv()));
+            z = ensure_cpu(ops::matmul_transB(normed, lw.attn_gate()));
+            alpha = ensure_cpu(ops::matmul_transB(normed, lw.ssm_alpha()));
+            beta = ensure_cpu(ops::matmul_transB(normed, lw.ssm_beta()));
+        }
     }
 
     float* alpha_data = static_cast<float*>(alpha->data());

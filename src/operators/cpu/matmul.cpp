@@ -1916,6 +1916,81 @@ TensorPtr matmul_transB_fused_qkv_q4_k(const TensorPtr& input, const TensorPtr& 
     return out;
 }
 
+// FP32 4-way shared-input GEMV: compute a @ W_i^T for 4 FP32 weight matrices
+// in ONE thread-pool region (vs 4 separate parallel_for calls). Inkling/SenseNova
+// GDN projections (qkv/gate/alpha/beta) are FP32 in GGUF; each was a separate
+// ~1ms GEMV burst with wake/barrier overhead. Shared input `a` is loaded once
+// per k-block and reused across all 4 weight rows.
+FusedQkvZAlphaBeta matmul_transB_fused_qkv_z_ab_fp32(const TensorPtr& input,
+                                                     const TensorPtr& wqkv,
+                                                     const TensorPtr& wz,
+                                                     const TensorPtr& walpha,
+                                                     const TensorPtr& wbeta) {
+    if (input->device() != DeviceType::CPU)
+        throw std::runtime_error("fp32 fused qkv_z_ab is CPU-only");
+    int M = (int)input->shape()[0], K = (int)input->shape()[1];
+    int Nq=(int)wqkv->shape()[0], Nz=(int)wz->shape()[0],
+        Na=(int)walpha->shape()[0], Nb=(int)wbeta->shape()[0];
+    FusedQkvZAlphaBeta r;
+    r.qkv=std::make_shared<Tensor>(DataType::FP32,std::vector<int64_t>{M,Nq},DeviceType::CPU);
+    r.z=std::make_shared<Tensor>(DataType::FP32,std::vector<int64_t>{M,Nz},DeviceType::CPU);
+    r.alpha=std::make_shared<Tensor>(DataType::FP32,std::vector<int64_t>{M,Na},DeviceType::CPU);
+    r.beta=std::make_shared<Tensor>(DataType::FP32,std::vector<int64_t>{M,Nb},DeviceType::CPU);
+    PERF_SCOPE("matmul_transB/fused_qkv_z_ab_fp32");
+    const float* a=static_cast<const float*>(input->data());
+    const float* ws[4]={static_cast<const float*>(wqkv->data()),static_cast<const float*>(wz->data()),
+                        static_cast<const float*>(walpha->data()),static_cast<const float*>(wbeta->data())};
+    int Ns[4]={Nq,Nz,Na,Nb};
+    float* outs[4]={static_cast<float*>(r.qkv->data()),static_cast<float*>(r.z->data()),
+                    static_cast<float*>(r.alpha->data()),static_cast<float*>(r.beta->data())};
+    int total=Nq+Nz+Na+Nb;
+    // One thread-pool region over all output rows, 4-row AVX2 unroll (same
+    // pattern as gemv_fp32_transB_avx2): load `a` once, 4 accumulators.
+#ifdef USE_AVX2
+    cpu::parallel_for_chunks(total, 4, [&](int i0,int i1){
+        for(int idx=i0; idx<i1; idx+=4){
+            int rows = (idx+4<=total)?4:(total-idx);
+            const float* br[4];
+            float* ou[4];
+            for(int j=0;j<4;++j){
+                int g=idx+j, w=0, rem=g;
+                while(w<4 && rem>=Ns[w]){rem-=Ns[w];++w;}
+                br[j]=(w<4)?ws[w]+(size_t)rem*K:nullptr;
+                ou[j]=(w<4)?outs[w]+rem:nullptr;
+            }
+            __m256 acc0=_mm256_setzero_ps(),acc1=_mm256_setzero_ps(),
+                   acc2=_mm256_setzero_ps(),acc3=_mm256_setzero_ps();
+            for(int k=0;k+8<=K;k+=8){
+                __m256 av=_mm256_loadu_ps(a+k);
+                acc0=_mm256_fmadd_ps(av,_mm256_loadu_ps(br[0]+k),acc0);
+                if(rows>1) acc1=_mm256_fmadd_ps(av,_mm256_loadu_ps(br[1]+k),acc1);
+                if(rows>2) acc2=_mm256_fmadd_ps(av,_mm256_loadu_ps(br[2]+k),acc2);
+                if(rows>3) acc3=_mm256_fmadd_ps(av,_mm256_loadu_ps(br[3]+k),acc3);
+            }
+            for(int j=0;j<rows;++j){
+                __m256 acc = j==0?acc0:(j==1?acc1:(j==2?acc2:acc3));
+                float s=cpu::hsum_avx2(acc);
+                for(int k=(K/8)*8;k<K;++k) s+=a[k]*br[j][k];
+                ou[j][0]=s;
+            }
+        }
+    });
+#else
+    cpu::parallel_for_chunks(total, 4, [&](int i0,int i1){
+        for(int idx=i0; idx<i1; ++idx){
+            int w=0; int rem=idx;
+            while(w<4 && rem>=Ns[w]){rem-=Ns[w];++w;}
+            if(w>=4) break;
+            const float* brow=ws[w]+(size_t)rem*K;
+            float sum=0.f;
+            for(int k=0;k<K;++k) sum+=a[k]*brow[k];
+            outs[w][rem]=sum;
+        }
+    });
+#endif
+    return r;
+}
+
 FusedQkvZAlphaBeta matmul_transB_fused_qkv_z_ab(const TensorPtr& input,
                                                 const TensorPtr& wqkv,
                                                 const TensorPtr& wz,
