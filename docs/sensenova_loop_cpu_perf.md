@@ -95,6 +95,23 @@ activation quantization (standard for quantized inference). CUDA `-ngl 8`
 also validated (353 ms/tok). Unit test proves Q4_K/Q6_K row slicing is
 dequantization bit-exact. All 88 tests pass.
 
+## Update 4 (rejected): GDN repack 8x8 — no worthwhile gain
+Tried to apply the output-head repacked-8x8 trick to GDN projections.
+Robust interleaved micro-benchmark (25 trials, median, valid fp16 scales,
+SenseNova shapes qkv=[8192,4096], z=[4096,4096], alpha/beta=[32,4096]):
+
+| variant | Q4_K | Q6_K |
+|---|---|---|
+| current fused per-row | 0.780 ms | 1.020 ms |
+| 2x separate 8x8 (qkv, z) | 0.888 ms (0.88x) | 1.205 ms (0.85x) |
+| 1x 8x8 on concatenated repacked | 0.715 ms (1.09x) | 1.247 ms (0.82x) |
+
+Only the single-call concatenated Q4_K variant is faster (~9%), and it needs
+an extra ~840MB repacked concat cache plus model-load plumbing — ~1% overall
+decode gain. Q6_K gets slower. **Rejected**; per-row fused kernel stays.
+Earlier apparent 2x gains were artifacts of invalid (subnormal) fp16 scales
+in the benchmark and of high run-to-run variance.
+
 ## Conclusion
 - **CPU usage: `-ngl 0` with auto threads (now 4)** — no manual tuning needed.
 - After commit 02cad37, CPU decode is ~305 ms/tok (3.3 tok/s) — comparable to
