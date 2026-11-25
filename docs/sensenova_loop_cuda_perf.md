@@ -45,6 +45,16 @@ free), `headroom` down to 0, and boundary transfers grow.
 5. **loop alias layers to GPU** (tried before this investigation): negative —
    GDN single-token CUDA recurrence has many small kernels, slower than CPU
    scalar loop. See sensenova_loop_integration_plan.md. Do not retry.
+6. **GDN kernel fusion** ( Nov 2026): built two fused CUDA kernels with
+   bit-exact CPU-parity tests:
+   - silu_split + L2norm(q,k) -> 1 kernel: SLOWER (342 vs 313 ms/tok) —
+     more blocks with per-block reduction than the 3 separate tuned kernels.
+   - gated_delta_net + gated_norm -> 1 kernel: bit-exact output/state, but
+     ~0-1% gain (noise) at n=6 and n=16 — the saved launch is offset by the
+     fused kernel's in-block RMS reduction.
+   Both REVERTED. Conclusion: the existing GDN kernels are already well-tuned;
+   kernel launch count is NOT the bottleneck (nsys 20% launch time is real
+   work). Do not retry naive fusion.
 
 ## Why further gains are hard
 - Model 5.8GB on a 6GB card: only ~2.2GB VRAM free at -ngl 8, so more
