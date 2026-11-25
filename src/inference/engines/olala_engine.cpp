@@ -102,22 +102,27 @@ TensorPtr OlalaEngine::forward_request(const ForwardRequest& req) {
         const bool is_m = (i < (int)cfg.layer_types.size()) && cfg.layer_types[i] == 'M';
 
         TensorPtr y_mixer;
-        if (is_m)
+        if (is_m) {
+            PERF_SCOPE("olala/mamba3");
             y_mixer = mamba3_.apply(hidden, lctx);
-        else
+        } else {
+            PERF_SCOPE("olala/v_attn");
             y_mixer = v_attn_.apply(hidden, lctx);
+        }
         if (!y_mixer) { std::fprintf(stderr, "[Olala] layer %d mixer failed\n", i); return nullptr; }
 
         // Geodesic #1: residual = hidden, g = y_mixer
         auto gs = lw.get("geo_mixer_scale"), gb = lw.get("geo_mixer_bias");
-        auto post_mixer = olala_geodesic(hidden, y_mixer, gs, gb, i);
+        TensorPtr post_mixer;
+        { PERF_SCOPE("olala/geodesic1"); post_mixer = olala_geodesic(hidden, y_mixer, gs, gb, i); }
         if (!post_mixer) return nullptr;
 
         // MoE + geodesic #2
-        auto y_mlp = olala_moe(post_mixer, lctx);
+        TensorPtr y_mlp;
+        { PERF_SCOPE("olala/moe"); y_mlp = olala_moe(post_mixer, lctx); }
         if (!y_mlp) { std::fprintf(stderr, "[Olala] layer %d MoE failed\n", i); return nullptr; }
         auto gs2 = lw.get("geo_mlp_scale"), gb2 = lw.get("geo_mlp_bias");
-        hidden = olala_geodesic(post_mixer, y_mlp, gs2, gb2, i);
+        { PERF_SCOPE("olala/geodesic2"); hidden = olala_geodesic(post_mixer, y_mlp, gs2, gb2, i); }
         if (!hidden) return nullptr;
         if (std::getenv("OLALA_LAYER_DUMP")) {
             auto hc = ensure_cpu(hidden);

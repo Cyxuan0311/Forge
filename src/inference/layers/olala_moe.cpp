@@ -1,4 +1,5 @@
 #include "forge/inference/layers/olala_moe.h"
+#include "forge/perf_profiler.h"
 
 #ifdef USE_CUDA
 #include <cuda_runtime.h>
@@ -356,23 +357,26 @@ TensorPtr olala_moe_cuda(const TensorPtr& x_in, const LayerExecutionContext& lct
     auto idx_t=std::make_shared<Tensor>(DataType::INT32,std::vector<int64_t>{(int64_t)L*k},DeviceType::CUDA);
     auto wt=mg({(int64_t)L*k});
     auto rb_g=on_gpu(rb);
+    { PERF_SCOPE("olala/moe_router");
     cuda::launch_moe_router_sigmoid((const float*)logits->data(),(const float*)rb_g->data(),
-        (int*)idx_t->data(),(float*)wt->data(),ne,k,1,0,1,w_scale,L,stream);
+        (int*)idx_t->data(),(float*)wt->data(),ne,k,1,0,1,w_scale,L,stream); }
 
     // 3) expert up: reuse gateup slots with gate=up (same Q8_0 weights).
     // out_gate is dummy, out_up holds per-slot up results [L*k, n_ff].
     auto dummy=mg({(int64_t)L*k*n_ff});
     auto upslots=mg({(int64_t)L*k*n_ff});
+    { PERF_SCOPE("olala/moe_expert_up");
     cuda::launch_moe_expert_gateup_slots<DataType::Q8_0>(
         (const float*)lat->data(), (const void*)w_up->data(), (const void*)w_up->data(),
         (float*)dummy->data(), (float*)upslots->data(), (const int*)idx_t->data(),
-        n_lat,n_ff,ne,k,L,stream);
+        n_lat,n_ff,ne,k,L,stream); }
 
     // 4) relu2 per slot
     auto act=mg({(int64_t)L*k*n_ff});
     cuda::launch_olala_relu2((const float*)upslots->data(),(float*)act->data(),(int)(L*k*n_ff),stream);
 
-    // 5) expert down (Q6_K): per-slot input, weighted accumulate into [L,n_lat]
+    // 5) expert down: per-slot input, weighted accumulate into [L,n_lat]
+    PERF_SCOPE("olala/moe_expert_down");
     auto routed=mg({(int64_t)L,(int64_t)n_lat});
     cudaMemsetAsync(routed->data(),0,(size_t)L*n_lat*sizeof(float),stream);
     // Olala Q5_K_M mixes Q6_K (early blocks) and Q5_K (later blocks) expert

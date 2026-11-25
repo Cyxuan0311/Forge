@@ -10,6 +10,7 @@
 #include "forge/inference/layer_execution_context.h"
 #include "forge/inference/layers/olala_mamba3_memory.h"
 #include "forge/model.h"
+#include <unordered_map>
 
 namespace forge {
 
@@ -24,6 +25,13 @@ private:
     TensorPtr apply_cuda(const TensorPtr& normed, const LayerExecutionContext& lctx);
 #endif
     OlalaMamba3Memory& memory_;
+#ifdef USE_CUDA
+    // Cached FP32 device copies of the small per-layer helper weights
+    // (ssm_b/c_norm, biases, mimo x/z/o, dt_bias, d). These are immutable
+    // after model load; re-dequantizing + re-uploading them on every token
+    // cost ~14ms/token. Keyed by the source tensor's data pointer.
+    std::unordered_map<const void*, TensorPtr> f32_gpu_cache_;
+#endif
 };
 
 }  // namespace forge
