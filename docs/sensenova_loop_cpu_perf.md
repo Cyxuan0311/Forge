@@ -73,11 +73,32 @@ Requested: apply the fused-GEMV method to the output head. Investigation:
   per token (~1% of decode). The first token is 7811ms (mmap cold page faults).
 - The earlier profiler figure of 1546ms was an artifact: FORGE_PROFILING=ON
   inflated the whole decode from ~1253ms/tok to ~3462ms/tok.
-Conclusion: output head is already optimal; no change made. Real bottleneck is
-still the per-visit control flow / GDN recurrence.
+Conclusion: output head is already optimal; no change made.
+
+## Update 3 (commit 02cad37): keep GDN weights quantized (2.7x) — biggest win
+Cross-layer batching of the 42 GDN visits is impossible (each layer's input is
+the previous layer's output). The real cost was elsewhere: `split_fused_cols`
+dequantized the fused GGUF tensors `attn_qkv_gate` [12288,4096] (Q4_K/Q6_K) and
+`beta_alpha` [64,4096] into **FP32 views** — ~202MB per layer instead of ~41MB,
+so 42 layers read 8.5GB of FP32 weights per token through the FP32 GEMV.
+
+Each output row is an independent sequence of K-blocks, and K=4096 is
+block-aligned (16 blocks), so the fused tensors can be split by raw byte ranges
+with the dtype preserved. The existing fused K-quant GEMV then runs
+automatically. `INK_NO_QUANT_GDN_SPLIT=1` restores the old FP32 path.
+
+A/B (24-token decode, same binary):
+- FP32 split: 835.7 ms/tok
+- **quantized split: 305.0 ms/tok (2.74x faster)**
+Text identical for 21/24 tokens; the tail differs slightly due to q8_K
+activation quantization (standard for quantized inference). CUDA `-ngl 8`
+also validated (353 ms/tok). Unit test proves Q4_K/Q6_K row slicing is
+dequantization bit-exact. All 88 tests pass.
 
 ## Conclusion
 - **CPU usage: `-ngl 0` with auto threads (now 4)** — no manual tuning needed.
-- Prefill ~8-10s and decode are dominated by memory bandwidth over a 5.8 GB
-  model; CPU decode cannot approach CUDA's ~3.3 tok/s on this hardware.
-- Prefer `-ngl 8` (CUDA) for any real generation; CPU is fallback only.
+- After commit 02cad37, CPU decode is ~305 ms/tok (3.3 tok/s) — comparable to
+  CUDA (~353 ms/tok on this 6GB GPU). Prefill is still faster on CUDA (~1.1s
+  vs ~2.5s for an 18-token prompt).
+- Cumulative CPU speedups: thread-probe fix 3.2x, FP32 GDN fusion 1.58x,
+  quantized GDN weights 2.74x.
