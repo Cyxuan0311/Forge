@@ -1,0 +1,48 @@
+# SenseNova-Loop-9B CPU Performance Investigation (Nov 2026)
+
+## CPU baseline (`-ngl 0`, default auto threads = 8)
+- prefill ~7.8-9.7s (1 token), decode ~476-800 ms/tok. Very slow.
+- `FORGE_PERF_DECODE=1` profile (3 decode tokens, 1903ms total):
+
+| operator | total | avg | share |
+|---|---|---|---|
+| `decode/forward` | 1903ms | 634ms | (total) |
+| `matmul_transB/fp32_gemv_avx2` | 515ms (504 calls) | 1.02ms | 27% |
+| `layer/ffn` | 503ms (24) | 20.9ms | 26% |
+| `matmul_transB/ffn_down_residual_q6_k` | 455ms (15) | **30.3ms** | 24% |
+| `matmul_transB/q4_k_gemm_8x8_repacked` | 372ms (624) | 0.6ms | 20% |
+| `matmul_transB/q6_k_gemm` | 123ms (81) | 1.5ms | 6% |
+| rms_norm / silu / qk_dot | <20ms total | | <2% |
+
+## BIGGEST FINDING: thread count (2.4x speedup!)
+The SSM/GDN projection weights are **FP32** in this GGUF (`attn_qkv`,
+`attn_gate`, `ssm_alpha/beta/dt/a/norm/conv1d` all dtype=0), so decode runs
+hundreds of small **memory-bandwidth-bound FP32 GEMVs**. More threads only add
+wake/barrier + L3 contention. Auto-detection picks 8 (physical cores) using a
+Q4_0 FFN-up proxy kernel that does NOT match this model's real bottleneck.
+
+`-ngl 0` decode (12 tokens, same prompt):
+| threads | decode | per-token |
+|---|---|---|
+| **2** | **13003 ms** | 1083 ms |
+| 8 (auto) | 31785 ms | 2649 ms |
+
+**Use `-t 2` — 2.4x faster than auto.** Shorter prompts show the same ratio
+(T=2 1907ms vs T=8 2487ms for 4 tokens; T=1 single-thread is much worse at
+7339ms for 8 tokens, so 2 is the sweet spot, not 1).
+
+## Why code-level fixes did NOT help (do not retry)
+- The thread-probe candidates are `{physical/2, physical}` = {4, 8}; adding
+  `physical/4`=2 did not change the probe's choice (its Q4_0 FFN-up proxy still
+  ranks 8 fastest). Changing the global probe would affect ALL architectures —
+  not worth the risk for one model. **`-t 2` is the safe, targeted solution.**
+- FFN/Q6_K/FP32 GEMVs are already hand-tuned AVX2 and bandwidth-bound; no
+  allocation or kernel-launch waste remains to remove (see CUDA perf doc).
+- `USE_OPENBLAS=OFF`; no system pkg-config OpenBLAS installed. cblas_sgemm
+  would not help M=1 GEMV anyway.
+
+## Conclusion
+- **CPU usage recommendation: `-ngl 0 -t 2`** (~2.4x faster than default).
+- Prefill ~8-10s and decode are dominated by memory bandwidth over a 5.8 GB
+  model; CPU decode cannot approach CUDA's ~3.3 tok/s on this hardware.
+- Prefer `-ngl 8` (CUDA) for any real generation; CPU is fallback only.
