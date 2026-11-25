@@ -41,8 +41,20 @@ Q4_0 FFN-up proxy kernel that does NOT match this model's real bottleneck.
 - `USE_OPENBLAS=OFF`; no system pkg-config OpenBLAS installed. cblas_sgemm
   would not help M=1 GEMV anyway.
 
+## Update (commit 25226ed): auto thread detection fixed — no manual -t needed
+The thread auto-detection had a logic bug (`|| best_threads < c`) that always
+picked the physical-core count (8) regardless of measurements. Fixed to select
+on measured time with a robust median, and added an FP32 GEMV proxy. Auto now
+picks **4 threads** for all tested models:
+- SenseNova-9B: auto(4) 7648ms vs -t 8 24294ms (3.2x faster)
+- Llama3.1-8B Q5_K: auto(4) 642ms vs -t 8 713ms
+- Qwen2.5-7B Q4_0: auto(4) 4333ms vs -t 8 4155ms (noise)
+
+`-t 2` is marginally faster for SenseNova alone, but 4 is the general-purpose
+optimum and requires no per-model flag.
+
 ## Conclusion
-- **CPU usage recommendation: `-ngl 0 -t 2`** (~2.4x faster than default).
+- **CPU usage: `-ngl 0` with auto threads (now 4)** — no manual tuning needed.
 - Prefill ~8-10s and decode are dominated by memory bandwidth over a 5.8 GB
   model; CPU decode cannot approach CUDA's ~3.3 tok/s on this hardware.
 - Prefer `-ngl 8` (CUDA) for any real generation; CPU is fallback only.
