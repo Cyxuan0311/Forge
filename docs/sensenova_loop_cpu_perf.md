@@ -53,6 +53,16 @@ picks **4 threads** for all tested models:
 `-t 2` is marginally faster for SenseNova alone, but 4 is the general-purpose
 optimum and requires no per-model flag.
 
+## Update 2 (commit 52a49c0): fused FP32 GDN projections (1.58x)
+Profile showed 504 `fp32_gemv_avx2` calls (515ms, 27%): the GDN qkv/gate/
+alpha/beta projections are FP32 in GGUF, so CPU decode did 4 separate GEMV
+bursts per GDN layer. Added `matmul_transB_fused_qkv_z_ab_fp32`: one thread
+region, 4-row AVX2 FMA unroll, shared activation loads. Bit-exact parity test.
+
+A/B (6-token decode, same binary, `INK_NO_FUSED_FP32_GDN` toggle):
+- 4 separate GEMVs: 1982 ms/tok
+- fused AVX2: 1253 ms/tok (1.58x faster), text identical.
+
 ## Conclusion
 - **CPU usage: `-ngl 0` with auto threads (now 4)** — no manual tuning needed.
 - Prefill ~8-10s and decode are dominated by memory bandwidth over a 5.8 GB
