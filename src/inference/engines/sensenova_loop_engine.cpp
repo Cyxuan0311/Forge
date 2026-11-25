@@ -107,11 +107,12 @@ void SensenovaLoopEngine::mhcSublayer(TensorPtr& a, TensorPtr& b, int layer_idx,
     // route -> packed [seq, d+6]
     auto packed = std::make_shared<Tensor>(DataType::FP32,
                                            std::vector<int64_t>{seq, d + 6}, dev.type);
-    ops::mhc_route(static_cast<const float*>(a->data()),
-                   static_cast<const float*>(b->data()),
-                   static_cast<const float*>(w_dev->data()),
-                   static_cast<const float*>(bias_dev->data()),
-                   static_cast<float*>(packed->data()), seq, static_cast<int>(d), dev.type);
+    { PERF_SCOPE("mhc/route_only");
+      ops::mhc_route(static_cast<const float*>(a->data()),
+                     static_cast<const float*>(b->data()),
+                     static_cast<const float*>(w_dev->data()),
+                     static_cast<const float*>(bias_dev->data()),
+                     static_cast<float*>(packed->data()), seq, static_cast<int>(d), dev.type); }
 
     // routed branch = packed[:, 0:d] — a strided slice; compact before use.
     auto branch = extract_cols(packed, 0, d);
@@ -120,6 +121,7 @@ void SensenovaLoopEngine::mhcSublayer(TensorPtr& a, TensorPtr& b, int layer_idx,
 
     TensorPtr sub_out;
     if (is_attn) {
+        PERF_SCOPE("mhc/attn_sublayer");
         auto lctx = make_layer_context(layer_idx, req, dev);
         const auto& lw = lctx.weights;
         if (lw.layer_type == LayerType::FullAttention)
@@ -127,6 +129,7 @@ void SensenovaLoopEngine::mhcSublayer(TensorPtr& a, TensorPtr& b, int layer_idx,
         else
             sub_out = linear_attention_.apply(x, lctx);
     } else {
+        PERF_SCOPE("mhc/ffn_sublayer");
         // SwiGLU FFN on the normed branch (no residual here; merge handles it).
         auto lctx = make_layer_context(layer_idx, req, dev);
         const auto& lw = lctx.weights;

@@ -311,12 +311,13 @@ TensorPtr Qwen35LinearAttention::apply_cpu(const TensorPtr& normed,
     float* dn_out_data = static_cast<float*>(delta_net_out->data());
     float* state = memory_.ssm_state_cpu(seq_id, layer_idx);
 
-    for (int s = 0; s < seq_len; ++s) {
-        gated_delta_net_step(q_conv_data + s * key_dim, k_conv_data + s * key_dim,
-                             v_conv_data + s * value_dim, alpha_data + s * num_v_heads,
-                             beta_data + s * num_v_heads, state, dn_out_data + s * value_dim,
-                             head_k_dim, head_v_dim, num_k_heads, num_v_heads);
-    }
+    { PERF_SCOPE("gdn/recurrence_only");
+      for (int s = 0; s < seq_len; ++s) {
+          gated_delta_net_step(q_conv_data + s * key_dim, k_conv_data + s * key_dim,
+                               v_conv_data + s * value_dim, alpha_data + s * num_v_heads,
+                               beta_data + s * num_v_heads, state, dn_out_data + s * value_dim,
+                               head_k_dim, head_v_dim, num_k_heads, num_v_heads);
+      } }
 
     // gated norm: per-head RMSNorm + SiLU(z)
     const float* z_data = static_cast<const float*>(z->data());
