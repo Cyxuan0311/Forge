@@ -47,3 +47,14 @@ greedy output on the test prompt.
   only lever with a large remaining payoff, but no such file is present.
 - Kernel fusions (QKV+RoPE): profile shows rope cost is mostly launch overhead,
   already addressed by CUDA Graph; not worth the complexity.
+
+## CPU optimization (commit 47092a6)
+CPU profile (`-ngl 0`): `layer/ffn` = 72% of decode, `ffn_up` 161ms/tok. The
+CPU Q4_K fused gate+up was disabled because its old kernel used per-row dots
+(no 8x8 repack). Added `gemv_q4_K_8x8_q8_K_avx2_dual` — one Q8_K activation
+quantization + one thread region for both gate and up repacked-8x8 matrices,
+then SiLU(gate)*up. `FORGE_NO_FUSED_Q4K_FFN_UP=1` restores the old path.
+
+A/B (8-token, 3 interleaved rounds): 239.1/239.3/227.9 -> 208.9/216.7/197.2
+ms/tok (~1.12x). 20-token output identical; bit-exact parity test (max diff 0).
+All 89 tests pass.
