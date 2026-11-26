@@ -76,3 +76,14 @@ projection; `OLALA_NO_Q5K_EXPERT=1` restores the fallback.
 
 A/B (8-token decode, same binary): 256.0/205.6 -> 176.7/178.9 ms/tok
 (1.3-1.45x), identical output. All 88 tests pass.
+
+## CPU expert GEMV fusion (commit 5a39645)
+Each layer's k=6 experts each ran up+down as separate GEMVs (12 thread-pool
+regions per layer, 2k activation quantizations). `fused_expert_gemvs()`
+quantizes the shared latent once, runs all k up GEMVs (Q8_0) in one
+`parallel_for_chunks` region, then relu2 + per-expert Q8_K quantization, then
+all k down GEMVs (Q5_K/Q6_K) in a second region — 2 regions instead of 12.
+`OLALA_NO_FUSED_EXPERTS=1` restores the old path.
+
+A/B (8-token, 3 interleaved rounds): unfused 184.1/193.0/204.3 -> fused
+160.6/166.6/183.9 ms/tok (~1.15x). 20-token greedy output identical.
