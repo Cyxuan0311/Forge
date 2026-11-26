@@ -65,3 +65,14 @@ dequant). Caching the FP32 device copies (keyed by source pointer) cut
 
 Note: moving lm_head to GPU (`FORGE_OUTPUT_HEAD_GPU`) was tried and REJECTED —
 it pushed VRAM over the limit and slowed mamba3 to ~116ms/tok.
+
+## CPU optimization (commit 8e89848)
+CPU operator profile (`-ngl 0`, FORGE_PERF_CUDA_EVENTS): `olala/moe` = 78% of
+decode (~394ms/tok profiled). Root cause: `gemv_quant()` supported Q8_0 (up)
+and Q6_K (down) only, but `ffn_down_exps` is Q5_K in half the layers. Those
+hit the FP32 fallback — dequantizing a 384x768 expert slab on every token.
+Use `ops::gemv_q5_k_transB_avx2` (Q8_K activation + AVX2 dot) for the down
+projection; `OLALA_NO_Q5K_EXPERT=1` restores the fallback.
+
+A/B (8-token decode, same binary): 256.0/205.6 -> 176.7/178.9 ms/tok
+(1.3-1.45x), identical output. All 88 tests pass.
