@@ -184,6 +184,9 @@ bool gemv_quant(DataType dt, const void* w, const float* x, float* y, int K, int
             cpu::gemv_q8_0_maddubs_transB_avx2(x, qb, y, 1, K, N); return true;
         case DataType::Q6_K:
             cpu::gemv_q6_K_transB_avx2(x, qb, y, 1, K, N); return true;
+        case DataType::Q5_K:
+            if (std::getenv("OLALA_NO_Q5K_EXPERT")) return false;
+            ops::gemv_q5_k_transB_avx2(x, qb, y, 1, K, N); return true;
         default:
             return false;  // caller falls back to FP32 dequant
     }
@@ -283,6 +286,7 @@ TensorPtr olala_moe(const TensorPtr& x_in, const LayerExecutionContext& lctx) {
         std::vector<float> routed(n_lat, 0.0f);
         const float* latr = lat.data() + (size_t)t*n_lat;
         std::vector<float> upbuf(n_ff), dnplace(n_lat), tmp(n_ff);
+        PERF_SCOPE("olala/moe_experts_cpu");
         for (int i = 0; i < k; ++i) {
             int e = sel[i];
             const uint8_t* Wup = up_q + (size_t)e*up_slab_bytes;
