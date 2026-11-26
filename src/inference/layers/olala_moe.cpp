@@ -165,6 +165,64 @@ std::vector<float> to_f32_nd(const TensorPtr& t) {
     return v;
 }
 
+#ifdef USE_AVX2
+// Fused top-k expert up+down GEMVs in just TWO thread-pool regions (instead
+// of 2*k separate ones), with the latent activation quantized ONCE and reused
+// across all experts. Each expert's up/down slabs are independent, so work is
+// parallelized over (expert, output-row) pairs.
+//   up:   Q8_0 [n_ff, n_lat] slab @ latr        -> upbuf, then relu2 -> tmp
+//   down: Q5_K/Q6_K [n_lat, n_ff] slab @ tmp   -> dnplace, weighted sum
+static void fused_expert_gemvs(const std::vector<int>& sel, const std::vector<float>& wt,
+                               const float* latr, const uint8_t* up_q, size_t up_slab_bytes,
+                               const uint8_t* dn_q, size_t dn_slab_bytes, DataType dn_dt,
+                               int k, int n_lat, int n_ff, float* routed) {
+    constexpr int Q8_0_BLOCK = 32, Q8_0_BYTES = 34, QK = 256;
+    const int nb32 = (n_lat + Q8_0_BLOCK - 1) / Q8_0_BLOCK;
+    const int nbK = (n_ff + QK - 1) / QK;
+    const int dn_bs = (dn_dt == DataType::Q6_K) ? 210 : 176;
+    const size_t up_row = (size_t)nb32 * Q8_0_BYTES;
+    const size_t dn_row = (size_t)nbK * dn_bs;
+
+    // 1) latent -> Q8_0 activation, quantized ONCE for all experts
+    cpu::scratch_vec<cpu::block_q8_0_act> q8_lat(nb32);
+    cpu::quantize_row_q8_0_act(latr, q8_lat.data(), n_lat);
+
+    std::vector<float> upbuf((size_t)k * n_ff);
+    cpu::parallel_for_chunks(k * n_ff, 64, [&](int lo, int hi) {
+        for (int idx = lo; idx < hi; ++idx) {
+            int e = idx / n_ff, j = idx % n_ff;
+            const uint8_t* wr = up_q + (size_t)sel[e] * up_slab_bytes + (size_t)j * up_row;
+            upbuf[idx] = cpu::vec_dot_q8_0_q8_0_avx2(wr, q8_lat.data(), nb32);
+        }
+    });
+
+    // 2) relu2 + per-expert Q8_K activation (tiny, serial between regions)
+    cpu::scratch_vec<cpu::block_q8_K> q8_tmp((size_t)k * nbK);
+    std::vector<float> tmp(n_ff);
+    for (int e = 0; e < k; ++e) {
+        const float* ue = upbuf.data() + (size_t)e * n_ff;
+        for (int j = 0; j < n_ff; ++j) { float r = ue[j] > 0 ? ue[j] : 0; tmp[j] = r * r; }
+        cpu::quantize_row_q8_K(tmp.data(), q8_tmp.data() + (size_t)e * nbK, n_ff);
+    }
+
+    // 3) down GEMVs for all experts in ONE thread region
+    std::vector<float> dn((size_t)k * n_lat);
+    cpu::parallel_for_chunks(k * n_lat, 64, [&](int lo, int hi) {
+        for (int idx = lo; idx < hi; ++idx) {
+            int e = idx / n_lat, i = idx % n_lat;
+            const uint8_t* wr = dn_q + (size_t)sel[e] * dn_slab_bytes + (size_t)i * dn_row;
+            const cpu::block_q8_K* q8 = q8_tmp.data() + (size_t)e * nbK;
+            dn[idx] = (dn_dt == DataType::Q6_K) ? cpu::dot_q6_K_q8_K_avx2(wr, q8, nbK)
+                                                : cpu::dot_q5_K_q8_K_avx2(wr, q8, nbK);
+        }
+    });
+
+    for (int e = 0; e < k; ++e)
+        for (int i = 0; i < n_lat; ++i)
+            routed[i] += wt[e] * dn[(size_t)e * n_lat + i];
+}
+#endif  // USE_AVX2
+
 // y[r] = sum_k W[r,k]*x[k], W is FP32 [rows, K] contiguous.
 void gemv(const float* W, const float* x, float* y, int rows, int K) {
     cpu::parallel_for(rows, [&](int r) {
@@ -287,6 +345,14 @@ TensorPtr olala_moe(const TensorPtr& x_in, const LayerExecutionContext& lctx) {
         const float* latr = lat.data() + (size_t)t*n_lat;
         std::vector<float> upbuf(n_ff), dnplace(n_lat), tmp(n_ff);
         PERF_SCOPE("olala/moe_experts_cpu");
+#ifdef USE_AVX2
+        if (!std::getenv("OLALA_NO_FUSED_EXPERTS") &&
+            w_up_cpu->dtype() == DataType::Q8_0 &&
+            (w_dn_cpu->dtype() == DataType::Q5_K || w_dn_cpu->dtype() == DataType::Q6_K)) {
+            fused_expert_gemvs(sel, wt, latr, up_q, up_slab_bytes, dn_q, dn_slab_bytes,
+                               w_dn_cpu->dtype(), k, n_lat, n_ff, routed.data());
+        } else
+#endif
         for (int i = 0; i < k; ++i) {
             int e = sel[i];
             const uint8_t* Wup = up_q + (size_t)e*up_slab_bytes;
