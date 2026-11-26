@@ -42,6 +42,7 @@ Xing4_0Engine::Xing4_0Engine(Model& model, InferenceContext& ctx)
     : TransformerEngine(model, ctx),
       mhc_(model.config().hc_sinkhorn_iters, model.config().rms_norm_eps,
            model.config().hidden_dim) {
+    use_mhc_ = (model.config().hc_count == 4);
     if (!init_weights())
         throw std::runtime_error("Xing4_0Engine: failed to initialize weights");
     n_layers_ = model_.config().num_layers;
@@ -129,9 +130,10 @@ TensorPtr Xing4_0Engine::forward_request(const ForwardRequest& req) {
     }
 
     // mHC: replicate the embedding across the 4 residual streams [nt, 4*H].
-    hidden = mhc_.expand(hidden, first_dev.type);
-    if (!hidden)
-        return nullptr;
+    if (use_mhc_) {
+        hidden = mhc_.expand(hidden, first_dev.type);
+        if (!hidden) return nullptr;
+    }
 
     for (int layer = 0; layer < n_layers_; ++layer) {
         DeviceTarget layer_dev = layer_device_target(layer);
@@ -149,9 +151,10 @@ TensorPtr Xing4_0Engine::forward_request(const ForwardRequest& req) {
 
     // Average the residual streams -> single stream for the head.
     DeviceTarget last_dev = layer_device_target(n_layers_ - 1);
-    hidden = mhc_.mean(hidden, last_dev.type);
-    if (!hidden)
-        return nullptr;
+    if (use_mhc_) {
+        hidden = mhc_.mean(hidden, last_dev.type);
+        if (!hidden) return nullptr;
+    }
 
     auto output_norm = weights_.output_norm;
     if (output_norm && hidden->device() != output_norm->device())
@@ -286,6 +289,20 @@ TensorPtr Xing4_0Engine::forward_layer(const TensorPtr& hidden,
     const DeviceType dev = lctx.device.type;
     const auto& lw = lctx.weights;
 
+    if (!use_mhc_) {
+        // deepseek2: plain residual (no hyper-connections).
+        TensorPtr normed = ops::rms_norm(hidden, lw.attn_norm(), lctx.config.rms_norm_eps);
+        TensorPtr attn_out = apply_mla(normed, lctx);
+        if (!attn_out) return nullptr;
+        TensorPtr h1 = ops::add(hidden, attn_out);
+        normed = ops::rms_norm(h1, lw.ffn_norm(), lctx.config.rms_norm_eps);
+        TensorPtr ffn_out = (lctx.layer_idx < lctx.config.leading_dense_block_count)
+                                ? apply_dense_ffn(normed, lctx)
+                                : apply_moe_ffn(normed, lctx);
+        if (!ffn_out) return nullptr;
+        return ops::add(h1, ffn_out);
+    }
+
     // hidden is the 4-way residual stream [nt, 4H].
     TensorPtr x4 = hidden;
 
@@ -368,8 +385,9 @@ TensorPtr Xing4_0Engine::apply_mla(const TensorPtr& normed, const LayerExecution
     const int seq_id = lctx.seq_id();
     const int layer_idx = lctx.layer_idx;
 
-    if (!lw.wq_a() || !lw.wq_b() || !lw.attn_q_a_norm() || !lw.kv_a_proj() ||
-        !lw.kv_a_norm() || !lw.attn_k_b() || !lw.attn_v_b() || !lw.wo()) {
+    const bool has_full_q = (!lw.wq_a() && lw.wq());
+    if ((!has_full_q && (!lw.wq_a() || !lw.wq_b() || !lw.attn_q_a_norm())) ||
+        !lw.kv_a_proj() || !lw.kv_a_norm() || !lw.attn_k_b() || !lw.attn_v_b() || !lw.wo()) {
         LOG_ERROR("Xing4_0Engine: MLA layer " + std::to_string(layer_idx) +
                   " missing required weights");
         return nullptr;
@@ -407,15 +425,19 @@ TensorPtr Xing4_0Engine::apply_mla(const TensorPtr& normed, const LayerExecution
         scale = mscale * mscale / std::sqrt(static_cast<float>(qk_head_dim));
     }
 
-    // Q low-rank path: q = wq_b @ RMSNorm(x @ wq_a; attn_q_a_norm)
-    TensorPtr q_low = ops::matmul_transB(normed, lw.wq_a());
-    if (!q_low)
-        return nullptr;
-    TensorPtr q_low_norm = ops::rms_norm(q_low, lw.attn_q_a_norm(), cfg.rms_norm_eps);
-    auto& wq_cache = cache_[layer_idx];
-    if (!wq_cache.wq_b_flat)
-        wq_cache.wq_b_flat = ops::flatten_rows(lw.wq_b());
-    TensorPtr q_flat = ops::matmul_transB(q_low_norm, wq_cache.wq_b_flat);
+    // Q: full projection (deepseek2) or low-rank (xing4 q_a -> q_b).
+    TensorPtr q_flat;
+    if (!lw.wq_a() && lw.wq()) {
+        q_flat = ops::matmul_transB(normed, lw.wq());
+    } else {
+        TensorPtr q_low = ops::matmul_transB(normed, lw.wq_a());
+        if (!q_low) return nullptr;
+        TensorPtr q_low_norm = ops::rms_norm(q_low, lw.attn_q_a_norm(), cfg.rms_norm_eps);
+        auto& wq_cache = cache_[layer_idx];
+        if (!wq_cache.wq_b_flat)
+            wq_cache.wq_b_flat = ops::flatten_rows(lw.wq_b());
+        q_flat = ops::matmul_transB(q_low_norm, wq_cache.wq_b_flat);
+    }
     if (!q_flat)
         return nullptr;
 

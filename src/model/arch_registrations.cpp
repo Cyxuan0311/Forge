@@ -251,6 +251,16 @@ static ConfigParserAutoRegister _cfg_deepseek_v3("deepseek_v3", parse_deepseek_v
 static WeightInitAutoRegister _winit_deepseek_v3("deepseek_v3", init_mla_layer_weights);
 static ArchCapabilityAutoRegister _cap_deepseek_v3("deepseek_v3", ArchCapability{.use_mla = true});
 
+// GigaChat3 / llama.cpp `deepseek2`: absorbed MLA (full Q) + sigmoid MoE,
+// no mHC. Uses Xing4_0Engine with use_mhc_=false (hc_count==0).
+static EngineAutoRegister _eng_deepseek2(
+    "deepseek2", [](Model& m, InferenceContext& c) -> std::unique_ptr<InferenceEngine> {
+        return std::make_unique<Xing4_0Engine>(m, c);
+    });
+static ConfigParserAutoRegister _cfg_deepseek2("deepseek2", parse_deepseek2_config);
+static WeightInitAutoRegister _winit_deepseek2("deepseek2", init_deepseek2_layer_weights);
+static ArchCapabilityAutoRegister _cap_deepseek2("deepseek2", ArchCapability{.use_mla = true});
+
 // ============================================================================
 // Qwen3.5 (SSM hybrid — dedicated Qwen35Engine)
 // ============================================================================

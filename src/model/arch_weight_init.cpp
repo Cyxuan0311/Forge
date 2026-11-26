@@ -89,6 +89,39 @@ void init_mla_layer_weights(LayerWeightInitContext& ctx) {
     load_if_present(store, lw, "wo", base + ".wo");
 }
 
+// GigaChat3 / deepseek2: absorbed MLA with full Q projection + sigmoid MoE,
+// no mHC streams. Only load the slots this arch actually has.
+void init_deepseek2_layer_weights(LayerWeightInitContext& ctx) {
+    const auto& store = ctx.store;
+    auto& lw = ctx.lw;
+    std::string base = "layers." + std::to_string(ctx.layer_idx);
+
+    load_if_present(store, lw, "attn_norm", base + ".attn_norm");
+    load_if_present(store, lw, "ffn_norm", base + ".ffn_norm");
+    // full Q projection (no q_a/q_b low-rank split)
+    load_if_present(store, lw, "wq", base + ".wq");
+    load_if_present(store, lw, "kv_a_proj", base + ".kv_a_proj");
+    load_if_present(store, lw, "kv_a_norm", base + ".kv_a_norm");
+    load_if_present(store, lw, "attn_k_b", base + ".attn_k_b");
+    load_if_present(store, lw, "attn_v_b", base + ".attn_v_b");
+    load_if_present(store, lw, "wo", base + ".wo");
+
+    if (ctx.layer_idx >= (int)ctx.config.leading_dense_block_count) {
+        load_if_present(store, lw, "ffn_gate_inp", base + ".ffn_gate_inp");
+        load_if_present(store, lw, "ffn_exp_probs_b", base + ".ffn_exp_probs_b");
+        load_if_present(store, lw, "ffn_gate_exps", base + ".ffn_gate_exps");
+        load_if_present(store, lw, "ffn_up_exps", base + ".ffn_up_exps");
+        load_if_present(store, lw, "ffn_down_exps", base + ".ffn_down_exps");
+        load_if_present(store, lw, "ffn_gate_shexp", base + ".ffn_gate_shexp");
+        load_if_present(store, lw, "ffn_up_shexp", base + ".ffn_up_shexp");
+        load_if_present(store, lw, "ffn_down_shexp", base + ".ffn_down_shexp");
+    } else {
+        load_if_present(store, lw, "w1", base + ".gate_proj");
+        load_if_present(store, lw, "w2", base + ".down_proj");
+        load_if_present(store, lw, "w3", base + ".up_proj");
+    }
+}
+
 void init_qwen35_layer_weights(LayerWeightInitContext& ctx) {
     const auto& store = ctx.store;
     auto& lw = ctx.lw;

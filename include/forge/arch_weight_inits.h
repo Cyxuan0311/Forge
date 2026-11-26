@@ -17,6 +17,7 @@ void init_spark25_layer_weights(LayerWeightInitContext& ctx);
 void init_phimoe_layer_weights(LayerWeightInitContext& ctx);
 void init_bailingmoe3_layer_weights(LayerWeightInitContext& ctx);
 void init_xing4_0_layer_weights(LayerWeightInitContext& ctx);
+void init_deepseek2_layer_weights(LayerWeightInitContext& ctx);
 void init_flint_layer_weights(LayerWeightInitContext& ctx);
 void init_olala_layer_weights(LayerWeightInitContext& ctx);
 void init_inkling2_layer_weights(LayerWeightInitContext& ctx);

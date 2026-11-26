@@ -1198,6 +1198,24 @@ bool Model::load_from_loader(ModelLoader& loader, const std::vector<DeviceType>&
                 set_if(base + ".ffn_down_exps", blk + ".ffn_down_exps.weight");
                 set_if(base + ".ffn_up_shexp", blk + ".ffn_up_shexp.weight");
                 set_if(base + ".ffn_down_shexp", blk + ".ffn_down_shexp.weight");
+            } else if (config_.arch_type == "deepseek2") {
+                // GigaChat3 / DeepSeek-V2 lite: absorbed MLA (full Q) + MoE, no mHC.
+                set_if(base + ".wq", blk + ".attn_q.weight");
+                set_if(base + ".kv_a_proj", blk + ".attn_kv_a_mqa.weight");
+                set_if(base + ".kv_a_norm", blk + ".attn_kv_a_norm.weight");
+                set_if(base + ".attn_k_b", blk + ".attn_k_b.weight");
+                set_if(base + ".attn_v_b", blk + ".attn_v_b.weight");
+                set_if(base + ".wo", blk + ".attn_output.weight");
+                if (i >= (int)config_.leading_dense_block_count) {
+                    set_if(base + ".ffn_gate_inp", blk + ".ffn_gate_inp.weight");
+                    set_if(base + ".ffn_exp_probs_b", blk + ".exp_probs_b.bias");
+                    set_if(base + ".ffn_gate_exps", blk + ".ffn_gate_exps.weight");
+                    set_if(base + ".ffn_up_exps", blk + ".ffn_up_exps.weight");
+                    set_if(base + ".ffn_down_exps", blk + ".ffn_down_exps.weight");
+                    set_if(base + ".ffn_gate_shexp", blk + ".ffn_gate_shexp.weight");
+                    set_if(base + ".ffn_up_shexp", blk + ".ffn_up_shexp.weight");
+                    set_if(base + ".ffn_down_shexp", blk + ".ffn_down_shexp.weight");
+                }
             } else if (config_.use_mla) {
                 set_if(base + ".wq_a", blk + ".attn_q_a.weight");
                 set_if(base + ".wq_b", blk + ".attn_q_b.weight");

@@ -937,6 +937,28 @@ ModelConfig parse_xing4_0_config(ModelLoader& loader, const std::string& arch) {
     return cfg;
 }
 
+// GigaChat3 / DeepSeek-V2 lite (llama.cpp `deepseek2` arch): absorbed MLA +
+// sigmoid MoE, no mHC, full (non-low-rank) Q projection. Field names and YaRN
+// handling are identical to xing4_0 except hyper_connection.* and q_lora_rank
+// are absent; parse_xing4_0_config already handles those as 0.
+ModelConfig parse_deepseek2_config(ModelLoader& loader, const std::string& arch) {
+    auto cfg = parse_xing4_0_config(loader, arch);
+    if (cfg.hc_count != 0)
+        throw std::runtime_error("deepseek2: unexpected hyper_connection.count");
+    cfg.ffn_activation = ActivationType::SiLU_GELU;
+    // output.weight absent in this GGUF -> tie to token embedding.
+    cfg.tie_embeddings = !loader.has_tensor("output.weight");
+    LOG_INFO("deepseek2: kv_lora=" + std::to_string(cfg.kv_lora_rank) +
+             " mla_k=" + std::to_string(cfg.mla_key_dim) +
+             " mla_v=" + std::to_string(cfg.mla_value_dim) +
+             " q_lora=" + std::to_string(cfg.q_lora_rank) +
+             " experts=" + std::to_string(cfg.n_expert) +
+             " topk=" + std::to_string(cfg.n_expert_used) +
+             " dense_layers=" + std::to_string(cfg.leading_dense_block_count) +
+             " tie_emb=" + std::to_string(cfg.tie_embeddings));
+    return cfg;
+}
+
 ModelConfig parse_phi3_config(ModelLoader& loader, const std::string& arch) {
     auto cfg = parse_common_gguf_config(loader, arch);
     cfg.use_neox_rope = true;

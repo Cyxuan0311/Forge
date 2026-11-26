@@ -50,7 +50,9 @@ protected:
 
 private:
     // 4-way residual stream (mHC): expand/pre/post/mean live in layers/xing4_mhc.
+    // false for deepseek2 (absorbed MLA + MoE, no hyper-connections).
     MhcMixer mhc_;
+    bool use_mhc_ = true;
 
     // ---- YaRN rope ----
     // Per-element frequency scale table s_i (device copy for the CUDA MLA
