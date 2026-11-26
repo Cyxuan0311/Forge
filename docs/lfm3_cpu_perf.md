@@ -54,3 +54,23 @@ repack cache (get_repacked_q5_K) and matmul dispatch. Key subtleties found:
   kernel's blend/shuffle lane permutation. Given time/risk, reverted all.
 Bottom line: Q5_K repack 8x8 is non-trivial to get bit-exact; not worth
 pursuing further without a verified reference port.
+
+## Attempt 2: llama.cpp reference port (reverted — correctness achieved, perf regressed)
+With local llama.cpp source available, ported its exact Q5_K repack
+(`block_q5_Kx8` with qs[1024] + qh[256], both 8-row interleaved in 8-byte
+chunks) and `ggml_gemv_q5_K_8x8_q8_K_generic` kernel. Key facts confirmed:
+- llama.cpp high-bit mapping: `qh[qh_idx] bit (qs_idx/32*2 + nibble)`, where
+  `qh_idx = qs_idx % 32` — NOT a flat interleave or bit-plane.
+- scalar generic kernel is bit-exact (max diff 0.016) but ~920ms/tok (8x
+  slower than the existing per-row AVX2 gemm_q5_K at ~40ms/tok). Adding
+  OpenMP parallel_for over 8-row groups cut it to ~345ms/tok — still far too slow.
+- Attempts to port the Q4_K 8x8 AVX2 maddubs structure with high-bit merge
+  repeatedly produced ~15k-37k numeric errors: the 8-row blend/shuffle lane
+  permutation of the Q4_K kernel does not line up with Q5_K's qh indexing,
+  and `_mm256_srli_epi16(x,4)` cross-byte contamination breaks nibble
+  extraction. Controlled single-value tests showed high-bit contribution
+  off by 4x, indicating the repack interleave and kernel lane mapping need
+  to be redesigned together (not a small patch).
+Conclusion: a correct AND fast Q5_K 8x8 needs a from-scratch AVX2 kernel
+matching the Q5_K qh interleave (llama.cpp has only a scalar generic version
+for x86). Reverted all code; not worth pursuing further.
