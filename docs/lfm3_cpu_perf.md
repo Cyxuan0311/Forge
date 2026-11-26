@@ -38,3 +38,19 @@ only remaining lever with meaningful payoff is implementing a repacked 8x8
 Q5_K GEMV (struct/qh interleave + AVX2 kernel + repack cache + dispatch),
 estimated ~1.3-1.5x but a substantial, risky change (complex 5-bit
 dequant with separate high-bit array). No code change made.
+
+## Attempted: Q5_K repacked 8x8 GEMV (reverted — did not achieve correctness)
+Implemented block_q5_Kx8 (qs_lo + qs_hi interleave), gemv_q5_K_8x8_q8_K_avx2,
+repack cache (get_repacked_q5_K) and matmul dispatch. Key subtleties found:
+- Q5_K ql[128] low nibbles + qh[32] high bits; dequant mapping is
+  `qh[l] bit (2*sb)` for group A (ql[l]&0xF), `bit (2*sb+1)` for group B
+  (ql[l]>>4), per 64-value sub-block sb (qh indexed by l, not sb*32+l).
+- scale/min 6-bit packing is identical to Q4_K (reuse its rearrangement).
+- repack cache fingerprint BS must be 176 (Q5_K), not 210 (Q6_K).
+- Verified: qh=0 case matches Q4_K kernel exactly (25492 both). High-bit
+  injection into nibble via `and(m4b)` + cmpeq(1)<<4 left large errors
+  (~30k vs correct). Root cause not fully isolated — likely the 8-row
+  interleave of qh high bits vs ql bytes does not line up with the 8x8
+  kernel's blend/shuffle lane permutation. Given time/risk, reverted all.
+Bottom line: Q5_K repack 8x8 is non-trivial to get bit-exact; not worth
+pursuing further without a verified reference port.
