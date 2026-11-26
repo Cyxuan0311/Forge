@@ -744,6 +744,17 @@ int run_cli(const CliArgs& args) {
     if (args.spec.enabled)
         ctx.params_mut().speculative_config = args.spec;
     ctx.init_kv_cache();
+    // Wire the multi-level prefix residency knobs (--kv-host-pool-bytes,
+    // --kv-l3-backend/dir/bytes/segment) in the single-shot CLI too. The
+    // interactive CLI and server already do this; forge-cli historically did
+    // not, so --kv-l3-backend was silently ignored here. L2 host pool + L3
+    // file backend are what let KVMem's archived pages survive beyond VRAM.
+    if (tfm_eng) {
+        if (auto* mem = tfm_eng->kv_memory()) {
+            static forge::PrefixCache cli_prefix_cache;
+            apply_prefix_cache_args(args.common, cli_prefix_cache, mem->storage());
+        }
+    }
     if (tfm_eng) {
         // In paged mode the contiguous KVCache is intentionally left
         // uninitialized (transformer_engine.cpp skips kv_cache_.init_quantized
@@ -940,6 +951,23 @@ int run_cli(const CliArgs& args) {
 
         std::cout << "\n\n";
         forge_print_stats_line(stats);
+
+        // Tiered-KV residency: prove that history beyond the GPU budget was
+        // archived (L1 -> host L2, optionally spilled to file L3) rather than
+        // silently truncated. Off by default when --kvmem is not active.
+        if (kvmem_active && tfm_eng) {
+            auto* kv_mem = tfm_eng->kv_memory();
+            if (kv_mem && kv_mem->working_set()) {
+                const auto& ws_stats = kv_mem->working_set()->stats();
+                std::cout << "\n  --- KVMem tiered KV ---\n"
+                          << "  turns=" << ws_stats.turns
+                          << " archived_pages=" << ws_stats.archived_pages
+                          << " recalled_pages=" << ws_stats.recalled_pages
+                          << " archived_tokens=" << kv_mem->working_set()->archived_tokens()
+                          << " dropped_tokens=" << ws_stats.dropped_tokens
+                          << " window_overflow=" << ws_stats.window_overflow << "\n";
+            }
+        }
 
         // Print speculative decoding stats if requested. Not gated on
         // n_spec_steps: a run where every round fell back is precisely the case
