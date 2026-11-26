@@ -109,6 +109,9 @@ TensorPtr matmul_transB_fused_attn_proj_residual_q3_k(const TensorPtr& input,
 
 // Q4_K fused FFN gate+up: reads input once, produces SiLU(gate)*up directly.
 // Both weight tensors must be Q4_K with the same K and N.
+TensorPtr matmul_transB_fused_ffn_up_q4_k_repacked(const TensorPtr& input,
+                                                    const TensorPtr& w_gate, const TensorPtr& w_up);
+
 TensorPtr matmul_transB_fused_ffn_up_q4_k(const TensorPtr& input, const TensorPtr& w_gate,
                                           const TensorPtr& w_up);
 

@@ -81,15 +81,25 @@ switch (cfg.ffn_type) {
                          lw.w1()->dtype() == DataType::Q4_0 && lw.w3()->dtype() == DataType::Q4_0) {
                     ffn_mid = ops::matmul_transB_fused_ffn_up_q4_0(x, lw.w1(), lw.w3());
                 }
-                // NOTE: CPU Q4_K fused gate+up is intentionally disabled. Its
-                // kernel uses a per-row Q4_K dot (no 8x8 repack) and is ~100x
-                // slower than two plain matmul_transB calls, which now route
-                // M==1 Q4_K through the repacked 8x8 Q8_K GEMV. Falling through
-                // to the generic path below keeps identical Q8_K math but is
-                // dramatically faster.
-                // else if (dev == DeviceType::CPU && seq_len == 1 && ... Q4_K ...) {
-                //     ffn_mid = ops::matmul_transB_fused_ffn_up_q4_k(x, lw.w1(), lw.w3());
-                // }
+                // CPU Q4_K fused gate+up via repacked 8x8 kernel: one Q8_K
+                // activation quantization + one thread region for both
+                // weight matrices. OLALA_NO... -> A/B toggle.
+                else if (dev == DeviceType::CPU && seq_len == 1 && lw.w1() && lw.w3() &&
+                         lw.w1()->dtype() == DataType::Q4_K && lw.w3()->dtype() == DataType::Q4_K &&
+                         !std::getenv("FORGE_NO_FUSED_Q4K_FFN_UP")) {
+                    auto fused = ops::matmul_transB_fused_ffn_up_q4_k_repacked(x, lw.w1(), lw.w3());
+                    if (fused) ffn_mid = fused;
+                }
+                // Fallback: two plain matmul_transB calls (repacked 8x8 GEMV).
+                if (!ffn_mid) {
+                    TensorPtr gate, up;
+                    { SyncScopeTimer t("ffn/gate_proj");
+                      gate = ops::matmul_transB(x, lw.w1()); }
+                    { SyncScopeTimer t("ffn/up_proj");
+                      up = ops::matmul_transB(x, lw.w3()); }
+                    { SyncScopeTimer t("ffn/silu_mul");
+                      ffn_mid = ops::silu_multiply(gate, up); }
+                }
                 // Fused CPU Q5_K gate+up
                 else if (dev == DeviceType::CPU && seq_len == 1 && lw.w1() && lw.w3() &&
                          lw.w1()->dtype() == DataType::Q5_K && lw.w3()->dtype() == DataType::Q5_K) {
@@ -109,14 +119,6 @@ switch (cfg.ffn_type) {
                 else if (dev == DeviceType::CPU && seq_len == 1 && lw.w1() && lw.w3() &&
                          lw.w1()->dtype() == DataType::IQ4_XS && lw.w3()->dtype() == DataType::IQ4_XS) {
                     ffn_mid = ops::matmul_transB_fused_ffn_up_iq4_xs(x, lw.w1(), lw.w3());
-                } else {
-                    TensorPtr gate, up;
-                    { SyncScopeTimer t("ffn/gate_proj");
-                      gate = ops::matmul_transB(x, lw.w1()); }
-                    { SyncScopeTimer t("ffn/up_proj");
-                      up = ops::matmul_transB(x, lw.w3()); }
-                    { SyncScopeTimer t("ffn/silu_mul");
-                      ffn_mid = ops::silu_multiply(gate, up); }
                 }
             }
 

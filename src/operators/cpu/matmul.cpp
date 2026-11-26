@@ -2055,6 +2055,33 @@ FusedQkvZAlphaBeta matmul_transB_fused_qkv_z_ab(const TensorPtr& input,
     return r;
 }
 
+// Repacked-8x8 dual GEMV for Q4_K FFN gate+up. The old fused kernel used a
+// per-row Q4_K dot (no 8x8 repack) and was disabled for being ~100x slower
+// than two plain matmul_transB calls. This variant uses the repacked 8x8
+// layout: one Q8_K activation quantization + one thread region for both
+// weight matrices, then SiLU(gate)*up.
+TensorPtr matmul_transB_fused_ffn_up_q4_k_repacked(const TensorPtr& input,
+                                                    const TensorPtr& w_gate,
+                                                    const TensorPtr& w_up) {
+    if (input->device() != DeviceType::CPU || w_gate->dtype() != DataType::Q4_K ||
+        w_up->dtype() != DataType::Q4_K)
+        return nullptr;
+    const int M = (int)input->shape()[0], K = (int)input->shape()[1];
+    const int N = (int)w_gate->shape()[0];
+    const uint8_t* rg = get_repacked_q4_K(w_gate->data(), K, N);
+    const uint8_t* ru = get_repacked_q4_K(w_up->data(), K, N);
+    if (!rg || !ru) return nullptr;
+    if (M != 1 || N % 16 != 0 || K % 256 != 0) return nullptr;
+
+    auto gate = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{M, N}, DeviceType::CPU);
+    auto up = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{M, N}, DeviceType::CPU);
+    PERF_SCOPE("matmul_transB/fused_ffn_up_q4_k_repacked");
+    cpu::gemv_q4_K_8x8_q8_K_avx2_dual(static_cast<const float*>(input->data()), rg, ru,
+                                      static_cast<float*>(gate->data()),
+                                      static_cast<float*>(up->data()), K, N);
+    return ops::silu_multiply(gate, up);
+}
+
 TensorPtr matmul_transB_fused_ffn_up_q4_k(const TensorPtr& input, const TensorPtr& w_gate,
                                           const TensorPtr& w_up) {
     if (input->ndim() != 2 || w_gate->ndim() != 2 || w_up->ndim() != 2)
