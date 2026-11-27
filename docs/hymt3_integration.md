@@ -34,9 +34,10 @@ to the generic GPT-2 regex for this pre-type. `tokenizer.cpp` now routes
 
 # CUDA — full offload fits in 6 GB (1.3 GB model)
 ./forge-cli -m "...Q4_K_M.gguf" -ngl 99 -c 128 -p "..." -n 30 --temp 0 --no-stream
-#   ~14 ms/tok (72.5 tok/s)
+#   ~11.6 ms/tok (86 tok/s) after fused Q8_0 QKV; ~13.5 ms/tok before
+#   add --cuda-graph: ~11.0 ms/tok
 
-# Q8_0: CPU ~47 ms/tok, CUDA ~17 ms/tok
+# Q8_0: CPU ~47 ms/tok, CUDA ~14.8 ms/tok (was ~16.6); with graph ~14.3
 ```
 
 CPU and CUDA produce **identical** greedy text and token IDs for both
@@ -45,6 +46,27 @@ quantizations. Example (Chinese -> English translation prompt):
 
 Pinned greedy IDs for `The capital of France is`:
 `[13847, 13, 286, 628, 6801, 279, 252, 4052]`.
+
+## CUDA optimization: fused Q8_0 QKV (2026-11-27)
+Profiling (`build-prof`, `--perf-cuda-events`) showed 128 Q8_0 GEMV launches
+per token (4 per layer: Q/K/V/O). Forge already had fused QKV CUDA kernels
+for Q4_0/Q4_K/Q5_K but **not Q8_0**, so Q/K/V were three independent GEMVs,
+each re-quantizing the activation. Added `launch_qkv_fused_q8_0` (one Q8_1
+quantization + one warp-per-row kernel spanning the three weight stacks) and
+a Q8_0 branch in `AttentionExecutor::project_qkv`.
+
+3-round A/B at `-ngl 99` (12 gen tokens): 13.4/13.6/13.7 -> 11.7/11.6/11.6
+ms/tok (~14% faster). Output text byte-identical; all 10 integration tests
+pass. Q8_0: 16.6 -> 14.8 ms/tok (~11%). CUDA Graph adds a small further gain
+(Q4_K_M 11.0, Q8_0 14.3 ms/tok). Offload sweep confirmed full offload is
+optimal (ngl=8: 27.1, 16: 23.6, 24: 17.6, 28: 16.1, 32: 13.7 ms/tok before
+the fusion).
+
+Note: host-wall-clock `--perf` misattributes the async GPU forward wait to
+whichever sampler scope blocks (showed a misleading `repeat_penalty_gpu`
+10 ms/tok); `--perf-cuda-events` gives the real device breakdown. Disabling
+repeat penalty (`--repeat-penalty 1.0`) did not change wall time, confirming
+the model forward — not the sampler — is the bottleneck.
 
 ## Tests
 `tests/test_hymt3_integration.py` (skipped when GGUF files are absent):

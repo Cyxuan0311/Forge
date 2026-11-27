@@ -1270,6 +1270,77 @@ void launch_gemv_q8_0_q8_1(const float* x, const void* q_weight, float* out,
         x_q8, static_cast<const uint8_t*>(q_weight), out, K, N);
 }
 
+// ---- Fused Q8_0 QKV GEMV (M=1 decode) ----
+// Hy-MT3 (hunyuan-dense) stores Q/K/V as Q8_0. Without fusion project_qkv
+// launches 3 separate GEMVs (each with its own x quantization / cache lookup).
+// This kernel quantizes x ONCE and dispatches one warp per output row across
+// the concatenated Q/K/V weight stacks, saving 2 launches + 2 cache lookups
+// per layer per token.
+__global__ void qkv_fused_q8_0_kernel(
+    const block_q8_1_gemv* __restrict__ x_q8,
+    const uint8_t* __restrict__ q_wq, int N_q,
+    const uint8_t* __restrict__ q_wk, int N_k,
+    const uint8_t* __restrict__ q_wv, int N_v,
+    float* __restrict__ out_q, float* __restrict__ out_k, float* __restrict__ out_v, int K)
+{
+    constexpr int BS = 34, BE = 32;
+    int num_blocks_row = (K + BE - 1) / BE;
+    int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    int lane = threadIdx.x % 32;
+    int total_N = N_q + N_k + N_v;
+    if (warp_id >= total_N) return;
+
+    const uint8_t* row_ptr;
+    float* out_ptr;
+    if (warp_id < N_q) {
+        row_ptr = q_wq + (size_t)warp_id * num_blocks_row * BS;
+        out_ptr = out_q + warp_id;
+    } else if (warp_id < N_q + N_k) {
+        int row = warp_id - N_q;
+        row_ptr = q_wk + (size_t)row * num_blocks_row * BS;
+        out_ptr = out_k + row;
+    } else {
+        int row = warp_id - N_q - N_k;
+        row_ptr = q_wv + (size_t)row * num_blocks_row * BS;
+        out_ptr = out_v + row;
+    }
+
+    float sum = 0.0f;
+    int blocks_per_thread = (num_blocks_row + 31) / 32;
+    for (int b = 0; b < blocks_per_thread; ++b) {
+        int bi = b * 32 + lane;
+        if (bi >= num_blocks_row) break;
+        sum += vec_dot_q8_0_q8_1(row_ptr + (size_t)bi * BS, x_q8 + bi);
+    }
+    sum += __shfl_down_sync(0xFFFFFFFF, sum, 16);
+    sum += __shfl_down_sync(0xFFFFFFFF, sum, 8);
+    sum += __shfl_down_sync(0xFFFFFFFF, sum, 4);
+    sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
+    sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
+    if (lane == 0) *out_ptr = sum;
+}
+
+void launch_qkv_fused_q8_0(const float* x, const void* q_wq, int N_q, const void* q_wk, int N_k,
+                           const void* q_wv, int N_v, float* out_q, float* out_k, float* out_v,
+                           int K, cudaStream_t stream) {
+    auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
+    if (x_q8 == nullptr) {
+        int num_q8_blocks = (K + 31) / 32;
+        int nb = (K + 255) / 256;
+        size_t q8_bytes = (size_t)nb * 8 * sizeof(block_q8_1_gemv);
+        void* q8_buf = scratch_pool().ensure(q8_bytes);
+        x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
+        int q8_threads = 256, q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
+        quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, 1);
+    }
+    int warps_per_block = 8, threads = warps_per_block * 32;
+    int total_N = N_q + N_k + N_v;
+    int grid_blocks = (total_N + warps_per_block - 1) / warps_per_block;
+    qkv_fused_q8_0_kernel<<<grid_blocks, threads, 0, stream>>>(
+        x_q8, static_cast<const uint8_t*>(q_wq), N_q, static_cast<const uint8_t*>(q_wk), N_k,
+        static_cast<const uint8_t*>(q_wv), N_v, out_q, out_k, out_v, K);
+}
+
 __global__ void gemv_q8_0_q8_1_batch_kernel(
     const block_q8_1_gemv* __restrict__ x_q8,
     const uint8_t* __restrict__ q_weight, float* __restrict__ out, int M, int K, int N)

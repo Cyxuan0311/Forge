@@ -29,8 +29,43 @@ AttentionExecutor::QKVResult AttentionExecutor::project_qkv(const TensorPtr& x,
 
     QKVResult result;
 
+    // CUDA Q8_0 fused path (hunyuan-dense / Hy-MT3): Q/K/V all Q8_0. One
+    // quantized activation, one warp-per-row kernel over the three stacks.
+    if (dev == DeviceType::CUDA && seq_len == 1 && wq->dtype() == DataType::Q8_0 &&
+        wk->dtype() == DataType::Q8_0 && wv->dtype() == DataType::Q8_0) {
+#ifdef USE_CUDA
+        int K_proj = static_cast<int>(wq->shape()[1]);
+        int N_q = static_cast<int>(wq->shape()[0]);
+        int N_k = static_cast<int>(wk->shape()[0]);
+        int N_v = static_cast<int>(wv->shape()[0]);
+        result.q = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, N_q},
+                                            DeviceType::CUDA);
+        result.k = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, N_k},
+                                            DeviceType::CUDA);
+        result.v = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, N_v},
+                                            DeviceType::CUDA);
+        cuda::launch_qkv_fused_q8_0(
+            static_cast<const float*>(x->data()), wq->data(), N_q, wk->data(), N_k, wv->data(),
+            N_v, static_cast<float*>(result.q->data()), static_cast<float*>(result.k->data()),
+            static_cast<float*>(result.v->data()), K_proj);
+        if (bq && bq->numel() > 0)
+            cuda::launch_add_bias(static_cast<const float*>(result.q->data()),
+                                  static_cast<const float*>(bq->data()),
+                                  static_cast<float*>(result.q->data()), N_q);
+        if (bk && bk->numel() > 0)
+            cuda::launch_add_bias(static_cast<const float*>(result.k->data()),
+                                  static_cast<const float*>(bk->data()),
+                                  static_cast<float*>(result.k->data()), N_k);
+        if (bv && bv->numel() > 0)
+            cuda::launch_add_bias(static_cast<const float*>(result.v->data()),
+                                  static_cast<const float*>(bv->data()),
+                                  static_cast<float*>(result.v->data()), N_v);
+#else
+        (void)0;
+#endif
+    }
     // CUDA Q4_0 fused path
-    if (dev == DeviceType::CUDA && seq_len == 1 && wq->dtype() == DataType::Q4_0 &&
+    else if (dev == DeviceType::CUDA && seq_len == 1 && wq->dtype() == DataType::Q4_0 &&
         wk->dtype() == DataType::Q4_0 && wv->dtype() == DataType::Q4_0) {
 #ifdef USE_CUDA
         int K_proj = static_cast<int>(wq->shape()[1]);

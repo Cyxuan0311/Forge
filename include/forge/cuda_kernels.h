@@ -353,6 +353,10 @@ void launch_mmq_q8_0(const float* x, const void* q_weight, float* out, int M, in
                      cudaStream_t stream = 0);
 
 // ---- Fused kernels ----
+void launch_qkv_fused_q8_0(const float* x, const void* q_wq, int N_q, const void* q_wk, int N_k,
+                           const void* q_wv, int N_v, float* out_q, float* out_k, float* out_v,
+                           int K, cudaStream_t stream = 0);
+
 void launch_qkv_fused_q4_0(const float* x, const void* q_wq, int N_q, const void* q_wk, int N_k,
                            const void* q_wv, int N_v, float* out_q, float* out_k, float* out_v,
                            int K, cudaStream_t stream = 0);
