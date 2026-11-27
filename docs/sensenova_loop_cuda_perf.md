@@ -144,6 +144,25 @@ So the builder is correct and usable on larger-VRAM GPUs, but on this 6 GB
 card it cannot yield a speedup: full offload (the only mode where graph is
 allowed) is far slower than the optimal partial offload.
 
+### Typed mHC operator experiment (reverted, 2026-11-27)
+Attempted to mirror Qwen35's fully typed chain so the graph could actually be
+captured: added `MHC_ENTER/ROUTE/BRANCH/MERGE/LEAVE` OpTypes, CUDA dst kernels
+(dst-injected, whitelisted), memory-planner shape rules, `skip_input_norm` /
+`stop_after_attn_proj` hooks in `graph_decode_kit`, and a typed SenseNova builder
+(reusing `emit_decode_layer` / `emit_ffn_qwen35_tail` for the sublayers).
+
+Result: the chain is not numerically/dataflow-correct. Several rounds of bugs
+were found and fixed (double ref-encoding of node indices, wrong FFN index
+argument, wrong result-index decoding), but the typed graph still crashed with
+`matmul_transB dimension mismatch: K=12288 K2=4096` on multi-token decode while
+single-token decode happened to work — i.e. a buffer/dataflow aliasing problem
+that is not safe to leave in. All changes reverted; tree is back to the
+whole-layer closure builder + full-offload gate.
+
+Conclusion: making this arch capture-eligible needs a careful device-resident
+rewrite of the dual-stream mHC + GDN state (not just new OpTypes), with a
+stable reference to validate numerically. Not attempted further here.
+
 ### Updated recommendation
 - Decode: `./forge-cli -m "...Q4_K_M.gguf" -ngl 32 -c 128 -p "..." --temp 0`
   (~174-192 ms/tok). `--cuda-graph` is harmless here (falls back) but pointless.
