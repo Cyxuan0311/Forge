@@ -70,3 +70,14 @@ Parallelized over the 32 independent heads via cpu::parallel_for(4 threads);
 A/B (8-token, 3 rounds): serial 156.2/162.5/163.9 -> parallel
 133.8/156.6/147.0 ms/tok (~1.10x, median 162.5 -> 147.0). Output identical.
 Recommended CPU command stays `-ngl 0`; ~147 ms/tok (6.8 tok/s) after this fix.
+
+## CPU MoE batching attempt (reverted)
+CPU MoE path does 25 layers × (4 experts × 3 + 3 shared + 1 router) ≈ 400
+independent matmul_transB calls/token, each re-quantizing the activation and
+entering a thread region. Tried `matmul_transB_shared_input_repacked`: concat
+the repacked Q6_K expert weights into a cached buffer, quantize activation
+once, one 8x8 kernel over all experts. Implemented and fixed a down-proj shape
+bug (gate/up N=n_ff=1280, down weights [n_ff, hidden]), but the result was a
+**12x regression (~1749 ms/tok)** — the concatenated-repack cache/kernel path
+is not viable here. Reverted all changes; CPU perf is back to ~116-147 ms/tok
+(the earlier MLA v_all parallelization, commit d48ef3e, is retained).
