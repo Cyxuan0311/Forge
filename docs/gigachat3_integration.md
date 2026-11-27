@@ -59,3 +59,14 @@ ms/tok (~1.08x). Text identical. Offload sweep WITH graph:
 Recommended CUDA command: `-ngl 14 --cuda-graph -c 128` -> ~80 ms/tok
 (12.5 tok/s), vs CPU ~151 ms/tok and vs plain CUDA ~90-95 ms/tok.
 Full offload (ngl=26) is slow (~370ms) because 8.2GB > 6GB VRAM.
+
+## CPU perf (commit d48ef3e)
+CPU operator profile (ngl=0): `layer/mla` 52% (~89ms/tok), `layer/moe` 44%.
+Inside MLA, the value contraction `v[j][h,d] = dot(attn_v_b[h,d,:], c_nope[j,:])`
+was a serial triple loop (~3.1M scalar MAC/layer x 26 layers = 81M/token).
+Parallelized over the 32 independent heads via cpu::parallel_for(4 threads);
+`FORGE_NO_PARALLEL_VCONTRACT=1` restores serial for A/B.
+
+A/B (8-token, 3 rounds): serial 156.2/162.5/163.9 -> parallel
+133.8/156.6/147.0 ms/tok (~1.10x, median 162.5 -> 147.0). Output identical.
+Recommended CPU command stays `-ngl 0`; ~147 ms/tok (6.8 tok/s) after this fix.
