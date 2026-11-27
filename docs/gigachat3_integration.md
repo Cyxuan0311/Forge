@@ -38,3 +38,24 @@ Offload sweep: -ngl 8 = 209ms, 16 = 139ms (best), 20 = 260ms, 26 = 370ms
 CPU and CUDA produce **identical** 16-token greedy output:
 "it runs away. The quick brown fox jumps over the lazy dog and then it".
 All 89 tests pass.
+
+## CUDA perf investigation (2026-11-27)
+Operator profile (FORGE_PROFILING + CUDA events, ngl=16) showed:
+- `layer/moe` 51% (~90ms/tok profiled), `layer/mla` 43% (~75ms/tok)
+- `matmul_transB/q6_k_gemm_8x8_repacked` 290ms (CPU q6_k), `cuda/gemv_q6_k` 128ms
+
+Attempted: extend xing4's grouped MoE CUDA path to Q6_K (the model's MoE
+dtype) using the existing `moe_expert_*_slots` kernels. Diagnostics confirmed
+the grouped path was active with all 3 expert stacks on CUDA (dtype 13=Q6_K),
+and 16-token output was identical. However 3-round A/B showed **no gain**
+(old 81.7/84.2/82.2 vs new 80.0/82.7/87.7 ms/tok) — Q6_K slots kernels are
+not faster than the existing per-expert fallback here. Change reverted.
+
+What DOES help: **CUDA Graph** (`--cuda-graph`) — cuts the many small MLA/MoE
+kernel launch overheads. 2-round A/B at ngl=16: 94.7/88.4 -> 85.1/83.2
+ms/tok (~1.08x). Text identical. Offload sweep WITH graph:
+- ngl=12: 89.4, **ngl=14: 80.4 (best)**, ngl=16: ~83-85, ngl=18: 154.6ms/tok
+
+Recommended CUDA command: `-ngl 14 --cuda-graph -c 128` -> ~80 ms/tok
+(12.5 tok/s), vs CPU ~151 ms/tok and vs plain CUDA ~90-95 ms/tok.
+Full offload (ngl=26) is slow (~370ms) because 8.2GB > 6GB VRAM.
