@@ -96,7 +96,8 @@ private:
     std::vector<std::string> bpe_pre_tokenize(const std::string& text) const;
 
     // spark2_5 pre-tokenization (CJK grouping, 1-3 digit numbers, etc.)
-    // Used when tokenizer.ggml.pre == "spark2_5".
+    // Used when tokenizer.ggml.pre == "spark2_5", "lfm2", or
+    // "hunyuan-dense" (Hy-MT3: llama.cpp's DEEPSEEK3/HUNYUAN_DENSE regex family).
     std::vector<std::string> bpe_pre_tokenize_spark25(const std::string& text) const;
 
     // hunyuan pre-tokenization (llama.cpp LLAMA_VOCAB_PRE_TYPE_HUNYUAN, same
