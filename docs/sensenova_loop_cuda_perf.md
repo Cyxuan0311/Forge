@@ -76,3 +76,52 @@ free), `headroom` down to 0, and boundary transfers grow.
 - The ONLY remaining structural lever is fusing GDN's 7-kernel recurrence +
   mHC route/merge into fewer kernels (true device-resident rewrite), which is
   high effort with no local golden for numeric validation. Not pursued.
+
+## Update 2026-11-27: CUDA-graph investigation, offload re-check
+
+### CUDA graph is not applicable to this arch (verified, no code change)
+- `create_graph_builder()` has no `sensenova_loop` entry, so the execution
+  plan sets `supports_graph = false`.
+- More fundamentally, `SensenovaLoopEngine::forward_request()` overrides the
+  base and drives its own layer loop (dual-stream mHC state `in_mhc_` /
+  `stream_b_`, GDN recurrence, looped block). `TransformerEngine::forward_layers()`
+  -- the only dispatcher into `GraphRuntime` -- is never reached, so
+  `--cuda-graph` is a silent no-op for this arch (no "graph not supported"
+  warning is even emitted because the base forward is bypassed).
+- Measured: `-ngl 8` 218 -> 277 ms/tok with `--cuda-graph`;
+  `-ngl 32` 192 -> 230 ms/tok. The flag is not merely inert, it is ~15-25%
+  slower. **Do not use `--cuda-graph` on SenseNova-Loop.**
+
+### Offload sweep re-run on the current build (greedy, 6 GB RTX 4050)
+| -ngl | ms/tok (12 gen) |
+|---|---|
+| 8 | 218 |
+| 16 | 263 |
+| 24 | 219 |
+| **32** | **192** |
+| 40 | 779 (VRAM thrash) |
+| 48 | 1264 (VRAM thrash) |
+
+`-ngl 32` is now the decode sweet spot (~1.5x faster than the 296-309 ms/tok
+recorded above for the old `-ngl 8` recommendation). Full offload (56 layers)
+cannot fit: scratch 1940 MB + working set > 6 GB. CPU decode is ~424 ms/tok,
+so `-ngl 32` is ~2.2x faster than CPU. CPU/CUDA greedy text verified identical.
+
+### mHC route/merge CPU parallelization attempt (reverted)
+- `--perf-cuda-events` profile at `-ngl 32`: `mhc/route_only` 96 calls/token,
+  together with `mhc/attn_sublayer` / `mhc/ffn_sublayer` the dominant cost.
+  `mhc_route_cpu` / `mhc_merge_cpu` use `parallel_for(seq)`, which is a single
+  thread at decode (`seq==1`) even though d=4096 and 9 independent reductions
+  are available.
+- Rewrote both to split the 9 reductions into a 9-job `parallel_for` and chunk
+  the elementwise output. Bit-exact: the existing `test_mhc` passed in both
+  modes. BUT 5-round A/B at `-ngl 32` showed 199 -> 242 ms/tok (~20% slower):
+  ~192 thread-pool dispatches/token cost more than the saved scalar MACs.
+  Reverted; the `FORGE_NO_MHC_PARALLEL` toggle was removed with it.
+
+### Updated recommendation
+- Decode: `./forge-cli -m "...Q4_K_M.gguf" -ngl 32 -c 128 -p "..." --temp 0`
+  (~192-228 ms/tok); **no `--cuda-graph`**.
+- Long prefill: `-ngl 28` as before.
+- GDN/mHC kernel fusion and device-resident rewrite remain the only structural
+  levers, with no local golden to validate numeric equivalence. Not pursued.
