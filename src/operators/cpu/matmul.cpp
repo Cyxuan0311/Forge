@@ -1259,6 +1259,39 @@ TensorPtr ffn_up_fused(const TensorPtr& input, const TensorPtr& w1, const Tensor
     return out;
 }
 
+TensorPtr matmul_transB_fused_qkv_q8_0(const TensorPtr& input, const TensorPtr& wq,
+                                       const TensorPtr& wk, const TensorPtr& wv) {
+    if (input->ndim() != 2 || wq->ndim() != 2 || wk->ndim() != 2 || wv->ndim() != 2)
+        throw std::runtime_error("matmul_transB_fused_qkv_q8_0 expects 2D tensors");
+    if (wq->dtype() != DataType::Q8_0 || wk->dtype() != DataType::Q8_0 ||
+        wv->dtype() != DataType::Q8_0)
+        throw std::runtime_error("matmul_transB_fused_qkv_q8_0 requires Q8_0 weights");
+    if (input->device() != DeviceType::CPU)
+        throw std::runtime_error("matmul_transB_fused_qkv_q8_0 is CPU-only");
+
+    int M = (int)input->shape()[0];
+    int K = (int)input->shape()[1];
+    int Nq = (int)wq->shape()[0], Nk = (int)wk->shape()[0], Nv = (int)wv->shape()[0];
+    auto out = std::make_shared<Tensor>(DataType::FP32,
+                                        std::vector<int64_t>{(int64_t)M, Nq + Nk + Nv},
+                                        DeviceType::CPU);
+#ifdef USE_AVX2
+    float* od = static_cast<float*>(out->data());
+    for (int m = 0; m < M; ++m) {
+        PERF_SCOPE("matmul_transB/fused_qkv_q8_0");
+        cpu::gemv_q8_0_fused_qkv_avx2(
+            static_cast<const float*>(input->data()) + (size_t)m * K,
+            static_cast<const uint8_t*>(wq->data()), static_cast<const uint8_t*>(wk->data()),
+            static_cast<const uint8_t*>(wv->data()), od + (size_t)m * (Nq + Nk + Nv),
+            od + (size_t)m * (Nq + Nk + Nv) + Nq,
+            od + (size_t)m * (Nq + Nk + Nv) + Nq + Nk, Nq, Nk, Nv, K);
+    }
+#else
+    throw std::runtime_error("matmul_transB_fused_qkv_q8_0 requires AVX2");
+#endif
+    return out;
+}
+
 TensorPtr matmul_transB_fused_qkv_q4_0(const TensorPtr& input, const TensorPtr& wq,
                                        const TensorPtr& wk, const TensorPtr& wv) {
     // All three weights must be Q4_0, same K dimension

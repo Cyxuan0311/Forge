@@ -31,6 +31,11 @@ TensorPtr ffn_up_fused(const TensorPtr& input, const TensorPtr& w1, const Tensor
 TensorPtr matmul_transB_fused_qkv_q4_0(const TensorPtr& input, const TensorPtr& wq,
                                        const TensorPtr& wk, const TensorPtr& wv);
 
+// Fused Q8_0 QKV for M=1 decode: one activation quantization + one thread
+// region across all three weight stacks. Returns [1, Nq+Nk+Nv].
+TensorPtr matmul_transB_fused_qkv_q8_0(const TensorPtr& input, const TensorPtr& wq,
+                                       const TensorPtr& wk, const TensorPtr& wv);
+
 // Fused QKV projection for Q4_K weights: reads input once, shares Q8_K quantization
 // across Q, K, V projections. Returns concatenated [1, N_q+N_k+N_v].
 TensorPtr matmul_transB_fused_qkv_q4_k(const TensorPtr& input, const TensorPtr& wq,

@@ -2086,6 +2086,38 @@ static void gemv_q8_0_maddubs_transB_avx2(const float* a, const uint8_t* w, floa
     }
 }
 
+// Fused Q8_0 QKV GEMV (M=1 decode): quantize the shared activation ONCE and
+// dispatch one output row per parallel_for iteration across Q/K/V weight
+// stacks. Saves 2 activation quantizations and 2 thread-region entries per
+// layer vs three independent gemv_q8_0_maddubs_transB_avx2 calls.
+static void gemv_q8_0_fused_qkv_avx2(const float* a, const uint8_t* wq, const uint8_t* wk,
+                                     const uint8_t* wv, float* oq, float* ok, float* ov, int Nq,
+                                     int Nk, int Nv, int K) {
+    constexpr int BLOCK_BYTES = 34;
+    const int nb = (K + 31) / 32;
+    scratch_vec<block_q8_0_act> q8_act(nb);
+    quantize_row_q8_0_act(a, q8_act.data(), K);
+
+    const int N = Nq + Nk + Nv;
+    cpu::parallel_for(N, [&](int n) {
+        const uint8_t* w_row;
+        float* out;
+        if (n < Nq) {
+            w_row = wq + (size_t)n * nb * BLOCK_BYTES;
+            out = oq + n;
+        } else if (n < Nq + Nk) {
+            int r = n - Nq;
+            w_row = wk + (size_t)r * nb * BLOCK_BYTES;
+            out = ok + r;
+        } else {
+            int r = n - Nq - Nk;
+            w_row = wv + (size_t)r * nb * BLOCK_BYTES;
+            out = ov + r;
+        }
+        *out = vec_dot_q8_0_q8_0_avx2(w_row, q8_act.data(), nb);
+    });
+}
+
 // ---- Q5_0 maddubs GEMV ----
 static void gemv_q5_0_maddubs_transB_avx2(const float* a, const uint8_t* w, float* out,
                                             int M, int K, int N) {

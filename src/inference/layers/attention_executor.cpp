@@ -183,6 +183,35 @@ AttentionExecutor::QKVResult AttentionExecutor::project_qkv(const TensorPtr& x,
         (void)0;
 #endif
     }
+    // CPU Q8_0 fused path (hunyuan-dense / Hy-MT3). A/B toggle for diagnostics.
+    else if (dev == DeviceType::CPU && seq_len == 1 && wq->dtype() == DataType::Q8_0 &&
+             wk->dtype() == DataType::Q8_0 && wv->dtype() == DataType::Q8_0 &&
+             !std::getenv("FORGE_NO_FUSED_QKV_Q8_0")) {
+        int Nq = (int)wq->shape()[0], Nk = (int)wk->shape()[0], Nv = (int)wv->shape()[0];
+        auto qkv = ops::matmul_transB_fused_qkv_q8_0(x, wq, wk, wv);
+        result.q = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, Nq}, DeviceType::CPU);
+        result.k = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, Nk}, DeviceType::CPU);
+        result.v = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, Nv}, DeviceType::CPU);
+        const float* src = static_cast<const float*>(qkv->data());
+        std::memcpy(result.q->data(), src, Nq * sizeof(float));
+        std::memcpy(result.k->data(), src + Nq, Nk * sizeof(float));
+        std::memcpy(result.v->data(), src + Nq + Nk, Nv * sizeof(float));
+        if (bq && bq->numel() > 0) {
+            float* d = static_cast<float*>(result.q->data());
+            const float* b = static_cast<const float*>(bq->data());
+            for (int i = 0; i < Nq; ++i) d[i] += b[i];
+        }
+        if (bk && bk->numel() > 0) {
+            float* d = static_cast<float*>(result.k->data());
+            const float* b = static_cast<const float*>(bk->data());
+            for (int i = 0; i < Nk; ++i) d[i] += b[i];
+        }
+        if (bv && bv->numel() > 0) {
+            float* d = static_cast<float*>(result.v->data());
+            const float* b = static_cast<const float*>(bv->data());
+            for (int i = 0; i < Nv; ++i) d[i] += b[i];
+        }
+    }
     // CPU Q4_0 fused path
     else if (dev == DeviceType::CPU && seq_len == 1 && wq->dtype() == DataType::Q4_0 &&
              wk->dtype() == DataType::Q4_0 && wv->dtype() == DataType::Q4_0) {

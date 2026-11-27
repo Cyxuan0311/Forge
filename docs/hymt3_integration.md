@@ -68,6 +68,32 @@ whichever sampler scope blocks (showed a misleading `repeat_penalty_gpu`
 repeat penalty (`--repeat-penalty 1.0`) did not change wall time, confirming
 the model forward — not the sampler — is the bottleneck.
 
+## CPU optimization (2026-11-27)
+CPU decode (`-ngl 0`, 8 threads auto-detected on i5-13500H, AVX2) is ~40 ms/tok
+for Q4_K_M. Operator profile (caveat: the `build-prof` binary predates the
+fused Q4_K FFN-up change, so FFN numbers are slightly pessimistic):
+- FFN gate+up (Q4_K 8x8 repacked) — the largest cost; the existing
+  `gemv_q4_K_8x8_q8_K_avx2_dual` fusion is active and worth ~3%
+  (`FORGE_NO_FUSED_Q4K_FFN_UP=1` A/B: 40.9 vs 39.6 ms/tok)
+- Q8_0 GEMV (Q/K/V/O, 128 calls/token) — second-largest
+- FFN down (Q6_K, fused residual) and output projection (Q6_K, 120818 rows)
+
+Implemented `matmul_transB_fused_qkv_q8_0` / `gemv_q8_0_fused_qkv_avx2`:
+one activation quantization + one thread region across Q/K/V (mirrors the
+CUDA fusion). 5-round A/B at `-ngl 0`, 30 tokens: median 41.4 -> 40.3 ms/tok
+(~3%, mean ~5%); text byte-identical; `FORGE_NO_FUSED_QKV_Q8_0=1` restores the
+old path. All 10 integration tests pass.
+
+Rejected: tail-aware repacked Q6_K for the tied output head (N=120818 is not
+a multiple of 8). Repacking the 120816-row prefix costs more than the faster
+8x8 kernel saves — 5-round A/B median 38.3 -> 41.2 ms/tok (~7% slower). The
+toggle `FORGE_NO_Q6K_TAIL_REPACK` was removed with the change.
+
+Thread sweep: 2=43.3, 4=40.2, 8=39.3, 16=41.3 ms/tok — auto-detected 8
+(physical cores) is already optimal. No AVX-512 on this CPU (AVX2 + FMA +
+AVX-VNNI only). Verdict: the remaining path is near-optimal for AVX2; for
+maximum speed use CUDA (`-ngl 99 --cuda-graph`, ~11 ms/tok).
+
 ## Tests
 `tests/test_hymt3_integration.py` (skipped when GGUF files are absent):
 - tokenizer load, vocab/special IDs, roundtrip, special-token parsing
