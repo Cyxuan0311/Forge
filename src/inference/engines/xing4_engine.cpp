@@ -533,19 +533,37 @@ TensorPtr Xing4_0Engine::apply_mla(const TensorPtr& normed, const LayerExecution
         const float* cnp = static_cast<const float*>(c_nope_norm_new->data());
         const float* vb_d = static_cast<const float*>(vb->data());
         float* va = static_cast<float*>(v_all_new->data());
-        for (int j = 0; j < cur_n; ++j) {
-            const float* cj = cnp + static_cast<int64_t>(j) * kv_lora;
-            float* vj = va + static_cast<int64_t>(j) * n_heads * v_dim;
-            for (int h = 0; h < n_heads; ++h) {
-                const float* vbh = vb_d + static_cast<int64_t>(h) * v_dim * kv_lora;
-                float* vjh = vj + h * v_dim;
-                for (int d = 0; d < v_dim; ++d) {
-                    const float* vbk = vbh + static_cast<int64_t>(d) * kv_lora;
-                    float acc = 0.0f;
-                    for (int k = 0; k < kv_lora; ++k) acc += vbk[k] * cj[k];
-                    vjh[d] = acc;
+        if (std::getenv("FORGE_NO_PARALLEL_VCONTRACT")) {
+            for (int j = 0; j < cur_n; ++j) {
+                const float* cj = cnp + static_cast<int64_t>(j) * kv_lora;
+                float* vj = va + static_cast<int64_t>(j) * n_heads * v_dim;
+                for (int h = 0; h < n_heads; ++h) {
+                    const float* vbh = vb_d + static_cast<int64_t>(h) * v_dim * kv_lora;
+                    float* vjh = vj + h * v_dim;
+                    for (int d = 0; d < v_dim; ++d) {
+                        const float* vbk = vbh + static_cast<int64_t>(d) * kv_lora;
+                        float acc = 0.0f;
+                        for (int k = 0; k < kv_lora; ++k) acc += vbk[k] * cj[k];
+                        vjh[d] = acc;
+                    }
                 }
             }
+        } else {
+            // v[j][h,d] = dot(v_b[h,d,:], c_nope[j,:]). Parallelize over heads
+            // (32 independent heads): ~3.1M scalar MAC/layer was fully serial.
+            cpu::parallel_for(n_heads, [&](int h) {
+                const float* vbh = vb_d + static_cast<int64_t>(h) * v_dim * kv_lora;
+                for (int j = 0; j < cur_n; ++j) {
+                    const float* cj = cnp + static_cast<int64_t>(j) * kv_lora;
+                    float* vjh = va + static_cast<int64_t>(j) * n_heads * v_dim + h * v_dim;
+                    for (int d = 0; d < v_dim; ++d) {
+                        const float* vbk = vbh + static_cast<int64_t>(d) * kv_lora;
+                        float acc = 0.0f;
+                        for (int k = 0; k < kv_lora; ++k) acc += vbk[k] * cj[k];
+                        vjh[d] = acc;
+                    }
+                }
+            });
         }
     }
 
