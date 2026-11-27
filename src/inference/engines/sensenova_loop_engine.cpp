@@ -156,82 +156,62 @@ void SensenovaLoopEngine::mhcSublayer(TensorPtr& a, TensorPtr& b, int layer_idx,
     b = extract_cols(merged, d, 2 * d);
 }
 
-TensorPtr SensenovaLoopEngine::forward_request(const ForwardRequest& req) {
+TensorPtr SensenovaLoopEngine::forward_layer(const TensorPtr& hidden_in,
+                                             const LayerExecutionContext& lctx) {
     const auto& cfg = *sn_cfg_;
-    { SyncScopeTimer t("req/0_init_kv_cache"); init_kv_cache(cfg); }
+    auto dev = lctx.device;
+    TensorPtr hidden = hidden_in;
+    if (hidden && hidden->device() != dev.type)
+        hidden = transfer_hidden(hidden, dev);
+    if (stream_b_ && stream_b_->device() != dev.type)
+        stream_b_ = transfer_hidden(stream_b_, dev);
 
-    DeviceTarget first_dev = layer_device_target(0);
-    auto token_emb = model_.weights().get("token_embedding");
-    if (!token_emb) { fprintf(stderr, "[SensenovaLoop] NULL token_embedding\n"); return nullptr; }
+    const int i = lctx.layer_idx;
+    const ForwardRequest& req = lctx.request;
+    const int kind = (i < static_cast<int>(cfg.mhc_layer_kinds.size()))
+                   ? cfg.mhc_layer_kinds[i] : 0;
+    const auto& lw = lctx.weights;
 
-    auto ids = transfer_hidden(req.input_ids, first_dev);
-    auto hidden = ops::embedding(token_emb, ids, weights_.token_embedding_fp32);
-    if (!hidden) { fprintf(stderr, "[SensenovaLoop] embedding failed\n"); return nullptr; }
-    hidden = transfer_hidden(hidden, first_dev);
-
-    in_mhc_ = false;
-    stream_b_.reset();
-
-    for (int i = 0; i < cfg.num_layers; ++i) {
-        auto dev = layer_device_target(i);
-        // Under partial offload the residual can cross device boundaries; keep
-        // the stream on the device of the layer about to consume it.
-        if (hidden && hidden->device() != dev.type)
-            hidden = transfer_hidden(hidden, dev);
-        if (stream_b_ && stream_b_->device() != dev.type)
-            stream_b_ = transfer_hidden(stream_b_, dev);
-        auto lctx = make_layer_context(i, req, dev);
-        const int kind = (i < static_cast<int>(cfg.mhc_layer_kinds.size()))
-                       ? cfg.mhc_layer_kinds[i] : 0;
-        const auto& lw = lctx.weights;
-
-        if (kind == 0 && !in_mhc_) {
-            // Plain residual layer: reuse Qwen35Engine's full forward_layer.
-            hidden = Qwen35Engine::forward_layer(hidden, lctx);
-        } else {
-            // mHC kinds (official converter): 1=enter, 4=plain router, 2=leave,
-            // 3=both. Entering: both streams start equal to the single residual.
-            const bool enters = (kind == 1 || kind == 3);
-            const bool leaves = (kind == 2 || kind == 3);
-            if (enters || !in_mhc_) {
-                stream_b_ = hidden;
-                in_mhc_ = true;
-            }
-            TensorPtr a = hidden, b = stream_b_;
-            // Attention mHC sublayer.
-            mhcSublayer(a, b, i, lw.get("hc_attn_w"), lw.get("hc_attn_b"), lw.attn_norm(),
-                        true, req, dev);
-            // FFN mHC sublayer (norm uses post_attention_norm).
-            mhcSublayer(a, b, i, lw.get("hc_ffn_w"), lw.get("hc_ffn_b"), lw.post_attention_norm(),
-                        false, req, dev);
-            if (leaves) {
-                // Leaving the mHC range: average the two streams back to one.
-                auto sum = ops::add(a, b);
-                // NOTE: ops::multiply has no broadcasting — build a full-shape
-                // 0.5 tensor (a [1] scalar would be read out of bounds).
-                auto half = std::make_shared<Tensor>(DataType::FP32, sum->shape(), sum->device());
-                auto hc = ensure_cpu(half);
-                std::fill_n(static_cast<float*>(hc->data()), hc->numel(), 0.5f);
-                if (half->device() != DeviceType::CPU) half->copy_from(*hc);
-                hidden = ops::multiply(sum, half);
-                stream_b_.reset();
-                in_mhc_ = false;
-            } else {
-                hidden = a;
-                stream_b_ = b;
-            }
-        }
-        if (!hidden) { fprintf(stderr, "[SensenovaLoop] layer %d returned NULL\n", i); return nullptr; }
+    if (kind == 0 && !in_mhc_) {
+        // Plain residual layer: reuse Qwen35Engine's full forward_layer.
+        return Qwen35Engine::forward_layer(hidden, lctx);
     }
 
-    // Output head: final norm + lm_head (same as TransformerEngine).
-    auto out_norm = weights_.output_norm;
-    if (out_norm)
-        hidden = ops::rms_norm(hidden, out_norm, cfg.rms_norm_eps);
-    auto lm_head = weights_.output_weight;
-    if (!lm_head) lm_head = model_.weights().get("token_embedding");
-    auto logits = ops::matmul_transB(hidden, lm_head);
-    return logits;
+    // mHC kinds (official converter): 1=enter, 4=plain router, 2=leave,
+    // 3=both. Entering: both streams start equal to the single residual.
+    const bool enters = (kind == 1 || kind == 3);
+    const bool leaves = (kind == 2 || kind == 3);
+    if (enters || !in_mhc_) {
+        stream_b_ = hidden;
+        in_mhc_ = true;
+    }
+    TensorPtr a = hidden, b = stream_b_;
+    mhcSublayer(a, b, i, lw.get("hc_attn_w"), lw.get("hc_attn_b"), lw.attn_norm(),
+                true, req, dev);
+    mhcSublayer(a, b, i, lw.get("hc_ffn_w"), lw.get("hc_ffn_b"), lw.post_attention_norm(),
+                false, req, dev);
+    if (leaves) {
+        auto sum = ops::add(a, b);
+        auto half = std::make_shared<Tensor>(DataType::FP32, sum->shape(), sum->device());
+        auto hc = ensure_cpu(half);
+        std::fill_n(static_cast<float*>(hc->data()), hc->numel(), 0.5f);
+        if (half->device() != DeviceType::CPU) half->copy_from(*hc);
+        hidden = ops::multiply(sum, half);
+        stream_b_.reset();
+        in_mhc_ = false;
+    } else {
+        hidden = a;
+        stream_b_ = b;
+    }
+    return hidden;
+}
+
+TensorPtr SensenovaLoopEngine::forward_request(const ForwardRequest& req) {
+    // Per-forward mHC stream state; reset before the base layer loop (which
+    // drives forward_layer both imperatively and from the whole-layer graph).
+    in_mhc_ = false;
+    stream_b_.reset();
+    return TransformerEngine::forward_request(req);
 }
 
 }  // namespace forge

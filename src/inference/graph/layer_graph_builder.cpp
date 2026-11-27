@@ -9,6 +9,7 @@
 #include "forge/inference/graph/qwen35_graph_builder.h"
 #include "forge/inference/graph/qwen3vl_graph_builder.h"
 #include "forge/inference/graph/spark25_graph_builder.h"
+#include "forge/inference/graph/sensenova_loop_graph_builder.h"
 
 namespace forge {
 
@@ -82,6 +83,12 @@ std::shared_ptr<LayerGraphBuilder> create_graph_builder(const std::string& arch)
     // closure (bit-identical to Spark25Engine); FFN is nodeized.
     if (arch == "spark2_5") {
         return std::make_shared<Spark25GraphBuilder>();
+    }
+
+    // SenseNova-Loop: stateful dual-stream mHC + GDN recurrence. Whole-layer
+    // closures call the exact imperative per-layer forward; output head typed.
+    if (arch == "sensenova_loop") {
+        return std::make_shared<SensenovaLoopGraphBuilder>();
     }
 
     return nullptr;

@@ -342,6 +342,7 @@ add_library(
   src/inference/graph/gemma4_graph_builder.cpp
   src/inference/graph/bailingmoe3_graph_builder.cpp
   src/inference/graph/spark25_graph_builder.cpp
+  src/inference/graph/sensenova_loop_graph_builder.cpp
   src/inference/graph/graph_runtime.cpp
   src/inference/graph/graph_cuda_runner.cpp
   src/inference/context.cpp

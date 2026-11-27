@@ -6,7 +6,9 @@
   hidden=4096, 16 heads / 4 KV, 48 mHC layers (two-stream hyper-connections),
   GDN (linear attn) + periodic full attention, YaRN, 524K context.
 - Uses imperative Tensor ops path (`SensenovaLoopEngine` extends `Qwen35Engine`),
-  NOT a device-resident forward. CUDA Graph explicitly infeasible for this arch.
+  NOT a device-resident forward. A whole-layer graph builder was added later
+  (see the Update section); CUDA capture is not possible because the mHC/GDN
+  state lives on the engine in host closures.
 
 ## `-ngl` sweep (6 GB RTX 4050)
 | -ngl | prefill | decode | note |
@@ -119,9 +121,32 @@ so `-ngl 32` is ~2.2x faster than CPU. CPU/CUDA greedy text verified identical.
   ~192 thread-pool dispatches/token cost more than the saved scalar MACs.
   Reverted; the `FORGE_NO_MHC_PARALLEL` toggle was removed with it.
 
+### Whole-layer graph builder (implemented)
+A `SensenovaLoopGraphBuilder` now exists (`src/inference/graph/sensenova_loop_graph_builder.cpp`):
+one whole-layer closure node per layer calling `engine->graph_forward_layer()`
+(the exact imperative per-layer forward, including dual-stream mHC), plus
+typed output-norm/output-proj nodes. `SensenovaLoopEngine::forward_request()`
+now delegates to `TransformerEngine::forward_request()` so the layer loop goes
+through `forward_layers()` and the graph path is reachable, with an overridden
+`forward_layer()` carrying the mHC logic.
+
+**Mixed-device graphs are unsafe**: with part of the layers on CPU the graph
+corrupted output after the first token ("Parisxyxy..."). Root cause matches
+the base-class guard: graph dst tensors are pre-allocated with the GPU layout,
+so CPU-layer kernels can write out of bounds. `graph_requires_full_offload()`
+now returns true for this engine (like Gemma4): partial offload falls back to
+imperative, full offload uses the graph. Verified:
+- `-ngl 32` with `--cuda-graph` -> correct text (fallback), ~161-174 ms/tok
+- `-ngl 56` with `--cuda-graph` -> correct text (graph path), but ~2039 ms/tok
+  because the 5.5 GB model + 1940 MB scratch thrashes the 6 GB card.
+
+So the builder is correct and usable on larger-VRAM GPUs, but on this 6 GB
+card it cannot yield a speedup: full offload (the only mode where graph is
+allowed) is far slower than the optimal partial offload.
+
 ### Updated recommendation
 - Decode: `./forge-cli -m "...Q4_K_M.gguf" -ngl 32 -c 128 -p "..." --temp 0`
-  (~192-228 ms/tok); **no `--cuda-graph`**.
+  (~174-192 ms/tok). `--cuda-graph` is harmless here (falls back) but pointless.
 - Long prefill: `-ngl 28` as before.
 - GDN/mHC kernel fusion and device-resident rewrite remain the only structural
   levers, with no local golden to validate numeric equivalence. Not pursued.

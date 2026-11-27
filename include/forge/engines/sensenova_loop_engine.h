@@ -20,8 +20,20 @@ public:
     SensenovaLoopEngine(Model& model, InferenceContext& ctx);
     std::string name() const override { return "sensenova_loop"; }
 
+    // The whole-layer graph closures pre-allocate dst tensors with the GPU
+    // layout; under mixed CPU/GPU offload the CPU layers can write out of
+    // bounds. Like Gemma4, require all layers on the same device for graph
+    // decode (partial offload falls back to the imperative path).
+    bool graph_requires_full_offload() const override { return true; }
+
     TensorPtr forward_request(const ForwardRequest& req) override;
     void reset() override;
+
+protected:
+    // One execution layer: plain Qwen35 layer or one mHC-wrapped attention+FFN
+    // pair. Used by both the imperative loop and the whole-layer graph builder.
+    TensorPtr forward_layer(const TensorPtr& hidden,
+                            const LayerExecutionContext& lctx) override;
 
 private:
     // Run one mHC-wrapped attention or FFN sublayer for the current token(s).
