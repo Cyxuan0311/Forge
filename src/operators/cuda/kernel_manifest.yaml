@@ -90,9 +90,9 @@ dispatch:
   - {i: 19, name: IQ3_S,    gemv: launch_gemv_iq3_s_q8_1,   batch: launch_gemv_iq3_s_q8_1_batch,   mmq: null,              note: "Q8_1+dp4a (M=1, direct quantized GEMV)" }
   - {i: 20, name: IQ4_XS,   gemv: launch_gemv_iq4_xs_q8_1,  batch: launch_gemv_iq4_xs_q8_1_batch,  mmq: null,              note: "Q8_1+dp4a (136B/256elem block)" }
   - {i: 21, name: FP8_E4M3, gemv: null,                     batch: null,                          mmq: null,              note: "" }
-  - {i: 22, name: IQ1_S,    gemv: null,                     batch: null,                          mmq: null,              note: "暂未实现 CUDA GEMV" }
+  - {i: 22, name: IQ1_S,    gemv: launch_gemv_iq1_s_q8_1,   batch: launch_gemv_iq1_s_q8_1_batch,   mmq: null,              note: "fused Q8_1 GEMV (no FP32 materialization)" }
   - {i: 23, name: IQ3_XXS,  gemv: launch_gemv_iq3_xxs_q8_1, batch: launch_gemv_iq3_xxs_q8_1_batch, mmq: null,              note: "Q8_1+dp4a (98B/256elem block)" }
   - {i: 24, name: IQ1_M,    gemv: launch_gemv_iq1_m_q8_1,   batch: launch_gemv_iq1_m_q8_1_batch,  mmq: null,              note: "Q8_1+dp4a (56B/256elem block)" }
   - {i: 25, name: PTQ1_0,   gemv: launch_gemv_ptq1_0,       batch: launch_gemv_ptq1_0_batch,      mmq: null,              note: "fused WHT+sign+GDN GEMV (no FP32 materialization)" }
-  - {i: 26, name: Q2_0,     gemv: null,                     batch: null,                          mmq: null,              note: "inkling2 MoE down expert; dequant fallback (18B/64elem)"}
+  - {i: 26, name: Q2_0,     gemv: launch_gemv_q2_0,         batch: launch_gemv_q2_0_batch,         mmq: null,              note: "fused dequant+dot (18B/64elem)" }
   - {i: 27, name: NVFP4,    gemv: null,                     batch: null,                          mmq: null,              note: "inkling2 layer9 MoE down; dequant fallback (36B/64elem)"}

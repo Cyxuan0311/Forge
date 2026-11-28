@@ -120,11 +120,11 @@ const GemvBatchFn gemv_batch_dispatch[28] = {
     /* IQ3_S=19 */ launch_gemv_iq3_s_q8_1_batch,      // Q8_1+dp4a (M=1, direct quantized GEMV)
     /* IQ4_XS=20 */ launch_gemv_iq4_xs_q8_1_batch,    // Q8_1+dp4a (136B/256elem block)
     /* FP8_E4M3=21 */ nullptr,
-    /* IQ1_S=22 */ nullptr,                           // 暂未实现 CUDA GEMV
+    /* IQ1_S=22 */ launch_gemv_iq1_s_q8_1_batch,      // fused Q8_1 GEMV (no FP32 materialization)
     /* IQ3_XXS=23 */ launch_gemv_iq3_xxs_q8_1_batch,  // Q8_1+dp4a (98B/256elem block)
     /* IQ1_M=24 */ launch_gemv_iq1_m_q8_1_batch,      // Q8_1+dp4a (56B/256elem block)
     /* PTQ1_0=25 */ launch_gemv_ptq1_0_batch,         // fused WHT+sign+GDN GEMV (no FP32 materialization)
-    /* Q2_0=26 */ nullptr,                            // inkling2 MoE down expert; dequant fallback (18B/64elem)
+    /* Q2_0=26 */ launch_gemv_q2_0_batch,             // fused dequant+dot (18B/64elem)
     /* NVFP4=27 */ nullptr,                           // inkling2 layer9 MoE down; dequant fallback (36B/64elem)
 };
 
@@ -151,11 +151,11 @@ const MmqFn mmq_dispatch[28] = {
     /* IQ3_S=19 */ nullptr,         // Q8_1+dp4a (M=1, direct quantized GEMV)
     /* IQ4_XS=20 */ nullptr,        // Q8_1+dp4a (136B/256elem block)
     /* FP8_E4M3=21 */ nullptr,
-    /* IQ1_S=22 */ nullptr,         // 暂未实现 CUDA GEMV
+    /* IQ1_S=22 */ nullptr,         // fused Q8_1 GEMV (no FP32 materialization)
     /* IQ3_XXS=23 */ nullptr,       // Q8_1+dp4a (98B/256elem block)
     /* IQ1_M=24 */ nullptr,         // Q8_1+dp4a (56B/256elem block)
     /* PTQ1_0=25 */ nullptr,        // fused WHT+sign+GDN GEMV (no FP32 materialization)
-    /* Q2_0=26 */ nullptr,          // inkling2 MoE down expert; dequant fallback (18B/64elem)
+    /* Q2_0=26 */ nullptr,          // fused dequant+dot (18B/64elem)
     /* NVFP4=27 */ nullptr,         // inkling2 layer9 MoE down; dequant fallback (36B/64elem)
 };
 

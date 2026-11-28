@@ -3439,6 +3439,12 @@ void launch_gemv_q2_0(const float* x, const void* q_weight, float* out,
         x, static_cast<const uint8_t*>(q_weight), out, K, N);
 }
 
+void launch_gemv_q2_0_batch(const float* x, const void* q_weight, float* out,
+                            int M, int K, int N, cudaStream_t stream) {
+    for (int m = 0; m < M; ++m)
+        launch_gemv_q2_0(x + (size_t)m * K, q_weight, out + (size_t)m * N, K, N, stream);
+}
+
 // ============================================================================
 // IQ1_S GEMV — Q8_1 + 1-bit grid lookup (256 elem/block, 50 bytes). One
 // 50-byte block = 8 × 32-element sub-blocks (iqs 0..7); no cross-block scale
