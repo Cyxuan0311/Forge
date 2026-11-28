@@ -2096,6 +2096,7 @@ FusedQkvZAlphaBeta matmul_transB_fused_qkv_z_ab(const TensorPtr& input,
 TensorPtr matmul_transB_fused_ffn_up_q4_k_repacked(const TensorPtr& input,
                                                     const TensorPtr& w_gate,
                                                     const TensorPtr& w_up) {
+#ifdef USE_AVX2
     if (input->device() != DeviceType::CPU || w_gate->dtype() != DataType::Q4_K ||
         w_up->dtype() != DataType::Q4_K)
         return nullptr;
@@ -2113,6 +2114,14 @@ TensorPtr matmul_transB_fused_ffn_up_q4_k_repacked(const TensorPtr& input,
                                       static_cast<float*>(gate->data()),
                                       static_cast<float*>(up->data()), K, N);
     return ops::silu_multiply(gate, up);
+#else
+    // The repacked 8x8 kernel is x86 AVX2-only. Other archs fall back to the
+    // plain gate/up matmuls in FfnExecutor.
+    (void)input;
+    (void)w_gate;
+    (void)w_up;
+    return nullptr;
+#endif
 }
 
 TensorPtr matmul_transB_fused_ffn_up_q4_k(const TensorPtr& input, const TensorPtr& w_gate,
