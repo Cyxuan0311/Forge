@@ -472,6 +472,9 @@ if(CUDAToolkit_FOUND)
             src/tts/s2pro/s2pro_gpu_kernels.cu
             src/tts/s2pro/s2pro_backbone_gpu.cpp
             src/tts/s2pro/s2pro_codec_gpu.cpp)
+  # IndexTTS GPU kernels call cuBLAS directly. USE_CUBLAS=OFF only selects the
+  # pure-CUDA backend for GGUF matmuls; the TTS library still needs cuBLAS.
+  target_link_libraries(forge_tts PUBLIC CUDA::cudart CUDA::cublas)
 else()
   # CPU-only builds still need the GpuGemm API (no-op CPU fallback). No CUDA
   # targets exist here, so do not define USE_CUDA or link CUDA::cudart/cublas.
@@ -485,6 +488,16 @@ endif()
 target_link_libraries(forge_tts PUBLIC forge_infer forge_model forge_ops
                                        forge_core forge_tokenizer)
 
+# GNU ld needs a linker group for the forge_model/forge_infer symbol cycle;
+# Apple's linker does not understand --start-group/--end-group.
+if(APPLE)
+  set(FORGE_LINK_GROUP_OPEN "")
+  set(FORGE_LINK_GROUP_CLOSE "")
+else()
+  set(FORGE_LINK_GROUP_OPEN "-Wl,--start-group")
+  set(FORGE_LINK_GROUP_CLOSE "-Wl,--end-group")
+endif()
+
 add_executable(forge-tts src/cli/forge_tts.cpp)
 target_include_directories(forge-tts PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                              ${CUDAToolkit_INCLUDE_DIRS})
@@ -495,14 +508,14 @@ endif()
 # other; wrap the libs in a linker group so a single-pass ld resolves the cycle.
 target_link_libraries(
   forge-tts
-  PRIVATE -Wl,--start-group
+  PRIVATE ${FORGE_LINK_GROUP_OPEN}
           forge_tts
           forge_infer
           forge_model
           forge_ops
           forge_core
           forge_tokenizer
-          -Wl,--end-group
+          ${FORGE_LINK_GROUP_CLOSE}
           $<$<BOOL:${USE_OPENBLAS}>:${OPENBLAS_LIBRARIES}>)
 if(CUDAToolkit_FOUND)
   target_link_libraries(forge-tts PRIVATE CUDA::cudart
