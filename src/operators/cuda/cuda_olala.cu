@@ -508,47 +508,86 @@ void launch_olala_m3_prep(const float* ps, const float* pd,
 }
 
 // ---- Mamba3-MIMO state sweep ----
-__global__ void olala_m3_sweep_kernel(const float* __restrict__ qf, const float* __restrict__ kf,
-    const float* __restrict__ vf, const float* __restrict__ wf,
+// One block per value head; 4 warps cover the 128 state dimensions of one
+// warps per value head instead of walking them serially in one warp.  Kst/kf/qf
+// stay in the block's L1 across all 8 value-head groups.
+__global__ void olala_m3_sweep_kernel(const float* __restrict__ qf,
+    const float* __restrict__ kf, const float* __restrict__ vf, const float* __restrict__ wf,
     const float* __restrict__ alpha, const float* __restrict__ beta, const float* __restrict__ gamma,
     const float* __restrict__ ds,
     float* __restrict__ S, float* __restrict__ Kst, float* __restrict__ Vst,
     float* __restrict__ y, int L, int H, int R, int Dqk, int Dv) {
-    int h = blockIdx.x;
-    int p = threadIdx.x;      // 0..Dv-1 (64)
-    if (p >= Dv) return;
-    float* st_row = S + ((size_t)h*Dv + p)*Dqk;
+    const int h = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int local_p = warp >> 2;   // 0..7 value heads
+    const int chunk = warp & 3;      // 0..3 state-dim chunks
+    __shared__ float sm[8][4];
+
+    const size_t hq = (size_t)h * R * Dqk;
+    const size_t hv = (size_t)h * R * Dv;
+    const size_t hs = (size_t)h * Dv * Dqk;
+    const float dh = ds[h];
+
     for (int t = 0; t < L; ++t) {
-        float a = alpha[(size_t)t*H+h], b = beta[(size_t)t*H+h], g = gamma[(size_t)t*H+h];
-        float acc = 0.0f;
-        for (int d = 0; d < Dqk; ++d) {
-            float s = st_row[d];
-            float kv_prev = 0.0f, kv = 0.0f, qw = 0.0f;
-            for (int r = 0; r < R; ++r) {
-                kv_prev += Vst[((size_t)h*R+r)*Dv+p] * Kst[((size_t)h*R+r)*Dqk+d];
-                kv += vf[((size_t)t*H+h)*R*Dv+r*Dv+p] * kf[((size_t)t*H+h)*R*Dqk+r*Dqk+d];
-                qw += wf[((size_t)t*H+h)*R*Dv+r*Dv+p] * qf[((size_t)t*H+h)*R*Dqk+r*Dqk+d];
+        const float a = alpha[(size_t)t*H+h], b = beta[(size_t)t*H+h], g = gamma[(size_t)t*H+h];
+        const size_t tq = (size_t)t*H*R*Dqk + hq;
+        const size_t tv = (size_t)t*H*R*Dv + hv;
+        const size_t th = (size_t)t*H + h;
+
+        for (int pbase = 0; pbase < Dv; pbase += 8) {
+            const int p = pbase + local_p;
+            float vp[4], vfv[4], wfv[4];
+            if (p < Dv) {
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    vp[r]  = Vst[hv + (size_t)r*Dv + p];
+                    vfv[r] = vf[tv + (size_t)r*Dv + p];
+                    wfv[r] = wf[tv + (size_t)r*Dv + p];
+                }
             }
-            s = a*s + b*kv_prev + g*kv;
-            acc += s*qw;
-            st_row[d] = s;
+            float acc = 0.f;
+            if (p < Dv) {
+                const int d = chunk * 32 + lane;
+                const size_t si = hs + (size_t)p*Dqk + d;
+                float s = S[si];
+                float kv_prev = 0.f, kv = 0.f, qw = 0.f;
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    kv_prev += vp[r] * Kst[hq + (size_t)r*Dqk + d];
+                    kv      += vfv[r] * kf[tq + (size_t)r*Dqk + d];
+                    qw      += wfv[r] * qf[tq + (size_t)r*Dqk + d];
+                }
+                s = a*s + b*kv_prev + g*kv;
+                acc += s*qw;
+                S[si] = s;
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1)
+                acc += __shfl_down_sync(0xffffffffu, acc, off);
+            if (lane == 0 && p < Dv) sm[local_p][chunk] = acc;
+            __syncthreads();
+            if (tid < 8) {
+                const int pp = pbase + tid;
+                if (pp < Dv) {
+                    float sum = sm[tid][0] + sm[tid][1] + sm[tid][2] + sm[tid][3];
+                    float dseed = 0.f;
+                    #pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        const float vv = vf[tv + (size_t)r*Dv + pp];
+                        const float wv = wf[tv + (size_t)r*Dv + pp];
+                        dseed += dh * wv * vv;
+                        Vst[hv + (size_t)r*Dv + pp] = vv;
+                    }
+                    y[th*Dv + pp] = sum + dseed;
+                }
+            }
+            __syncthreads();
         }
-        // D-skip seed
-        float dseed = 0.0f;
-        for (int r = 0; r < R; ++r)
-            dseed += ds[h] * wf[((size_t)t*H+h)*R*Dv+r*Dv+p] * vf[((size_t)t*H+h)*R*Dv+r*Dv+p];
-        y[((size_t)t*H + h)*Dv + p] = acc + dseed;
-        // Update K/V state for the NEXT token (CPU reference updates every step).
-        // Vst[h,r,p] is written by this thread (distinct p -> no conflict).
-        for (int r = 0; r < R; ++r)
-            Vst[((size_t)h*R+r)*Dv+p] = vf[((size_t)t*H+h)*R*Dv+r*Dv+p];
-        // Kst[h,r,d] is shared across p threads: let p==0 write it, then sync
-        // so all p threads read the updated Kst at the next token.
-        if (p == 0) {
-            for (int r = 0; r < R; ++r)
-                for (int d = 0; d < Dqk; ++d)
-                    Kst[((size_t)h*R+r)*Dqk+d] = kf[((size_t)t*H+h)*R*Dqk+r*Dqk+d];
-        }
+        __syncthreads();
+        for (int i = tid; i < R * Dqk; i += 1024)
+            Kst[hq + i] = kf[tq + i];
         __syncthreads();
     }
 }
@@ -558,7 +597,7 @@ void launch_olala_m3_sweep(const float* qf, const float* kf, const float* vf, co
     float* S, float* Kst, float* Vst, float* y,
     int L, int H, int R, int Dqk, int Dv, cudaStream_t stream) {
     stream = forge::cuda::route(stream);
-    olala_m3_sweep_kernel<<<H, 64, 0, stream>>>(qf, kf, vf, wf, alpha, beta, gamma, ds,
+    olala_m3_sweep_kernel<<<H, 1024, 0, stream>>>(qf, kf, vf, wf, alpha, beta, gamma, ds,
         S, Kst, Vst, y, L, H, R, Dqk, Dv);
 }
 

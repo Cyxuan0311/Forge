@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <type_traits>
 #include <vector>
 
 #include "cpu/common/thread_pool.h"
@@ -416,9 +417,10 @@ TensorPtr olala_moe_cuda(const TensorPtr& x_in, const LayerExecutionContext& lct
         auto g=std::make_shared<Tensor>(w->dtype(),w->shape(),DeviceType::CUDA); g->copy_from(*w); return g; };
 
     // 1) projections
-    auto lat=ops::matmul_transB(x_in,on_gpu(w_ld));     // [L,n_lat]
-    auto logits=ops::matmul_transB(x_in,on_gpu(w_r));   // [L,ne]
-    auto ush=ops::matmul_transB(x_in,on_gpu(w_us));     // [L,n_ff_sh]
+    TensorPtr lat, logits, ush;
+    { PERF_SCOPE("olala/moe_w_ld"); lat=ops::matmul_transB(x_in,on_gpu(w_ld)); }
+    { PERF_SCOPE("olala/moe_w_r");  logits=ops::matmul_transB(x_in,on_gpu(w_r)); }
+    { PERF_SCOPE("olala/moe_w_us"); ush=ops::matmul_transB(x_in,on_gpu(w_us)); }
 
     // 2) router (Olala math == llama.cpp router: sigmoid(logit)+bias select,
     //    weight=sigmoid(logit)/sum*w_scale). n_group=1, norm_w=1.
@@ -452,14 +454,20 @@ TensorPtr olala_moe_cuda(const TensorPtr& x_in, const LayerExecutionContext& lct
     // Olala Q5_K_M mixes Q6_K (early blocks) and Q5_K (later blocks) expert
     // down weights; dispatching by the actual dtype avoids reading a Q5_K
     // weight matrix with the wider Q6_K block layout (illegal memory access).
+    // Row-parallel down: one (slot,row) per lane group instead of only the 3
+    // Q6_K quant blocks occupying a warp. Partials are reduced in slot order.
+    auto part = mg({(int64_t)L*k*n_lat});
+    auto launch_down = [&](auto dtype_tag) {
+        static constexpr DataType DT = decltype(dtype_tag)::value;
+        cuda::launch_moe_expert_down_slots_v3<DT>(
+            (const float*)act->data(),(const void*)w_dn->data(),(float*)routed->data(),
+            (float*)part->data(),(const int*)idx_t->data(),(const float*)wt->data(),
+            n_ff,n_lat,ne,k,L,stream);
+    };
     if (w_dn->dtype() == DataType::Q6_K) {
-        cuda::launch_moe_expert_down_slots<DataType::Q6_K>(
-            (const float*)act->data(),(const void*)w_dn->data(),(float*)routed->data(),
-            (const int*)idx_t->data(),(const float*)wt->data(),n_ff,n_lat,ne,k,L,stream);
+        launch_down(std::integral_constant<DataType, DataType::Q6_K>{});
     } else if (w_dn->dtype() == DataType::Q5_K) {
-        cuda::launch_moe_expert_down_slots<DataType::Q5_K>(
-            (const float*)act->data(),(const void*)w_dn->data(),(float*)routed->data(),
-            (const int*)idx_t->data(),(const float*)wt->data(),n_ff,n_lat,ne,k,L,stream);
+        launch_down(std::integral_constant<DataType, DataType::Q5_K>{});
     } else {
         std::fprintf(stderr, "[olala] unsupported MoE down dtype %u\n", (unsigned)w_dn->dtype());
         return nullptr;

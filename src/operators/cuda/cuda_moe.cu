@@ -740,13 +740,86 @@ void launch_moe_expert_down_slots(const float* x, const void* q_down, float* out
         n_expert, n_expert_used, n_tokens, num_q8_blocks, rows_per_block);
 }
 
+// ---- Row-parallel down slots (Olala: Q6_K/Q5_K, K=768, only 3 quant blocks) ----
+// The generic slot kernel splits lanes over the K blocks: for Q6_K that is only
+// 3 active lanes per warp (29 idle) while each warp walks rows serially. Here
+// four lanes cooperate on one output row (one K block per lane) and the grid is
+// split over (slot, row), so every lane does one dot and there are 3x more
+// resident warps. Per-slot partials are reduced in a second tiny kernel.
+template <DataType DT>
+__global__ void moe_expert_down_slots_v3_kernel(
+    const block_q8_1_gemv* __restrict__ x_q8,
+    const uint8_t* __restrict__ q_down,
+    float* __restrict__ part,
+    const int* __restrict__ expert_indices,
+    int K, int N, int num_q8_blocks, int n_expert_used) {
+    constexpr int BE = CudaQuantTraits<DT>::block_elements;
+    constexpr int BS = CudaQuantTraits<DT>::block_size;
+    const int nb = (K + BE - 1) / BE;
+    int slot = blockIdx.x;
+    int row = blockIdx.y * 64 + (threadIdx.x >> 2);
+    int bi = threadIdx.x & 3;
+    float sum = 0.0f;
+    if (row < N) {
+        int expert = expert_indices[slot];
+        const uint8_t* d_row = q_down + (size_t)expert * N * nb * BS + (size_t)row * nb * BS;
+        const block_q8_1_gemv* x_slot = x_q8 + (size_t)slot * num_q8_blocks;
+        if (bi < nb) sum = moe_dot_q8_1<DT>(d_row, bi, x_slot);
+    }
+    sum += __shfl_down_sync(0xffffffffu, sum, 1);
+    sum += __shfl_down_sync(0xffffffffu, sum, 2);
+    if (bi == 0 && row < N) part[(size_t)slot * N + row] = sum;
+}
+
+__global__ void moe_down_slots_reduce_kernel(const float* __restrict__ part,
+    const float* __restrict__ weights, float* __restrict__ out, int N, int n_expert_used,
+    int total) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int token = idx / N;
+    int row = idx - token * N;
+    float acc = 0.0f;
+    for (int k = 0; k < n_expert_used; ++k)
+        acc += weights[(size_t)token * n_expert_used + k] *
+               part[((size_t)token * n_expert_used + k) * N + row];
+    out[idx] = acc;
+}
+
+template <DataType DT>
+void launch_moe_expert_down_slots_v3(const float* x, const void* q_down, float* out, float* part,
+                                     const int* expert_indices, const float* expert_weights,
+                                     int K, int N, int n_expert, int n_expert_used, int n_tokens,
+                                     cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);
+    int num_q8_blocks = (K + 31) / 32;
+    int n_rows = n_tokens * n_expert_used;
+    size_t q8_bytes = (size_t)n_rows * num_q8_blocks * sizeof(block_q8_1_gemv);
+    void* q8_buf = scratch_pool().ensure(q8_bytes);
+    auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
+    int q_threads = 256;
+    int q_groups = (n_rows * num_q8_blocks + q_threads - 1) / q_threads;
+    quantize_q8_1_batch_kernel<<<q_groups, q_threads, 0, stream>>>(x, x_q8, K, n_rows);
+
+    dim3 grid(n_rows, (N + 63) / 64);
+    moe_expert_down_slots_v3_kernel<DT><<<grid, 256, 0, stream>>>(
+        x_q8, static_cast<const uint8_t*>(q_down), part, expert_indices, K, N,
+        num_q8_blocks, n_expert_used);
+
+    int total = n_tokens * N;
+    moe_down_slots_reduce_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
+        part, expert_weights, out, N, n_expert_used, total);
+}
+
 #define FORGE_INSTANTIATE_MOE_SLOTS(DT)                                                           \
     template void launch_moe_expert_gateup_slots<DT>(const float*, const void*, const void*,      \
                                                      float*, float*, const int*, int, int, int,   \
                                                      int, int, cudaStream_t);                     \
     template void launch_moe_expert_down_slots<DT>(const float*, const void*, float*, const int*, \
                                                    const float*, int, int, int, int, int,         \
-                                                   cudaStream_t);
+                                                   cudaStream_t);                                 \
+    template void launch_moe_expert_down_slots_v3<DT>(const float*, const void*, float*, float*,  \
+                                                      const int*, const float*, int, int, int,    \
+                                                      int, int, cudaStream_t);
 
 FORGE_INSTANTIATE_MOE_SLOTS(DataType::Q4_0)
 FORGE_INSTANTIATE_MOE_SLOTS(DataType::Q4_K)

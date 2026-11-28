@@ -1186,6 +1186,16 @@ void launch_moe_expert_down_slots(const float* x, const void* q_down, float* out
                                   int N, int n_expert, int n_expert_used, int n_tokens,
                                   cudaStream_t stream = 0);
 
+// Row-parallel variant for wide-K Q5_K/Q6_K experts: four lanes cooperate on
+// one output row (one K block each) and the grid is split over (slot,row).
+// `part` must hold n_tokens*n_expert_used*N floats; the launcher reduces it
+// into `out` in deterministic slot order.
+template <DataType DT>
+void launch_moe_expert_down_slots_v3(const float* x, const void* q_down, float* out, float* part,
+                                     const int* expert_indices, const float* expert_weights, int K,
+                                     int N, int n_expert, int n_expert_used, int n_tokens,
+                                     cudaStream_t stream = 0);
+
 // ---- GeGLU Split ----
 void launch_gelu_tanh_multiply_split(const float* gate_up, float* out, int half_dim, int n_tokens,
                                      cudaStream_t stream = 0);

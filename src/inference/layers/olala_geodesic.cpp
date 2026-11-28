@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <unordered_map>
 #include <vector>
 
 #include "cpu/common/thread_pool.h"
@@ -18,15 +19,25 @@ TensorPtr olala_geodesic(const TensorPtr& x_in, const TensorPtr& g_in,
                          const TensorPtr& scale_in, const TensorPtr& bias_in, int il) {
 #ifdef USE_CUDA
     if (x_in->device() == DeviceType::CUDA && g_in->device() == DeviceType::CUDA) {
-        // scale/bias are 1-element scalars; read their value on host (scalars
-        // are tiny, and the kernel takes them by value).
-        float scale = 0.0f, bias = 0.0f;
-        if (scale_in && scale_in->device()==DeviceType::CUDA)
-            cudaMemcpy(&scale, scale_in->data(), 4, cudaMemcpyDeviceToHost);
-        else if (scale_in) scale = static_cast<const float*>(scale_in->data())[0];
-        if (bias_in && bias_in->device()==DeviceType::CUDA)
-            cudaMemcpy(&bias, bias_in->data(), 4, cudaMemcpyDeviceToHost);
-        else if (bias_in) bias = static_cast<const float*>(bias_in->data())[0];
+        // Scale/bias are immutable 1-element weights. Read each once and cache
+        // by data pointer: doing a D2H copy here on every layer/token forces a
+        // full device sync (2 per geodesic x 72 geodesics/token).
+        static std::unordered_map<const void*, float> scalar_cache;
+        auto cached_scalar = [&](const TensorPtr& t) -> float {
+            if (!t) return 0.0f;
+            const void* key = t->data();
+            auto it = scalar_cache.find(key);
+            if (it != scalar_cache.end()) return it->second;
+            float v = 0.0f;
+            if (t->device() == DeviceType::CUDA)
+                cudaMemcpy(&v, key, 4, cudaMemcpyDeviceToHost);
+            else
+                v = static_cast<const float*>(key)[0];
+            scalar_cache.emplace(key, v);
+            return v;
+        };
+        const float scale = cached_scalar(scale_in);
+        const float bias = cached_scalar(bias_in);
         auto out = std::make_shared<Tensor>(DataType::FP32, x_in->shape(), DeviceType::CUDA);
         int rows = static_cast<int>(x_in->shape()[0]), dim = static_cast<int>(x_in->numel()/rows);
         cuda::launch_olala_geodesic((const float*)x_in->data(), (const float*)g_in->data(),

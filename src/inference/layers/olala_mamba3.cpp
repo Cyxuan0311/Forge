@@ -305,8 +305,11 @@ TensorPtr OlalaMamba3::apply_cuda(const TensorPtr& normed, const LayerExecutionC
         auto g=std::make_shared<Tensor>(w->dtype(),w->shape(),DeviceType::CUDA); g->copy_from(*w); return g; };
 
     // projections
-    auto ps=ops::matmul_transB(normed,on_gpu(w_in));   // [L,H*per_head]
-    auto pd=ops::matmul_transB(normed,on_gpu(w_dyn));  // [L,2*BC+A]
+    TensorPtr ps, pd;
+    { PERF_SCOPE("olala/m3_proj");
+    { PERF_SCOPE("olala/m3_w_in"); ps=ops::matmul_transB(normed,on_gpu(w_in)); }
+    { PERF_SCOPE("olala/m3_w_dyn"); pd=ops::matmul_transB(normed,on_gpu(w_dyn)); }
+    }
 
     // weights to device FP32 — cached: dequant + H2D upload on every token was
     // ~14ms/token. Weights are immutable, so cache by source data pointer.
@@ -343,9 +346,11 @@ TensorPtr OlalaMamba3::apply_cuda(const TensorPtr& normed, const LayerExecutionC
     float* base=(float*)gst->data();
     float* S=base; float* Kst=S+memory_.dims().state_floats(); float* Vst=Kst+memory_.dims().k_floats();
     auto y=mk_gpu({(int64_t)seq_len,(int64_t)Dv*H}); cudaMemset(y->data(),0,(size_t)seq_len*Dv*H*sizeof(float));
+    { PERF_SCOPE("olala/m3_sweep");
     cuda::launch_olala_m3_sweep((const float*)qf->data(),(const float*)kf->data(),(const float*)vf->data(),(const float*)wf->data(),
         (const float*)alpha->data(),(const float*)beta->data(),(const float*)gamma->data(),(const float*)d_ds->data(),
         S,Kst,Vst,(float*)y->data(),seq_len,H,R,Dqk,Dv);
+    }
 
     { PERF_SCOPE("olala/m3_out_proj"); return ops::matmul_transB(y,on_gpu(wo)); }
 }
