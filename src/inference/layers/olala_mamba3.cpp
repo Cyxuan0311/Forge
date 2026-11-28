@@ -14,6 +14,10 @@
 #include <cstring>
 #include <vector>
 
+namespace {
+constexpr float kPi = 3.14159265358979323846f;
+}  // namespace
+
 #include "cpu/common/thread_pool.h"
 #include "forge/inference/tensor_device_utils.h"
 #include "forge/operator_activation.h"
@@ -187,8 +191,8 @@ TensorPtr OlalaMamba3::apply(const TensorPtr& normed, const LayerExecutionContex
         for (int h = 0; h < H; ++h) {
             const float dth = dts[h];
             for (int i = 0; i < A; ++i) {
-                float a = ang[(size_t)h * A + i] + std::tanh(ang_raw[i]) * (float)M_PI * dth;
-                a = a - (float)(2.0 * M_PI) * std::round(a * (float)(0.5 / M_PI));
+                float a = ang[(size_t)h * A + i] + std::tanh(ang_raw[i]) * kPi * dth;
+                a = a - (2.0f * kPi) * std::round(a * (0.5f / kPi));
                 ang[(size_t)h * A + i] = a;
                 cs[i] = std::cos(a);
                 sn[i] = std::sin(a);

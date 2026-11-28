@@ -6,6 +6,7 @@
 // These tests pin the pieces that fix that without a full HTTP round-trip --
 // seq allocation, LRU eviction, and the invariants that keep the default session
 // byte-identical to the old single-slot behaviour.
+#include <cstdint>
 #include <cstdio>
 #include <string>
 #include <unordered_map>
