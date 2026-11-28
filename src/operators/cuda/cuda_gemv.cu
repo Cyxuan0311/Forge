@@ -1393,33 +1393,36 @@ void launch_gemv_q8_0_q8_1_batch(const float* x, const void* q_weight, float* ou
 // ============================================================================
 
 // vec_dot_q5_K_q8_1 now lives in cuda_gemv_common.cuh (shared with MoE slots).
+// 4 lanes cooperate on one 256-element quant block:
+// K=1536 has 6 blocks, so the legacy kernel only activates 6/32 lanes and
+// each lane walks all 16 sub-groups. Here 24 lanes are active and each does
+// 4 sub-groups, then a two-stage shuffle reduces lanes and blocks.
 __global__ void gemv_q5_k_q8_1_kernel(
     const block_q8_1_gemv* __restrict__ x_q8,
     const uint8_t* __restrict__ q_weight, float* __restrict__ out, int K, int N)
 {
     constexpr int BE = 256, BS = 176;
-    int num_blocks_row = (K + BE - 1) / BE;
+    const int num_blocks_row = (K + BE - 1) / BE;
     const int q8_stride = GEMV_QR5_K * GEMV_QI5_K / GEMV_QI8_1;
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
-    int lane = threadIdx.x % 32;
+    int lane = threadIdx.x & 31;
     if (warp_id >= N) return;
     const uint8_t* row_ptr = q_weight + (size_t)warp_id * num_blocks_row * BS;
+    const int g = lane & 3;        // sub-group within one K block
+    const int bi = lane >> 2;      // K block index (0..7)
     float sum = 0.0f;
-    int blocks_per_thread = (num_blocks_row + 31) / 32;
-    for (int b = 0; b < blocks_per_thread; ++b) {
-        int bi = b * 32 + lane;
-        if (bi >= num_blocks_row) break;
+    if (bi < num_blocks_row) {
         const block_q8_1_gemv* row_q8 = x_q8 + (size_t)bi * q8_stride;
-#pragma unroll
-        for (int iqs = 0; iqs < GEMV_QI5_K; iqs += 2) {
-            sum += vec_dot_q5_K_q8_1(row_ptr, row_q8, bi, iqs);
-        }
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            sum += vec_dot_q5_K_q8_1(row_ptr, row_q8, bi, 8*g + 2*j);
     }
-    sum += __shfl_down_sync(0xFFFFFFFF, sum, 16);
-    sum += __shfl_down_sync(0xFFFFFFFF, sum, 8);
-    sum += __shfl_down_sync(0xFFFFFFFF, sum, 4);
-    sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
+    sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
+    sum = (g == 0) ? sum : 0.0f;
+    sum += __shfl_down_sync(0xFFFFFFFF, sum, 4);
+    sum += __shfl_down_sync(0xFFFFFFFF, sum, 8);
+    sum += __shfl_down_sync(0xFFFFFFFF, sum, 16);
     if (lane == 0) out[warp_id] = sum;
 }
 
@@ -2932,7 +2935,7 @@ void launch_gemv_iq2_xs_q8_1_batch(const float* x, const void* q_weight, float* 
 
 static __device__ __forceinline__ float vec_dot_iq3_s_q8_1(
     const void* __restrict__ vbq, const block_q8_1_gemv* __restrict__ bq8_1,
-    const int& kbx, const int& iqs)
+    const int& kbx, const int& iqs, const uint32_t* __restrict__ grid = c_iq3s_grid)
 {
     const uint8_t* bq3 = (const uint8_t*)vbq + kbx * 110;
     const float d = __half2float(reinterpret_cast<const __half&>(*(const uint16_t*)bq3));
@@ -2954,8 +2957,8 @@ static __device__ __forceinline__ float vec_dot_iq3_s_q8_1(
     for (int l = 0; l < 4; ++l) {
         const int idx1 = qs[2 * l + 0] | ((qh_byte << (8 - 2 * l)) & 256);
         const int idx2 = qs[2 * l + 1] | ((qh_byte << (7 - 2 * l)) & 256);
-        const int grid1 = (int)c_iq3s_grid[idx1];
-        const int grid2 = (int)c_iq3s_grid[idx2];
+        const int grid1 = (int)grid[idx1];
+        const int grid2 = (int)grid[idx2];
         const uint8_t sb = signs[l];
         const int smask_lo = expand_sign_mask_4(sb, 0);
         const int smask_hi = expand_sign_mask_4(sb, 4);
@@ -2977,17 +2980,38 @@ __global__ void gemv_iq3_s_q8_1_kernel(
     const int q8_stride = 8;
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     int lane = threadIdx.x % 32;
+    // IQ3_S 的 grid 查表是数据相关索引 (0..511)：放在 __constant__ 里时同一
+    // warp 内 32 个不同地址会被串行化, 把 2KB 表搬到 shared 后只剩 bank 冲突。
+    // 必须在 early-return 之前完成加载和 __syncthreads。
+    __shared__ uint32_t s_iq3s_grid[512];
+    for (int t = threadIdx.x; t < 512; t += blockDim.x)
+        s_iq3s_grid[t] = c_iq3s_grid[t];
+    __syncthreads();
     if (warp_id >= N) return;
     const uint8_t* row_ptr = q_weight + (size_t)warp_id * num_blocks_row * BS;
     float sum = 0.0f;
-    int blocks_per_thread = (num_blocks_row + 31) / 32;
-    for (int b = 0; b < blocks_per_thread; ++b) {
-        int bi = b * 32 + lane;
-        if (bi >= num_blocks_row) break;
-        const block_q8_1_gemv* row_q8 = x_q8 + (size_t)bi * q8_stride;
+    if (num_blocks_row <= 32) {
+        // 每个 super-block 的 8 个 32 元子块铺满 32 lanes。旧映射是
+        // lane-per-super-block: K=2048 时只有 8/32 lane 有活, 且相邻 lane
+        // 相隔 110B -> 实测只有 ~30 GB/s。按 (bi, iqs) 二维铺开既满 lane,
+        // 又让相邻 lane 读到连续的 qs/signs 字节。
+        const int total_tasks = num_blocks_row * QI;
+        for (int t = lane; t < total_tasks; t += 32) {
+            const int bi = t / QI;
+            const int iqs = t % QI;
+            sum += vec_dot_iq3_s_q8_1(row_ptr, x_q8 + (size_t)bi * q8_stride, bi, iqs,
+                                      s_iq3s_grid);
+        }
+    } else {
+        int blocks_per_thread = (num_blocks_row + 31) / 32;
+        for (int b = 0; b < blocks_per_thread; ++b) {
+            int bi = b * 32 + lane;
+            if (bi >= num_blocks_row) break;
+            const block_q8_1_gemv* row_q8 = x_q8 + (size_t)bi * q8_stride;
 #pragma unroll
-        for (int iqs = 0; iqs < QI; ++iqs) {
-            sum += vec_dot_iq3_s_q8_1(row_ptr, row_q8, bi, iqs);
+            for (int iqs = 0; iqs < QI; ++iqs) {
+                sum += vec_dot_iq3_s_q8_1(row_ptr, row_q8, bi, iqs, s_iq3s_grid);
+            }
         }
     }
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 16);

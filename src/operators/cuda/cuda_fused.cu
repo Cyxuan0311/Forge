@@ -2674,6 +2674,12 @@ void launch_output_proj_q4_k(const float* x, const void* q_weight, float* out, i
         x, static_cast<const uint8_t*>(q_weight), out, K, N, warps_per_row);
 }
 
+// Defined below in this translation unit; reused here as the small-K LM-head
+// path (same math as output_proj_typed_kernel's dot_block, but the warp works
+// on the block cooperatively instead of one-lane-per-block).
+__global__ void attn_proj_q5_k_cooperative_kernel(const float* x, const uint8_t* q_weight,
+                                                  float* out, int K, int N);
+
 void launch_output_proj_q5_k(const float* x, const void* q_weight, float* out, int K, int N,
                              cudaStream_t stream) {
     constexpr int BE = CudaQuantTraits<DataType::Q5_K>::block_elements;
@@ -2684,6 +2690,20 @@ void launch_output_proj_q5_k(const float* x, const void* q_weight, float* out, i
         warps_per_row = 1;
     if (warps_per_row > 16)
         warps_per_row = 16;
+
+    // Small K (e.g. 2048 -> 8 super-blocks) leaves 24/32 lanes idle in the
+    // split-K mapping, and dot_block is scalar per element: measured 20.3 ms
+    // for a 200k-row Q5_K head vs 3.2 ms for the same GEMV. The cooperative
+    // kernel spreads each 256-element block across all 32 lanes with coalesced
+    // weight reads, mirroring the Q6_K launcher's small-K branch.
+    if (warps_per_row == 1) {
+        int warps_per_block = 8;
+        int threads = warps_per_block * 32;
+        int blocks = (N + warps_per_block - 1) / warps_per_block;
+        attn_proj_q5_k_cooperative_kernel<<<blocks, threads, 0, stream>>>(
+            x, static_cast<const uint8_t*>(q_weight), out, K, N);
+        return;
+    }
 
     int warps_per_block = 8;
     int threads = warps_per_block * 32;
