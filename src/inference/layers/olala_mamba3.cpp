@@ -68,7 +68,7 @@ TensorPtr OlalaMamba3::apply(const TensorPtr& normed, const LayerExecutionContex
     const int Dv = dims.head_v_dim();   // 64
     const int R = dims.mimo_dim;        // 4
     const int A = dims.num_angles;      // 32
-    const int eps = cfg.layer_norm_eps > 0 ? cfg.layer_norm_eps : 1e-6f;
+    const float eps = cfg.layer_norm_eps > 0 ? cfg.layer_norm_eps : 1e-6f;
 
     // Required weights.
     TensorPtr w_in = lw.get("ssm_in"), w_dyn = lw.get("ssm_in_dyn");

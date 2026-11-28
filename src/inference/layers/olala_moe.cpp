@@ -237,6 +237,7 @@ void gemv(const float* W, const float* x, float* y, int rows, int K) {
 // Quantized GEMV on a single 2D weight slab [N,K] (K quant-block aligned).
 // Avoids the 150-300 MB FP32 dequantization of the full expert tensor.
 bool gemv_quant(DataType dt, const void* w, const float* x, float* y, int K, int N) {
+#ifdef USE_AVX2
     const uint8_t* qb = static_cast<const uint8_t*>(w);
     switch (dt) {
         case DataType::Q8_0:
@@ -249,6 +250,17 @@ bool gemv_quant(DataType dt, const void* w, const float* x, float* y, int K, int
         default:
             return false;  // caller falls back to FP32 dequant
     }
+#else
+    // These quantized CPU GEMVs are x86 AVX2-only. Returning false makes the
+    // caller use the portable dequantize + scalar GEMV path on ARM/PPC.
+    (void)dt;
+    (void)w;
+    (void)x;
+    (void)y;
+    (void)K;
+    (void)N;
+    return false;
+#endif
 }
 
 // Dequantize a single quantized slab [rows, K] into FP32 (fallback path).
