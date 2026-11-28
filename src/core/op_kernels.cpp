@@ -1844,12 +1844,16 @@ void ssm_preprocess_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr d
             throw std::runtime_error("ssm_preprocess_kernel_dst: FP32 only");
     const int part = params[0];
     const int num_v_heads = params[1];
+#ifdef USE_CUDA
     cuda::launch_ssm_preprocess_part(static_cast<const float*>(inputs[0]->data()),
                                      static_cast<const float*>(inputs[1]->data()),
                                      static_cast<const float*>(inputs[2]->data()),
                                      static_cast<const float*>(inputs[3]->data()),
                                      static_cast<float*>(dst->data()),
                                      static_cast<int>(dst->shape()[0]), num_v_heads, part, stream);
+#else
+    throw std::runtime_error("ssm_preprocess_kernel_dst: CUDA kernel unavailable in CPU-only build");
+#endif
 }
 
 // SSM_CONV1D: inputs{x [M, conv_channels], conv_weight} -> y [M, conv_channels];
@@ -1868,11 +1872,15 @@ void ssm_conv1d_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst,
         throw std::runtime_error("ssm_conv1d_kernel_dst: null conv_state");
     const int conv_channels = params[2];
     const int d_conv = params[3];
+#ifdef USE_CUDA
     cuda::launch_ssm_conv1d(static_cast<const float*>(inputs[0]->data()),
                             static_cast<const float*>(inputs[1]->data()),
                             static_cast<float*>(conv_state), static_cast<float*>(dst->data()),
                             static_cast<int>(inputs[0]->shape()[0]), conv_channels, d_conv,
                             stream);
+#else
+    throw std::runtime_error("ssm_conv1d_kernel_dst: CUDA kernel unavailable in CPU-only build");
+#endif
 }
 
 // ---- LFM_BCX_SPLIT (dst injection) ----
@@ -1940,10 +1948,26 @@ void ssm_silu_split_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr d
     const int part = params[0];
     const int key_dim = params[1];
     const int value_dim = params[2];
-    cuda::launch_ssm_silu_split_part(static_cast<const float*>(inputs[0]->data()),
-                                     static_cast<float*>(dst->data()),
-                                     static_cast<int>(inputs[0]->shape()[0]), key_dim, value_dim,
-                                     part, stream);
+    const int seq_len = static_cast<int>(inputs[0]->shape()[0]);
+    if (inputs[0]->device() == DeviceType::CPU) {
+        const float* in = static_cast<const float*>(inputs[0]->data());
+        float* out = static_cast<float*>(dst->data());
+        const int channels = 2 * key_dim + value_dim;
+        const int width = (part == 2) ? value_dim : key_dim;
+        for (int s = 0; s < seq_len; ++s) {
+            const int off = (part == 0) ? 0 : (part == 1) ? key_dim : 2 * key_dim;
+            for (int i = 0; i < width; ++i) {
+                const float x = in[s * channels + off + i];
+                out[s * width + i] = x / (1.0f + std::exp(-x));
+            }
+        }
+    } else {
+#ifdef USE_CUDA
+        cuda::launch_ssm_silu_split_part(static_cast<const float*>(inputs[0]->data()),
+                                         static_cast<float*>(dst->data()), seq_len, key_dim,
+                                         value_dim, part, stream);
+#endif
+    }
 }
 
 // SSM_L2NORM: inputs{x} -> per-head L2 norm, shape preserved.
@@ -1959,10 +1983,28 @@ void ssm_l2norm_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst,
     float eps = 1e-6f;
     std::memcpy(&eps, params + 2, sizeof(float));
     // x 形状 [M, num_heads*head_dim]: M 即 seq_len（l2norm 内核按 (s,h) 切片）。
-    cuda::launch_ssm_per_head_l2norm_out(static_cast<const float*>(inputs[0]->data()),
-                                         static_cast<float*>(dst->data()),
-                                         static_cast<int>(inputs[0]->shape()[0]), num_heads,
-                                         head_dim, eps, stream);
+    const int seq_len = static_cast<int>(inputs[0]->shape()[0]);
+    if (inputs[0]->device() == DeviceType::CPU) {
+        const float* in = static_cast<const float*>(inputs[0]->data());
+        float* out = static_cast<float*>(dst->data());
+        const int stride = num_heads * head_dim;
+        for (int s = 0; s < seq_len; ++s) {
+            for (int h = 0; h < num_heads; ++h) {
+                const float* src = in + s * stride + h * head_dim;
+                float* dst_head = out + s * stride + h * head_dim;
+                double sum = 0.0;
+                for (int d = 0; d < head_dim; ++d) sum += (double)src[d] * src[d];
+                const float inv = 1.0f / std::sqrt((float)sum + eps);
+                for (int d = 0; d < head_dim; ++d) dst_head[d] = src[d] * inv;
+            }
+        }
+    } else {
+#ifdef USE_CUDA
+        cuda::launch_ssm_per_head_l2norm_out(static_cast<const float*>(inputs[0]->data()),
+                                             static_cast<float*>(dst->data()), seq_len, num_heads,
+                                             head_dim, eps, stream);
+#endif
+    }
 }
 
 // SSM_GATED_DELTA_NET: inputs{q, k, v, gate, beta} + baked ssm_state -> out
@@ -1984,12 +2026,17 @@ void ssm_gated_delta_net_kernel_dst(const std::vector<TensorPtr>& inputs, Tensor
     const int head_v_dim = params[3];
     const int num_k_heads = params[4];
     const int num_v_heads = params[5];
+#ifdef USE_CUDA
     cuda::launch_ssm_gated_delta_net(
         static_cast<const float*>(inputs[0]->data()), static_cast<const float*>(inputs[1]->data()),
         static_cast<const float*>(inputs[2]->data()), static_cast<const float*>(inputs[3]->data()),
         static_cast<const float*>(inputs[4]->data()), static_cast<float*>(ssm_state),
         static_cast<float*>(dst->data()), static_cast<int>(inputs[0]->shape()[0]), head_k_dim,
         head_v_dim, num_k_heads, num_v_heads, stream);
+#else
+    throw std::runtime_error(
+        "ssm_gated_delta_net_kernel_dst: CUDA kernel unavailable in CPU-only build");
+#endif
 }
 
 // SSM_GATED_NORM: inputs{delta, z, norm_w} -> gated per-head RMS norm,
@@ -2005,12 +2052,16 @@ void ssm_gated_norm_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr d
     const int num_v_heads = params[1];
     float eps = 1e-6f;
     std::memcpy(&eps, params + 2, sizeof(float));
+#ifdef USE_CUDA
     cuda::launch_ssm_gated_norm_out(static_cast<const float*>(inputs[0]->data()),
                                     static_cast<const float*>(inputs[1]->data()),
                                     static_cast<const float*>(inputs[2]->data()),
                                     static_cast<float*>(dst->data()),
                                     static_cast<int>(inputs[0]->shape()[0]), head_v_dim,
                                     num_v_heads, eps, stream);
+#else
+    throw std::runtime_error("ssm_gated_norm_kernel_dst: CUDA kernel unavailable in CPU-only build");
+#endif
 }
 
 // Legacy (allocate + compute) CUDA wrappers so FORGE_NO_DST / non-planned

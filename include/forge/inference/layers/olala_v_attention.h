@@ -18,7 +18,12 @@ class OlalaVAttention {
 public:
     OlalaVAttention() = default;
     TensorPtr apply(const TensorPtr& normed, const LayerExecutionContext& lctx);
-    void reset() { kv_state_.clear(); kv_state_gpu_.clear(); }
+    void reset() {
+        kv_state_.clear();
+#ifdef USE_CUDA
+        kv_state_gpu_.clear();
+#endif
+    }
 
 private:
     // CPU state: key = seq_id*4096+layer_idx ; value = [K_prev | V_prev].

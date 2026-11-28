@@ -473,21 +473,14 @@ if(CUDAToolkit_FOUND)
             src/tts/s2pro/s2pro_backbone_gpu.cpp
             src/tts/s2pro/s2pro_codec_gpu.cpp)
 else()
-  # CPU-only builds still need the GpuGemm API (no-op CPU fallback).
+  # CPU-only builds still need the GpuGemm API (no-op CPU fallback). No CUDA
+  # targets exist here, so do not define USE_CUDA or link CUDA::cudart/cublas.
   target_sources(
     forge_tts
     PRIVATE src/tts/indextts/index_tts_gpu_gemm_stub.cpp
             src/tts/indextts/index_tts_dit_gpu_stub.cpp
-            src/tts/indextts/index_tts_bigvgan_gpu_stub.cpp)
-  target_compile_definitions(forge_tts PUBLIC USE_CUDA)
-  target_include_directories(forge_tts PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
-  set_target_properties(
-    forge_tts
-    PROPERTIES CUDA_SEPARABLE_COMPILATION ON
-               CUDA_RESOLVE_DEVICE_SYMBOLS ON
-               CUDA_ARCHITECTURES "${FORGE_CUDA_ARCH}")
-  target_link_libraries(forge_tts PUBLIC CUDA::cudart
-                                         $<$<BOOL:${USE_CUBLAS}>:CUDA::cublas>)
+            src/tts/indextts/index_tts_bigvgan_gpu_stub.cpp
+            src/tts/s2pro/s2pro_gpu_stub.cpp)
 endif()
 target_link_libraries(forge_tts PUBLIC forge_infer forge_model forge_ops
                                        forge_core forge_tokenizer)
@@ -811,19 +804,21 @@ add_executable(olala-moe-check tools/olala_moe_check.cpp)
 target_link_libraries(olala-moe-check PRIVATE forge_model forge_core forge_ops
                                               forge_infer)
 
-add_executable(olala-cuda-check tools/olala_cuda_check.cu)
-target_link_libraries(olala-cuda-check PRIVATE forge_core forge_ops)
+if(CUDAToolkit_FOUND)
+  add_executable(olala-cuda-check tools/olala_cuda_check.cu)
+  target_link_libraries(olala-cuda-check PRIVATE forge_core forge_ops)
 
-add_executable(olala-v-cuda-check tools/olala_v_cuda_check.cpp)
-target_link_libraries(olala-v-cuda-check PRIVATE forge_model forge_core
-                                                 forge_ops forge_infer)
-
-add_executable(olala-m3-cuda-check tools/olala_m3_cuda_check.cpp)
-target_link_libraries(olala-m3-cuda-check PRIVATE forge_core forge_ops)
-
-add_executable(olala-moe-cuda-check tools/olala_moe_cuda_check.cpp)
-target_link_libraries(olala-moe-cuda-check PRIVATE forge_model forge_core
+  add_executable(olala-v-cuda-check tools/olala_v_cuda_check.cpp)
+  target_link_libraries(olala-v-cuda-check PRIVATE forge_model forge_core
                                                    forge_ops forge_infer)
+
+  add_executable(olala-m3-cuda-check tools/olala_m3_cuda_check.cpp)
+  target_link_libraries(olala-m3-cuda-check PRIVATE forge_core forge_ops)
+
+  add_executable(olala-moe-cuda-check tools/olala_moe_cuda_check.cpp)
+  target_link_libraries(olala-moe-cuda-check PRIVATE forge_model forge_core
+                                                     forge_ops forge_infer)
+endif()
 
 # ---- Python bindings ----
 if(FORGE_BUILD_PYTHON)

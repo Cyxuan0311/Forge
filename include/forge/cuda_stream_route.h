@@ -17,7 +17,15 @@
 // Explicit (non-zero) streams pass through untouched, so multi-stream code
 // keeps its routing.
 
-#include <cuda_runtime.h>
+// Tensor.h already defines cudaStream_t for CPU-only builds as an opaque
+// CUstream_st*. Use the same fallback here so host-side includers (tensor.cpp,
+// graph runners, engine code) do not need the CUDA runtime headers.
+#ifdef USE_CUDA
+#    include <cuda_runtime.h>
+#else
+struct CUstream_st;
+typedef CUstream_st* cudaStream_t;
+#endif
 
 namespace forge {
 namespace cuda {

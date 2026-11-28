@@ -156,7 +156,9 @@ private:
     // Empty unless FORGE_CUDA_GRAPH_ISLANDS is set, in which case
     // try_replay_or_capture_segments replays islands via CUDA Graph and runs
     // gaps eagerly on the same stream.
+#ifdef USE_CUDA
     std::vector<forge::GraphSegment> decode_segments_;
+#endif
 
     // Gemma4 per-layer embedding 稳定设备缓冲（捕获路径）。ple_host_cache_ 是
     // 每步刷新的 host 缓存（指针随请求变化, 仅作数据源）, ple_dev_buf_ 是指针

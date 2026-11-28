@@ -9,8 +9,13 @@ namespace indextts {
 
 GpuGemm::GpuGemm(bool enabled) : enabled_(enabled) {}
 GpuGemm::~GpuGemm() = default;
-GpuGemm::GpuGemm(GpuGemm&&) noexcept = default;
-GpuGemm& GpuGemm::operator=(GpuGemm&&) noexcept = default;
+GpuGemm::GpuGemm(GpuGemm&& o) noexcept : enabled_(o.enabled_) { o.enabled_ = false; }
+GpuGemm& GpuGemm::operator=(GpuGemm&& o) noexcept {
+    if (this == &o) return *this;
+    enabled_ = o.enabled_;
+    o.enabled_ = false;
+    return *this;
+}
 bool GpuGemm::ready() const { return false; }
 void GpuGemm::register_weight(const std::string&, const std::vector<float>&) {}
 void GpuGemm::register_all(const std::unordered_map<std::string, std::vector<float>>&) {}

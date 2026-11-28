@@ -428,8 +428,8 @@ TensorPtr ComputeGraph::execute_nodes(const std::vector<int>& exec_order, cudaSt
 
         // Execute
         bool timed_node = false;
-        cudaEvent_t t_beg = nullptr, t_end = nullptr;
 #ifdef USE_CUDA
+        cudaEvent_t t_beg = nullptr, t_end = nullptr;
         if (node_gpu_time && node.device == DeviceType::CUDA) {
             cudaEventCreate(&t_beg);
             cudaEventCreate(&t_end);

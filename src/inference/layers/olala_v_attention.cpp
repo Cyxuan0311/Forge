@@ -336,5 +336,5 @@ TensorPtr OlalaVAttention::apply_cuda(const TensorPtr& normed, const LayerExecut
     // 8) wo projection
     return ops::matmul_transB(y, on_gpu(wo));
 }
-}  // namespace forge
 #endif  // USE_CUDA
+}  // namespace forge

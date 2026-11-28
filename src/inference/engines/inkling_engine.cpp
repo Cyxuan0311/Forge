@@ -702,9 +702,10 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
             }
 
             // ---- Q/K/V + R projections ----
+            // CUDA scratch handles stay null on CPU-only builds; project() ignores them.
+            TensorPtr xq_dev, xk_dev, xv_dev;
 #ifdef USE_CUDA
             // Upload shared activations once per layer; reuse across projections.
-            TensorPtr xq_dev, xk_dev, xv_dev;
             if (dev == DeviceType::CUDA) {
                 auto mk = [&](const std::vector<float>& v) {
                     auto t = std::make_shared<Tensor>(DataType::FP32,
@@ -824,8 +825,8 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
             for(int i=0;i<n_qout;++i) attn[i]*=sigmoid_f(g[i]);
             // wo projection: attn output [n_head*hd] -> n_embd
             std::vector<float> wo(n_embd,0.f);
-#ifdef USE_CUDA
             TensorPtr attn_dev;
+#ifdef USE_CUDA
             if (dev == DeviceType::CUDA) {
                 attn_dev = std::make_shared<Tensor>(DataType::FP32,
                     std::vector<int64_t>{1, n_qout}, DeviceType::CUDA);
@@ -873,8 +874,8 @@ TensorPtr InklingEngine::forward_request(const ForwardRequest& req) {
             rmsnorm_vec(ffn_in.data(), fnorm.data(), n_embd, lc.ffnnorm.empty()?nullptr:lc.ffnnorm.data(), kEps);
             if(il==0&&std::getenv("INK_DUMP_DETAIL")){for(int z=0;z<2;++z){char fn[128];snprintf(fn,sizeof(fn),"/tmp/d_cpu_%s.bin",z?"fnorm":"ffnin");
                 const std::vector<float>* a=z?&fnorm:&ffn_in;FILE*f=fopen(fn,"wb");if(f){fwrite(a->data(),4,a->size(),f);fclose(f);}}}
-#ifdef USE_CUDA
             TensorPtr fnorm_dev;
+#ifdef USE_CUDA
             if (dev == DeviceType::CUDA || moe_cuda) {
                 fnorm_dev = std::make_shared<Tensor>(DataType::FP32,
                     std::vector<int64_t>{1, n_embd}, DeviceType::CUDA);

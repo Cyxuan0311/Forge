@@ -2143,10 +2143,15 @@ void TtsCodec::flush(std::vector<float>& wav_out) {
                       std::chrono::steady_clock::now() - t0).count();
     ++I.n_voc;
     I.codes_buf.clear();
+#ifdef USE_CUDA
+    const char* tts_backend = I.gpu ? "gpu" : "cpu";
+#else
+    const char* tts_backend = "cpu";
+#endif
     LOG_INFO("TtsCodec: predictor " + std::to_string((long long)I.t_pred_ms) + " ms / " +
              std::to_string(I.n_pred) + " frames, vocoder " +
              std::to_string((long long)I.t_voc_ms) + " ms / " + std::to_string(I.n_voc) +
-             " windows (" + (I.gpu ? "gpu" : "cpu") + ")");
+             " windows (" + tts_backend + ")");
 }
 
 TtsCodec::~TtsCodec() {

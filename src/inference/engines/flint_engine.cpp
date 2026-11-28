@@ -621,6 +621,7 @@ bool FlintEngine::batch_decode_supported(const ModelConfig& cfg) const {
 
 // [num_layers, num_heads] FP32 CUDA sinks 表, 一次性构建(图外), 指针跨重放稳定。
 void FlintEngine::ensure_batch_sinks_dev() {
+#ifdef USE_CUDA
     if (batch_sinks_dev_)
         return;
     const auto& cfg = model_.config();
@@ -642,6 +643,7 @@ void FlintEngine::ensure_batch_sinks_dev() {
     cudaMemcpy(batch_sinks_dev_->data(), host->data(),
                sizeof(float) * static_cast<size_t>(cfg.num_layers) * num_heads,
                cudaMemcpyHostToDevice);
+#endif
 }
 
 // ============================================================================

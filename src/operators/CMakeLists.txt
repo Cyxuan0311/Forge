@@ -105,6 +105,10 @@ if(CUDAToolkit_FOUND)
   # encode, no D2H/H2D). Also pure CUDA; separate from the KV-cache FP8 quantize in
   # cuda_quant.cu, which uses its own per-(row,head) scale buffer.
   target_sources(forge_ops PRIVATE cuda/cuda_fp8_quant.cu)
+else()
+  # Host-side callers reference these CUDA-facing APIs even without CUDA.
+  target_sources(forge_ops PRIVATE cpu/kernel_selector_stub.cpp
+                                   cpu/cuda_stubs.cpp)
 endif()
 
 target_include_directories(forge_ops PUBLIC ${CMAKE_SOURCE_DIR}/include
