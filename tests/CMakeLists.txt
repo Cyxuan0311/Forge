@@ -106,9 +106,11 @@ add_test(NAME server-session COMMAND forge-server-session-test)
 # reclaimed inside RequestScheduler::step(), so a late HTTP-worker cleanup could
 # erase a NEW request's BatchRequest entry and its completion notification was
 # silently dropped (worker stuck in cv.wait forever). Host-only, model-free.
-add_executable(forge-batch-request-lifecycle-test test_batch_request_lifecycle.cpp)
+add_executable(forge-batch-request-lifecycle-test
+               test_batch_request_lifecycle.cpp)
 forge_link_native(forge-batch-request-lifecycle-test)
-add_test(NAME batch-request-lifecycle COMMAND forge-batch-request-lifecycle-test)
+add_test(NAME batch-request-lifecycle
+         COMMAND forge-batch-request-lifecycle-test)
 
 # Dashboard metrics registry: percentile math, ring bounds, TTFT/queue semantics
 # (including the backdated-arrival path the HTTP handlers use), the RAII
@@ -131,7 +133,8 @@ add_test(NAME batch-fallback COMMAND forge-batch-fallback-test)
 # WP1 2b-2: shared finish_reason semantics for tool-call tails (pure header,
 # no model / no link deps). Exhaustive truth table + detector-power check.
 add_executable(forge-chat-tools-tail-test test_chat_tools_tail.cpp)
-target_include_directories(forge-chat-tools-tail-test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_include_directories(forge-chat-tools-tail-test
+                           PRIVATE ${PROJECT_SOURCE_DIR}/include)
 add_test(NAME chat-tools-tail COMMAND forge-chat-tools-tail-test)
 
 # Mixed-dtype fused attention (-ctk/-ctv): every (K,V) format pair the selector
@@ -217,9 +220,11 @@ add_test(NAME kv-offload COMMAND forge-kv-offload-test)
 # PrefixCache / KVStorage API. Covers allocator uniqueness (H3 long tail),
 # serial <-> batched cross-path prefix sharing, dst_seq bookkeeping isolation
 # (H2), and clear() not restarting the id namespace.
-add_executable(forge-prefix-cache-seq-collision-test test_prefix_cache_seq_collision.cpp)
+add_executable(forge-prefix-cache-seq-collision-test
+               test_prefix_cache_seq_collision.cpp)
 forge_link_native(forge-prefix-cache-seq-collision-test)
-add_test(NAME prefix-cache-seq-collision COMMAND forge-prefix-cache-seq-collision-test)
+add_test(NAME prefix-cache-seq-collision
+         COMMAND forge-prefix-cache-seq-collision-test)
 
 # Roadmap 2.2: contiguous KV cache defragmentation (host-only).
 add_executable(forge-kv-defrag-test test_kv_defrag.cpp)
@@ -329,7 +334,7 @@ add_executable(forge-q2k-q3k-requant-test test_q2k_q3k_requant.cpp)
 forge_link_native(forge-q2k-q3k-requant-test)
 target_include_directories(
   forge-q2k-q3k-requant-test PRIVATE ${PROJECT_SOURCE_DIR}/include
-                                      ${PROJECT_SOURCE_DIR})
+                                     ${PROJECT_SOURCE_DIR})
 add_test(NAME q2k-q3k-requant COMMAND forge-q2k-q3k-requant-test)
 
 # Q4_K / Q5_K / Q6_K load-side requant round-trip (spec decoder as oracle).
@@ -339,18 +344,20 @@ add_executable(forge-q5k-q6k-quant-abs-test test_q5k_q6k_quant_abs.cpp)
 forge_link_native(forge-q5k-q6k-quant-abs-test)
 target_include_directories(
   forge-q5k-q6k-quant-abs-test PRIVATE ${PROJECT_SOURCE_DIR}/include
-                                        ${PROJECT_SOURCE_DIR})
+                                       ${PROJECT_SOURCE_DIR})
 add_test(NAME q5k-q6k-quant-abs COMMAND forge-q5k-q6k-quant-abs-test)
 
 # WP2 / §9.2 case 5: quant-format GEMV & prefill parity against an independent
 # FP32 golden. Drives the production requant_tensor + CPU matmul_transB /
 # dequantize_weight, with detector-power self-checks. Host-only.
-add_executable(forge-quant-format-gemv-parity-test test_quant_format_gemv_parity.cpp)
+add_executable(forge-quant-format-gemv-parity-test
+               test_quant_format_gemv_parity.cpp)
 forge_link_native(forge-quant-format-gemv-parity-test)
 target_include_directories(
   forge-quant-format-gemv-parity-test PRIVATE ${PROJECT_SOURCE_DIR}/include
-                                               ${PROJECT_SOURCE_DIR})
-add_test(NAME quant-format-gemv-parity COMMAND forge-quant-format-gemv-parity-test)
+                                              ${PROJECT_SOURCE_DIR})
+add_test(NAME quant-format-gemv-parity
+         COMMAND forge-quant-format-gemv-parity-test)
 
 # Agent module: tool-call dialect parsing (forge_text / xml_function /
 # qwen_json + auto-detect) and <think> reasoning separation. Pure host logic —
@@ -543,7 +550,8 @@ if(CUDAToolkit_FOUND)
   # (roadmap §9.2 用例 6). Host-only, model-free: exercises the pure
   # selection/capability logic so it pins the table before M5 rewires
   # choose_attention_path(). No kernels launched.
-  add_executable(forge-attn-backend-selector-test test_attention_backend_selector.cpp)
+  add_executable(forge-attn-backend-selector-test
+                 test_attention_backend_selector.cpp)
   forge_link_native(forge-attn-backend-selector-test)
   add_test(NAME attn-backend-selector COMMAND forge-attn-backend-selector-test)
 
@@ -579,7 +587,8 @@ if(CUDAToolkit_FOUND)
   # torch/flashinfer stays green. The oracle dir is passed explicitly.
   add_executable(forge-attention-oracle-test test_attention_oracle.cpp)
   forge_link_native(forge-attention-oracle-test)
-  add_test(NAME attention-oracle COMMAND forge-attention-oracle-test ${CMAKE_BINARY_DIR}/oracle)
+  add_test(NAME attention-oracle COMMAND forge-attention-oracle-test
+                                         ${CMAKE_BINARY_DIR}/oracle)
 
   # Phase 6-A-8: end-to-end native FP16 validation. Minimal 2-layer llama-style
   # closed loop (RMSNorm -> QKV -> FP16 attention -> o_proj -> residual ->
@@ -852,12 +861,16 @@ endif()
 # Not registered with ctest: needs model weights and reference dumps under /tmp.
 if(TARGET forge_tts)
   add_executable(forge-s2pro-codec-test test_s2pro_codec.cpp)
-  target_include_directories(forge-s2pro-codec-test PRIVATE ${PROJECT_SOURCE_DIR}/include)
-  target_link_libraries(forge-s2pro-codec-test PRIVATE forge_tts ${FORGE_TEST_LIBS})
+  target_include_directories(forge-s2pro-codec-test
+                             PRIVATE ${PROJECT_SOURCE_DIR}/include)
+  target_link_libraries(forge-s2pro-codec-test PRIVATE forge_tts
+                                                       ${FORGE_TEST_LIBS})
 endif()
 
 if(TARGET forge_tts)
   add_executable(forge-s2pro-tokenizer-test test_s2pro_tokenizer.cpp)
-  target_include_directories(forge-s2pro-tokenizer-test PRIVATE ${PROJECT_SOURCE_DIR}/include)
-  target_link_libraries(forge-s2pro-tokenizer-test PRIVATE forge_tts ${FORGE_TEST_LIBS})
+  target_include_directories(forge-s2pro-tokenizer-test
+                             PRIVATE ${PROJECT_SOURCE_DIR}/include)
+  target_link_libraries(forge-s2pro-tokenizer-test PRIVATE forge_tts
+                                                           ${FORGE_TEST_LIBS})
 endif()

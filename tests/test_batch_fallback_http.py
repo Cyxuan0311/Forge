@@ -16,7 +16,6 @@ ctest instead -- asserting them here would be a false test.
 """
 import json
 import os
-import re
 import socket
 import subprocess
 import tempfile

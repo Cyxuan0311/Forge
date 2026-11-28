@@ -245,7 +245,8 @@ endif()
 target_link_libraries(forge_model PUBLIC forge_core)
 
 # ---- Tokenizer library (static) ----
-add_library(forge_tokenizer STATIC src/tokenizer/tokenizer.cpp src/tokenizer/unicode_nfc.cpp)
+add_library(forge_tokenizer STATIC src/tokenizer/tokenizer.cpp
+                                   src/tokenizer/unicode_nfc.cpp)
 target_include_directories(forge_tokenizer
                            PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(forge_tokenizer PUBLIC forge_core)
@@ -414,50 +415,70 @@ endif()
 # Shared layer: tts_types (value types), tts_engine (registry), tts_backbone
 # (model/context/engine plumbing). Families: qwen3tts (backbone + mmproj codec),
 # orpheus (llama + SNAC decoder).
-add_library(forge_tts STATIC
+add_library(
+  forge_tts STATIC
   # common: shared NN/DSP operators (used by IndexTTS + ZONOS3)
   src/tts/common/nn_utils.cpp
   # s2pro: Fish Speech S2 Pro dual-AR codec + tokenizer (WIP end-to-end)
-  src/tts/s2pro/s2pro_config.cpp src/tts/s2pro/s2pro_codec.cpp
-  src/tts/s2pro/s2pro_tokenizer.cpp src/tts/s2pro/s2pro_backbone.cpp
+  src/tts/s2pro/s2pro_config.cpp
+  src/tts/s2pro/s2pro_codec.cpp
+  src/tts/s2pro/s2pro_tokenizer.cpp
+  src/tts/s2pro/s2pro_backbone.cpp
   src/tts/s2pro/s2pro_engine.cpp
   # core: shared abstraction (registry / backbone plumbing / qwen3 codec)
-  src/tts/core/tts_codec.cpp src/tts/core/tts_engine.cpp src/tts/core/tts_backbone.cpp
+  src/tts/core/tts_codec.cpp
+  src/tts/core/tts_engine.cpp
+  src/tts/core/tts_backbone.cpp
   # qwen3tts family
   src/tts/qwen3tts/qwen3tts_engine.cpp
   # orpheus family (llama + SNAC decoder)
-  src/tts/orpheus/orpheus_engine.cpp src/tts/orpheus/snac_decoder.cpp
+  src/tts/orpheus/orpheus_engine.cpp
+  src/tts/orpheus/snac_decoder.cpp
   # IndexTTS 2.5 (independent subsystem: DSP/NN operators + GPT backbone +
   # sampler + encoder)
   src/tts/indextts/index_tts_audio.cpp
-  src/tts/indextts/index_tts_gpt.cpp src/tts/indextts/index_tts_sampler.cpp
-  src/tts/indextts/index_tts_campplus.cpp src/tts/indextts/index_tts_w2v.cpp
-  src/tts/indextts/index_tts_codec.cpp src/tts/indextts/index_tts_s2mel.cpp
-  src/tts/indextts/index_tts_dit.cpp src/tts/indextts/index_tts_bigvgan.cpp
-  src/tts/indextts/index_tts_engine.cpp src/tts/indextts/index_tts_emo.cpp
-  src/tts/indextts/index_tts_config.cpp src/tts/indextts/index_tts_backend.cpp
-  src/tts/indextts/index_tts_stages.cpp src/tts/indextts/index_tts_tokenizer.cpp
+  src/tts/indextts/index_tts_gpt.cpp
+  src/tts/indextts/index_tts_sampler.cpp
+  src/tts/indextts/index_tts_campplus.cpp
+  src/tts/indextts/index_tts_w2v.cpp
+  src/tts/indextts/index_tts_codec.cpp
+  src/tts/indextts/index_tts_s2mel.cpp
+  src/tts/indextts/index_tts_dit.cpp
+  src/tts/indextts/index_tts_bigvgan.cpp
+  src/tts/indextts/index_tts_engine.cpp
+  src/tts/indextts/index_tts_emo.cpp
+  src/tts/indextts/index_tts_config.cpp
+  src/tts/indextts/index_tts_backend.cpp
+  src/tts/indextts/index_tts_stages.cpp
+  src/tts/indextts/index_tts_tokenizer.cpp
   # ZONOS3-Mini (independent subsystem)
-  src/tts/zonos3/zonos3_config.cpp src/tts/zonos3/zonos3_backbone.cpp
-  src/tts/zonos3/zac_codec.cpp src/tts/zonos3/zac_istft.cpp
+  src/tts/zonos3/zonos3_config.cpp
+  src/tts/zonos3/zonos3_backbone.cpp
+  src/tts/zonos3/zac_codec.cpp
+  src/tts/zonos3/zac_istft.cpp
   src/tts/zonos3/zonos3_engine.cpp)
-target_include_directories(forge_tts PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
-                                              ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+target_include_directories(
+  forge_tts PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+                   ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
 if(CUDAToolkit_FOUND)
   # Codec GPU path: small device kernels (norm/rope/snake/attention/depthwise
   # conv) alongside the GEMMs that already dispatch through forge_ops.
-  target_sources(forge_tts PRIVATE src/tts/common/tts_cuda_kernels.cu
-                                   src/tts/indextts/index_tts_gpu_gemm.cu
-                                   src/tts/indextts/index_tts_dit_gpu.cu
-                                   src/tts/indextts/index_tts_bigvgan_gpu.cu
-                                   src/tts/s2pro/s2pro_gpu_kernels.cu
-                                   src/tts/s2pro/s2pro_backbone_gpu.cpp
-                                   src/tts/s2pro/s2pro_codec_gpu.cpp)
+  target_sources(
+    forge_tts
+    PRIVATE src/tts/common/tts_cuda_kernels.cu
+            src/tts/indextts/index_tts_gpu_gemm.cu
+            src/tts/indextts/index_tts_dit_gpu.cu
+            src/tts/indextts/index_tts_bigvgan_gpu.cu
+            src/tts/s2pro/s2pro_gpu_kernels.cu
+            src/tts/s2pro/s2pro_backbone_gpu.cpp
+            src/tts/s2pro/s2pro_codec_gpu.cpp)
 else()
   # CPU-only builds still need the GpuGemm API (no-op CPU fallback).
-  target_sources(forge_tts PRIVATE src/tts/indextts/index_tts_gpu_gemm_stub.cpp
-                                   src/tts/indextts/index_tts_dit_gpu_stub.cpp
-                                   src/tts/indextts/index_tts_bigvgan_gpu_stub.cpp)
+  target_sources(
+    forge_tts
+    PRIVATE src/tts/indextts/index_tts_gpu_gemm_stub.cpp
+            src/tts/indextts/index_tts_dit_gpu_stub.cpp
+            src/tts/indextts/index_tts_bigvgan_gpu_stub.cpp)
   target_compile_definitions(forge_tts PUBLIC USE_CUDA)
   target_include_directories(forge_tts PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
   set_target_properties(
@@ -468,8 +489,8 @@ else()
   target_link_libraries(forge_tts PUBLIC CUDA::cudart
                                          $<$<BOOL:${USE_CUBLAS}>:CUDA::cublas>)
 endif()
-target_link_libraries(forge_tts PUBLIC forge_infer forge_model forge_ops forge_core
-                                       forge_tokenizer)
+target_link_libraries(forge_tts PUBLIC forge_infer forge_model forge_ops
+                                       forge_core forge_tokenizer)
 
 add_executable(forge-tts src/cli/forge_tts.cpp)
 target_include_directories(forge-tts PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -493,9 +514,11 @@ target_link_libraries(
 if(CUDAToolkit_FOUND)
   target_link_libraries(forge-tts PRIVATE CUDA::cudart
                                           $<$<BOOL:${USE_CUBLAS}>:CUDA::cublas>)
-  set_target_properties(forge-tts PROPERTIES CUDA_SEPARABLE_COMPILATION ON
-                                             CUDA_RESOLVE_DEVICE_SYMBOLS ON
-                                             CUDA_ARCHITECTURES "${FORGE_CUDA_ARCH}")
+  set_target_properties(
+    forge-tts
+    PROPERTIES CUDA_SEPARABLE_COMPILATION ON
+               CUDA_RESOLVE_DEVICE_SYMBOLS ON
+               CUDA_ARCHITECTURES "${FORGE_CUDA_ARCH}")
 endif()
 
 # ---- forge-server (OpenAI-compatible HTTP API server) ----
@@ -777,25 +800,30 @@ target_link_libraries(forge-inspect PRIVATE forge_inspect forge_model
                                             forge_core forge_ops forge_infer)
 
 add_executable(olala-m3-check tools/olala_m3_check.cpp)
-target_link_libraries(olala-m3-check PRIVATE forge_model forge_core forge_ops forge_infer)
+target_link_libraries(olala-m3-check PRIVATE forge_model forge_core forge_ops
+                                             forge_infer)
 
 add_executable(olala-v-check tools/olala_v_check.cpp)
-target_link_libraries(olala-v-check PRIVATE forge_model forge_core forge_ops forge_infer)
+target_link_libraries(olala-v-check PRIVATE forge_model forge_core forge_ops
+                                            forge_infer)
 
 add_executable(olala-moe-check tools/olala_moe_check.cpp)
-target_link_libraries(olala-moe-check PRIVATE forge_model forge_core forge_ops forge_infer)
+target_link_libraries(olala-moe-check PRIVATE forge_model forge_core forge_ops
+                                              forge_infer)
 
 add_executable(olala-cuda-check tools/olala_cuda_check.cu)
 target_link_libraries(olala-cuda-check PRIVATE forge_core forge_ops)
 
 add_executable(olala-v-cuda-check tools/olala_v_cuda_check.cpp)
-target_link_libraries(olala-v-cuda-check PRIVATE forge_model forge_core forge_ops forge_infer)
+target_link_libraries(olala-v-cuda-check PRIVATE forge_model forge_core
+                                                 forge_ops forge_infer)
 
 add_executable(olala-m3-cuda-check tools/olala_m3_cuda_check.cpp)
 target_link_libraries(olala-m3-cuda-check PRIVATE forge_core forge_ops)
 
 add_executable(olala-moe-cuda-check tools/olala_moe_cuda_check.cpp)
-target_link_libraries(olala-moe-cuda-check PRIVATE forge_model forge_core forge_ops forge_infer)
+target_link_libraries(olala-moe-cuda-check PRIVATE forge_model forge_core
+                                                   forge_ops forge_infer)
 
 # ---- Python bindings ----
 if(FORGE_BUILD_PYTHON)

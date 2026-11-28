@@ -156,8 +156,14 @@ jobs:
       - name: Run host-only CTest suite
         run: |
           ctest --test-dir build -N
+          HOST_ONLY='^(args|scheduler-context|batch-graph-tiers|batch-fallback|batch-request-lifecycle|'
+          HOST_ONLY+='prefix-cache-seq-collision|server-session|metrics|f16-gemv|kvmem-working-set|'
+          HOST_ONLY+='kv-sizing|kv-offload|kv-defrag|qwen35-recurrent|gdn-reference|conv1d-reference|'
+          HOST_ONLY+='dequant-reference|generic-kernels|dtype-contract|tool-dialects|tool-registry|'
+          HOST_ONLY+='f16-subnormal|q2k-q3k-requant|q5k-q6k-quant-abs|quant-format-gemv-parity|'
+          HOST_ONLY+='chat-tools-tail)$'
           ctest --test-dir build \
-            -R '^(args|scheduler-context|batch-graph-tiers|batch-fallback|batch-request-lifecycle|prefix-cache-seq-collision|server-session|metrics|f16-gemv|kvmem-working-set|kv-sizing|kv-offload|kv-defrag|qwen35-recurrent|gdn-reference|conv1d-reference|dequant-reference|generic-kernels|dtype-contract|tool-dialects|tool-registry|f16-subnormal|q2k-q3k-requant|q5k-q6k-quant-abs|quant-format-gemv-parity|chat-tools-tail)$' \
+            -R "$HOST_ONLY" \
             --output-on-failure --no-tests=error
 
       # The dashboard is embedded at build time, so a broken embed script or an

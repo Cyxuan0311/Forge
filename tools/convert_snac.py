@@ -29,7 +29,6 @@ writes a reference wav plus a codes .txt (for the C++ decoder's parity check).
 """
 
 import argparse
-import json
 import os
 import struct
 import sys
