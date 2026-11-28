@@ -73,7 +73,9 @@ jobs:
 
   build-linux:
     name: Linux (CUDA ${{ matrix.cuda }}, Python ${{ matrix.python }})
-    runs-on: ubuntu-latest
+    # Ubuntu 26.04 renamed libxml2 (no libxml2.so.2), which the CUDA 12.4
+    # local installer links against. Pin to 24.04 until the action is updated.
+    runs-on: ubuntu-24.04
     strategy:
       matrix:
         python: ['3.10', '3.11', '3.12']
@@ -255,7 +257,7 @@ jobs:
 
   build-linux-no-cublas:
     name: Linux (CUDA ${{ matrix.cuda }}, no cuBLAS)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     strategy:
       matrix:
         cuda: ['12.4.0']
@@ -404,7 +406,7 @@ jobs:
     # kernels via cmake/detect_cpu_features.cmake) and the resulting binary
     # is smoke-tested under QEMU user-mode emulation.
     name: Linux PPC64LE (CPU-only, cross-compile)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
