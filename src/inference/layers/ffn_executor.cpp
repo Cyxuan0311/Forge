@@ -90,16 +90,6 @@ switch (cfg.ffn_type) {
                     auto fused = ops::matmul_transB_fused_ffn_up_q4_k_repacked(x, lw.w1(), lw.w3());
                     if (fused) ffn_mid = fused;
                 }
-                // Fallback: two plain matmul_transB calls (repacked 8x8 GEMV).
-                if (!ffn_mid) {
-                    TensorPtr gate, up;
-                    { SyncScopeTimer t("ffn/gate_proj");
-                      gate = ops::matmul_transB(x, lw.w1()); }
-                    { SyncScopeTimer t("ffn/up_proj");
-                      up = ops::matmul_transB(x, lw.w3()); }
-                    { SyncScopeTimer t("ffn/silu_mul");
-                      ffn_mid = ops::silu_multiply(gate, up); }
-                }
                 // Fused CPU Q5_K gate+up
                 else if (dev == DeviceType::CPU && seq_len == 1 && lw.w1() && lw.w3() &&
                          lw.w1()->dtype() == DataType::Q5_K && lw.w3()->dtype() == DataType::Q5_K) {
@@ -119,6 +109,21 @@ switch (cfg.ffn_type) {
                 else if (dev == DeviceType::CPU && seq_len == 1 && lw.w1() && lw.w3() &&
                          lw.w1()->dtype() == DataType::IQ4_XS && lw.w3()->dtype() == DataType::IQ4_XS) {
                     ffn_mid = ops::matmul_transB_fused_ffn_up_iq4_xs(x, lw.w1(), lw.w3());
+                }
+                // Fused CPU IQ3_S gate+up
+                else if (dev == DeviceType::CPU && seq_len == 1 && lw.w1() && lw.w3() &&
+                         lw.w1()->dtype() == DataType::IQ3_S && lw.w3()->dtype() == DataType::IQ3_S) {
+                    ffn_mid = ops::matmul_transB_fused_ffn_up_iq3_s(x, lw.w1(), lw.w3());
+                }
+                // Fallback: two plain matmul_transB calls (repacked 8x8 GEMV).
+                if (!ffn_mid) {
+                    TensorPtr gate, up;
+                    { SyncScopeTimer t("ffn/gate_proj");
+                      gate = ops::matmul_transB(x, lw.w1()); }
+                    { SyncScopeTimer t("ffn/up_proj");
+                      up = ops::matmul_transB(x, lw.w3()); }
+                    { SyncScopeTimer t("ffn/silu_mul");
+                      ffn_mid = ops::silu_multiply(gate, up); }
                 }
             }
 

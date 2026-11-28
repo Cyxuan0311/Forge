@@ -805,8 +805,14 @@ static inline float dot_iq4_nl_q8_K_avx2(const uint8_t* iq4nl_row,
 // IQ4_XS x Q8_K dot: 256-element block (136 bytes), 8 sub-blocks of 32.
 // Sub-block scale (6-bit): ls = (scales_l[g] nibble) | (scales_h 2 bits), dl = d*(ls-32).
 // Matches llama.cpp ggml_vec_dot_iq4_xs_q8_K_generic bit layout.
-static inline int dot32_iq4xs_avx2(const uint8_t* qs, const int8_t* q8d, const __m128i& kvalues,
-                                   const __m128i& m4) {
+// Returns the 8 int32 lane sums for one 32-element IQ4_XS sub-block.
+// Lane j holds the sum of 4 (dequantized weight * activation) products:
+// lanes 0..3 cover the low nibbles (elements 0..15), lanes 4..7 the high
+// nibbles (elements 16..31).  Keeping the lanes separate lets the caller apply
+// the two sub-block scales with one vector FMADD instead of three horizontal
+// additions and two scalar multiplies per sub-block.
+static inline __m256i dot32x8_iq4xs_avx2(const uint8_t* qs, const int8_t* q8d,
+                                         const __m128i& kvalues, const __m128i& m4) {
     __m128i qs_vec = _mm_loadu_si128((const __m128i*)qs);
     __m128i low_nibbles = _mm_and_si128(qs_vec, m4);
     __m128i high_nibbles = _mm_and_si128(_mm_srli_epi16(qs_vec, 4), m4);
@@ -817,20 +823,17 @@ static inline int dot32_iq4xs_avx2(const uint8_t* qs, const int8_t* q8d, const _
     __m128i q8_low = _mm_loadu_si128((const __m128i*)q8d);
     __m128i q8_high = _mm_loadu_si128((const __m128i*)(q8d + 16));
 
-    __m256i p32 = _mm256_add_epi32(_mm256_madd_epi16(_mm256_cvtepi8_epi16(vals_low),
-                                                     _mm256_cvtepi8_epi16(q8_low)),
-                                   _mm256_madd_epi16(_mm256_cvtepi8_epi16(vals_high),
-                                                     _mm256_cvtepi8_epi16(q8_high)));
-    __m128i lo128 = _mm256_extracti128_si256(p32, 0);
-    __m128i hi128 = _mm256_extracti128_si256(p32, 1);
-    __m128i h = _mm_hadd_epi32(lo128, hi128);
-    h = _mm_hadd_epi32(h, h);
-    h = _mm_hadd_epi32(h, h);
-    return _mm_cvtsi128_si32(h);
+    return _mm256_add_epi32(_mm256_madd_epi16(_mm256_cvtepi8_epi16(vals_low),
+                                              _mm256_cvtepi8_epi16(q8_low)),
+                            _mm256_madd_epi16(_mm256_cvtepi8_epi16(vals_high),
+                                              _mm256_cvtepi8_epi16(q8_high)));
 }
 
+// All 8 int32 lanes of a sub-block are converted to FP32 and multiplied by
+// that sub-block's scale in a single FMADD: one horizontal sum per 256-element
+// block instead of one per 32-element sub-block.
 static inline float dot_iq4_xs_q8_K_avx2(const uint8_t* iq4xs_row,
-                                         const cpu::block_q8_K* q8, int nb) {
+                                             const cpu::block_q8_K* q8, int nb) {
     constexpr int QK_K = 256;
     constexpr int IQ4_XS_BLOCK_SIZE = 136;
 
@@ -849,7 +852,7 @@ static inline float dot_iq4_xs_q8_K_avx2(const uint8_t* iq4xs_row,
         const uint8_t* qs = block_ptr + 8;
         const int8_t* q8d = y->qs;
 
-        float block_acc = 0.0f;
+        __m256 block_sum = _mm256_setzero_ps();
         for (int g = 0; g < QK_K / 64; ++g) {
             const uint8_t ls1 = static_cast<uint8_t>(scales_l[g] & 0xf) |
                                 static_cast<uint8_t>((h << 4) & 0x30);
@@ -858,11 +861,14 @@ static inline float dot_iq4_xs_q8_K_avx2(const uint8_t* iq4xs_row,
             h >>= 4;
             const float d1 = d * static_cast<float>(ls1 - 32);
             const float d2 = d * static_cast<float>(ls2 - 32);
-            block_acc += d1 * dot32_iq4xs_avx2(qs + g * 32, q8d + g * 64, kvalues, m4);
-            block_acc += d2 * dot32_iq4xs_avx2(qs + g * 32 + 16, q8d + g * 64 + 32, kvalues, m4);
+
+            __m256i p1 = dot32x8_iq4xs_avx2(qs + g * 32, q8d + g * 64, kvalues, m4);
+            __m256i p2 = dot32x8_iq4xs_avx2(qs + g * 32 + 16, q8d + g * 64 + 32, kvalues, m4);
+            block_sum = _mm256_fmadd_ps(_mm256_set1_ps(d1), _mm256_cvtepi32_ps(p1), block_sum);
+            block_sum = _mm256_fmadd_ps(_mm256_set1_ps(d2), _mm256_cvtepi32_ps(p2), block_sum);
         }
 
-        acc += d_q8 * block_acc;
+        acc += d_q8 * cpu::hsum_avx2(block_sum);
     }
 
     return acc;
@@ -941,6 +947,32 @@ static void gemv_iq4_xs_fused_ffn_up_avx2(const float* a, const uint8_t* w_gate,
 
             float gate_val = silu(ops::dot_iq4_xs_q8_K_avx2(gate_row, q8_buf.data(), nb));
             float up_val = ops::dot_iq4_xs_q8_K_avx2(up_row, q8_buf.data(), nb);
+            out[n] = gate_val * up_val;
+        }
+    });
+}
+
+// IQ3_S SiLUGated FFN gate+up in one parallel region: one activation
+// quantization, one barrier, and the gated row lives in L1 between the two
+// dot products.  Numerically identical to gate/up matmul + silu_multiply.
+static void gemv_iq3_s_fused_ffn_up_avx2(const float* a, const uint8_t* w_gate,
+                                         const uint8_t* w_up, float* out, int K, int N) {
+    constexpr int QK_K = 256;
+    constexpr int IQ3_S_BLOCK_SIZE = 110;
+    const int nb = (K + QK_K - 1) / QK_K;
+
+    scratch_vec<block_q8_K> q8_buf(nb);
+    quantize_row_q8_K(a, q8_buf.data(), K);
+
+    auto silu = [](float x) -> float { return x / (1.0f + std::exp(-x)); };
+
+    parallel_for_chunks(N, 1, [&](int n0, int n1) {
+        for (int n = n0; n < n1; ++n) {
+            const uint8_t* gate_row = w_gate + (size_t)n * nb * IQ3_S_BLOCK_SIZE;
+            const uint8_t* up_row = w_up + (size_t)n * nb * IQ3_S_BLOCK_SIZE;
+
+            float gate_val = silu(ops::dot_iq3_s_q8_K_avx2(gate_row, q8_buf.data(), nb));
+            float up_val = ops::dot_iq3_s_q8_K_avx2(up_row, q8_buf.data(), nb);
             out[n] = gate_val * up_val;
         }
     });
