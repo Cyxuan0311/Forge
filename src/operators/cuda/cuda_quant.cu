@@ -816,6 +816,46 @@ __global__ void dequant_nvfp4_matrix_kernel(const uint8_t* __restrict__ q_data,
     out[idx] = d * c_kvalues_fp4[nib];
 }
 
+__global__ void dequant_tq1_0_matrix_kernel(const uint8_t* __restrict__ q_data,
+                                            float* __restrict__ out, int N, int K) {
+    const int BLK = 256, BLK_BYTES = 54;
+    const int kPow3[6] = {1, 3, 9, 27, 81, 243};
+    const int blocks_per_row = (K + BLK - 1) / BLK;
+    const int row = blockIdx.y;
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= K || row >= N)
+        return;
+    const int bi = col / BLK, j = col % BLK;
+    const uint8_t* bp = q_data + (size_t)row * blocks_per_row * BLK_BYTES + bi * BLK_BYTES;
+    uint16_t d_bits;
+    memcpy(&d_bits, bp + 52, sizeof(d_bits));
+    const float d = __half2float(reinterpret_cast<const __half&>(d_bits));
+
+    int byte, level;
+    if (j < 160) {
+        byte = j % 32;
+        level = j / 32;
+    } else if (j < 240) {
+        const int r = j - 160;
+        byte = 32 + r % 16;
+        level = r / 16;
+    } else {
+        const int r = j - 240;
+        byte = 48 + r % 4;
+        level = r / 4;
+    }
+    const uint8_t q = static_cast<uint8_t>(static_cast<int>(bp[byte]) * kPow3[level]);
+    const int trit = static_cast<int>((static_cast<uint16_t>(q) * 3u) >> 8) - 1;
+    out[(size_t)row * K + col] = d * static_cast<float>(trit);
+}
+
+void launch_dequant_tq1_0_matrix(const void* q_data, float* out, int N, int K, cudaStream_t stream) {
+    int threads = 256;
+    dim3 blocks((K + threads - 1) / threads, N);
+    dequant_tq1_0_matrix_kernel<<<blocks, threads, 0, stream>>>(
+        static_cast<const uint8_t*>(q_data), out, N, K);
+}
+
 void launch_dequant_q2_0_matrix(const void* q_data, float* out, int N, int K, cudaStream_t stream) {
     int threads = 256;
     dim3 blocks((K + threads - 1) / threads, N);

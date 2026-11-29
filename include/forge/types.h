@@ -36,6 +36,8 @@ enum class DataType : uint32_t {
     Q2_0 = 26,     // GGML Q2_0: 64 elements/block, 2-bit {-1,0,1,2} + fp16 scale / 18 bytes
     PTQ1_0 = 25,   // Prism ternary: 128 trits {-1,0,+1} + fp16 scale / 28 bytes,
                    // weights stored in a folded Hadamard basis.
+    TQ1_0 = 28,    // GGML TQ1_0: 256 trits {-1,0,+1} + fp16 scale / 54 bytes,
+                   // no Hadamard transform.
 };
 
 enum class DeviceType : uint32_t {

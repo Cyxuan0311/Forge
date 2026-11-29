@@ -109,6 +109,7 @@ const char* file_type_name(int64_t ft) {
         case 32: return "MOSTLY_Q4_0_8_8";
         case 33: return "MOSTLY_TQ1_0";
         case 34: return "MOSTLY_TQ2_0";
+        case 36: return "MOSTLY_TQ1_0";
         default: return "(unknown)";
     }
 }

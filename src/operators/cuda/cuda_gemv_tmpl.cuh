@@ -509,8 +509,8 @@ void launch_gemv_typed_transB_batch(const float* x, const void* q_weight, float*
 using GemvFn = void (*)(const float*, const void*, float*, int, int, cudaStream_t);
 using GemvBatchFn = void (*)(const float*, const void*, float*, int, int, int, cudaStream_t);
 
-extern const GemvFn gemv_dispatch[28];
-extern const GemvBatchFn gemv_batch_dispatch[28];
+extern const GemvFn gemv_dispatch[29];
+extern const GemvBatchFn gemv_batch_dispatch[29];
 
 }  // namespace cuda
 }  // namespace forge

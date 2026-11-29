@@ -31,6 +31,37 @@ namespace forge {
 
 namespace {
 
+// Partial RoPE (Maple): rotate the first n_rot dims with half-split pairs and
+// copy the [n_rot, head_dim) tail unchanged. Matches cuda::launch_rope_gqa_partial.
+void apply_rope_partial_qk(const float* q, const float* k, float* q_out, float* k_out,
+                           int seq_len, int num_heads, int num_kv_heads, int head_dim,
+                           int n_rot, int64_t start_pos, float theta) {
+    auto apply = [&](const float* x, float* out, int heads) {
+        const int half = n_rot / 2;
+        const int stride = heads * head_dim;
+        for (int s = 0; s < seq_len; ++s) {
+            const double p = static_cast<double>(start_pos + s);
+            for (int h = 0; h < heads; ++h) {
+                const float* in = x + static_cast<size_t>(s) * stride + h * head_dim;
+                float* o = out + static_cast<size_t>(s) * stride + h * head_dim;
+                for (int d = 0; d < half; ++d) {
+                    const float freq = static_cast<float>(
+                        1.0 / std::pow(static_cast<double>(theta), 2.0 * d / n_rot));
+                    const float angle = static_cast<float>(p * freq);
+                    const float c = std::cos(angle), sn = std::sin(angle);
+                    const float x0 = in[d], x1 = in[d + half];
+                    o[d] = x0 * c - x1 * sn;
+                    o[d + half] = x0 * sn + x1 * c;
+                }
+                for (int d = n_rot; d < head_dim; ++d)
+                    o[d] = in[d];
+            }
+        }
+    };
+    apply(q, q_out, num_heads);
+    apply(k, k_out, num_kv_heads);
+}
+
 // YaRN rope (CPU): theta_i = pos * inv_freq_i * pair_scale[d], cos/sin 乘 mscale。
 // half-split 配对, 与 TransformerEngine::apply_rope_standard / CUDA rope_yarn_kernel
 // 完全同构。
@@ -177,6 +208,10 @@ TensorPtr MellumEngine::forward_layer(const TensorPtr& hidden, const LayerExecut
 #endif
     auto q_rope = std::make_shared<Tensor>(DataType::FP32, q->shape(), dev);
     auto k_rope = std::make_shared<Tensor>(DataType::FP32, k->shape(), dev);
+    int n_rot = is_swa ? cfg.rope_dim_count_swa : cfg.rope_dim_count;
+    if (n_rot <= 0)
+        n_rot = cfg.rope_dimension_count > 0 ? cfg.rope_dimension_count : head_dim;
+    const bool partial_rope = n_rot < head_dim;
     if (batch_decode) {
         PERF_SCOPE("layer/rope_batch");
 #ifdef USE_CUDA
@@ -213,10 +248,17 @@ TensorPtr MellumEngine::forward_layer(const TensorPtr& hidden, const LayerExecut
         if (is_swa || !cfg.rope_yarn_enabled) {
             const float theta = is_swa ? cfg.rope_theta_swa : cfg.rope_theta;
             // plain 数学 = NeoX half-split, q_scale=1, 无 freq factors。
-            cuda::launch_rope_gemma4_gqa_rows(
-                static_cast<const float*>(q->data()), static_cast<const float*>(k->data()),
-                static_cast<float*>(q_rope->data()), static_cast<float*>(k_rope->data()),
-                num_heads, num_kv_heads, head_dim, rows, theta, nullptr, 1.0f, d_positions, 0);
+            if (partial_rope) {
+                cuda::launch_rope_gqa_partial(
+                    static_cast<const float*>(q->data()), static_cast<const float*>(k->data()),
+                    static_cast<float*>(q_rope->data()), static_cast<float*>(k_rope->data()),
+                    num_heads, num_kv_heads, head_dim, n_rot, rows, 0, theta, 0, d_positions);
+            } else {
+                cuda::launch_rope_gemma4_gqa_rows(
+                    static_cast<const float*>(q->data()), static_cast<const float*>(k->data()),
+                    static_cast<float*>(q_rope->data()), static_cast<float*>(k_rope->data()),
+                    num_heads, num_kv_heads, head_dim, rows, theta, nullptr, 1.0f, d_positions, 0);
+            }
         } else {
             // yarn 批式内核: 数学与 launch_rope_gqa_yarn 逐位一致, 位置逐行。
             cuda::launch_rope_gqa_yarn_rows(
@@ -230,12 +272,25 @@ TensorPtr MellumEngine::forward_layer(const TensorPtr& hidden, const LayerExecut
         const float theta = is_swa ? cfg.rope_theta_swa : cfg.rope_theta;
         if (dev == DeviceType::CUDA) {
 #ifdef USE_CUDA
-            cuda::launch_rope_gqa(static_cast<const float*>(q->data()),
+            if (partial_rope) {
+                cuda::launch_rope_gqa_partial(
+                    static_cast<const float*>(q->data()), static_cast<const float*>(k->data()),
+                    static_cast<float*>(q_rope->data()), static_cast<float*>(k_rope->data()),
+                    num_heads, num_kv_heads, head_dim, n_rot, seq_len, lctx.rope_pos(), theta);
+            } else {
+                cuda::launch_rope_gqa(static_cast<const float*>(q->data()),
+                                      static_cast<const float*>(k->data()),
+                                      static_cast<float*>(q_rope->data()),
+                                      static_cast<float*>(k_rope->data()), num_heads, num_kv_heads,
+                                      head_dim, seq_len, lctx.rope_pos(), theta);
+            }
+#endif
+        } else if (partial_rope) {
+            apply_rope_partial_qk(static_cast<const float*>(q->data()),
                                   static_cast<const float*>(k->data()),
                                   static_cast<float*>(q_rope->data()),
-                                  static_cast<float*>(k_rope->data()), num_heads, num_kv_heads,
-                                  head_dim, seq_len, lctx.rope_pos(), theta);
-#endif
+                                  static_cast<float*>(k_rope->data()), seq_len, num_heads,
+                                  num_kv_heads, head_dim, n_rot, lctx.rope_pos(), theta);
         } else {
             apply_rope_standard(static_cast<const float*>(q->data()),
                                 static_cast<const float*>(k->data()),

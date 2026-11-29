@@ -63,6 +63,11 @@ class TestEngineRegistry:
         archs = model.registered_archs()
         assert "k2-horizon" in archs
 
+    def test_maple_arch_registered(self):
+        model = forge.Model()
+        archs = model.registered_archs()
+        assert "maple" in archs
+
 
 class TestArchLoading:
     def test_load_with_explicit_llama_arch(self, model_path, model_config):

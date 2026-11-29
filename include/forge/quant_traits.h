@@ -148,6 +148,12 @@ template <> struct QuantTraits<DataType::PTQ1_0> {
     static constexpr const char* name  = "ptq1_0";
 };
 
+template <> struct QuantTraits<DataType::TQ1_0> {
+    static constexpr int block_elements = 256;
+    static constexpr int block_size    = 54;
+    static constexpr const char* name  = "tq1_0";
+};
+
 namespace ops {
 // Registered by the GGUF loader from the prism.hadamard.* metadata. The sign
 // vectors are needed to undo the rotation folded into PTQ1_0 weights.

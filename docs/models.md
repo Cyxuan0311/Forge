@@ -19,6 +19,7 @@
 | Falcon | FalconEngine | GQA | LayerNorm, parallel residual |
 | Gemma 1 / 2 | GemmaEngine | GQA | GeGLU, logit softcapping |
 | Gemma4 | Gemma4Engine | SWA + Full Attention | MoE (shared+routed experts), per-layer embeddings, QK-Norm, GeGLU, logit softcapping |
+| Maple Preview | MellumEngine | GQA + SWA/full | TQ1_0 ternary MoE (256 experts top-8), QK-Norm, partial RoPE, clamped SwiGLU |
 
 ### Multimodal
 

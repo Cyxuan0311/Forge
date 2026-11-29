@@ -37,6 +37,7 @@ enum class GgmlDType : uint32_t {
     F64     = 28,
     IQ1_M   = 29,
     BF16    = 30,
+    TQ1_0   = 34,   // GGML TQ1_0 (ternary, 28 bytes / 128 trits)
     NVFP4   = 40,   // GGML NVFP4 (4-bit, 64 elements/block)
     Q2_0    = 42,   // GGML Q2_0 (2-bit, 64 elements/block)
     PTQ1_0  = 143,  // Prism private GGUF dialect (ternary, Hadamard-folded)
@@ -78,6 +79,8 @@ public:
     double get_metadata_float(const std::string& key, double default_val = 0.0) const override;
     std::vector<int32_t> get_metadata_int_array(
         const std::string& key, const std::vector<int32_t>& default_val = {}) const override;
+    std::vector<float> get_metadata_float_array(
+        const std::string& key, const std::vector<float>& default_val = {}) const override;
 
     bool supports_format(const std::string& path) const override;
     std::string format_name() const override { return "gguf"; }
@@ -115,6 +118,7 @@ private:
     std::unordered_map<std::string, int64_t> metadata_int_;
     std::unordered_map<std::string, double> metadata_float_;
     std::unordered_map<std::string, std::vector<int32_t>> metadata_int_arrays_;
+    std::unordered_map<std::string, std::vector<float>> metadata_float_arrays_;
 
     std::vector<GgufLoadedTensor> tensors_;
     std::unordered_map<std::string, size_t> name_index_;

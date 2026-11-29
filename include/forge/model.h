@@ -195,6 +195,7 @@ struct ModelConfig {
     int moe_gating_func = 0;            // expert_gating_func (2)
     float moe_weights_scale = 0.0f;     // expert_weights_scale (2.5)
     bool moe_weights_norm = false;      // expert_weights_norm
+    float swiglu_clamp_exp = 0.0f;      // Maple: MoE SwiGLU gate/up clamp (7.0)
     int expert_feed_forward_length = 0;  // expert_feed_forward_length (512)
     int expert_shared_feed_forward_length = 0; // expert_shared_feed_forward_length (512)
     int leading_dense_block_count = 0;   // leading_dense_block_count (1)

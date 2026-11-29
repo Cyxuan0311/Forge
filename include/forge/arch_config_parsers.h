@@ -31,6 +31,7 @@ ModelConfig parse_gemma2_config(ModelLoader& loader, const std::string& arch);
 ModelConfig parse_falcon_config(ModelLoader& loader, const std::string& arch);
 ModelConfig parse_gemma4_config(ModelLoader& loader, const std::string& arch);
 ModelConfig parse_mellum_config(ModelLoader& loader, const std::string& arch);
+ModelConfig parse_maple_config(ModelLoader& loader, const std::string& arch);
 ModelConfig parse_gemma_embedding2_config(ModelLoader& loader, const std::string& arch);
 ModelConfig parse_spark25_config(ModelLoader& loader, const std::string& arch);
 ModelConfig parse_dflash_config(ModelLoader& loader, const std::string& arch);

@@ -72,6 +72,24 @@ void launch_situ_multiply(const float* gate, const float* up, float* out,
                                                          situ_linear_beta, n);
 }
 
+__global__ void silu_multiply_clamped_kernel(const float* gate, const float* up, float* out, int n,
+                                             float limit) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) {
+        float g = fminf(gate[idx], limit);
+        float u = fmaxf(fminf(up[idx], limit), -limit);
+        out[idx] = (g / (1.0f + expf(-g))) * u;
+    }
+}
+
+void launch_silu_multiply_clamped(const float* gate, const float* up, float* out, int n,
+                                  float limit, cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);
+    int threads = 256;
+    int blocks = (n + threads - 1) / threads;
+    silu_multiply_clamped_kernel<<<blocks, threads, 0, stream>>>(gate, up, out, n, limit);
+}
+
 void launch_silu_multiply(const float* gate, const float* up, float* out, int n,
                           cudaStream_t stream) {
     stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing

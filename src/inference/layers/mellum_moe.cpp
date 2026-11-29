@@ -21,6 +21,27 @@ namespace forge {
 
 namespace {
 
+// Maple's MoE SwiGLU clamps the gate from above and the up symmetrically:
+// SiLU(min(gate, limit)) * clamp(up, -limit, limit). limit<=0 keeps the plain
+// SiLU(gate)*up used by Mellum/Gemma4.
+TensorPtr moe_gated(const TensorPtr& gate, const TensorPtr& up, float limit) {
+    if (limit <= 0.0f)
+        return ops::silu_multiply(gate, up);
+    auto g = ensure_cpu(gate);
+    auto u = ensure_cpu(up);
+    auto out = std::make_shared<Tensor>(DataType::FP32, g->shape(), DeviceType::CPU);
+    const float* gd = static_cast<const float*>(g->data());
+    const float* ud = static_cast<const float*>(u->data());
+    float* od = static_cast<float*>(out->data());
+    const size_t n = static_cast<size_t>(g->numel());
+    for (size_t i = 0; i < n; ++i) {
+        const float gv = std::min(gd[i], limit);
+        const float uv = std::max(-limit, std::min(ud[i], limit));
+        od[i] = (gv / (1.0f + std::exp(-gv))) * uv;
+    }
+    return restore_device(out, gate->device());
+}
+
 #ifdef USE_CUDA
 // 按 dtype 分派 slot 语义的融合 expert GEMV (Q4_0/Q4_K/Q5_0/Q6_K/Q8_0)。
 // gate/up 一次算出两个投影 (共享同一份量化激活), 结果按 slot 逐 expert 存放;
@@ -192,8 +213,14 @@ TensorPtr MellumMoe::apply(const TensorPtr& attn_residual, const LayerExecutionC
             // silu(gate) ⊙ up, 逐 slot (element-wise, 原地安全)。
             auto gated = std::make_shared<Tensor>(
                 DataType::FP32, std::vector<int64_t>{n_slots, N_gate}, DeviceType::CUDA);
-            cuda::launch_silu_multiply(gu, gu + (size_t)n_slots * N_gate,
-                                       static_cast<float*>(gated->data()), n_slots * N_gate);
+            if (cfg.swiglu_clamp_exp > 0.0f) {
+                cuda::launch_silu_multiply_clamped(
+                    gu, gu + (size_t)n_slots * N_gate, static_cast<float*>(gated->data()),
+                    n_slots * N_gate, cfg.swiglu_clamp_exp);
+            } else {
+                cuda::launch_silu_multiply(gu, gu + (size_t)n_slots * N_gate,
+                                           static_cast<float*>(gated->data()), n_slots * N_gate);
+            }
 
             auto expert_out = std::make_shared<Tensor>(
                 DataType::FP32, std::vector<int64_t>{seq_len, cfg.hidden_dim}, DeviceType::CUDA);
@@ -245,7 +272,7 @@ TensorPtr MellumMoe::apply(const TensorPtr& attn_residual, const LayerExecutionC
                 auto down_w = extract_expert_2d(lw.ffn_down_exps(), e, n_expert);
                 auto gate_t = ops::matmul_transB(token_hidden, gate_w);
                 auto up_t = ops::matmul_transB(token_hidden, up_w);
-                auto gated = ops::silu_multiply(gate_t, up_t);
+                auto gated = moe_gated(gate_t, up_t, cfg.swiglu_clamp_exp);
                 auto expert_result = ops::matmul_transB(gated, down_w);
                 auto er_cpu = ensure_cpu(expert_result);
                 const float* er_data = static_cast<const float*>(er_cpu->data());
@@ -313,7 +340,7 @@ TensorPtr MellumMoe::apply(const TensorPtr& attn_residual, const LayerExecutionC
 
             auto gate_t = ops::matmul_transB(token_hidden, gate_w);
             auto up_t = ops::matmul_transB(token_hidden, up_w);
-            auto gated = ops::silu_multiply(gate_t, up_t);
+            auto gated = moe_gated(gate_t, up_t, cfg.swiglu_clamp_exp);
             auto expert_result = ops::matmul_transB(gated, down_w);
 
             auto er_cpu = ensure_cpu(expert_result);

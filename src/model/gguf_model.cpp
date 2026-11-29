@@ -48,6 +48,7 @@ static const char* ggml_dtype_name(GgmlDType dt) {
     case GgmlDType::IQ4_XS:  return "IQ4_XS";
     case GgmlDType::IQ1_M:   return "IQ1_M";
     case GgmlDType::BF16:    return "BF16";
+    case GgmlDType::TQ1_0:   return "TQ1_0";
     case GgmlDType::NVFP4:   return "NVFP4";
     case GgmlDType::Q2_0:    return "Q2_0";
     case GgmlDType::PTQ1_0:  return "PTQ1_0";
@@ -109,12 +110,16 @@ static DataType ggml_dtype_to_dtype(GgmlDType dt) {
         return DataType::IQ1_M;
     case GgmlDType::BF16:
         return DataType::BF16;
+    // Standard GGUF TQ1_0 (54B/256 trits, no Hadamard) is distinct from the
+    // Prism private PTQ1_0 dialect (28B/128 trits, folded Hadamard basis).
+    case GgmlDType::TQ1_0:
+        return DataType::TQ1_0;
+    case GgmlDType::PTQ1_0:
+        return DataType::PTQ1_0;
     case GgmlDType::NVFP4:
         return DataType::NVFP4;
     case GgmlDType::Q2_0:
         return DataType::Q2_0;
-    case GgmlDType::PTQ1_0:
-        return DataType::PTQ1_0;
     default:
         throw std::runtime_error(
             std::string("Unsupported GGUF tensor type '") + ggml_dtype_name(dt) +
@@ -306,6 +311,22 @@ bool GgufModel::load(const std::string& path) {
                     arr[j] = val ? 1 : 0;
                 }
                 metadata_int_arrays_[key] = std::move(arr);
+            } else if (arr_type == 6 || arr_type == 12) {  // FLOAT32/FLOAT64 array
+                std::vector<float> arr(arr_len);
+                for (uint64_t j = 0; j < arr_len; ++j) {
+                    if (arr_type == 6) {
+                        float v;
+                        std::memcpy(&v, data + offset, 4);
+                        offset += 4;
+                        arr[j] = v;
+                    } else {
+                        double v;
+                        std::memcpy(&v, data + offset, 8);
+                        offset += 8;
+                        arr[j] = static_cast<float>(v);
+                    }
+                }
+                metadata_float_arrays_[key] = std::move(arr);
             } else {
                 for (uint64_t j = 0; j < arr_len; ++j) {
                     switch (arr_type) {
@@ -487,6 +508,7 @@ void GgufModel::close() {
     metadata_int_.clear();
     metadata_float_.clear();
     metadata_int_arrays_.clear();
+    metadata_float_arrays_.clear();
 }
 
 bool GgufModel::has_tensor(const std::string& name) const {
@@ -674,6 +696,12 @@ std::vector<int32_t> GgufModel::get_metadata_int_array(
     const std::string& key, const std::vector<int32_t>& default_val) const {
     auto it = metadata_int_arrays_.find(key);
     return it != metadata_int_arrays_.end() ? it->second : default_val;
+}
+
+std::vector<float> GgufModel::get_metadata_float_array(
+    const std::string& key, const std::vector<float>& default_val) const {
+    auto it = metadata_float_arrays_.find(key);
+    return it != metadata_float_arrays_.end() ? it->second : default_val;
 }
 
 std::vector<std::string> GgufModel::tensor_names() const {

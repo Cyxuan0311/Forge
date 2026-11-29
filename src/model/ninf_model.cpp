@@ -310,6 +310,11 @@ std::vector<int32_t> NinfModel::get_metadata_int_array(
     return default_val;
 }
 
+std::vector<float> NinfModel::get_metadata_float_array(
+    const std::string& key, const std::vector<float>& default_val) const {
+    return default_val;
+}
+
 std::vector<std::string> NinfModel::tensor_names() const {
     std::vector<std::string> names;
     names.reserve(tensors_.size());

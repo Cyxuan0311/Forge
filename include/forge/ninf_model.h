@@ -52,6 +52,8 @@ public:
     double get_metadata_float(const std::string& key, double default_val = 0.0) const override;
     std::vector<int32_t> get_metadata_int_array(
         const std::string& key, const std::vector<int32_t>& default_val = {}) const override;
+    std::vector<float> get_metadata_float_array(
+        const std::string& key, const std::vector<float>& default_val = {}) const override;
 
     bool supports_format(const std::string& path) const override;
     std::string format_name() const override { return "ninf"; }

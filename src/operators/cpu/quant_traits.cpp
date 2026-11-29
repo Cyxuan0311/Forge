@@ -5,6 +5,7 @@
 namespace forge {
 namespace ops {
 extern void dequantize_nvfp4_row(const uint8_t*, float*, int, int);
+extern void dequantize_tq1_0_row(const uint8_t*, float*, int, int);
 extern void dequantize_q2_0_row(const uint8_t*, float*, int, int);
 extern void dequantize_q4_0_row(const uint8_t*, float*, int, int);
 extern void dequantize_q4_1_row(const uint8_t*, float*, int, int);
@@ -71,6 +72,7 @@ const DataTypeTraits data_type_traits[] = {
     /* 25 PTQ1_0   */ { "ptq1_0",   0, 128, 28,  true,  ops::dequantize_ptq1_0_row },
     /* 26 Q2_0     */ { "q2_0",     0, 64,  18,  true,  ops::dequantize_q2_0_row },
     /* 27 NVFP4    */ { "nvfp4",    0, 64,  36,  true,  ops::dequantize_nvfp4_row },
+    /* 28 TQ1_0    */ { "tq1_0",    0, 256, 54,  true,  ops::dequantize_tq1_0_row },
 };
 
 }  // namespace forge

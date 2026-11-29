@@ -425,6 +425,21 @@ static ArchCapabilityAutoRegister _cap_mellum("mellum",
                                                              .use_qk_norm = true});
 
 // ============================================================================
+// Maple Preview: Mellum-shaped MoE + partial rotary (n_rot=64 < head_dim=128)
+// + clamped MoE SwiGLU. TQ1_0 weights use the generic dequant path.
+// ============================================================================
+static EngineAutoRegister _eng_maple(
+    "maple", [](Model& m, InferenceContext& c) -> std::unique_ptr<InferenceEngine> {
+        return std::make_unique<MellumEngine>(m, c);
+    });
+static ConfigParserAutoRegister _cfg_maple("maple", parse_maple_config);
+static WeightInitAutoRegister _winit_maple("maple", init_gemma4_layer_weights);
+static ArchCapabilityAutoRegister _cap_maple("maple",
+                                             ArchCapability{.use_gqa = true,
+                                                            .ffn_activation = ActivationType::SiLU_GELU,
+                                                            .use_qk_norm = true});
+
+// ============================================================================
 // Flint: plain GQA + per-head QK-norm + per-head attention sinks + per-layer
 // RoPE pattern + SWA + lead-dense/sigmoid-MoE + shared expert. Follows the
 // bailingmoe3 central-registration pattern: FORGE_REGISTER_ENGINE inside

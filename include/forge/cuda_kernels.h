@@ -323,8 +323,8 @@ void launch_gemv(const float* x, const float* W, float* out, int K, int N, cudaS
 using GemvFn = void (*)(const float*, const void*, float*, int, int, cudaStream_t);
 using GemvBatchFn = void (*)(const float*, const void*, float*, int, int, int, cudaStream_t);
 
-extern const GemvFn gemv_dispatch[28];
-extern const GemvBatchFn gemv_batch_dispatch[28];
+extern const GemvFn gemv_dispatch[29];
+extern const GemvBatchFn gemv_batch_dispatch[29];
 
 // ---- Phase 6: MMQ (Matrix-Matrix Quantized) ----
 // For large M (>32), replaces dequantize-to-FP32 + cuBLAS with dp4a.
@@ -428,6 +428,9 @@ void launch_dequant_iq1_s_matrix(const void* q_data, float* out, int N, int K,
                                  cudaStream_t stream = 0);
 void launch_dequant_q2_0_matrix(const void* q_data, float* out, int N, int K,
                                 cudaStream_t stream = 0);
+// Maple TQ1_0: 54B/256 trits, no Hadamard transform.
+void launch_dequant_tq1_0_matrix(const void* q_data, float* out, int N, int K,
+                                 cudaStream_t stream = 0);
 void launch_dequant_nvfp4_matrix(const void* q_data, float* out, int N, int K,
                                  cudaStream_t stream = 0);
 
@@ -589,6 +592,9 @@ void launch_gelu_tanh_multiply(float* x, const float* y, int n_per, int n_layer,
 
 void launch_silu_multiply(const float* gate, const float* up, float* out, int n,
                           cudaStream_t stream = 0);
+// Maple: SiLU(min(gate, limit)) * clamp(up, -limit, limit). limit<=0 disables clamping.
+void launch_silu_multiply_clamped(const float* gate, const float* up, float* out, int n,
+                                  float limit, cudaStream_t stream = 0);
 
 void launch_situ_multiply(const float* gate, const float* up, float* out,
                           float situ_beta, float situ_linear_beta, int n,

@@ -812,7 +812,7 @@ bool Model::load_from_loader(ModelLoader& loader, const std::vector<DeviceType>&
             // gemma4 完全兼容: attn_q/k/v/output + qk_norm + MoE 三元组, 多余
             // set_if 是 no-op)
             if (config_.arch_type == "gemma4" || config_.arch_type == "gemma-embedding2" ||
-                config_.arch_type == "mellum") {
+                config_.arch_type == "mellum" || config_.arch_type == "maple") {
                 // Gemma4 attention weights with QK-norm
                 set_if(base + ".wq", blk + ".attn_q.weight");
                 set_if(base + ".wk", blk + ".attn_k.weight");

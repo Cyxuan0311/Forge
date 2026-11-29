@@ -72,6 +72,39 @@ void dequantize_nvfp4_row(const uint8_t* q_data, float* out, int K, int row) {
     }
 }
 
+// GGML TQ1_0: 256 trits per 54-byte block (48 qs + 4 qh + fp16 scale).
+// Three level-major runs: qs[0..32] stride 32 (160 trits), qs[32..48] stride
+// 16 (80 trits), qh[0..4] stride 4 (16 trits). Base-3 codes use the reference
+// fixed-point decode with u8 wraparound; no Hadamard transform is involved.
+void dequantize_tq1_0_row(const uint8_t* q_data, float* out, int K, int row) {
+    constexpr int BLK = 256;
+    constexpr int B_BYTES = 54;
+    static const int kPow3[6] = {1, 3, 9, 27, 81, 243};
+    const int blocks_per_row = (K + BLK - 1) / BLK;
+    const uint8_t* row_ptr = q_data + static_cast<size_t>(row) * blocks_per_row * B_BYTES;
+
+    auto trit = [](uint8_t b, int level) -> int {
+        const uint8_t q = static_cast<uint8_t>(static_cast<int>(b) * kPow3[level]);
+        return static_cast<int>((static_cast<uint16_t>(q) * 3u) >> 8) - 1;
+    };
+    for (int bi = 0; bi < blocks_per_row; ++bi) {
+        const uint8_t* b = row_ptr + bi * B_BYTES;
+        uint16_t d_bits;
+        std::memcpy(&d_bits, b + 52, sizeof(d_bits));
+        const float d = fp16_to_fp32(d_bits);
+        const int base = bi * BLK;
+        for (int n = 0; n < 5; ++n)
+            for (int m = 0; m < 32 && base + n * 32 + m < K; ++m)
+                out[base + n * 32 + m] = d * static_cast<float>(trit(b[m], n));
+        for (int n = 0; n < 5; ++n)
+            for (int m = 0; m < 16 && base + 160 + n * 16 + m < K; ++m)
+                out[base + 160 + n * 16 + m] = d * static_cast<float>(trit(b[32 + m], n));
+        for (int n = 0; n < 4; ++n)
+            for (int j = 0; j < 4 && base + 240 + n * 4 + j < K; ++j)
+                out[base + 240 + n * 4 + j] = d * static_cast<float>(trit(b[48 + j], n));
+    }
+}
+
 // GGML Q2_0: 64 elements per 18-byte block (fp16 scale d + 16 bytes of 2-bit values).
 // Packed 4 values per byte, low bits first; 2-bit code {0,1,2,3} maps to {-1,0,1,2}.
 void dequantize_q2_0_row(const uint8_t* q_data, float* out, int K, int row) {

@@ -47,6 +47,7 @@ const char* ggml_dtype_name(GgmlDType dt) {
     case GgmlDType::I32:     return "I32";
     case GgmlDType::I64:     return "I64";
     case GgmlDType::F64:     return "F64";
+    case GgmlDType::TQ1_0:   return "TQ1_0";
     case GgmlDType::NVFP4:   return "NVFP4";
     case GgmlDType::Q2_0:    return "Q2_0";
     case GgmlDType::PTQ1_0:  return "PTQ1_0";
@@ -93,6 +94,7 @@ BlockLayout ggml_layout(GgmlDType dt) {
     case GgmlDType::IQ4_XS:  l = {256, 90, 0}; break;
     case GgmlDType::IQ1_M:   l = {256, 40, 0}; break;
     case GgmlDType::Q2_0:    l = {64, 18, 0}; break;
+    case GgmlDType::TQ1_0:   l = {256, 54, 0}; break;
     case GgmlDType::NVFP4:   l = {64, 36, 0}; break;
     case GgmlDType::PTQ1_0:  l = {128, 28, 0}; break;
     default: break;

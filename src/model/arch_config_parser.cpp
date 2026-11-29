@@ -1222,6 +1222,71 @@ ModelConfig parse_mellum_config(ModelLoader& loader, const std::string& arch) {
 }
 
 // ============================================================================
+// Maple (DeepGrove Maple Preview): Mellum-shaped MoE with partial rotary
+// ============================================================================
+ModelConfig parse_maple_config(ModelLoader& loader, const std::string& arch) {
+    auto cfg = parse_common_gguf_config(loader, arch);
+    cfg.use_neox_rope = false;
+    cfg.rope_type = RopeType::Standard;  // GGUF Q/K 已是 half-split 排布
+    cfg.ffn_type = FFNType::MoE;
+    cfg.ffn_activation = ActivationType::SiLU_GELU;
+    cfg.use_qk_norm = true;
+
+    cfg.n_expert = static_cast<int>(loader.get_metadata_int(arch + ".expert_count", 0));
+    cfg.n_expert_used = static_cast<int>(loader.get_metadata_int(arch + ".expert_used_count", 0));
+    cfg.n_ff_exp =
+        static_cast<int>(loader.get_metadata_int(arch + ".expert_feed_forward_length", 0));
+    if (cfg.n_ff_exp > 0)
+        cfg.intermediate_dim = cfg.n_ff_exp;
+
+    cfg.moe_gating_func =
+        static_cast<int>(loader.get_metadata_int(arch + ".expert_gating_func", 1));
+    cfg.moe_weights_norm =
+        loader.get_metadata_int(arch + ".expert_weights_norm", 1) != 0;
+    cfg.moe_weights_scale = static_cast<float>(
+        loader.get_metadata_float(arch + ".expert_weights_scale", 1.0));
+
+    // Reference clamps the MoE SwiGLU gate/up at 7.0 (one value per layer).
+    auto clamps = loader.get_metadata_float_array(arch + ".swiglu_clamp_exp", {});
+    cfg.swiglu_clamp_exp = clamps.empty() ? 0.0f : clamps[0];
+
+    // SWA pattern is explicit in the GGUF; the [1,1,1,0] fallback mirrors
+    // Mellum when the array is absent.
+    cfg.n_swa = static_cast<int>(loader.get_metadata_int(arch + ".attention.sliding_window", 0));
+    auto swa_pattern =
+        loader.get_metadata_int_array(arch + ".attention.sliding_window_pattern", {});
+    cfg.swa_layers.assign(cfg.num_layers, 0);
+    if (!swa_pattern.empty()) {
+        for (size_t i = 0; i < swa_pattern.size() && i < (size_t)cfg.num_layers; ++i)
+            cfg.swa_layers[i] = static_cast<int>(swa_pattern[i]);
+    } else if (cfg.n_swa > 0) {
+        for (int i = 0; i < cfg.num_layers; ++i)
+            cfg.swa_layers[i] = (i % 4 != 3) ? 1 : 0;
+    }
+    cfg.n_layer_kv_from_start = cfg.num_layers;
+    cfg.head_dim_swa = cfg.head_dim;
+    cfg.num_heads_swa = cfg.num_heads;
+    cfg.num_kv_heads_swa = cfg.num_kv_heads;
+    cfg.rope_theta_swa =
+        static_cast<float>(loader.get_metadata_float(arch + ".rope.freq_base_swa", cfg.rope_theta));
+
+    // Partial rotary: head_dim=128 but only the first 64 dims rotate. The
+    // unrotated tail must stay in the KV cache at full head_dim.
+    const int rope_dim =
+        static_cast<int>(loader.get_metadata_int(arch + ".rope.dimension_count", cfg.head_dim));
+    cfg.rope_dimension_count = rope_dim;
+    cfg.rope_dim_count = rope_dim;
+    cfg.rope_dim_count_swa = rope_dim;
+
+    LOG_INFO("maple: MoE n_expert=" + std::to_string(cfg.n_expert) +
+             " n_expert_used=" + std::to_string(cfg.n_expert_used) +
+             " n_ff_exp=" + std::to_string(cfg.n_ff_exp) +
+             " rope_dim=" + std::to_string(cfg.rope_dimension_count) +
+             " swiglu_clamp=" + std::to_string(cfg.swiglu_clamp_exp));
+    return cfg;
+}
+
+// ============================================================================
 // gemma-embedding2 (EmbeddingGemma 2): embedding-only Gemma4 block stack
 // ============================================================================
 // Gemma4 blocks (QK-norm + SWA/global mix + per-layer embeddings + out_scale)

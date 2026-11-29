@@ -19,6 +19,7 @@
 | Falcon | FalconEngine | GQA | LayerNorm, 并行残差 |
 | Gemma 1 / 2 | GemmaEngine | GQA | GeGLU, logit softcapping |
 | Gemma4 | Gemma4Engine | SWA + Full Attention | MoE（共享+路由专家），逐层嵌入，QK-Norm，GeGLU，logit softcapping |
+| Maple Preview | MellumEngine | GQA + SWA/full | TQ1_0 三值 MoE（256 专家 top-8），QK-Norm，部分 RoPE，SwiGLU clamp |
 
 ### 多模态
 

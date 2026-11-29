@@ -28,6 +28,8 @@ public:
     virtual double get_metadata_float(const std::string& key, double default_val = 0.0) const = 0;
     virtual std::vector<int32_t> get_metadata_int_array(
         const std::string& key, const std::vector<int32_t>& default_val = {}) const = 0;
+    virtual std::vector<float> get_metadata_float_array(
+        const std::string& key, const std::vector<float>& default_val = {}) const = 0;
 
     virtual bool supports_format(const std::string& path) const = 0;
     virtual std::string format_name() const = 0;
