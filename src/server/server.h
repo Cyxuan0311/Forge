@@ -151,6 +151,10 @@ struct ChatCompletionRequest {
     int max_tokens = -1;          // <=0 -> engine default
     uint64_t seed = 0;
     bool stream = false;
+    // Explicit opt-in/opt-out for the `reasoning_content` extension on
+    // /v1/chat/completions (non-stream field + stream delta). Defaults to true
+    // so existing reasoning-aware clients keep working unchanged.
+    bool include_reasoning = true;
     // OpenAI's stream_options.include_usage: when streaming, emit a final
     // usage-only chunk (choices: []) carrying token counts and timings.
     bool stream_include_usage = false;

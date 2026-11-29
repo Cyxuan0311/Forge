@@ -197,3 +197,77 @@ def test_client_disconnect_does_not_break_server():
         time.sleep(0.2)
         text, done = _chat(server)
         assert done and text, "server stopped serving after a client disconnect"
+
+
+def _request(server, path, body):
+    req = urllib.request.Request(
+        "http://127.0.0.1:{}{}".format(server.port, path),
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    return _opener().open(req, timeout=180)
+
+
+def _anthropic(server, stream):
+    body = {
+        "model": "forge",
+        "system": "Answer briefly.",
+        "messages": [{"role": "user", "content": PROMPT}],
+        "temperature": 0,
+        "max_tokens": MAX_TOKENS,
+        "stream": stream,
+    }
+    with _request(server, "/v1/messages", body) as resp:
+        if not stream:
+            return json.loads(resp.read().decode("utf-8"))
+
+        events, text, stop_reason, event = [], [], None, None
+        for raw in resp:
+            line = raw.decode("utf-8", "replace").strip()
+            if line.startswith("event:"):
+                event = line[6:].strip()
+                events.append(event)
+            elif line.startswith("data:"):
+                payload = json.loads(line[5:].strip())
+                delta = payload.get("delta", {})
+                if delta.get("type") == "text_delta":
+                    text.append(delta.get("text", ""))
+                if event == "message_delta":
+                    stop_reason = delta.get("stop_reason")
+        return {"events": events, "text": "".join(text), "stop_reason": stop_reason}
+
+
+def test_anthropic_messages_non_stream_and_stream():
+    """Claude-compatible payloads must work in both response modes."""
+    with Server(batch=True) as server:
+        obj = _anthropic(server, stream=False)
+        assert obj["type"] == "message" and obj["role"] == "assistant"
+        assert obj["stop_reason"] in ("end_turn", "max_tokens", "tool_use")
+        assert any(b.get("type") == "text" and b.get("text") for b in obj["content"])
+        assert obj["usage"]["output_tokens"] > 0
+
+        streamed = _anthropic(server, stream=True)
+        for expected in ("message_start", "content_block_start", "content_block_delta",
+                         "content_block_stop", "message_delta", "message_stop"):
+            assert expected in streamed["events"], "missing SSE event: " + expected
+        assert streamed["text"], "no text_delta in Anthropic stream"
+        assert streamed["stop_reason"] == obj["stop_reason"] or streamed["stop_reason"]
+
+
+def test_openai_stream_announces_reasoning_content_delta():
+    """The reasoning_content extension must be visible from the first chunk."""
+    body = {
+        "messages": [{"role": "user", "content": PROMPT}],
+        "temperature": 0,
+        "max_tokens": 4,
+        "stream": True,
+        "include_reasoning": True,
+    }
+    with Server(batch=True) as server, _request(server, "/v1/chat/completions", body) as resp:
+        for raw in resp:
+            line = raw.decode("utf-8", "replace").strip()
+            if line.startswith("data:") and line[5:].strip() != "[DONE]":
+                chunk = json.loads(line[5:].strip())
+                delta = chunk["choices"][0]["delta"]
+                assert "reasoning_content" in delta, "first chunk must announce the delta key"
+                break

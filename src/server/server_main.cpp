@@ -327,7 +327,8 @@ int main(int argc, char** argv) {
     std::cout << "\nforge-server listening at http://" << opt.host << ":" << opt.port
               << "  (model: " << state.model_id() << ")\n"
               << "OpenAI-compatible base URL: http://" << opt.host << ":" << opt.port << "/v1\n"
-              << "Endpoints: GET /health | GET /v1/models | POST /v1/chat/completions\n\n";
+              << "Endpoints: GET /health | GET /v1/models | POST /v1/chat/completions\n"
+              << "           POST /v1/responses | POST /v1/messages (Anthropic)\n\n";
 
     // ---- Embedded chat UI (--chat) ----
     // Served on the MAIN port under /chat/ (static assets are exempt from the

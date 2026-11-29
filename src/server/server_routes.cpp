@@ -1,8 +1,12 @@
 /**
- * forge-server - HTTP route registration (OpenAI-compatible payloads)
+ * forge-server - HTTP route registration
  *
- * Response shapes follow the OpenAI API so that any OpenAI-compatible client
- * (e.g. OpenCode with @ai-sdk/openai-compatible) can consume the server.
+ * Supported wire formats:
+ *   - OpenAI Chat Completions (/v1/chat/completions), including the
+ *     `reasoning_content` extension for separated <think> content
+ *   - OpenAI Responses (/responses, /v1/responses)
+ *   - Anthropic Messages (/v1/messages), including `thinking` and `tool_use`
+ *     content blocks and Anthropic-style SSE events
  */
 
 #include <atomic>
@@ -83,10 +87,10 @@ json build_usage(const fsrv::ChatCompletionResult& r) {
 // Separated <think> reasoning travels in the DeepSeek-style
 // `reasoning_content` field, which OpenAI-compatible clients that do not use
 // it simply ignore.
-json build_assistant_message(const fsrv::ChatCompletionResult& r) {
+json build_assistant_message(const fsrv::ChatCompletionResult& r, bool include_reasoning) {
     json msg = json::object();
     msg["role"] = "assistant";
-    if (!r.reasoning.empty())
+    if (include_reasoning && !r.reasoning.empty())
         msg["reasoning_content"] = r.reasoning;
     if (!r.tool_calls.empty()) {
         msg["tool_calls"] = build_tool_calls_array(r.tool_calls);
@@ -100,6 +104,14 @@ json build_assistant_message(const fsrv::ChatCompletionResult& r) {
 // ---- Request parsing -------------------------------------------------------
 
 // Standard base64 -> bytes (supports the data: URL payloads the chat UI sends).
+// Anthropic error shape: {"type":"error","error":{"type","message"}}
+void send_anthropic_error(httplib::Response& res, int status, const std::string& message,
+                          const char* type) {
+    json j = json{{"type", "error"}, {"error", {{"type", type}, {"message", message}}}};
+    res.status = status;
+    res.set_content(j.dump(), "application/json");
+}
+
 static bool decode_base64(const std::string& in, std::vector<uint8_t>& out) {
     auto b64val = [](char c) -> int {
         if (c >= 'A' && c <= 'Z') return c - 'A';
@@ -296,6 +308,9 @@ bool parse_chat_request(const httplib::Request& http_req, fsrv::ChatCompletionRe
         out.seed = body["seed"].get<uint64_t>();
     if (body.contains("stream") && body["stream"].is_boolean())
         out.stream = body["stream"].get<bool>();
+    // Explicit control over the DeepSeek-style reasoning_content extension.
+    if (body.contains("include_reasoning") && body["include_reasoning"].is_boolean())
+        out.include_reasoning = body["include_reasoning"].get<bool>();
     if (body.contains("stream_options") && body["stream_options"].is_object()) {
         const json& so = body["stream_options"];
         if (so.contains("include_usage") && so["include_usage"].is_boolean())
@@ -352,6 +367,245 @@ bool parse_chat_request(const httplib::Request& http_req, fsrv::ChatCompletionRe
         }
     }
     return true;
+}
+
+// ---- Anthropic Messages API ------------------------------------------------
+
+// Convert one Anthropic content block array (or plain string) into the
+// server's universal ChatTemplateMessage list. `tool_result` blocks arrive in
+// user turns but are replayed as `tool` messages, matching the OpenAI path.
+static bool parse_anthropic_content(const json& content, const std::string& role,
+                                    std::vector<fsrv::ChatTemplateMessage>& out,
+                                    std::string* err) {
+    if (content.is_string()) {
+        fsrv::ChatTemplateMessage msg;
+        msg.role = role;
+        msg.content = content.get<std::string>();
+        out.push_back(std::move(msg));
+        return true;
+    }
+    if (!content.is_array()) {
+        *err = "'content' must be a string or an array of content blocks";
+        return false;
+    }
+
+    auto tool_result_text = [](const json& c) -> std::string {
+        if (c.is_string())
+            return c.get<std::string>();
+        std::string text;
+        if (c.is_array()) {
+            for (const auto& part : c) {
+                if (part.is_object() && part.value("type", "") == "text" &&
+                    part.contains("text") && part["text"].is_string())
+                    text += part["text"].get<std::string>();
+            }
+        }
+        return text;
+    };
+
+    fsrv::ChatTemplateMessage base;
+    base.role = role;
+    std::vector<fsrv::ChatTemplateMessage> tool_results;
+    for (const auto& part : content) {
+        if (!part.is_object())
+            continue;
+        const std::string type = part.value("type", "");
+        if (type == "text") {
+            if (part.contains("text") && part["text"].is_string())
+                base.content += part["text"].get<std::string>();
+        } else if (type == "image") {
+            // Anthropic sends {"type":"image","source":{"type":"base64",
+            // "media_type":"image/png","data":"..."}}. Only inline base64 is
+            // supported, same as OpenAI image_url data: URLs.
+            const json& src = part.contains("source") && part["source"].is_object()
+                                  ? part["source"]
+                                  : json::object();
+            if (src.value("type", "") != "base64" || !src.contains("data") ||
+                !src["data"].is_string()) {
+                *err = "image content blocks require a base64 source";
+                return false;
+            }
+            std::vector<uint8_t> bytes;
+            if (!decode_base64(src["data"].get<std::string>(), bytes)) {
+                *err = "invalid base64 image payload";
+                return false;
+            }
+            base.images.push_back(std::move(bytes));
+        } else if (type == "thinking") {
+            // Assistant thinking replay: Anthropic clients send back the
+            // thinking block verbatim on the next turn.
+            if (role == "assistant" && part.contains("thinking") &&
+                part["thinking"].is_string())
+                base.reasoning_content += part["thinking"].get<std::string>();
+        } else if (type == "tool_use") {
+            if (role != "assistant")
+                continue;
+            fsrv::ChatTemplateToolCall call;
+            call.id = part.value("id", "");
+            call.name = part.value("name", "");
+            call.arguments_json = part.contains("input") ? part["input"].dump() : "{}";
+            if (!call.name.empty())
+                base.tool_calls.push_back(std::move(call));
+        } else if (type == "tool_result") {
+            fsrv::ChatTemplateMessage tool_msg;
+            tool_msg.role = "tool";
+            tool_msg.content = tool_result_text(part.value("content", json("")));
+            tool_results.push_back(std::move(tool_msg));
+        }
+        // cache_control / redacted_thinking are client-side hints we cannot
+        // reproduce; ignore them instead of corrupting the prompt.
+    }
+    if (!base.content.empty() || !base.reasoning_content.empty() || !base.tool_calls.empty() ||
+        !base.images.empty() || role == "user")
+        out.push_back(std::move(base));
+    for (auto& tool_msg : tool_results)
+        out.push_back(std::move(tool_msg));
+    return true;
+}
+
+static bool parse_anthropic_request(const httplib::Request& http_req,
+                                    fsrv::ChatCompletionRequest& out, std::string& err) {
+    json body = json::parse(http_req.body, nullptr, false);
+    if (body.is_discarded()) {
+        err = "Invalid JSON in request body";
+        return false;
+    }
+
+    // Anthropic puts the system prompt in a top-level field; accept both the
+    // string and the block-array form used by the SDK.
+    if (body.contains("system")) {
+        const json& sys = body["system"];
+        std::string text;
+        if (sys.is_string())
+            text = sys.get<std::string>();
+        else if (sys.is_array()) {
+            for (const auto& part : sys) {
+                if (part.is_object() && part.value("type", "") == "text" &&
+                    part.contains("text") && part["text"].is_string())
+                    text += part["text"].get<std::string>();
+            }
+        } else {
+            err = "'system' must be a string or an array of text blocks";
+            return false;
+        }
+        if (!text.empty()) {
+            fsrv::ChatTemplateMessage msg;
+            msg.role = "system";
+            msg.content = std::move(text);
+            out.messages.push_back(std::move(msg));
+        }
+    }
+
+    if (!body.contains("messages") || !body["messages"].is_array() ||
+        body["messages"].empty()) {
+        err = "'messages' must be a non-empty array";
+        return false;
+    }
+    for (const auto& m : body["messages"]) {
+        if (!m.is_object() || !m.contains("role") || !m["role"].is_string() ||
+            !m.contains("content")) {
+            err = "Each message must have 'role' and 'content'";
+            return false;
+        }
+        const std::string role = m["role"].get<std::string>();
+        if (role != "user" && role != "assistant") {
+            err = "Anthropic message role must be 'user' or 'assistant'";
+            return false;
+        }
+        if (!parse_anthropic_content(m["content"], role, out.messages, &err))
+            return false;
+    }
+
+    // Server extensions: session reuse works on every wire format.
+    if (body.contains("session_id") && body["session_id"].is_string())
+        out.session_id = body["session_id"].get<std::string>();
+    if (body.contains("reset_session") && body["reset_session"].is_boolean())
+        out.reset_session = body["reset_session"].get<bool>();
+    if (body.contains("seed") && body["seed"].is_number_unsigned())
+        out.seed = body["seed"].get<uint64_t>();
+
+    if (body.contains("temperature") && body["temperature"].is_number())
+        out.temperature = body["temperature"].get<float>();
+    if (body.contains("top_p") && body["top_p"].is_number())
+        out.top_p = body["top_p"].get<float>();
+    if (body.contains("top_k") && body["top_k"].is_number_integer())
+        out.top_k = body["top_k"].get<int>();
+    if (body.contains("max_tokens") && body["max_tokens"].is_number_integer())
+        out.max_tokens = body["max_tokens"].get<int>();
+    if (body.contains("stop_sequences") && body["stop_sequences"].is_array()) {
+        for (const auto& s : body["stop_sequences"]) {
+            if (!s.is_string())
+                continue;
+            std::string stop = s.get<std::string>();
+            if (!stop.empty())
+                out.stop.push_back(std::move(stop));
+            if (out.stop.size() >= 4)
+                break;
+        }
+    }
+    if (body.contains("stream") && body["stream"].is_boolean())
+        out.stream = body["stream"].get<bool>();
+
+    // Anthropic tools: {"name","description","input_schema"}; tool_choice
+    // "auto"/"any"/"none" or {"type":"tool","name":"..."}.
+    if (body.contains("tools") && body["tools"].is_array()) {
+        for (const auto& t : body["tools"]) {
+            if (!t.is_object())
+                continue;
+            fsrv::ToolSpec spec;
+            spec.name = t.value("name", "");
+            spec.description = t.value("description", "");
+            if (t.contains("input_schema") && t["input_schema"].is_object())
+                spec.parameters_json = t["input_schema"].dump();
+            if (!spec.name.empty())
+                out.tools.push_back(std::move(spec));
+        }
+    }
+    if (body.contains("tool_choice")) {
+        const json& tc = body["tool_choice"];
+        if (tc.is_string()) {
+            out.tool_choice = tc.get<std::string>() == "any" ? "auto" : tc.get<std::string>();
+        } else if (tc.is_object()) {
+            if (tc.value("type", "") == "tool" && tc.contains("name") && tc["name"].is_string()) {
+                out.tool_choice = json{{"type", "function"},
+                                       {"function", {{"name", tc["name"].get<std::string>()}}}}
+                                      .dump();
+            } else {
+                out.tool_choice = "auto";
+            }
+        }
+    }
+    return true;
+}
+
+const char* anthropic_stop_reason(const std::string& finish) {
+    if (finish == "length")
+        return "max_tokens";
+    if (finish == "tool_calls")
+        return "tool_use";
+    return "end_turn";
+}
+
+json anthropic_tool_input(const std::string& arguments_json) {
+    json input = json::parse(arguments_json, nullptr, false);
+    if (input.is_discarded() || !input.is_object())
+        input = json::object();
+    return input;
+}
+
+json build_anthropic_content(const fsrv::ChatCompletionResult& r) {
+    json content = json::array();
+    if (!r.reasoning.empty())
+        content.push_back(json{{"type", "thinking"}, {"thinking", r.reasoning}});
+    if (!r.text.empty() || (r.tool_calls.empty() && r.reasoning.empty()))
+        content.push_back(json{{"type", "text"}, {"text", r.text}});
+    for (const auto& tc : r.tool_calls) {
+        content.push_back(json{{"type", "tool_use"},
+                               {"id", tc.id},
+                               {"name", tc.name},
+                               {"input", anthropic_tool_input(tc.arguments)}});
+    }
+    return content;
 }
 
 // ---- Handlers --------------------------------------------------------------
@@ -540,7 +794,7 @@ void handle_chat_completions(const httplib::Request& http_req, httplib::Response
         out["model"] = state.model_id();
         out["choices"] = json::array({json{
             {"index", 0},
-            {"message", build_assistant_message(r)},
+            {"message", build_assistant_message(r, creq.include_reasoning)},
             {"finish_reason", r.finish_reason}}});
         out["usage"] = build_usage(r);
         res.set_content(out.dump(), "application/json");
@@ -577,8 +831,13 @@ void handle_chat_completions(const httplib::Request& http_req, httplib::Response
                 return "data: " + chunk.dump() + "\n\n";
             };
 
-            // First chunk carries the assistant role (OpenAI convention).
-            std::string first = make_chunk(json{{"role", "assistant"}, {"content", ""}}, nullptr);
+            // First chunk carries the assistant role (OpenAI convention). Announce
+            // the reasoning_content delta key up front so clients can detect the
+            // extension before any reasoning token arrives.
+            json first_delta = json{{"role", "assistant"}, {"content", ""}};
+            if (creq.include_reasoning)
+                first_delta["reasoning_content"] = "";
+            std::string first = make_chunk(std::move(first_delta), nullptr);
             if (!sink.write(first.data(), first.size())) {
                 sink.done();
                 return true;
@@ -592,6 +851,8 @@ void handle_chat_completions(const httplib::Request& http_req, httplib::Response
             // DeepSeek-style reasoning_content field; clients that do not
             // render reasoning ignore the extra delta key.
             auto on_reasoning = [&](const std::string& delta) -> bool {
+                if (!creq.include_reasoning)
+                    return true;
                 if (!sink.is_writable())
                     return false;
                 std::string payload = make_chunk(json{{"reasoning_content", delta}}, nullptr);
@@ -1345,6 +1606,210 @@ void handle_tool_exec(const httplib::Request& http_req, httplib::Response& res) 
     res.set_content(j.dump(), "application/json");
 }
 
+// ---- Anthropic Messages API handler ----
+void handle_anthropic_messages(const httplib::Request& http_req, httplib::Response& res,
+                               fsrv::ServerState& state) {
+    const int64_t arrival_ms = forge::now_wall_ms();
+    const double arrival_mono = forge::now_mono_ms_f();
+    if (const char* dump_path = std::getenv("FORGE_DUMP_REQ")) {
+        if (FILE* fp = fopen(dump_path, "w")) {
+            fwrite(http_req.body.data(), 1, http_req.body.size(), fp);
+            fclose(fp);
+        }
+    }
+
+    fsrv::ChatCompletionRequest creq;
+    std::string err;
+    if (!parse_anthropic_request(http_req, creq, err)) {
+        record_early_exit(arrival_ms, 0, forge::RequestStatus::BadRequest, false, std::string());
+        send_anthropic_error(res, 400, err, "invalid_request_error");
+        return;
+    }
+
+    // Same vision guard as the OpenAI route: a dropped image would silently
+    // change the answer instead of producing an error.
+    for (const auto& m : creq.messages) {
+        if (!m.images.empty() && !state.has_vision()) {
+            record_early_exit(arrival_ms, 0, forge::RequestStatus::BadRequest, false,
+                              std::string());
+            send_anthropic_error(res, 400,
+                                 "This model/server has no vision encoder. Start the server with "
+                                 "--mmproj and a vision-capable GGUF to enable image input.",
+                                 "invalid_request_error");
+            return;
+        }
+    }
+
+    auto tracker = std::make_shared<RequestTracker>(creq.stream, creq.session_id, arrival_ms,
+                                                    arrival_mono);
+    if (!state.try_acquire_slot()) {
+        if (tracker) tracker->discard();
+        record_early_exit(arrival_ms, 0, forge::RequestStatus::Rejected, creq.stream,
+                          creq.session_id);
+        send_anthropic_error(res, 429,
+                             state.tiered_kv_active()
+                                 ? "Server runs with --kvmem, which serves one conversation at "
+                                   "a time. Retry once the current request finishes."
+                                 : "Server is busy: inference queue is full, retry later.",
+                             "overloaded_error");
+        return;
+    }
+
+    // ---- non-streaming ----
+    if (!creq.stream) {
+        SlotGuard guard{state};
+        fsrv::ChatCompletionResult r;
+        try {
+            r = state.chat_completion(creq, nullptr, nullptr, tracker->get());
+        } catch (const fsrv::ContextLengthExceededError& e) {
+            if (tracker) tracker->discard();
+            record_early_exit(arrival_ms, 0, forge::RequestStatus::BadRequest, false,
+                              creq.session_id);
+            send_anthropic_error(res, 400, e.what(), "invalid_request_error");
+            return;
+        } catch (const std::exception& e) {
+            if (tracker) tracker->discard();
+            record_early_exit(arrival_ms, 0, forge::RequestStatus::Error, false, creq.session_id);
+            send_anthropic_error(res, 500, std::string("Inference failed: ") + e.what(),
+                                 "api_error");
+            return;
+        }
+        json out;
+        out["id"] = gen_id("msg");
+        out["type"] = "message";
+        out["role"] = "assistant";
+        out["model"] = state.model_id();
+        out["content"] = build_anthropic_content(r);
+        out["stop_reason"] = anthropic_stop_reason(r.finish_reason);
+        out["stop_sequence"] = nullptr;
+        out["usage"] = json{{"input_tokens", r.prompt_tokens},
+                            {"output_tokens", r.completion_tokens}};
+        res.set_content(out.dump(), "application/json");
+        return;
+    }
+
+    // ---- streaming (Anthropic SSE) ----
+    const std::string id = gen_id("msg");
+    auto slot = std::make_shared<SlotGuard>(SlotGuard{state});
+    res.set_header("Cache-Control", "no-cache");
+    res.set_header("X-Accel-Buffering", "no");
+    res.set_chunked_content_provider(
+        "text/event-stream",
+        [&state, creq, id, slot, tracker, arrival_ms](size_t, httplib::DataSink& sink) -> bool {
+            auto sse = [&](const std::string& type, json data) -> bool {
+                if (!sink.is_writable())
+                    return false;
+                data["type"] = type;
+                const std::string payload = "event: " + type + "\ndata: " + data.dump() + "\n\n";
+                return sink.write(payload.data(), payload.size());
+            };
+
+            json message = json{{"id", id},
+                                {"type", "message"},
+                                {"role", "assistant"},
+                                {"model", state.model_id()},
+                                {"content", json::array()},
+                                {"stop_reason", nullptr},
+                                {"stop_sequence", nullptr},
+                                {"usage", {{"input_tokens", 0}, {"output_tokens", 0}}}};
+            if (!sse("message_start", json{{"message", std::move(message)}}))
+                return true;
+            sse("ping", json::object());
+
+            // Content blocks are opened on the first delta of each kind and
+            // closed before the next block starts. Tool calls are only known
+            // after generation, so they are appended at the end.
+            int next_index = 0;
+            int active_index = -1;
+            std::string active_kind;
+            auto close_active = [&]() -> bool {
+                if (active_index < 0)
+                    return true;
+                const int idx = active_index;
+                active_index = -1;
+                active_kind.clear();
+                return sse("content_block_stop", json{{"index", idx}});
+            };
+            auto open_block = [&](const char* kind, json block) -> bool {
+                if (!close_active())
+                    return false;
+                active_index = next_index++;
+                active_kind = kind;
+                block["type"] = kind;
+                return sse("content_block_start",
+                           json{{"index", active_index}, {"content_block", std::move(block)}});
+            };
+
+            const bool tools_stream = !creq.tools.empty() && creq.tool_choice != "none";
+            fsrv::ChatCompletionResult r;
+            std::string error_text, error_type;
+            auto on_reasoning = [&](const std::string& delta) -> bool {
+                if (active_kind != "thinking" &&
+                    !open_block("thinking", json{{"thinking", ""}}))
+                    return false;
+                return sse("content_block_delta",
+                           json{{"index", active_index},
+                                {"delta", {{"type", "thinking_delta"}, {"thinking", delta}}}});
+            };
+            auto on_token = [&](const std::string& delta) -> bool {
+                // As on the OpenAI route: raw tool-call syntax is withheld
+                // until the final tool_use blocks are known.
+                if (tools_stream)
+                    return true;
+                if (active_kind != "text" && !open_block("text", json{{"text", ""}}))
+                    return false;
+                return sse("content_block_delta",
+                           json{{"index", active_index},
+                                {"delta", {{"type", "text_delta"}, {"text", delta}}}});
+            };
+            try {
+                r = state.chat_completion(creq, on_token, on_reasoning, tracker->get());
+            } catch (const fsrv::ContextLengthExceededError& e) {
+                error_text = e.what();
+                error_type = "invalid_request_error";
+                if (tracker) tracker->discard();
+                record_early_exit(arrival_ms, 0, forge::RequestStatus::BadRequest, true,
+                                  creq.session_id);
+            } catch (const std::exception& e) {
+                error_text = e.what();
+                if (tracker) tracker->discard();
+                record_early_exit(arrival_ms, 0, forge::RequestStatus::Error, true,
+                                  creq.session_id);
+            }
+
+            if (sink.is_writable()) {
+                if (!error_text.empty()) {
+                    sse("error", json{{"error",
+                                       {{"type", error_type.empty() ? "api_error" : error_type},
+                                        {"message", error_type.empty()
+                                                        ? "Inference failed: " + error_text
+                                                        : error_text}}}});
+                } else {
+                    close_active();
+                    for (const auto& tc : r.tool_calls) {
+                        if (!open_block("tool_use", json{{"id", tc.id},
+                                                         {"name", tc.name},
+                                                         {"input", json::object()}}))
+                            break;
+                        sse("content_block_delta",
+                            json{{"index", active_index},
+                                 {"delta", {{"type", "input_json_delta"},
+                                            {"partial_json", tc.arguments}}}});
+                        close_active();
+                    }
+                    sse("message_delta",
+                        json{{"delta", {{"stop_reason", anthropic_stop_reason(r.finish_reason)},
+                                        {"stop_sequence", nullptr}}},
+                             {"usage", {{"input_tokens", r.prompt_tokens},
+                                        {"output_tokens", r.completion_tokens}}}});
+                    sse("message_stop", json::object());
+                }
+            }
+            sink.done();
+            return true;
+        });
+}
+
 void register_routes(httplib::Server& svr, ServerState& state) {
     svr.Get("/health", [](const httplib::Request&, httplib::Response& res) { handle_health(res); });
 
@@ -1362,6 +1827,11 @@ void register_routes(httplib::Server& svr, ServerState& state) {
     svr.Post("/v1/chat/completions", [&state](const httplib::Request& req,
                                               httplib::Response& res) {
         handle_chat_completions(req, res, state);
+    });
+
+    // Anthropic Messages API (Claude-compatible clients).
+    svr.Post("/v1/messages", [&state](const httplib::Request& req, httplib::Response& res) {
+        handle_anthropic_messages(req, res, state);
     });
 
     // OpenAI Responses API (opencode drives chat through this endpoint).
