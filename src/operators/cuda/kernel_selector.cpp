@@ -392,6 +392,7 @@ KernelVariant select_moe(const KernelProblem& p) {
     case DataType::Q5_0:
     case DataType::Q6_K:
     case DataType::Q8_0:
+    case DataType::TQ1_0:
         return KernelVariant::MOE_EXPERT_GEMV;
     default:
         // No launchable expert kernel for this dtype: caller skips silently,

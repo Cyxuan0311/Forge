@@ -502,6 +502,13 @@ void launch_gemv_typed_transB_batch(const float* x, const void* q_weight, float*
         x, static_cast<const uint8_t*>(q_weight), out, M, K, N);
 }
 
+// ---- TQ1_0: 256 elements/block, 54 bytes/block (Maple ternary MoE) ----
+template <>
+struct CudaQuantTraits<DataType::TQ1_0> {
+    static constexpr int block_elements = QuantTraits<DataType::TQ1_0>::block_elements;  // 256
+    static constexpr int block_size = QuantTraits<DataType::TQ1_0>::block_size;           // 54
+};
+
 // ============================================================================
 // Function pointer dispatch tables (defined in cuda_gemv_instances.cu)
 // ============================================================================

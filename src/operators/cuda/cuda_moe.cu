@@ -422,6 +422,46 @@ __device__ __forceinline__ float moe_dot_q8_1<DataType::IQ4_NL>(
     return vec_dot_iq4_nl_q8_1(row_ptr + (size_t)bi * 18, x_q8_token + bi);
 }
 
+// Maple TQ1_0: 256 trits per 54-byte block, decoded level-major. One TQ1_0
+// block covers 8 consecutive Q8_1 blocks (32 elements each). The weight is
+// ternary {-1,0,+1} times a single fp16 block scale, so the dot is a scaled
+// signed sum of the Q8_1 activations -- no FP32 weight materialization.
+template <>
+__device__ __forceinline__ float moe_dot_q8_1<DataType::TQ1_0>(
+    const uint8_t* __restrict__ row_ptr, int bi,
+    const block_q8_1_gemv* __restrict__ x_row) {
+    constexpr int BS = 54;
+    const int kPow3[6] = {1, 3, 9, 27, 81, 243};
+    const uint8_t* blk = row_ptr + (size_t)bi * BS;
+    uint16_t d_bits;
+    memcpy(&d_bits, blk + 52, 2);
+    const float d = __half2float(reinterpret_cast<const __half&>(d_bits));
+    const block_q8_1_gemv* q8 = x_row + (size_t)bi * 8;
+
+    float sum = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 256; ++j) {
+        int byte, level;
+        if (j < 160) {
+            byte = j % 32;
+            level = j / 32;
+        } else if (j < 240) {
+            const int r = j - 160;
+            byte = 32 + r % 16;
+            level = r / 16;
+        } else {
+            const int r = j - 240;
+            byte = 48 + r % 4;
+            level = r / 4;
+        }
+        const uint8_t q = static_cast<uint8_t>(static_cast<int>(blk[byte]) * kPow3[level]);
+        const int trit = static_cast<int>((static_cast<uint16_t>(q) * 3u) >> 8) - 1;
+        const int sub = j >> 5;
+        sum += q8[sub].ds.x * static_cast<float>(trit * static_cast<int>(q8[sub].qs[j & 31]));
+    }
+    return d * sum;
+}
+
 template <>
 __device__ __forceinline__ float moe_dot_q8_1<DataType::IQ2_XS>(
     const uint8_t* __restrict__ row_ptr, int bi,
@@ -830,6 +870,8 @@ FORGE_INSTANTIATE_MOE_SLOTS(DataType::Q8_0)
 // phimoe: gate/up = IQ2_XS, down = IQ4_NL
 FORGE_INSTANTIATE_MOE_SLOTS(DataType::IQ2_XS)
 FORGE_INSTANTIATE_MOE_SLOTS(DataType::IQ4_NL)
+// maple-preview: gate/up/down = TQ1_0
+FORGE_INSTANTIATE_MOE_SLOTS(DataType::TQ1_0)
 
 #undef FORGE_INSTANTIATE_MOE_SLOTS
 

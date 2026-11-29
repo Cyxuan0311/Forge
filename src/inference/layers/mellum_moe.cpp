@@ -79,6 +79,10 @@ void moe_gateup_slots(DataType dt, const float* x, const void* w_gate, const voi
         cuda::launch_moe_expert_gateup_slots<DataType::Q8_0>(
             x, w_gate, w_up, o_gate, o_up, d_indices, K, N, n_expert, n_expert_used, seq_len, 0);
         break;
+    case DataType::TQ1_0:
+        cuda::launch_moe_expert_gateup_slots<DataType::TQ1_0>(
+            x, w_gate, w_up, o_gate, o_up, d_indices, K, N, n_expert, n_expert_used, seq_len, 0);
+        break;
     default:
         break;
     }
@@ -115,6 +119,10 @@ void moe_down_slots(DataType dt, const float* x, const void* w, float* out, cons
     case DataType::Q8_0:
         cuda::launch_moe_expert_down_slots<DataType::Q8_0>(x, w, out, d_indices, d_weights, K, N,
                                                            n_expert, n_expert_used, seq_len, 0);
+        break;
+    case DataType::TQ1_0:
+        cuda::launch_moe_expert_down_slots<DataType::TQ1_0>(x, w, out, d_indices, d_weights, K, N,
+                                                            n_expert, n_expert_used, seq_len, 0);
         break;
     default:
         break;
