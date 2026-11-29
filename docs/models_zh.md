@@ -10,6 +10,7 @@
 | Mistral | LlamaEngine | GQA | 滑动窗口 |
 | Qwen / Qwen2 / Qwen2.5 / Qwen3-VL | LlamaEngine | GQA | RoPE theta=1e6, 共享嵌入, MRoPE (Qwen3-VL), QK-Norm |
 | Yi / Yi 1.5 | LlamaEngine | GQA | NeoX RoPE |
+| K2-Horizon 4B | LlamaEngine | GQA | NeoX RoPE（theta=1e7），GPT2 BPE，dense SwiGLU FFN |
 | Phi-3 | LlamaEngine | GQA | NeoX RoPE |
 | Hunyuan-dense (Hy-MT2) | LlamaEngine | GQA | RoPE theta≈1.1e7（NTK 缩放已在转换时内置）, 共享嵌入, QK-Norm 在 RoPE **之后**应用 |
 | DeepSeek (V2) | DeepSeekEngine | MLA + GQA | KV LoRA, Q LoRA |

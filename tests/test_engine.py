@@ -58,6 +58,11 @@ class TestEngineRegistry:
         archs = model.registered_archs()
         assert "qwen2" in archs
 
+    def test_k2_horizon_arch_registered(self):
+        model = forge.Model()
+        archs = model.registered_archs()
+        assert "k2-horizon" in archs
+
 
 class TestArchLoading:
     def test_load_with_explicit_llama_arch(self, model_path, model_config):
@@ -87,6 +92,14 @@ class TestArchLoading:
     def test_load_with_yi_arch(self, model_path, model_config):
         model = forge.Model()
         model.load(model_path, arch_type="yi", **model_config)
+        ctx = model.create_context()
+        ids = np.array([1, 2, 3], dtype=np.int32)
+        out = ctx.forward(ids)
+        assert out.shape == (3, model_config["vocab_size"])
+
+    def test_load_with_k2_horizon_arch(self, model_path, model_config):
+        model = forge.Model()
+        model.load(model_path, arch_type="k2-horizon", **model_config)
         ctx = model.create_context()
         ids = np.array([1, 2, 3], dtype=np.int32)
         out = ctx.forward(ids)

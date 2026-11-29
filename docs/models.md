@@ -10,6 +10,7 @@
 | Mistral | LlamaEngine | GQA | Sliding window |
 | Qwen / Qwen2 / Qwen2.5 / Qwen3-VL | LlamaEngine | GQA | RoPE theta=1e6, tied embeddings, MRoPE (Qwen3-VL), QK-Norm |
 | Yi / Yi 1.5 | LlamaEngine | GQA | NeoX RoPE |
+| K2-Horizon 4B | LlamaEngine | GQA | NeoX RoPE (theta=1e7), GPT2 BPE, dense SwiGLU FFN |
 | Phi-3 | LlamaEngine | GQA | NeoX RoPE |
 | Hunyuan-dense (Hy-MT2) | LlamaEngine | GQA | RoPE theta≈1.1e7 (NTK-scaled, baked in at conversion), tied embeddings, QK-Norm applied **after** RoPE |
 | DeepSeek (V2) | DeepSeekEngine | MLA + GQA | KV LoRA, Q LoRA |

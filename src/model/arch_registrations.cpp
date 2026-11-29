@@ -67,6 +67,17 @@ static WeightInitAutoRegister _winit_llama("llama", init_gqa_layer_weights);
 static ArchCapabilityAutoRegister _cap_llama("llama", ArchCapability{.use_gqa = true,
                                                                      .use_neox_rope = true});
 
+// --- K2-Horizon (dense GQA): identical tensor layout to llama
+// (attn_q/k/v/output + ffn_gate/up/down, RMSNorm, SiLU-gated FFN). The GGUF
+// already stores Q/K in llama.cpp's interleaved layout, so the same NeoX
+// inverse permutation is applied on load. GPT2 BPE + custom pre-tokenizer.
+static EngineAutoRegister _eng_k2_horizon("k2-horizon", make_generic);
+static ConfigParserAutoRegister _cfg_k2_horizon("k2-horizon", parse_llama_config);
+static WeightInitAutoRegister _winit_k2_horizon("k2-horizon", init_gqa_layer_weights);
+static ArchCapabilityAutoRegister _cap_k2_horizon("k2-horizon",
+                                                  ArchCapability{.use_gqa = true,
+                                                                 .use_neox_rope = true});
+
 // --- IBM Granite (dense): llama-shaped; attention.scale handled via
 // rope_q_scale inside parse_granite_config (see the comment there). No graph
 // builder -- create_graph_builder() returns null, the imperative path serves
