@@ -64,10 +64,11 @@ class TestLayerPolicyEnum:
 class TestSWAPagePoolIsolation:
     """Core Phase 6 verification: SWA layers get a smaller page pool.
 
-    With n_swa=1024 and page_size=16:
-      - SWA layer pool:  ceil(1024/16) + 1 = 65 pages
-      - Full layer pool: 4 * 2048 / 16 = 512 pages (max_num_seqs=4 default,
-        no cap — vLLM-style budget sizing)
+    Page pools are sized by PagedKVStorage::init(). On CPU there is no device
+    memory budget, so the pool falls back to max_num_seqs=2 and max_seq_len=4096:
+      - Full layer pool: 2 * 4096 / 16 = 512 pages
+      - SWA layer pool:  (ceil(1024/16) + 1) * 2 = 130 pages, scaled by the
+        concurrency limit (see kv::swa_layer_page_cap) and clamped by the Full cap.
 
     This test verifies the per-layer pool sizing logic in PagedKVStorage.
     """
@@ -93,12 +94,13 @@ class TestSWAPagePoolIsolation:
         pool_sizes = list(stats["layer_pool_max_pages"])
         assert len(pool_sizes) == 1, f"Expected 1 layer, got {len(pool_sizes)}"
 
-        # SWA with window=1024, page_size=16: ceil(1024/16)+1 = 65 pages
-        assert pool_sizes[0] == 65, \
-            f"SWA layer pool should be 65 pages (window=1024/16+1), got {pool_sizes[0]}"
+        # SWA with window=1024, page_size=16 and the CPU auto-size fallback of
+        # 2 concurrent sequences: (ceil(1024/16) + 1) * 2 = 130 pages.
+        assert pool_sizes[0] == 130, \
+            f"SWA layer pool should be 130 pages (65 per sequence x 2), got {pool_sizes[0]}"
 
     def test_full_layer_has_larger_pool(self, model_path):
-        """Without SWA, layer gets the full pool size (256 pages capped)."""
+        """Without SWA, layer gets the full pool size (512 pages on CPU)."""
         model = forge.Model()
         model.load(model_path, arch_type="llama",
                    vocab_size=100, hidden_dim=32, intermediate_dim=64,
@@ -114,11 +116,8 @@ class TestSWAPagePoolIsolation:
         pool_sizes = list(stats["layer_pool_max_pages"])
         assert len(pool_sizes) == 1
 
-        # Full pool: ceil(max_num_seqs(4, ContextParams default) *
-        # max_seq_len(2048, ModelConfig default) / page_size(16)) = 512 pages.
-        # CPU pools hold every admitted sequence at full length; the
-        # historical 256-page cap was removed with vLLM-style budget sizing
-        # (PagedKVStorage::init — "no artificial floor").
+        # Full pool (CPU auto-size fallback): ceil(max_num_seqs(2, no device
+        # budget) * max_seq_len(4096) / page_size(16)) = 512 pages.
         assert pool_sizes[0] == 512, \
             f"Full layer pool should be 512 pages, got {pool_sizes[0]}"
 

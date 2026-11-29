@@ -8,6 +8,11 @@ namespace forge {
 namespace tts {
 namespace zonos3 {
 
+namespace {
+// MSVC does not define M_PI unless _USE_MATH_DEFINES is set before <cmath>.
+constexpr float kPi = 3.14159265358979323846f;
+}  // namespace
+
 bool ZacIstft::init(const std::vector<float>& mixer, const std::vector<float>& resample,
                     int fir_kernel, int rs_new, int rs_orig) {
     fir_ = fir_kernel; rs_new_ = rs_new; rs_orig_ = rs_orig;
@@ -17,8 +22,8 @@ bool ZacIstft::init(const std::vector<float>& mixer, const std::vector<float>& r
     for (auto& b : br) {
         int n = b.n_fft;
         b.win.assign(n, 0.f); b.cos.assign(n/2, 0.f); b.sin.assign(n/2, 0.f);
-        for (int i = 0; i < n; ++i) b.win[i] = 0.5f*(1.f-std::cos(2.f*M_PI*i/n));
-        for (int i = 0; i < n/2; ++i) { float a=-2.f*M_PI*i/n; b.cos[i]=std::cos(a); b.sin[i]=std::sin(a); }
+        for (int i = 0; i < n; ++i) b.win[i] = 0.5f*(1.f-std::cos(2.f*kPi*i/n));
+        for (int i = 0; i < n/2; ++i) { float a=-2.f*kPi*i/n; b.cos[i]=std::cos(a); b.sin[i]=std::sin(a); }
         b.ifft_in.assign((size_t)n*2, 0.f);
         b.ifft_out.assign((size_t)n*2, 0.f);
         b.mix_in.assign((fir_-1)/2, 0.f);   // reference: pre-fill with h zeros
@@ -41,7 +46,7 @@ void ZacIstft::ifft(float* re, int n, float* out) {
     for (int t=0;t<n;++t){
         double acc=0;
         for (int k=0;k<n;++k){
-            float a=2.f*M_PI*t*k/n;
+            float a=2.f*kPi*t*k/n;
             acc += re[2*k]*std::cos(a) - re[2*k+1]*std::sin(a);
         }
         out[2*t]=(float)(acc/n);
