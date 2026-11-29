@@ -1,10 +1,12 @@
 /**
- * forge-server - OpenAI-compatible local inference HTTP server (Phase 1)
+ * forge-server - local inference HTTP server with OpenAI/Anthropic wire formats
  *
  * Built from the same libraries as forge-cli. Endpoints:
  *   GET  /health                 -> {"status":"ok"}
  *   GET  /v1/models              -> OpenAI models list
  *   POST /v1/chat/completions    -> OpenAI chat completions (stream + non-stream)
+ *   POST /responses, /v1/responses -> OpenAI Responses API
+ *   POST /v1/messages            -> Anthropic Messages API (thinking/tool_use)
  *
  * Concurrency model (mirrors llama.cpp server): httplib's worker threads
  * handle HTTP; all inference is serialized through one mutex since the model,
