@@ -76,6 +76,13 @@ switch (cfg.ffn_type) {
                          lw.w1()->dtype() == DataType::Q2_K && lw.w3()->dtype() == DataType::Q2_K) {
                     ffn_mid = ops::ffn_up_fused(x, lw.w1(), lw.w3(), cfg.intermediate_dim);
                 }
+                // Fused CUDA PTQ1_0 gate+up (shared WHT + Q8_1)
+                else if (dev == DeviceType::CUDA && seq_len == 1 &&
+                         lw.w1()->dtype() == DataType::PTQ1_0 &&
+                         lw.w3()->dtype() == DataType::PTQ1_0 &&
+                         !std::getenv("FORGE_NO_FUSED_PTQ1_FFN_UP")) {
+                    ffn_mid = ops::ffn_up_fused(x, lw.w1(), lw.w3(), cfg.intermediate_dim);
+                }
                 // Fused CPU Q4_0 gate+up
                 else if (dev == DeviceType::CPU && seq_len == 1 && lw.w1() && lw.w3() &&
                          lw.w1()->dtype() == DataType::Q4_0 && lw.w3()->dtype() == DataType::Q4_0) {

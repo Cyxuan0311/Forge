@@ -369,8 +369,25 @@ TensorPtr Qwen35LinearAttention::apply_cuda(const TensorPtr& normed,
     const int key_dim = dims.key_dim();
     const int value_dim = dims.value_dim();
 
-    auto qkv_mixed = ops::matmul_transB(normed, lw.attn_qkv());
-    auto z = ops::matmul_transB(normed, lw.attn_gate());
+    TensorPtr qkv_mixed, z;
+    if (seq_len == 1 && lw.attn_qkv()->dtype() == DataType::PTQ1_0 &&
+        lw.attn_gate()->dtype() == DataType::PTQ1_0 &&
+        !std::getenv("FORGE_NO_FUSED_PTQ1_QKVZ")) {
+        const int Kproj = static_cast<int>(lw.attn_qkv()->shape()[1]);
+        const int Nqkv = static_cast<int>(lw.attn_qkv()->shape()[0]);
+        const int Nz = static_cast<int>(lw.attn_gate()->shape()[0]);
+        qkv_mixed = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, Nqkv},
+                                              DeviceType::CUDA);
+        z = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, Nz},
+                                     DeviceType::CUDA);
+        forge::cuda::launch_gemv_ptq1_0_pair(
+            static_cast<const float*>(normed->data()), lw.attn_qkv()->data(),
+            lw.attn_gate()->data(), static_cast<float*>(qkv_mixed->data()),
+            static_cast<float*>(z->data()), Kproj, Nqkv, Nz);
+    } else {
+        qkv_mixed = ops::matmul_transB(normed, lw.attn_qkv());
+        z = ops::matmul_transB(normed, lw.attn_gate());
+    }
     auto alpha = ops::matmul_transB(normed, lw.ssm_alpha());
     auto beta = ops::matmul_transB(normed, lw.ssm_beta());
 

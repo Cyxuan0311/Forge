@@ -25,6 +25,7 @@
 #    include <cuda_runtime.h>
 
 #    include "forge/cuda_kernels.h"
+#    include "cuda_gemv.h"
 #    include "forge/cuda_mem_pool.h"
 #    include "forge/dtype_contract.h"
 #    include "forge/kernel_selector.h"
@@ -207,6 +208,19 @@ void gemv_dispatch_row(const TensorPtr& a, const TensorPtr& b, float* o_row, int
     problem.N = N_cols;
     problem.K = K;
 
+    // Maple TQ1_0 decode (attention projections): use the 2-bit repack GEMV
+    // with two-plane int8 activations when the cached pack exists. Only ~53 MB
+    // of attention weights qualify, so the ~67 MB pack fits the remaining
+    // VRAM; a full model repack (+900 MB) would not. Opt-in via
+    // FORGE_ATTN_REPACK.
+    if (dt == DataType::TQ1_0) {
+        if (const void* packed = cuda::tq1_0_2bit_get(
+                b->data(), static_cast<int64_t>(b->numel()), K, stream)) {
+            cuda::launch_gemv_tq1_0_2bit(a_data, packed, o_row, 1, K, N_cols, stream);
+            return;
+        }
+    }
+
     switch (select_kernel(problem)) {
     case KernelVariant::GEMV_Q8_1: {
         // Dedicated single-row quantized GEMV (Q8_1 + dp4a).
@@ -373,6 +387,17 @@ void matmul_multi_row(const TensorPtr& a, const TensorPtr& b, float* o_data, int
     stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     const float* a_data = static_cast<const float*>(a->data());
     const DataType dt = b->dtype();
+
+    // Maple TQ1_0 decode batches are tiny (2 rows per step), so the attention
+    // repack kernel beats the per-row native GEMV there. Large prefill batches
+    // keep the tiled path.
+    if (dt == DataType::TQ1_0 && M <= 4) {
+        if (const void* packed =
+                cuda::tq1_0_2bit_get(b->data(), static_cast<int64_t>(b->numel()), K, stream)) {
+            cuda::launch_gemv_tq1_0_2bit(a_data, packed, o_data, M, K, N, stream);
+            return;
+        }
+    }
 
     KernelProblem problem;
     problem.domain = KernelDomain::MatMul;
@@ -680,6 +705,16 @@ TensorPtr cuda_ffn_up_fused(const TensorPtr& input, const TensorPtr& w1, const T
                                                  w1->data(), w3->data(),
                                                  static_cast<float*>(out->data()), K,
                                                  intermediate_dim, stream);
+        } else {
+            return separate_path();
+        }
+    } else if (w1->dtype() == DataType::PTQ1_0 && w3->dtype() == DataType::PTQ1_0) {
+        if (M == 1) {
+            // Decode: one WHT + Q8_1 transform shared by gate and up.
+            cuda::launch_ffn_up_fused_ptq1_0(static_cast<const float*>(input->data()),
+                                             w1->data(), w3->data(),
+                                             static_cast<float*>(out->data()), K,
+                                             intermediate_dim, stream);
         } else {
             return separate_path();
         }

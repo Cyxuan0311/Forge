@@ -187,8 +187,25 @@ TensorPtr Qwen35FullAttention::attend_cuda(const TensorPtr& normed,
 
     auto to_gpu = [](const TensorPtr& t) { return restore_device(t, DeviceType::CUDA); };
 
-    auto q_full = ops::matmul_transB(normed, lw.attn_q());
-    auto k = ops::matmul_transB(normed, lw.attn_k());
+    TensorPtr q_full, k;
+    if (seq_len == 1 && lw.attn_q()->dtype() == DataType::PTQ1_0 &&
+        lw.attn_k()->dtype() == DataType::PTQ1_0 &&
+        !std::getenv("FORGE_NO_FUSED_PTQ1_QKVZ")) {
+        const int Kproj = static_cast<int>(lw.attn_q()->shape()[1]);
+        const int Nq = static_cast<int>(lw.attn_q()->shape()[0]);
+        const int Nk = static_cast<int>(lw.attn_k()->shape()[0]);
+        q_full = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, Nq},
+                                          DeviceType::CUDA);
+        k = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, Nk},
+                                     DeviceType::CUDA);
+        forge::cuda::launch_gemv_ptq1_0_pair(
+            static_cast<const float*>(normed->data()), lw.attn_q()->data(),
+            lw.attn_k()->data(), static_cast<float*>(q_full->data()),
+            static_cast<float*>(k->data()), Kproj, Nq, Nk);
+    } else {
+        q_full = ops::matmul_transB(normed, lw.attn_q());
+        k = ops::matmul_transB(normed, lw.attn_k());
+    }
     auto v = ops::matmul_transB(normed, lw.attn_v());
 
     auto q = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{seq_len, q_dim},
