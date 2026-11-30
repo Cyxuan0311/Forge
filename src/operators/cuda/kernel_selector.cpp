@@ -29,6 +29,8 @@
 //      FORGE_FORCE_MMQ) pin a path and bypass the cache entirely.
 // =========================================================================
 
+#include <cstdlib>
+
 #include "forge/kernel_selector.h"
 
 #ifdef USE_CUDA
@@ -281,6 +283,10 @@ KernelVariant select_gemv(const KernelProblem& p) {
     // 所以该门控仅对 M > 1 保留。M == 1 即使 N <= 64 也走专用 GEMV，省掉
     // dequant + 二次 GEMV 的额外 kernel 与带宽。
     if (p.M > 1 && p.N <= kSmallOutWidth && lookup_dequant_matrix(p.dtype))
+        return KernelVariant::GEMV_DEQUANT_TRANSB;
+    // A/B switch: disable the fused TQ1_0 ternary GEMV and fall back to the
+    // whole-matrix dequant + FP32 GEMV path used before this optimization.
+    if (p.dtype == DataType::TQ1_0 && std::getenv("FORGE_NO_TQ1_GEMV"))
         return KernelVariant::GEMV_DEQUANT_TRANSB;
     if (lookup_gemv(p.dtype))
         return KernelVariant::GEMV_Q8_1;

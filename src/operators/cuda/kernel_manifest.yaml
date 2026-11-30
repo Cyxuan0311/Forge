@@ -96,4 +96,4 @@ dispatch:
   - {i: 25, name: PTQ1_0,   gemv: launch_gemv_ptq1_0,       batch: launch_gemv_ptq1_0_batch,      mmq: null,              note: "fused WHT+sign+GDN GEMV (no FP32 materialization)" }
   - {i: 26, name: Q2_0,     gemv: launch_gemv_q2_0,         batch: launch_gemv_q2_0_batch,         mmq: null,              note: "fused dequant+dot (18B/64elem)" }
   - {i: 27, name: NVFP4,    gemv: null,                     batch: null,                          mmq: null,              note: "inkling2 layer9 MoE down; dequant fallback (36B/64elem)"}
-  - {i: 28, name: TQ1_0,    gemv: null,                     batch: null,                          mmq: null,              note: "Maple ternary; dequant fallback (54B/256elem)"}
+  - {i: 28, name: TQ1_0,    gemv: launch_gemv_tq1_0,        batch: launch_gemv_tq1_0_batch,       mmq: null,              note: "Maple ternary decode GEMV (54B/256elem)"}

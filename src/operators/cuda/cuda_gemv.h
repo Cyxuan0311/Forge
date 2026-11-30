@@ -153,6 +153,12 @@ void launch_gemv_q2_0(const float* x, const void* q_weight, float* out, int K, i
 void launch_gemv_q2_0_batch(const float* x, const void* q_weight, float* out, int M, int K,
                             int N, cudaStream_t stream = 0);
 
+// Maple TQ1_0 decode GEMV: direct ternary dot, no FP32 weight materialization.
+void launch_gemv_tq1_0(const float* x, const void* q_weight, float* out, int K, int N,
+                       cudaStream_t stream = 0);
+void launch_gemv_tq1_0_batch(const float* x, const void* q_weight, float* out, int M, int K,
+                             int N, cudaStream_t stream = 0);
+
 void launch_gemv_iq1_s_q8_1(const float* x, const void* q_weight, float* out, int K, int N,
                               cudaStream_t stream = 0);
 void launch_gemv_iq1_s_q8_1_batch(const float* x, const void* q_weight, float* out,

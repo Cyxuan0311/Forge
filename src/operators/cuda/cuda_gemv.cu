@@ -506,6 +506,84 @@ static __device__ __forceinline__ float vec_dot_q2_K_block_q8_1(
     return d * sumf_d - dmin * sumf_m;
 }
 
+// ---- TQ1_0 × FP32 GEMV (Maple attention projections) ----
+// One warp handles 4 output rows; 8 lanes cooperate on a row, each lane
+// working on one 256-trit block. This keeps all 32 lanes busy at K=2048
+// (8 blocks/row) instead of leaving 24 of them idle. Weights are decoded
+// directly from the level-major ternary layout -- no FP32 weight matrix.
+constexpr int kTQ1RowsPerWarp = 4;
+constexpr int kTQ1LanesPerRow = 32 / kTQ1RowsPerWarp;  // 8
+
+__global__ void gemv_tq1_0_kernel(const float* __restrict__ x,
+                                  const uint8_t* __restrict__ q_weight,
+                                  float* __restrict__ out, int K, int N, int M) {
+    constexpr int BE = 256, BS = 54;
+    constexpr int kPow3[6] = {1, 3, 9, 27, 81, 243};
+    const int num_blocks = (K + BE - 1) / BE;
+    const int lane = threadIdx.x & 31;
+    const int row_in_warp = lane / kTQ1LanesPerRow;
+    const int lane_in_row = lane % kTQ1LanesPerRow;
+    const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int row = warp * kTQ1RowsPerWarp + row_in_warp;
+    if (row >= N || blockIdx.y >= M)
+        return;
+    const int m = blockIdx.y;
+
+    const float* x_row = x + (size_t)m * K;
+    const uint8_t* row_ptr = q_weight + (size_t)row * num_blocks * BS;
+    const unsigned mask = 0xFFFFu << (row_in_warp * kTQ1LanesPerRow);
+    float sum = 0.0f;
+    for (int bi = lane_in_row; bi < num_blocks; bi += kTQ1LanesPerRow) {
+        const uint8_t* blk = row_ptr + (size_t)bi * BS;
+        uint16_t d_bits;
+        memcpy(&d_bits, blk + 52, 2);
+        const float d = __half2float(reinterpret_cast<const __half&>(d_bits));
+        const float* xb = x_row + (size_t)bi * BE;
+        float bs = 0.0f;
+#pragma unroll 16
+        for (int j = 0; j < BE; ++j) {
+            int byte, level;
+            if (j < 160) {
+                byte = j % 32;
+                level = j / 32;
+            } else if (j < 240) {
+                const int r = j - 160;
+                byte = 32 + r % 16;
+                level = r / 16;
+            } else {
+                const int r = j - 240;
+                byte = 48 + r % 4;
+                level = r / 4;
+            }
+            const uint8_t q = static_cast<uint8_t>(static_cast<int>(blk[byte]) * kPow3[level]);
+            const int trit = static_cast<int>((static_cast<uint16_t>(q) * 3u) >> 8) - 1;
+            bs += static_cast<float>(trit) * xb[j];
+        }
+        sum += d * bs;
+    }
+#pragma unroll
+    for (int off = kTQ1LanesPerRow / 2; off > 0; off >>= 1)
+        sum += __shfl_down_sync(mask, sum, off, kTQ1LanesPerRow);
+    if (lane_in_row == 0)
+        out[(size_t)m * N + row] = sum;
+}
+
+void launch_gemv_tq1_0(const float* x, const void* q_weight, float* out, int K, int N,
+                       cudaStream_t stream) {
+    launch_gemv_tq1_0_batch(x, q_weight, out, 1, K, N, stream);
+}
+
+void launch_gemv_tq1_0_batch(const float* x, const void* q_weight, float* out, int M, int K,
+                             int N, cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);
+    constexpr int warps_per_block = 8;
+    const int threads = warps_per_block * 32;
+    const int warps = (N + kTQ1RowsPerWarp - 1) / kTQ1RowsPerWarp;
+    const int blocks = (warps + warps_per_block - 1) / warps_per_block;
+    gemv_tq1_0_kernel<<<dim3(blocks, M), threads, 0, stream>>>(
+        x, static_cast<const uint8_t*>(q_weight), out, K, N, M);
+}
+
 // Q2_K × Q8_1 GEMV kernel: one warp handles TWO output rows (16 lanes each).
 //
 // A warp-per-row mapping was the main throughput limiter: K = 3072 is 12 Q2_K

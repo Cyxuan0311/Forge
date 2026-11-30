@@ -95,7 +95,7 @@ const GemvFn gemv_dispatch[29] = {
     /* PTQ1_0=25 */ launch_gemv_ptq1_0,         // fused WHT+sign+GDN GEMV (no FP32 materialization)
     /* Q2_0=26 */ launch_gemv_q2_0,             // fused dequant+dot (18B/64elem)
     /* NVFP4=27 */ nullptr,                     // inkling2 layer9 MoE down; dequant fallback (36B/64elem)
-    /* TQ1_0=28 */ nullptr,                     // Maple ternary; dequant fallback (54B/256elem)
+    /* TQ1_0=28 */ launch_gemv_tq1_0,           // Maple ternary decode GEMV (54B/256elem)
 };
 
 const GemvBatchFn gemv_batch_dispatch[29] = {
@@ -127,7 +127,7 @@ const GemvBatchFn gemv_batch_dispatch[29] = {
     /* PTQ1_0=25 */ launch_gemv_ptq1_0_batch,         // fused WHT+sign+GDN GEMV (no FP32 materialization)
     /* Q2_0=26 */ launch_gemv_q2_0_batch,             // fused dequant+dot (18B/64elem)
     /* NVFP4=27 */ nullptr,                           // inkling2 layer9 MoE down; dequant fallback (36B/64elem)
-    /* TQ1_0=28 */ nullptr,                           // Maple ternary; dequant fallback (54B/256elem)
+    /* TQ1_0=28 */ launch_gemv_tq1_0_batch,           // Maple ternary decode GEMV (54B/256elem)
 };
 
 const MmqFn mmq_dispatch[29] = {
@@ -159,7 +159,7 @@ const MmqFn mmq_dispatch[29] = {
     /* PTQ1_0=25 */ nullptr,        // fused WHT+sign+GDN GEMV (no FP32 materialization)
     /* Q2_0=26 */ nullptr,          // fused dequant+dot (18B/64elem)
     /* NVFP4=27 */ nullptr,         // inkling2 layer9 MoE down; dequant fallback (36B/64elem)
-    /* TQ1_0=28 */ nullptr,         // Maple ternary; dequant fallback (54B/256elem)
+    /* TQ1_0=28 */ nullptr,         // Maple ternary decode GEMV (54B/256elem)
 };
 
 extern const std::size_t mmq_dispatch_size =
