@@ -30,6 +30,14 @@ void launch_gemv_q4_0_q8_1(const float* x, const void* q_weight, float* out, int
 // the slot falls back to self-quantization, so behavior is always correct.
 void gemv_prepare_shared_x(const float* x, int K, int M, int uses, cudaStream_t stream = 0);
 
+// Two-plane int8 variant for the opt-in attention 2-bit path: x is split into
+// s_hi*q_hi + s_lo*q_lo (one scale per 32 values each), so dp4a keeps ~15 bits
+// of the activation instead of the 8 bits of a single Q8_1 plane. Uses its own
+// slot and invalidates the 256-scale slot because both draw from the same
+// scratch block.
+void gemv_prepare_shared_x_i8x2(const float* x, int K, int M, int uses,
+                                cudaStream_t stream = 0);
+
 // ---- Q4_0 batched GEMV (Q8_1 + dp4a, for M>1 prefill/small batch) ----
 void launch_gemv_q4_0_q8_1_batch(const float* x, const void* q_weight, float* out,
                                    int M, int K, int N, cudaStream_t stream = 0);
@@ -158,6 +166,20 @@ void launch_gemv_tq1_0(const float* x, const void* q_weight, float* out, int K, 
                        cudaStream_t stream = 0);
 void launch_gemv_tq1_0_batch(const float* x, const void* q_weight, float* out, int M, int K,
                              int N, cudaStream_t stream = 0);
+
+// PTQ1_0 prefill MMQ: weight row reused across up to 8 activation rows.
+void launch_mmq_ptq1_0(const float* x, const void* q_weight, float* out, int M, int K, int N,
+                       cudaStream_t stream = 0);
+
+// Maple attention-only TQ1_0 2-bit repack (68 B per 256 weights) + two-plane
+// int8 dp4a GEMV. tq1_0_2bit_get returns a cached device pack for `weight`,
+// building it on first use; nullptr means "not eligible" (too large, not
+// 256-aligned, FORGE_ATTN_REPACK not set, or no VRAM headroom) and the caller
+// falls back to the native ternary GEMV.
+const void* tq1_0_2bit_get(const void* weight, int64_t numel, int K,
+                           cudaStream_t stream = 0);
+void launch_gemv_tq1_0_2bit(const float* x, const void* packed, float* out, int M, int K, int N,
+                            cudaStream_t stream = 0);
 
 void launch_gemv_iq1_s_q8_1(const float* x, const void* q_weight, float* out, int K, int N,
                               cudaStream_t stream = 0);

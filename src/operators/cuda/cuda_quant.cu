@@ -3452,6 +3452,68 @@ static void ptq1_launch_gemv(const float* x, const void* q_weight, float* out,
     }
 }
 
+// PTQ1_0 MMQ prefill: one warp owns a weight row and reuses it across up to
+// eight activation rows in the tile, instead of re-reading the ternary weight
+// for every (m, n) pair in the batched GEMV path.
+__global__ void mmq_ptq1_0_kernel(const block_q8_1_gemv* __restrict__ x_q8,
+                                  const uint8_t* __restrict__ q_weight,
+                                  float* __restrict__ out, int M, int K, int N) {
+    constexpr int BLK_E = 128, BLK_B = 28, Q8S = 4;
+    constexpr int ROWS_PER_BLOCK = 4;
+    const int num_wblocks = K / BLK_E;
+    const int warp = threadIdx.x / 32;
+    const int lane = threadIdx.x & 31;
+    if (warp >= ROWS_PER_BLOCK)
+        return;
+    const int n = blockIdx.x * ROWS_PER_BLOCK + warp;
+    if (n >= N)
+        return;
+    const uint8_t* row = q_weight + (size_t)n * num_wblocks * BLK_B;
+
+    const int m_start = blockIdx.y * ROWS_PER_BLOCK;
+    const int m_end = min(m_start + ROWS_PER_BLOCK, M);
+    for (int m = m_start; m < m_end; ++m) {
+        const block_q8_1_gemv* x_row = x_q8 + (size_t)m * (K / 32);
+        float sum = 0.0f;
+        for (int bi = lane; bi < num_wblocks; bi += 32)
+            sum += vec_dot_ptq1_0_q8_1(row + bi * BLK_B, x_row + bi * Q8S);
+        sum += __shfl_down_sync(0xFFFFFFFFu, sum, 16);
+        sum += __shfl_down_sync(0xFFFFFFFFu, sum, 8);
+        sum += __shfl_down_sync(0xFFFFFFFFu, sum, 4);
+        sum += __shfl_down_sync(0xFFFFFFFFu, sum, 2);
+        sum += __shfl_down_sync(0xFFFFFFFFu, sum, 1);
+        if (lane == 0)
+            out[(size_t)m * N + n] = sum;
+    }
+}
+
+void launch_mmq_ptq1_0(const float* x, const void* q_weight, float* out, int M, int K, int N,
+                       cudaStream_t stream) {
+    if (K % 1024 != 0 || M <= 1)
+        return;
+    const int32_t* d_signs = ptq1_device_signs();
+    const int off = forge::ops::ptq1_0_hadamard_offset(K);
+    const int32_t* signs_dev = (d_signs && off >= 0) ? d_signs + off : nullptr;
+    const int no_gdn = std::getenv("FORGE_PTQ1_NO_GDN_PERM") ? 1 : 0;
+    const int no_wht = std::getenv("FORGE_PTQ1_NO_HADAMARD") ? 1 : 0;
+    size_t have = 0;
+    float* rx = ptq1_device_rx((size_t)M * K * sizeof(float), &have);
+    if (!rx)
+        return;
+    ptq1_0_perm_sign_kernel<<<dim3((K + 255) / 256, M), 256, 0, stream>>>(
+        x, signs_dev, rx, K, no_gdn);
+    if (!no_wht)
+        ptq1_0_wht_kernel<<<dim3(K / 1024, M), 256, 0, stream>>>(rx, K);
+    block_q8_1_gemv* x_q8 = gemv_take_x_q8(rx, K, M, stream);
+    if (!x_q8)
+        return;
+    constexpr int rows_per_block = 4;  // keep in sync with ROWS_PER_BLOCK
+    dim3 grid((N + rows_per_block - 1) / rows_per_block,
+              (M + rows_per_block - 1) / rows_per_block);
+    mmq_ptq1_0_kernel<<<grid, 256, 0, stream>>>(
+        x_q8, static_cast<const uint8_t*>(q_weight), out, M, K, N);
+}
+
 // Fused PTQ1_0 FFN gate+up for decode: one activation transform (perm+sign+
 // WHT), one Q8_1 quantization, and one warp computes both the gate and up
 // dot products before applying SiLU(gate)*up. Halves the PTQ1_0 projection

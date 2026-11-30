@@ -382,6 +382,8 @@ KernelVariant select_matmul(const KernelProblem& p) {
     const bool sm80_plus = effective_sm_arch(p) >= 80;
     if (sm80_plus && prefer_tensor_core(p.M, p.dtype))
         return KernelVariant::MMQ_TENSORCORE;
+    if (p.dtype == DataType::PTQ1_0 && std::getenv("FORGE_NO_PTQ1_MMQ"))
+        return KernelVariant::MATMUL_BATCH_GEMV;
     if (lookup_mmq(p.dtype))
         return KernelVariant::MMQ;
     if (lookup_gemv_batch(p.dtype))
