@@ -319,6 +319,14 @@ void launch_gemv_transB(const float* x, const float* W, float* out, int K, int N
 
 void launch_gemv(const float* x, const float* W, float* out, int K, int N, cudaStream_t stream = 0);
 
+// PTQ1_0 ternary GEMV/MMQ (shared activation WHT + Q8_1 quantization).
+void launch_gemv_ptq1_0(const float* x, const void* q_weight, float* out, int K, int N,
+                        cudaStream_t stream);
+void launch_gemv_ptq1_0_batch(const float* x, const void* q_weight, float* out, int M, int K,
+                              int N, cudaStream_t stream);
+void launch_mmq_ptq1_0(const float* x, const void* q_weight, float* out, int M, int K, int N,
+                       cudaStream_t stream);
+
 // ---- Typed GEMV dispatch tables (indexed by DataType enum value) ----
 using GemvFn = void (*)(const float*, const void*, float*, int, int, cudaStream_t);
 using GemvBatchFn = void (*)(const float*, const void*, float*, int, int, int, cudaStream_t);

@@ -821,6 +821,9 @@ if(CUDAToolkit_FOUND)
   add_executable(olala-cuda-check tools/olala_cuda_check.cu)
   target_link_libraries(olala-cuda-check PRIVATE forge_core forge_ops)
 
+  add_executable(cuda-op-bench tools/cuda_op_bench.cu)
+  target_link_libraries(cuda-op-bench PRIVATE forge_core forge_ops)
+
   add_executable(olala-v-cuda-check tools/olala_v_cuda_check.cpp)
   target_link_libraries(olala-v-cuda-check PRIVATE forge_model forge_core
                                                    forge_ops forge_infer)
