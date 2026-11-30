@@ -3487,6 +3487,61 @@ __global__ void ffn_up_fused_ptq1_0_kernel(const block_q8_1_gemv* __restrict__ x
         out[warp_id] = (sg / (1.0f + expf(-sg))) * su;
 }
 
+// Fused PTQ1_0 FFN down + residual add for decode.
+__global__ void ffn_down_fused_ptq1_0_kernel(const block_q8_1_gemv* __restrict__ x_q8,
+                                             const uint8_t* __restrict__ w_down,
+                                             const float* __restrict__ residual,
+                                             float* __restrict__ out, int K, int N) {
+    constexpr int BLK_E = 128, BLK_B = 28, Q8S = 4;
+    const int num_wblocks = K / BLK_E;
+    const int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    const int lane = threadIdx.x & 31;
+    if (warp_id >= N)
+        return;
+    const uint8_t* row = w_down + (size_t)warp_id * num_wblocks * BLK_B;
+    float sum = 0.0f;
+    const int blocks_per_thread = (num_wblocks + 31) / 32;
+    for (int b = 0; b < blocks_per_thread; ++b) {
+        const int bi = b * 32 + lane;
+        if (bi >= num_wblocks)
+            break;
+        sum += vec_dot_ptq1_0_q8_1(row + bi * BLK_B, x_q8 + bi * Q8S);
+    }
+    sum += __shfl_down_sync(0xFFFFFFFFu, sum, 16);
+    sum += __shfl_down_sync(0xFFFFFFFFu, sum, 8);
+    sum += __shfl_down_sync(0xFFFFFFFFu, sum, 4);
+    sum += __shfl_down_sync(0xFFFFFFFFu, sum, 2);
+    sum += __shfl_down_sync(0xFFFFFFFFu, sum, 1);
+    if (lane == 0)
+        out[warp_id] = sum + residual[warp_id];
+}
+
+void launch_ffn_down_fused_ptq1_0(const float* x, const void* w_down, const float* residual,
+                                  float* out, int K, int N, cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);
+    if (K % 1024 != 0)
+        return;
+    const int32_t* d_signs = ptq1_device_signs();
+    const int off = forge::ops::ptq1_0_hadamard_offset(K);
+    const int32_t* signs_dev = (d_signs && off >= 0) ? d_signs + off : nullptr;
+    const int no_gdn = std::getenv("FORGE_PTQ1_NO_GDN_PERM") ? 1 : 0;
+    const int no_wht = std::getenv("FORGE_PTQ1_NO_HADAMARD") ? 1 : 0;
+    size_t have = 0;
+    float* rx = ptq1_device_rx((size_t)K * sizeof(float), &have);
+    if (!rx)
+        return;
+    ptq1_0_perm_sign_kernel<<<(K + 255) / 256, 256, 0, stream>>>(x, signs_dev, rx, K, no_gdn);
+    if (!no_wht)
+        ptq1_0_wht_kernel<<<dim3(K / 1024, 1), 256, 0, stream>>>(rx, K);
+    block_q8_1_gemv* x_q8 = gemv_take_x_q8(rx, K, 1, stream);
+    if (!x_q8)
+        return;
+    const int warps_per_block = 8;
+    const int grid_blocks = (N + warps_per_block - 1) / warps_per_block;
+    ffn_down_fused_ptq1_0_kernel<<<grid_blocks, warps_per_block * 32, 0, stream>>>(
+        x_q8, static_cast<const uint8_t*>(w_down), residual, out, K, N);
+}
+
 // Pair GEMV: two PTQ1_0 projections from the same activation with one WHT/Q8_1
 // transform (qkv+z in linear attention, q+k in full attention).
 __global__ void ptq1_0_pair_gemv_kernel(const block_q8_1_gemv* __restrict__ x_q8,

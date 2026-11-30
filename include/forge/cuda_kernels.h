@@ -402,6 +402,9 @@ void launch_ffn_up_fused_iq4_xs_q8_1(const float* x, const void* q_w1, const voi
 // PTQ1_0 ternary FFN gate+up: shared activation WHT/Q8_1 quantization.
 void launch_ffn_up_fused_ptq1_0(const float* x, const void* q_w1, const void* q_w3, float* out,
                                 int K, int intermediate_dim, cudaStream_t stream = 0);
+// PTQ1_0 FFN down + residual add in one kernel.
+void launch_ffn_down_fused_ptq1_0(const float* x, const void* w_down, const float* residual,
+                                  float* out, int K, int N, cudaStream_t stream = 0);
 // PTQ1_0 two-projection GEMV (qkv+z / q+k) sharing one WHT/Q8_1 transform.
 void launch_gemv_ptq1_0_pair(const float* x, const void* w1, const void* w2, float* out1,
                              float* out2, int K, int N1, int N2, cudaStream_t stream = 0);

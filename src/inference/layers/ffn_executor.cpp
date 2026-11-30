@@ -28,7 +28,9 @@ bool FfnExecutor::residual_fused(const ModelConfig& cfg, const LayerWeights& lw,
     if (dev == DeviceType::CUDA && seq_len == 1) {
         return w2_dtype == DataType::Q3_K || w2_dtype == DataType::Q4_0 ||
                w2_dtype == DataType::Q4_K || w2_dtype == DataType::Q5_K ||
-               w2_dtype == DataType::Q6_K;
+               w2_dtype == DataType::Q6_K ||
+               (w2_dtype == DataType::PTQ1_0 &&
+                std::getenv("FORGE_NO_FUSED_PTQ1_FFN_DOWN") == nullptr);
     }
     if (dev == DeviceType::CPU && seq_len == 1) {
         return w2_dtype == DataType::Q4_0 || w2_dtype == DataType::Q4_1 ||
@@ -172,6 +174,12 @@ switch (cfg.ffn_type) {
                             static_cast<float*>(ffn_out->data()), K_down, N_down);
                     } else if (w2_dtype == DataType::Q6_K) {
                         cuda::launch_ffn_down_fused_q6_k(
+                            static_cast<const float*>(ffn_mid->data()), lw.w2()->data(),
+                            static_cast<const float*>(residual->data()),
+                            static_cast<float*>(ffn_out->data()), K_down, N_down);
+                    } else if (w2_dtype == DataType::PTQ1_0 &&
+                               !std::getenv("FORGE_NO_FUSED_PTQ1_FFN_DOWN")) {
+                        cuda::launch_ffn_down_fused_ptq1_0(
                             static_cast<const float*>(ffn_mid->data()), lw.w2()->data(),
                             static_cast<const float*>(residual->data()),
                             static_cast<float*>(ffn_out->data()), K_down, N_down);
