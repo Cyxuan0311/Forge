@@ -1328,6 +1328,87 @@ body {
     transform: none;
   }
 }
+/* ---- button motion ----
+   One hover/press rhythm for every control in the chat surface. Raised buttons
+   lift a hair and gain a soft shadow; menu rows slide toward the pointer; a
+   press bottoms out quickly so the click reads as contact. Only colour is
+   transitioned elsewhere, so motion is opted in here and skipped entirely
+   under `prefers-reduced-motion: reduce` (see the block below). */
+@media (prefers-reduced-motion: no-preference) {
+  .icon-btn,
+  .new-chat,
+  .conv,
+  .conv-del,
+  .act,
+  .sugg,
+  .sugg-ico,
+  .jump,
+  .cmenu-btn,
+  .cmenu-item,
+  .code-copy,
+  .att-x,
+  .round {
+    transition:
+      background-color 0.16s ease,
+      border-color 0.16s ease,
+      color 0.16s ease,
+      opacity 0.16s ease,
+      box-shadow 0.2s ease,
+      transform 0.16s cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+
+  /* Raised controls lift toward the pointer. `.icon-btn.ghost` sits in quiet
+     chrome, so it moves but does not cast a shadow. */
+  .icon-btn:hover,
+  .sugg:hover,
+  .cmenu-btn:hover:not(.open),
+  .round:hover:not(:disabled) {
+    transform: translateY(-1px);
+  }
+  .icon-btn:not(.ghost):hover,
+  .sugg:hover,
+  .cmenu-btn:hover:not(.open) {
+    box-shadow: var(--shadow);
+  }
+  .round:hover:not(:disabled) {
+    box-shadow: 0 4px 14px var(--accent-ring);
+  }
+
+  /* `.jump` is horizontally centred with translateX; rebase the lift on top
+     of it instead of replacing the centring. */
+  .jump:hover {
+    transform: translateX(-50%) translateY(-1px);
+    box-shadow: 0 6px 18px var(--accent-ring);
+  }
+
+  /* The prompt icon warms up with its row. */
+  .sugg:hover .sugg-ico {
+    color: var(--accent-bright);
+  }
+
+  /* Menu rows nudge in place; the panel clips nothing at 2px. */
+  .cmenu-item:hover {
+    transform: translateX(2px);
+  }
+
+  /* Press: bottom out immediately so the release feels spring-loaded. */
+  .icon-btn:active,
+  .sugg:active,
+  .cmenu-btn:active,
+  .round:active:not(:disabled) {
+    transform: translateY(0) scale(0.96);
+    transition-duration: 0.06s;
+  }
+  .jump:active {
+    transform: translateX(-50%) scale(0.95);
+    transition-duration: 0.06s;
+  }
+  .cmenu-item:active {
+    transform: translateX(2px) scale(0.99);
+    transition-duration: 0.06s;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .modal-backdrop,
   .modal.glass {
