@@ -239,6 +239,12 @@ public:
 
     void reset();
 
+    // Monotonic write generation: bumped on reset() and whenever a write
+    // rewinds (start_pos < already-filled rows). Consumers that keep an
+    // incremental device mirror of a CPU-backed cache compare this to detect
+    // that previously mirrored rows were overwritten and must be re-uploaded.
+    uint64_t write_epoch() const { return write_epoch_; }
+
     // Roll back KV cache filled position to `to_pos` (for speculative decoding rejection)
     void rollback(int64_t to_pos);
 
@@ -384,6 +390,12 @@ public:
     // Returns the FP32 key/value tensor pair. Results are cached per-layer.
     void dequantize_layer(int layer);
 
+    // Create the FP32 dequantized mirror tensors without copying data, so a CUDA
+    // Graph can bake their stable pointers before the first decode write. Rows
+    // are then filled by the graph's typed CPY_K kernel. Returns false when the
+    // layer has no CUDA quantized store.
+    bool ensure_dequant_mirror(int layer);
+
     // Get the quantized row size for key/value at a given layer
     size_t key_row_bytes(int layer) const;
     size_t value_row_bytes(int layer) const;
@@ -424,6 +436,7 @@ private:
     KVCacheDType kv_dtype_ = KVCacheDType::FP32;  // legacy: max(type_k, type_v)
     KVCacheTypeConfig kv_config_;                 // per-K/V type config
     int max_seqs_ = 32;  // max concurrent sequences (uint32_t bitmask supports up to 32)
+    uint64_t write_epoch_ = 0;  // bumped on reset() / rewinding writes (see write_epoch())
 
     // Ring buffer mode (SWA sliding window)
     int window_size_ = 0;  // maximum KV entries visible to attention

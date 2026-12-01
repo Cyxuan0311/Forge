@@ -6,6 +6,8 @@
 // 因为 attention 需要读取已填充的 K/V slice; KV cache 的 update 仍由 layer 编排层调用,
 // 保持与重构前相同的调用顺序。
 
+#include <vector>
+
 #include "forge/inference/layer_execution_context.h"
 #include "forge/kv_cache.h"
 #include "forge/kv_storage.h"
@@ -55,6 +57,20 @@ public:
     void set_storage(KVStorage* s) { storage_ = s; }
 
 private:
+    // Contiguous CPU-backed KV (--no-kv-offload) feeding CUDA attention: keep a
+    // persistent device mirror and append only the rows filled since the last
+    // step. Without it the whole window was re-uploaded every layer every step
+    // (O(context) host->device traffic). Indexed by layer.
+    struct ContigCpuMirror {
+        TensorPtr k;
+        TensorPtr v;
+        int k_filled = 0;  // rows already uploaded to k
+        int v_filled = 0;  // rows already uploaded to v
+    };
+    std::vector<ContigCpuMirror> cpu_mirror_;
+    uint64_t mirror_epoch_ = 0;  // KVCache::write_epoch() the mirrors reflect
+    bool mirror_epoch_init_ = false;
+
     KVCache& kv_cache_;
     KVStorage* storage_;  // optional: when non-null and paged, read K/V from storage
 };

@@ -2,9 +2,11 @@
 #include "forge/inference/layers/attention_executor.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "cpu/simd.h"
 #include "forge/attention_selector.h"
@@ -643,15 +645,74 @@ TensorPtr AttentionExecutor::attend(const TensorPtr& q, const ModelConfig& cfg, 
             v_out = kv_cache_.get_value_filled(layer_idx);
         }
         if (dev == DeviceType::CUDA && k_out && k_out->device() == DeviceType::CPU) {
-            auto k_cuda =
-                std::make_shared<Tensor>(DataType::FP32, k_out->shape(), DeviceType::CUDA);
-            k_cuda->copy_from(*k_out);
-            k_out = k_cuda;
-
-            auto v_cuda =
-                std::make_shared<Tensor>(DataType::FP32, v_out->shape(), DeviceType::CUDA);
-            v_cuda->copy_from(*v_out);
-            v_out = v_cuda;
+            // Contiguous CPU-backed KV (--no-kv-offload) feeding CUDA attention.
+            // Both branches hand attention the same FP32 rows; the mirror is
+            // bit-identical to the whole-window upload.
+            //
+            // Default = bulk upload: on WSL2/WDDM the mirror's per-step small
+            // pageable host->device copies (2 per layer) implicitly synchronize
+            // the stream and drain the pipeline, measuring ~13 ms/token SLOWER
+            // than the bulk copy at 120-200 context. The bulk copy is also not
+            // the dominant O(context) cost here. Enable the incremental mirror
+            // with FORGE_CONTIG_KV_MIRROR=1 on platforms where small H2D copies
+            // are cheap (native Linux / pinned staging).
+            if (!std::getenv("FORGE_CONTIG_KV_MIRROR")) {
+                auto k_cuda =
+                    std::make_shared<Tensor>(DataType::FP32, k_out->shape(), DeviceType::CUDA);
+                k_cuda->copy_from(*k_out);
+                k_out = k_cuda;
+                auto v_cuda =
+                    std::make_shared<Tensor>(DataType::FP32, v_out->shape(), DeviceType::CUDA);
+                v_cuda->copy_from(*v_out);
+                v_out = v_cuda;
+            } else {
+            // Persistent per-layer device mirror: append only the rows filled
+            // since the previous step instead of re-uploading the whole window
+            // every layer every step. Grows amortized (capacity doubles) and is
+            // invalidated when the write generation changes (reset/rewind).
+            const uint64_t ep = kv_cache_.write_epoch();
+            if (!mirror_epoch_init_ || ep != mirror_epoch_) {
+                // reset() or a rewinding write: every mirrored row is suspect.
+                for (auto& mm : cpu_mirror_) {
+                    mm.k_filled = 0;
+                    mm.v_filled = 0;
+                }
+                mirror_epoch_ = ep;
+                mirror_epoch_init_ = true;
+            }
+            if (static_cast<int>(cpu_mirror_.size()) <= layer_idx) {
+                cpu_mirror_.resize(layer_idx + 1);
+            }
+            ContigCpuMirror& m = cpu_mirror_[layer_idx];
+            auto mirror = [&](const TensorPtr& src, TensorPtr& cached, int& cached_filled) {
+                const int64_t rows = src->shape()[0];
+                const int64_t kvd = src->shape()[1];
+                if (rows < cached_filled) cached_filled = 0;  // cache reset/rewind
+                if (!cached || cached->shape()[0] < rows || cached->shape()[1] != kvd) {
+                    int64_t cap = cached ? cached->shape()[0] * 2 : 0;
+                    if (cap < rows) cap = rows;
+                    if (cap < 64) cap = 64;
+                    cached = std::make_shared<Tensor>(DataType::FP32,
+                                                      std::vector<int64_t>{cap, kvd},
+                                                      DeviceType::CUDA);
+                    cached_filled = 0;  // fresh allocation: re-upload from row 0
+                }
+                if (rows > cached_filled) {
+#ifdef USE_CUDA
+                    const size_t off = static_cast<size_t>(cached_filled) * kvd;
+                    const size_t bytes =
+                        static_cast<size_t>(rows - cached_filled) * kvd * sizeof(float);
+                    cudaMemcpyAsync(static_cast<float*>(cached->data()) + off,
+                                    static_cast<const float*>(src->data()) + off, bytes,
+                                    cudaMemcpyHostToDevice, stream);
+#endif
+                    cached_filled = static_cast<int>(rows);
+                }
+                return std::make_shared<Tensor>(cached->slice(0, 0, rows));
+            };
+            k_out = mirror(k_out, m.k, m.k_filled);
+            v_out = mirror(v_out, m.v, m.v_filled);
+            }
         }
     };
 
@@ -758,8 +819,13 @@ TensorPtr AttentionExecutor::attend(const TensorPtr& q, const ModelConfig& cfg, 
         void* d_q_V = kv_cache_.d_q_value_cache(layer_idx);
         problem.has_quantized_kv = (d_q_K != nullptr && d_q_V != nullptr);
         const auto& kv_cfg = kv_cache_.kv_config();
-        problem.kv_type_k = kv_cfg.type_k;
-        problem.kv_type_v = kv_cfg.type_v;
+        // A CPU-backed contiguous cache (--no-kv-offload) has no device
+        // pointer. Report FP32 so the selector picks the materialized
+        // CUDA_FP32_* path and get_kv_on_device() stages the rows onto the
+        // attention device; reporting the real f16/q4 dtype would select a
+        // fused kernel that dereferences the (null) device pointer and fault.
+        problem.kv_type_k = problem.has_quantized_kv ? kv_cfg.type_k : KVCacheDType::FP32;
+        problem.kv_type_v = problem.has_quantized_kv ? kv_cfg.type_v : KVCacheDType::FP32;
     } else if (dev == DeviceType::CUDA && seq_len > 1 && paged_cuda) {
         // Prefill (Phase 2-B): quantized KV is read directly by the fused
         // prefill kernel — no FP32 materialization. Paged KV resolves rows
@@ -775,8 +841,9 @@ TensorPtr AttentionExecutor::attend(const TensorPtr& q, const ModelConfig& cfg, 
         void* d_q_V = kv_cache_.d_q_value_cache(layer_idx);
         problem.has_quantized_kv = (d_q_K != nullptr && d_q_V != nullptr);
         const auto& kv_cfg = kv_cache_.kv_config();
-        problem.kv_type_k = kv_cfg.type_k;
-        problem.kv_type_v = kv_cfg.type_v;
+        // Same CPU-backed guard as the decode branch above.
+        problem.kv_type_k = problem.has_quantized_kv ? kv_cfg.type_k : KVCacheDType::FP32;
+        problem.kv_type_v = problem.has_quantized_kv ? kv_cfg.type_v : KVCacheDType::FP32;
     }
     // paged storage on CPU + CUDA attention (and any other combination) falls
     // through: plain FP32 materialized path via get_kv_on_device().

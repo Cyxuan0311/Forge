@@ -11,6 +11,7 @@
 #include <fstream>
 #include <stdexcept>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "cpu/simd.h"
@@ -1001,6 +1002,11 @@ TensorPtr TransformerEngine::forward_batch_fallback(const InferenceBatch& batch)
         // hidden shape: [total_tokens, hidden_dim]
 
         // ==== Step 2: Per-layer forward (split by sequence, forward_layer, concat) ====
+        bool layer_sync = false;
+        double layer_t_prev = 0.0;
+#ifdef USE_CUDA
+        layer_sync = std::getenv("FORGE_LAYER_SYNC") != nullptr;
+#endif
         for (int layer = 0; layer < cfg.num_layers; ++layer) {
             DeviceTarget layer_dev = layer_device_target(layer);
 #ifdef USE_CUDA
@@ -1621,6 +1627,57 @@ void TransformerEngine::init_kv_cache(const ModelConfig& cfg) {
                     LOG_INFO(msg);
             }
             resolve_quant_policy_vram_aware(DataType::Q3_K, /*safety_margin_bytes=*/256ULL * 1024 * 1024);
+            // Startup prefill calibration: for every quantized dtype actually in
+            // the model, measure MMQ vs TensorCore once on a representative real
+            // weight at the prefill micro-batch size. The winner becomes the
+            // dtype's path policy, so the crossover that depends on the VRAM
+            // regime (long -c context leaves no room for the FP16 dequant, short
+            // context does) is decided here instead of during a real request.
+            // Silent on failure: the static M-threshold stays in effect.
+            {
+                const int calib_m = std::max(1, std::min(ctx_.params().n_ubatch, 256));
+                struct CalibCand {
+                    const void* data = nullptr;
+                    int N = 0;
+                    int K = 0;
+                    int64_t elems = 0;
+                };
+                std::unordered_map<DataType, CalibCand> picks;
+                // Cap the measured weight so the transient FP16 copy fits under
+                // the VRAM headroom left by the KV cache; the FFN matrices
+                // (dominant prefill cost) fall well inside it.
+                const size_t kMaxFp16Bytes = 512ULL * 1024 * 1024;
+                auto consider = [&](const TensorPtr& t) {
+                    if (!t || t->device() != DeviceType::CUDA)
+                        return;
+                    if (!is_quantized_type(t->dtype()))
+                        return;
+                    const auto& shape = t->shape();
+                    if (shape.size() != 2)
+                        return;
+                    const int64_t n = shape[0];
+                    const int64_t k = shape[1];
+                    if (n <= 0 || k <= 0)
+                        return;
+                    if (static_cast<size_t>(n) * static_cast<size_t>(k) * sizeof(uint16_t) >
+                        kMaxFp16Bytes)
+                        return;
+                    const int64_t elems = n * k;
+                    auto it = picks.find(t->dtype());
+                    if (it == picks.end() || elems > it->second.elems)
+                        picks[t->dtype()] = CalibCand{t->data(), static_cast<int>(n),
+                                                      static_cast<int>(k), elems};
+                };
+                consider(weights_.output_weight);
+                for (const auto& layer : weights_.layers) {
+                    for (const auto& kv : layer.weights)
+                        consider(kv.second);
+                }
+                for (const auto& kv : picks) {
+                    calibrate_quant_prefill(kv.first, kv.second.data, kv.second.N, kv.second.K,
+                                            calib_m);
+                }
+            }
         }
     }
 #endif
@@ -1805,6 +1862,11 @@ TensorPtr TransformerEngine::forward_layers(const TensorPtr& hidden, const Forwa
                             ? slice_rows(hidden, static_cast<int64_t>(ci) * chunk_len,
                                          creq.n_tokens)
                             : hidden;
+        bool layer_sync = false;
+        double layer_t_prev = 0.0;
+#ifdef USE_CUDA
+        layer_sync = std::getenv("FORGE_LAYER_SYNC") != nullptr;
+#endif
         for (int layer = 0; layer < cfg.num_layers; ++layer) {
             DeviceTarget layer_dev = layer_device_target(layer);
 #ifdef USE_CUDA
@@ -1821,6 +1883,25 @@ TensorPtr TransformerEngine::forward_layers(const TensorPtr& hidden, const Forwa
                 // contains other leaf timers double counts.
                 c_hidden = forward_layer(c_hidden, make_layer_context(layer, creq, layer_dev));
             }
+            // Diagnostic (FORGE_LAYER_SYNC=1): drain the stream after every layer
+            // so the printed delta is that layer's real device time rather than
+            // the host enqueue time (which is all the async scopes can see).
+#ifdef USE_CUDA
+            {
+                static const bool layer_sync = std::getenv("FORGE_LAYER_SYNC") != nullptr;
+                if (layer_sync) {
+                    cudaDeviceSynchronize();
+                    const double t = std::chrono::duration<double, std::milli>(
+                                         std::chrono::steady_clock::now().time_since_epoch())
+                                         .count();
+                    if (layer == 0)
+                        fprintf(stderr, "[layer-sync] begin\n");
+                    else
+                        fprintf(stderr, "[layer-sync] L%02d %.3f ms\n", layer, t - layer_t_prev);
+                    layer_t_prev = t;
+                }
+            }
+#endif
             if (!c_hidden) {
                 fprintf(stderr, "[FATAL] Layer %d returned NULL!\n", layer);
                 fflush(stderr);
@@ -1945,9 +2026,24 @@ TensorPtr TransformerEngine::forward_layers(const TensorPtr& hidden, const Forwa
                                               head_w->data(),
                                               static_cast<float*>(logits->data()), K, N);
             } else if (dtype == DataType::Q4_K) {
-                cuda::launch_output_proj_q4_k(static_cast<const float*>(cur_hidden->data()),
-                                              head_w->data(),
-                                              static_cast<float*>(logits->data()), K, N);
+                // Small-K decode (<= 32 Q4_K blocks per row, e.g. Maple
+                // K=2048): the split-K kernel maps one lane to one block, so
+                // only 8/32 lanes carry a row and every token pays a
+                // cudaMemsetAsync plus atomicAdd. The cooperative kernel keeps
+                // all 32 lanes busy and writes each row directly.
+                // FORGE_NO_HEAD_COOPERATIVE=1 restores the split-K path.
+                const int blocks_per_row = (K + 255) / 256;
+                static const bool no_head_coop =
+                    (std::getenv("FORGE_NO_HEAD_COOPERATIVE") != nullptr);
+                if (blocks_per_row <= 32 && !no_head_coop) {
+                    cuda::launch_output_proj_q4_k_cooperative(
+                        static_cast<const float*>(cur_hidden->data()), head_w->data(),
+                        static_cast<float*>(logits->data()), K, N);
+                } else {
+                    cuda::launch_output_proj_q4_k(static_cast<const float*>(cur_hidden->data()),
+                                                  head_w->data(),
+                                                  static_cast<float*>(logits->data()), K, N);
+                }
             } else if (dtype == DataType::Q5_K) {
                 cuda::launch_output_proj_q5_k(static_cast<const float*>(cur_hidden->data()),
                                               head_w->data(),

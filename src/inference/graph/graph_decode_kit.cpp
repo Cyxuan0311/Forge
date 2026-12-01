@@ -291,6 +291,69 @@ KVNodes emit_kv_nodes(const GraphBuildContext& bctx, int k_rope_idx, int v_idx, 
             }
             can_dst = false;
             report_dst_fallback("F16 mirror missing");
+        } else if (kdt == KVCacheDType::Q4_0 && !ring && !linear_windowed &&
+                   bctx.config.num_kv_heads > 0 &&
+                   bctx.config.num_kv_heads < bctx.config.num_heads &&
+                   (bctx.config.head_dim == 64 || bctx.config.head_dim == 96 ||
+                    bctx.config.head_dim == 128 || bctx.config.head_dim == 256 ||
+                    bctx.config.head_dim == 512) &&
+                   std::getenv("FORGE_NO_KV_DST_Q4_0") == nullptr) {
+            // Q4_0: 量化数据在 store.bytes（无 Tensor）。CPY_K dst 内核把行量化成
+            // 18 字节块写 store.bytes, 同时把 dequant(块) 写 FP32 mirror —— 与闭包
+            // 路径（update + dequantize_layer）逐位一致。mirror 在 build 期物化
+            // （捕获外, 指针此后恒定）。注意力直接读 Q4_0 store（与命令式
+            // CUDA_FUSED_Q4_0_DECODE 同一内核, 逐位一致）, 省掉 FP32 mirror 带宽;
+            // mirror 仍双写, 保证 prefill/MTP 等命令式消费者看到一致数据。
+            // ring 层物理行序被旋转, 暂不支持。FORGE_NO_KV_DST_Q4_0=1 回退闭包（A/B）。
+            void* k_bytes = kv_cache.d_q_key_cache(rlayer);
+            void* v_bytes = kv_cache.d_q_value_cache(rlayer);
+            if (k_bytes && v_bytes && kv_cache.ensure_dequant_mirror(rlayer)) {
+                auto k_mirror = kv_cache.get_key(rlayer);
+                auto v_mirror = kv_cache.get_value(rlayer);
+                if (k_mirror && v_mirror && k_mirror->device() == DeviceType::CUDA &&
+                    k_mirror->dtype() == DataType::FP32 && v_mirror->dtype() == DataType::FP32 &&
+                    k_mirror->shape()[1] == v_mirror->shape()[1]) {
+                    int32_t cpy_params[OP_PARAMS_MAX_SIZE / sizeof(int32_t)] = {};
+                    std::memcpy(cpy_params + 0, &k_bytes, sizeof(void*));  // Q4_0 store
+                    std::memcpy(cpy_params + 2, &v_bytes, sizeof(void*));
+                    void* km = k_mirror->data();
+                    void* vm = v_mirror->data();
+                    std::memcpy(cpy_params + 4, &km, sizeof(void*));  // FP32 mirror
+                    std::memcpy(cpy_params + 6, &vm, sizeof(void*));
+                    std::memcpy(cpy_params + 8, &bctx.dev_dyn_params, sizeof(void*));
+                    cpy_params[10] = static_cast<int>(k_mirror->shape()[1]);  // kv_dim
+                    cpy_params[11] = static_cast<int>(k_mirror->shape()[0]);  // max_rows
+                    cpy_params[12] = static_cast<int>(KVCacheDType::Q4_0);
+                    int64_t host_row0 = 0;
+                    std::memcpy(cpy_params + 13, &host_row0, sizeof(int64_t));
+
+                    if (do_write) {
+                        out.write_idx = graph.add_node(L + "cache_cpy", OpType::CPY_K,
+                                                       {ref(k_rope_idx), ref(v_idx)}, cpy_params,
+                                                       dev);
+                        bctx.record_start_pos_slot(out.write_idx, 13);
+                        if (bctx.kv_write_layers) bctx.kv_write_layers->push_back(layer_idx);
+                    }
+                    // 注意力直接读 Q4_0 store（与命令式 CUDA_FUSED_Q4_0_DECODE 同一
+                    // 内核, 逐位一致）。store 指针恒定, 捕获安全; mirror 仍双写,
+                    // 保证命令式消费者（prefill/MTP）看到一致数据。
+                    const int64_t rows = k_mirror->shape()[0];
+                    const int64_t row_bytes = static_cast<int64_t>((cpy_params[10] + 31) / 32) * 18;
+                    auto k_store = std::make_shared<Tensor>(Tensor::from_buffer(
+                        k_bytes, DataType::Q4_0, {rows, row_bytes}, DeviceType::CUDA,
+                        /*own=*/false));
+                    auto v_store = std::make_shared<Tensor>(Tensor::from_buffer(
+                        v_bytes, DataType::Q4_0, {rows, row_bytes}, DeviceType::CUDA,
+                        /*own=*/false));
+                    out.full_view = true;
+                    out.stores_as_inputs = true;
+                    out.k_idx = graph.add_input(k_store);
+                    out.v_idx = graph.add_input(v_store);
+                    return out;
+                }
+            }
+            can_dst = false;
+            report_dst_fallback("Q4_0 mirror unavailable");
         } else {
             can_dst = false;  // 量化 KV: 退回闭包
             report_dst_fallback("quantized KV dtype (not FP32/F16)");

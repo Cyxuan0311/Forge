@@ -1,12 +1,16 @@
 #include "forge/engines/mellum_engine.h"
 
+#include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <vector>
 
 #include "cpu/common/thread_pool.h"
 #include "forge/cuda_kernels.h"
+#include "cuda/cuda_gemv.h"  // gemv_prepare_shared_x_i8x2 (q/k/v share one quantization)
 #include "forge/cuda_mem_pool.h"
 #include "forge/inference/graph/batch_graph_hooks.h"
 #include "forge/inference/layers/mellum_moe.h"
@@ -108,9 +112,84 @@ MellumEngine::MellumEngine(Model& model, InferenceContext& ctx)
         throw std::runtime_error("MellumEngine: failed to initialize weights");
 }
 
+namespace {
+
+// MemAvailable from /proc/meminfo: free RAM plus reclaimable page cache, which
+// is what a new multi-GB allocation can realistically use. Returns 0 when
+// unknown (non-Linux), in which case callers keep the conservative default.
+size_t available_memory_bytes() {
+#if defined(__linux__)
+    std::FILE* f = std::fopen("/proc/meminfo", "r");
+    if (!f) return 0;
+    char line[256];
+    unsigned long long kb = 0;
+    while (std::fgets(line, sizeof(line), f)) {
+        if (std::strncmp(line, "MemAvailable:", 13) == 0) {
+            std::sscanf(line + 13, "%llu", &kb);
+            break;
+        }
+    }
+    std::fclose(f);
+    return static_cast<size_t>(kb) * 1024;
+#else
+    return 0;
+#endif
+}
+
+}  // namespace
+
 bool MellumEngine::init_weights() {
     build_yarn_table();
-    return weights_.init(model_.weights(), model_.config());
+    if (!weights_.init(model_.weights(), model_.config()))
+        return false;
+
+    // CPU TQ1_0 v2 kernel (2-bit repack + int8 activation) reads a repacked copy
+    // of every ternary weight: 66 B per 256 weights, ~5 GB for this model. Built
+    // lazily it costs ~13 ms/token at 4 threads (the router keeps touching
+    // experts whose copy is missing), so build it once here. Only do that when
+    // it fits: keep 2 GiB of MemAvailable for the runtime. FORGE_NO_TQ1_REPACK
+    // forces v1 (exact FP32 numerics, no copy); FORGE_TQ1_REPACK forces the
+    // repack even when memory is tight.
+    if (ops::tq1_0_repack_enabled() && std::getenv("FORGE_NO_TQ1_FUSED") == nullptr) {
+        size_t repack_bytes = 0;
+        for (const auto& lw : weights_.layers) {
+            for (const auto& entry : lw.weights) {
+                const TensorPtr& w = entry.second;
+                if (!w || w->dtype() != DataType::TQ1_0 || w->device() != DeviceType::CPU)
+                    continue;
+                const auto& shp = w->shape();
+                if (!shp.empty() && shp.back() % 256 == 0)
+                    repack_bytes += static_cast<size_t>(w->numel()) / 256 * 66;
+            }
+        }
+        constexpr size_t kReserveBytes = size_t(2) << 30;
+        const size_t avail = available_memory_bytes();
+        const bool force = std::getenv("FORGE_TQ1_REPACK") != nullptr;
+        if (repack_bytes > 0 && !force && avail > 0 && avail < repack_bytes + kReserveBytes) {
+            ops::set_tq1_0_repack_enabled(false);
+            LOG_WARN("mellum: TQ1_0 2-bit repack needs " + std::to_string(repack_bytes >> 20) +
+                     " MB, only " + std::to_string(avail >> 20) +
+                     " MB available; falling back to the v1 FP32 GEMV");
+        } else if (repack_bytes > 0) {
+            const auto t0 = std::chrono::steady_clock::now();
+            size_t tensors = 0;
+            for (auto& lw : weights_.layers) {
+                for (auto& entry : lw.weights) {
+                    TensorPtr& w = entry.second;
+                    if (!w || w->dtype() != DataType::TQ1_0 || w->device() != DeviceType::CPU)
+                        continue;
+                    ops::prewarm_tq1_0_repack(w);
+                    ++tensors;
+                }
+            }
+            const double ms = std::chrono::duration<double, std::milli>(
+                                  std::chrono::steady_clock::now() - t0).count();
+            LOG_INFO("mellum: prewarmed TQ1_0 2-bit repack for " + std::to_string(tensors) +
+                     " tensors (" + std::to_string(repack_bytes >> 20) + " MB) in " +
+                     std::to_string(static_cast<long long>(ms)) + " ms");
+        }
+    }
+    return true;
 }
 
 // Per-dimension YaRN 频率 scale (镜像 ggml rope_yarn + ggml_rope_yarn_corr_dims)。
@@ -164,10 +243,16 @@ TensorPtr MellumEngine::forward_layer(const TensorPtr& hidden, const LayerExecut
     if (dev == DeviceType::CUDA) {
 #ifdef USE_CUDA
         PERF_SCOPE("layer/attn_proj");
+        cudaStream_t stream = 0;
+        // q/k/v share the same normalized hidden state: quantize it once for
+        // the three TQ1_0 decode GEMVs instead of once per projection.
+        static const bool attn_repack = (std::getenv("FORGE_ATTN_REPACK") != nullptr);
+        if (seq_len <= 4 && attn_repack)
+            cuda::gemv_prepare_shared_x_i8x2(static_cast<const float*>(normed->data()),
+                                             cfg.hidden_dim, seq_len, 3, stream);
         q = ops::matmul_transB(normed, lw.wq());
         k = ops::matmul_transB(normed, lw.wk());
         v = ops::matmul_transB(normed, lw.wv());
-        cudaStream_t stream = 0;
         if (lw.attn_q_norm()) {
             auto q_norm_w = restore_device(lw.attn_q_norm(), DeviceType::CUDA);
             cuda::launch_rms_norm(static_cast<const float*>(q->data()),

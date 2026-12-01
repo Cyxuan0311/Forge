@@ -422,29 +422,51 @@ TensorPtr Qwen35LinearAttention::apply_cuda(const TensorPtr& normed,
 
     float* gate_out_data = static_cast<float*>(gate_out->data());
     float* beta_out_data = static_cast<float*>(beta_out->data());
-    PERF_SCOPE("ssm/preprocess");
-    forge::cuda::launch_ssm_preprocess(static_cast<const float*>(alpha->data()),
-                                       static_cast<const float*>(beta->data()), dt_bias, ssm_a_ptr,
-                                       gate_out_data, beta_out_data, seq_len, num_v_heads, stream);
-
     float* conv_out_data = static_cast<float*>(conv_out->data());
-    PERF_SCOPE("ssm/conv1d");
-    forge::cuda::launch_ssm_conv1d(static_cast<const float*>(qkv_mixed->data()), conv_weight,
-                                   memory_.conv_state_gpu(seq_id, layer_idx), conv_out_data,
-                                   seq_len, conv_channels, d_conv, stream);
-
     float* q_conv_data = static_cast<float*>(q_conv->data());
     float* k_conv_data = static_cast<float*>(k_conv->data());
     float* v_conv_data = static_cast<float*>(v_conv->data());
-    PERF_SCOPE("ssm/silu_split");
-    forge::cuda::launch_ssm_silu_split(conv_out_data, q_conv_data, k_conv_data, v_conv_data,
-                                       seq_len, key_dim, value_dim, stream);
 
-    PERF_SCOPE("ssm/l2norm");
-    forge::cuda::launch_ssm_per_head_l2norm(q_conv_data, seq_len, num_k_heads, head_k_dim,
-                                            cfg.rms_norm_eps, stream);
-    forge::cuda::launch_ssm_per_head_l2norm(k_conv_data, seq_len, num_k_heads, head_k_dim,
-                                            cfg.rms_norm_eps, stream);
+    // Decode fast path: the whole prologue (preprocess + conv + SiLU split +
+    // q/k L2 norm) is pointwise per channel at seq_len == 1, so it fits in one
+    // launch. Saves 4 launches per SSM layer (x48 per token).
+    const bool fuse_prologue =
+        seq_len == 1 && head_k_dim == head_v_dim && head_k_dim <= 256 &&
+        head_k_dim == key_dim / num_k_heads && head_k_dim == value_dim / num_v_heads &&
+        head_k_dim >= num_v_heads && d_conv >= 2 && d_conv <= 8 &&
+        conv_channels == 2 * key_dim + value_dim &&
+        !std::getenv("FORGE_NO_FUSED_SSM_PROLOGUE");
+    if (fuse_prologue) {
+        PERF_SCOPE("ssm/prologue_fused");
+        forge::cuda::launch_ssm_pre_conv_fused(
+            static_cast<const float*>(qkv_mixed->data()), conv_weight,
+            memory_.conv_state_gpu(seq_id, layer_idx), conv_out_data,
+            static_cast<const float*>(alpha->data()), static_cast<const float*>(beta->data()),
+            dt_bias, ssm_a_ptr, gate_out_data, beta_out_data, q_conv_data, k_conv_data,
+            v_conv_data, num_k_heads, num_v_heads, head_k_dim, key_dim, value_dim, d_conv,
+            conv_channels, cfg.rms_norm_eps, stream);
+    } else {
+        PERF_SCOPE("ssm/preprocess");
+        forge::cuda::launch_ssm_preprocess(static_cast<const float*>(alpha->data()),
+                                           static_cast<const float*>(beta->data()), dt_bias,
+                                           ssm_a_ptr, gate_out_data, beta_out_data, seq_len,
+                                           num_v_heads, stream);
+
+        PERF_SCOPE("ssm/conv1d");
+        forge::cuda::launch_ssm_conv1d(static_cast<const float*>(qkv_mixed->data()), conv_weight,
+                                       memory_.conv_state_gpu(seq_id, layer_idx), conv_out_data,
+                                       seq_len, conv_channels, d_conv, stream);
+
+        PERF_SCOPE("ssm/silu_split");
+        forge::cuda::launch_ssm_silu_split(conv_out_data, q_conv_data, k_conv_data, v_conv_data,
+                                           seq_len, key_dim, value_dim, stream);
+
+        PERF_SCOPE("ssm/l2norm");
+        forge::cuda::launch_ssm_per_head_l2norm(q_conv_data, seq_len, num_k_heads, head_k_dim,
+                                                cfg.rms_norm_eps, stream);
+        forge::cuda::launch_ssm_per_head_l2norm(k_conv_data, seq_len, num_k_heads, head_k_dim,
+                                                cfg.rms_norm_eps, stream);
+    }
 
     float* dn_out_data = static_cast<float*>(delta_net_out->data());
     PERF_SCOPE("ssm/gdn");
@@ -452,12 +474,10 @@ TensorPtr Qwen35LinearAttention::apply_cuda(const TensorPtr& normed,
                                             beta_out_data, memory_.ssm_state_gpu(seq_id, layer_idx),
                                             dn_out_data, seq_len, head_k_dim, head_v_dim,
                                             num_k_heads, num_v_heads, stream);
-
     PERF_SCOPE("ssm/gated_norm");
     forge::cuda::launch_ssm_gated_norm(dn_out_data, static_cast<const float*>(z->data()),
                                        ssm_norm_w, seq_len, head_v_dim, num_v_heads,
                                        cfg.rms_norm_eps, stream);
-
     auto attn_out = ops::matmul_transB(delta_net_out, lw.ssm_out());
     return attn_out;
 }

@@ -1082,6 +1082,7 @@ bool KVCache::init_per_layer(int num_layers, const std::vector<int>& kv_dims, in
 // =========================================================================
 
 void KVCache::reset() {
+    ++write_epoch_;
     for (auto& layer : layers_) {
         layer.filled = 0;
         layer.logical_filled = 0;
@@ -1098,6 +1099,7 @@ void KVCache::reset() {
 }
 
 void KVCache::rollback(int64_t to_pos) {
+    ++write_epoch_;
     for (auto& layer : layers_) {
         if (layer.logical_filled > to_pos) {
             // Only sweep the range that was actually written (up to the
@@ -1432,6 +1434,13 @@ int KVCache::update(int layer, int seq_id, int64_t pos, const TensorPtr& new_key
     bool layer_uses_ring = use_ring_buffer(layer);
     int64_t write_pos = pos;
     auto& kv = layers_[layer];
+    // Rewinding write (e.g. CUDA warmup rows overwritten by the real prefill
+    // starting at pos 0): bump the write generation so incremental device
+    // mirrors of a CPU-backed cache re-upload the overwritten rows instead of
+    // trusting their stale watermark.
+    if (pos < kv.logical_filled) {
+        ++write_epoch_;
+    }
 
     if (layer_uses_ring && window_size_ > 0) {
         // Position-addressed ring: the physical row is derived from the LOGICAL
@@ -1752,6 +1761,45 @@ int KVCache::update_quantized(int layer, int64_t start_pos, const TensorPtr& new
 // =========================================================================
 // Dequantize layer (on-demand, for non-fused attention paths)
 // =========================================================================
+
+// Materialize the FP32 dequantized mirror tensors without copying any data.
+//
+// A quantized CUDA store has no Tensor of its own; the FP32 mirror is normally
+// created lazily by dequantize_layer(), which happens at the first write. The
+// CUDA Graph decode path needs the mirror's (constant) pointer baked into the
+// graph BEFORE any decode row exists, so it calls this at build time and then
+// fills rows through the typed CPY_K kernel. Returns false when the layer has
+// no CUDA quantized store or the mirror cannot be allocated.
+bool KVCache::ensure_dequant_mirror(int layer) {
+#ifndef USE_CUDA
+    (void)layer;
+    return false;  // CUDA Graph capture is CUDA-only; no mirror needed otherwise
+#else
+    if (layer < 0 || layer >= static_cast<int>(layers_.size()))
+        return false;
+    auto& kv = layers_[layer];
+    if (kv.recurrent)
+        return false;
+    if (!kv.key_store.d_q_data() || !kv.value_store.d_q_data())
+        return false;
+
+    const int kvd = kv_dim(layer);
+    if (kvd <= 0)
+        return false;
+    const int64_t rows = layer_rows(layer);
+
+    auto ensure = [&](KVCacheStorage& store) -> bool {
+        if (store.tensor) {
+            return store.tensor->device() == DeviceType::CUDA &&
+                   store.tensor->dtype() == DataType::FP32;
+        }
+        store.tensor = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{rows, kvd},
+                                                DeviceType::CUDA);
+        return store.tensor != nullptr;
+    };
+    return ensure(kv.key_store) && ensure(kv.value_store);
+#endif
+}
 
 void KVCache::dequantize_layer(int layer) {
     if (layer < 0 || layer >= static_cast<int>(layers_.size()))
