@@ -27,6 +27,17 @@ const uint8_t* get_repacked_q6_K(const void* orig_data, int64_t K, int64_t N);
 // llama-style LUT layout). Returns nullptr if N % 8 != 0 or K % 32 != 0.
 const uint8_t* get_repacked_q4_0_8x8(const void* orig_data, int64_t K, int64_t N);
 
+// Get or create the 2-bit TQ1_0 repack used by the fused ternary GEMV:
+// per 256-element block, 64 code bytes (4 trits per byte, element order,
+// code = trit + 1) followed by the fp16 scale. Returns nullptr if the shape
+// cannot be repacked (K % 256 != 0), in which case the caller must use the
+// native 54-byte TQ1_0 kernel.
+const uint8_t* get_repacked_tq1_0(const void* orig_data, int64_t K, int64_t N);
+
+// Serial build variant for load-time prewarm: the caller is expected to
+// parallelize across tensors/experts, so this does not spawn pool work.
+const uint8_t* get_repacked_tq1_0_serial(const void* orig_data, int64_t K, int64_t N);
+
 #endif  // USE_AVX2
 
 }  // namespace ops

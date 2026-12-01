@@ -1216,6 +1216,31 @@ void flash_attn_gqa_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr d
     const int total_len =
         (kv_len_param > 0) ? static_cast<int>(kv_len_param) : static_cast<int>(k->shape()[0]);
 
+    // Q4_0 KV decode (FP32 Q + Q4_0 store) — calls the exact kernel the
+    // imperative contiguous path uses (AttentionExecutor CUDA_FUSED_Q4_0_DECODE),
+    // so the graph stays bit-identical to it. kv_len tracks the device scalar
+    // under capture; the store pointer is the graph input.
+    bool q4_0_decode =
+        (dev == DeviceType::CUDA) && q->dtype() == DataType::FP32 &&
+        k->dtype() == DataType::Q4_0 && v->dtype() == DataType::Q4_0 &&
+        dst->dtype() == DataType::FP32 && num_kv_heads > 0 && num_kv_heads < num_heads &&
+        seq_len_q == 1 &&
+        (head_dim == 64 || head_dim == 96 || head_dim == 128 || head_dim == 256 ||
+         head_dim == 512);
+    if (q4_0_decode) {
+#ifdef USE_CUDA
+        const int kv_dim = num_kv_heads * head_dim;
+        const size_t q_row_size = static_cast<size_t>((kv_dim + 31) / 32) * 18;
+        const int slot = (params[9] > 0) ? params[9] : 1;
+        const int64_t* dev_kvlen = dev_dyn ? (dev_dyn + slot) : nullptr;
+        cuda::launch_fused_flash_attention_gqa_decode_q4_0_dyn(
+            static_cast<const float*>(q->data()), k->data(), v->data(),
+            static_cast<float*>(dst->data()), total_len, num_heads, num_kv_heads, head_dim,
+            q_row_size, nullptr, stream, dev_kvlen);
+#endif
+        return;
+    }
+
     // FP16 KV decode (FP32 Q + FP16 store) — mirrors AttentionExecutor::CUDA_FUSED_F16_DECODE
     // so the graph path is bit-identical to the imperative path for the default (FP16) KV
     // cache. Contiguous non-ring store only; ring SWA layers keep the FP32-mirror lane below

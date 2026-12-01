@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <vector>
 
 #include "../../common/quant_helpers.h"
 #include "scales.h"
@@ -1100,6 +1101,232 @@ static void gemv_q4_K_transB_batch_avx2(const float* a, const uint8_t* w, float*
 
 // Q6_K GEMV has been consolidated into cpu_gemv.h to avoid duplication with matmul.cpp.
 // The canonical implementation is cpu::dot_q6_K_q8_K_avx2 and cpu::gemv_q6_K_transB_avx2.
+
+// ---- TQ1_0 fused GEMV (transB layout) ----
+// GGML TQ1_0: 54 bytes per 256 ternary elements, fp16 scale at b[52..53].
+// The block is level-major: qs[0..31] hold levels 0..4 at stride 32 (elements
+// 0..159), qs[32..47] levels 0..4 at stride 16 (160..239) and qs[48..51] levels
+// 0..3 at stride 4 (240..255); each byte decodes through the reference
+// fixed-point rule with u8 wraparound. Decoding in registers avoids the generic
+// path's per-row FP32 materialization (K*4 bytes written and re-read per row,
+// ~19x the compressed weight traffic).
+static inline __m256i tq1_0_decode16_avx2(const uint8_t* qs, int pow3) {
+    __m256i w = _mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(qs)));
+    w = _mm256_mullo_epi16(w, _mm256_set1_epi16(static_cast<short>(pow3)));
+    w = _mm256_and_si256(w, _mm256_set1_epi16(0xFF));  // u8 wraparound
+    w = _mm256_mullo_epi16(w, _mm256_set1_epi16(3));
+    w = _mm256_srli_epi16(w, 8);
+    return _mm256_sub_epi16(w, _mm256_set1_epi16(1));
+}
+
+static inline __m256 tq1_0_dot16_avx2(const __m256i trits, const float* x) {
+    const __m256 lo =
+        _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_castsi256_si128(trits)));
+    const __m256 hi =
+        _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_extracti128_si256(trits, 1)));
+    __m256 acc = _mm256_mul_ps(lo, _mm256_loadu_ps(x));
+    return _mm256_fmadd_ps(hi, _mm256_loadu_ps(x + 8), acc);
+}
+
+// Dot of one 256-element block against xb; the block scale is applied by the
+// caller. Elements 240..255 stay scalar: a 16-byte load would run past the
+// 54-byte block.
+static inline __m256 tq1_0_block_dot_avx2(const uint8_t* blk, const float* xb) {
+    static constexpr short kPow3[5] = {1, 3, 9, 27, 81};
+    __m256 acc = _mm256_setzero_ps();
+    for (int n = 0; n < 5; ++n) {
+        acc = _mm256_add_ps(acc, tq1_0_dot16_avx2(tq1_0_decode16_avx2(blk, kPow3[n]), xb + n * 32));
+        acc = _mm256_add_ps(
+            acc, tq1_0_dot16_avx2(tq1_0_decode16_avx2(blk + 16, kPow3[n]), xb + n * 32 + 16));
+    }
+    for (int n = 0; n < 5; ++n)
+        acc = _mm256_add_ps(
+            acc, tq1_0_dot16_avx2(tq1_0_decode16_avx2(blk + 32, kPow3[n]), xb + 160 + n * 16));
+    float tail = 0.0f;
+    for (int n = 0; n < 4; ++n) {
+        for (int j = 0; j < 4; ++j) {
+            const uint8_t q = static_cast<uint8_t>(static_cast<int>(blk[48 + j]) * kPow3[n]);
+            const int trit = static_cast<int>((static_cast<uint16_t>(q) * 3u) >> 8) - 1;
+            tail += static_cast<float>(trit) * xb[240 + n * 4 + j];
+        }
+    }
+    // Tail goes in lane 0 only: the caller horizontal-sums the vector, so a
+    // broadcast would count it 8 times.
+    return _mm256_add_ps(acc, _mm256_setr_ps(tail, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f));
+}
+
+static void gemv_tq1_0_transB_avx2(const float* a, const uint8_t* w, float* out, int M, int K,
+                                   int N) {
+    constexpr int BE = 256;
+    constexpr int BS = 54;
+    static constexpr short kPow3[5] = {1, 3, 9, 27, 81};
+    const int blocks_per_row = (K + BE - 1) / BE;
+    const int full_blocks = K / BE;
+
+    cpu::parallel_for_chunks_dynamic(N, 8, [&](int n0, int n1) {
+        for (int n = n0; n < n1; ++n) {
+            const uint8_t* row = w + static_cast<size_t>(n) * blocks_per_row * BS;
+            for (int m = 0; m < M; ++m) {
+                const float* x = a + static_cast<size_t>(m) * K;
+                float sum = 0.0f;
+                for (int bi = 0; bi < full_blocks; ++bi) {
+                    const uint8_t* blk = row + bi * BS;
+                    uint16_t d_bits;
+                    memcpy(&d_bits, blk + 52, sizeof(d_bits));
+                    sum += fp16_to_float_scalar(d_bits) *
+                           hsum_avx2(tq1_0_block_dot_avx2(blk, x + bi * BE));
+                }
+                if (full_blocks < blocks_per_row) {
+                    // Partial final block: scalar decode of the K % 256 tail.
+                    const uint8_t* blk = row + full_blocks * BS;
+                    uint16_t d_bits;
+                    memcpy(&d_bits, blk + 52, sizeof(d_bits));
+                    const float d = fp16_to_float_scalar(d_bits);
+                    const int base = full_blocks * BE;
+                    const int rem = K - base;
+                    for (int j = 0; j < rem; ++j) {
+                        int byte, level;
+                        if (j < 160) {
+                            byte = j % 32;
+                            level = j / 32;
+                        } else if (j < 240) {
+                            const int r = j - 160;
+                            byte = 32 + r % 16;
+                            level = r / 16;
+                        } else {
+                            const int r = j - 240;
+                            byte = 48 + r % 4;
+                            level = r / 4;
+                        }
+                        const uint8_t q =
+                            static_cast<uint8_t>(static_cast<int>(blk[byte]) * kPow3[level]);
+                        const int trit = static_cast<int>((static_cast<uint16_t>(q) * 3u) >> 8) - 1;
+                        sum += d * static_cast<float>(trit) * x[base + j];
+                    }
+                }
+                out[m * N + n] = sum;
+            }
+        }
+    });
+}
+
+// ---- TQ1_0 fused GEMV v2 (2-bit repacked weights + int8 activation) ----
+// Repacked layout (66 B per 256-element block, see get_repacked_tq1_0):
+// codes[64] (4 trits per byte, element order, code = trit + 1) + fp16 scale.
+// Decoding one code byte is a pshufb lookup instead of the v1 five-multiply
+// chain, and the dot runs in int8 (sign_epi8 + maddubs), so the activation is
+// quantized once per 256-element block. The v1 FP32 kernel above stays
+// available via FORGE_NO_TQ1_REPACK for exact-numerics A/B.
+static inline int32_t tq1_0_hsum_i32_avx2(__m256i v) {
+    __m128i s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+    s = _mm_hadd_epi32(s, s);
+    s = _mm_hadd_epi32(s, s);
+    return _mm_cvtsi128_si32(s);
+}
+
+// 32 int8 trits against 32 quantized activation values; returns 8 int32 partials.
+static inline __m256i tq1_0_dot32_i8_avx2(__m256i trits, const int8_t* qx) {
+    const __m256i sx = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(qx));
+    const __m256i sel = _mm256_sign_epi8(sx, trits);  // trit 0 -> 0, -1 -> -sx
+    const __m256i p16 = _mm256_maddubs_epi16(_mm256_set1_epi8(1), sel);
+    return _mm256_madd_epi16(p16, _mm256_set1_epi16(1));
+}
+
+// Sum of one 256-element repacked block: 64 code bytes -> 256 int8 trits in
+// element order, dotted against qx. Returns 8 int32 partials.
+static inline __m256i tq1_0_2bit_sum_block_avx2(const uint8_t* blk, const int8_t* qx) {
+    const __m256i c3 = _mm256_set1_epi8(3);
+    const __m256i lut = _mm256_setr_epi8(
+        -1, 0, 1, 2, -1, 0, 1, 2, -1, 0, 1, 2, -1, 0, 1, 2,
+        -1, 0, 1, 2, -1, 0, 1, 2, -1, 0, 1, 2, -1, 0, 1, 2);
+    __m256i acc = _mm256_setzero_si256();
+    for (int half = 0; half < 2; ++half) {
+        const __m256i v =
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(blk + half * 32));
+        const __m256i a = _mm256_shuffle_epi8(lut, _mm256_and_si256(v, c3));
+        const __m256i b = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(v, 2), c3));
+        const __m256i c = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(v, 4), c3));
+        const __m256i d = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(v, 6), c3));
+        const __m256i ab_lo = _mm256_unpacklo_epi8(a, b);
+        const __m256i ab_hi = _mm256_unpackhi_epi8(a, b);
+        const __m256i cd_lo = _mm256_unpacklo_epi8(c, d);
+        const __m256i cd_hi = _mm256_unpackhi_epi8(c, d);
+        const __m256i o0 = _mm256_unpacklo_epi16(ab_lo, cd_lo);
+        const __m256i o1 = _mm256_unpackhi_epi16(ab_lo, cd_lo);
+        const __m256i o2 = _mm256_unpacklo_epi16(ab_hi, cd_hi);
+        const __m256i o3 = _mm256_unpackhi_epi16(ab_hi, cd_hi);
+        // Lanes of o0..o3 interleave two 16-element runs; fold them to natural order.
+        const __m256i r0 = _mm256_permute2x128_si256(o0, o1, 0x20);  // elements 0..31
+        const __m256i r1 = _mm256_permute2x128_si256(o2, o3, 0x20);  // elements 32..63
+        const __m256i r2 = _mm256_permute2x128_si256(o0, o1, 0x31);  // elements 64..95
+        const __m256i r3 = _mm256_permute2x128_si256(o2, o3, 0x31);  // elements 96..127
+        const int base = half * 128;
+        acc = _mm256_add_epi32(acc, tq1_0_dot32_i8_avx2(r0, qx + base + 0));
+        acc = _mm256_add_epi32(acc, tq1_0_dot32_i8_avx2(r1, qx + base + 32));
+        acc = _mm256_add_epi32(acc, tq1_0_dot32_i8_avx2(r2, qx + base + 64));
+        acc = _mm256_add_epi32(acc, tq1_0_dot32_i8_avx2(r3, qx + base + 96));
+    }
+    return acc;
+}
+
+// Per-block symmetric int8 quantization (absmax/127). qx is safe from -128, so
+// sign_epi8 never negates into the int8 overflow corner.
+static inline void tq1_0_quant_block_q8(const float* x, int n, int8_t* q, float* scale) {
+    float amax = 0.0f;
+    for (int i = 0; i < n; ++i) amax = std::max(amax, std::fabs(x[i]));
+    const float s = amax > 0.0f ? amax / 127.0f : 0.0f;
+    const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+    for (int i = 0; i < n; ++i) {
+        int v = static_cast<int>(std::lrintf(x[i] * inv));
+        if (v > 127) v = 127;
+        if (v < -127) v = -127;
+        q[i] = static_cast<int8_t>(v);
+    }
+    *scale = s;
+}
+
+static void gemv_tq1_0_2bit_transB_avx2(const float* a, const uint8_t* w, float* out, int M,
+                                        int K, int N) {
+    constexpr int BE = 256, RB = 66;
+    const int bpr = K / BE;  // get_repacked_tq1_0 only builds for K % 256 == 0
+    // Quantize every activation row once on the calling thread; the N-row loop
+    // below reuses it, and workers only read it.
+    thread_local static std::vector<int8_t> qx_all;
+    thread_local static std::vector<float> xs_all;
+    const size_t qx_need = static_cast<size_t>(M) * K;
+    const size_t xs_need = static_cast<size_t>(M) * bpr;
+    if (qx_all.size() < qx_need) qx_all.resize(qx_need);
+    if (xs_all.size() < xs_need) xs_all.resize(xs_need);
+    for (int m = 0; m < M; ++m) {
+        const float* x = a + static_cast<size_t>(m) * K;
+        for (int bi = 0; bi < bpr; ++bi)
+            tq1_0_quant_block_q8(x + bi * BE, BE,
+                                 qx_all.data() + static_cast<size_t>(m) * K + bi * BE,
+                                 &xs_all[static_cast<size_t>(m) * bpr + bi]);
+    }
+    const int8_t* qx = qx_all.data();
+    const float* xs = xs_all.data();
+
+    cpu::parallel_for_chunks_dynamic(N, 8, [&](int n0, int n1) {
+        for (int n = n0; n < n1; ++n) {
+            const uint8_t* row = w + static_cast<size_t>(n) * bpr * RB;
+            for (int m = 0; m < M; ++m) {
+                const int8_t* qxm = qx + static_cast<size_t>(m) * K;
+                const float* xsm = xs + static_cast<size_t>(m) * bpr;
+                float sum = 0.0f;
+                for (int bi = 0; bi < bpr; ++bi) {
+                    const uint8_t* blk = row + bi * RB;
+                    uint16_t d_bits;
+                    memcpy(&d_bits, blk + 64, sizeof(d_bits));
+                    const int32_t isum =
+                        tq1_0_hsum_i32_avx2(tq1_0_2bit_sum_block_avx2(blk, qxm + bi * BE));
+                    sum += fp16_to_float_scalar(d_bits) * xsm[bi] * static_cast<float>(isum);
+                }
+                out[m * N + n] = sum;
+            }
+        }
+    });
+}
 
 #endif  // USE_AVX2
 

@@ -227,7 +227,7 @@ TensorPtr requantize_q8_0_to_q4_0(const TensorPtr& q8_weight);
 // All weights must have the same dtype, K, and N. Returns [n_weights, N].
 // Supports IQ2_XS, IQ3_S, IQ4_NL, IQ2_S. Falls back to sequential for other dtypes.
 TensorPtr matmul_transB_shared_input(const TensorPtr& input,
-                                      const std::vector<TensorPtr>& weights);
+                                     const std::vector<TensorPtr>& weights);
 
 // Batched MoE down matmul: multiple (input, weight) pairs in one OpenMP region.
 // inputs: [n_pairs, K], weights: [n_pairs] of [N, K]. Returns [n_pairs, N].
@@ -235,6 +235,18 @@ TensorPtr matmul_transB_shared_input(const TensorPtr& input,
 // IQ4_NL, IQ2_S. Falls back to sequential for other dtypes.
 TensorPtr matmul_transB_batched_pairs(const TensorPtr& inputs,
                                        const std::vector<TensorPtr>& weights);
+
+// Load-time prewarm for the CPU TQ1_0 fused GEMV: builds the 2-bit repack for
+// a [N, K] weight or for every expert slice of a [E, N, K] MoE tensor. Without
+// it the first tokens pay ~0.2 ms per newly touched expert. No-op for other
+// dtypes, non-CPU tensors, and builds without AVX2.
+void prewarm_tq1_0_repack(const TensorPtr& weight);
+
+// Runtime switch for the CPU TQ1_0 2-bit repack path (v2 kernel + int8
+// activation). Defaults to on unless FORGE_NO_TQ1_REPACK is set; the engine
+// turns it off at load when the repack copy would not fit in available memory.
+bool tq1_0_repack_enabled();
+void set_tq1_0_repack_enabled(bool enabled);
 
 }  // namespace ops
 }  // namespace forge

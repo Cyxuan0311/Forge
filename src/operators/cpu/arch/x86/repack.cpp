@@ -1,7 +1,11 @@
 #include <cstdint>
+#include <cstring>
 #include <mutex>
+#include <new>
 #include <unordered_map>
 
+#include "cpu/common/thread_pool.h"
+#include "forge/perf_profiler.h"
 #include "repack.h"
 #include "gemm_microkernel.h"  // forge::cpu::repack_q4_0_weights
 
@@ -91,6 +95,76 @@ static RepackEntry make_entry(uint8_t* data, size_t size, int64_t K, int64_t N,
     return e;
 }
 
+// ---- TQ1_0 2-bit repack ----
+// MoE weights are many small matrices repacked lazily per expert, so the
+// lookup happens hundreds of times per token. The full 8 KB fingerprint below
+// would cost more than the repack itself; 256 sampled bytes are enough to tell
+// a reused address apart from the tensor it used to hold.
+static std::unordered_map<const void*, RepackEntry>& repack_cache_tq1_0() {
+    static std::unordered_map<const void*, RepackEntry> cache;
+    return cache;
+}
+
+static uint64_t repack_fingerprint_small(const void* data, size_t bytes) {
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    uint64_t h = 1469598103934665603ull;
+    constexpr size_t kSample = 128;
+    const size_t head = bytes < kSample ? bytes : kSample;
+    for (size_t i = 0; i < head; ++i)
+        h = (h ^ p[i]) * 1099511628211ull;
+    if (bytes >= 2 * kSample)
+        for (size_t i = bytes - kSample; i < bytes; ++i)
+            h = (h ^ p[i]) * 1099511628211ull;
+    return h ^ (static_cast<uint64_t>(bytes) << 1);
+}
+
+// One native 54-byte block -> 64 code bytes (4 trits/byte, element order) +
+// fp16 scale. Decode follows dequantize_tq1_0_row (level-major, u8 wrap).
+static void repack_tq1_0_block(const uint8_t* blk, uint8_t* out) {
+    static const int kPow3[5] = {1, 3, 9, 27, 81};
+    int8_t t[256];
+    auto trit = [](uint8_t b, int level) -> int8_t {
+        const uint8_t q = static_cast<uint8_t>(static_cast<int>(b) * kPow3[level]);
+        return static_cast<int8_t>(static_cast<int>((static_cast<uint16_t>(q) * 3u) >> 8) - 1);
+    };
+    for (int n = 0; n < 5; ++n)
+        for (int m = 0; m < 32; ++m) t[n * 32 + m] = trit(blk[m], n);
+    for (int n = 0; n < 5; ++n)
+        for (int m = 0; m < 16; ++m) t[160 + n * 16 + m] = trit(blk[32 + m], n);
+    for (int n = 0; n < 4; ++n)
+        for (int j = 0; j < 4; ++j) t[240 + n * 4 + j] = trit(blk[48 + j], n);
+    for (int q = 0; q < 64; ++q) {
+        const int b0 = t[4 * q] + 1, b1 = t[4 * q + 1] + 1;
+        const int b2 = t[4 * q + 2] + 1, b3 = t[4 * q + 3] + 1;
+        out[q] = static_cast<uint8_t>(b0 | (b1 << 2) | (b2 << 4) | (b3 << 6));
+    }
+    std::memcpy(out + 64, blk + 52, 2);
+}
+
+static uint8_t* repack_tq1_0_build(const uint8_t* src, int64_t K, int64_t N,
+                                   size_t* out_bytes, bool parallel) {
+    PERF_SCOPE("repack/tq1_0_build");
+    constexpr int64_t BE = 256, BS = 54, RB = 66;
+    const int64_t bpr = K / BE;
+    const size_t bytes = static_cast<size_t>(N) * bpr * RB;
+    uint8_t* dst = new (std::nothrow) uint8_t[bytes];
+    if (!dst) return nullptr;
+    auto row_range = [&](int n0, int n1) {
+        for (int n = n0; n < n1; ++n) {
+            const uint8_t* srow = src + static_cast<size_t>(n) * bpr * BS;
+            uint8_t* drow = dst + static_cast<size_t>(n) * bpr * RB;
+            for (int64_t bi = 0; bi < bpr; ++bi)
+                repack_tq1_0_block(srow + bi * BS, drow + bi * RB);
+        }
+    };
+    if (parallel)
+        forge::cpu::parallel_for_chunks_dynamic(static_cast<int>(N), 16, row_range);
+    else
+        row_range(0, static_cast<int>(N));
+    *out_bytes = bytes;
+    return dst;
+}
+
 }  // namespace
 
 namespace forge {
@@ -178,6 +252,43 @@ const uint8_t* get_repacked_q4_0_8x8(const void* orig_data, int64_t K, int64_t N
 
     cache[orig_data] = make_entry(result.first, result.second, K, N, 3, fp);
     return result.first;
+}
+
+static const uint8_t* get_repacked_tq1_0_impl(const void* orig_data, int64_t K, int64_t N,
+                                              bool parallel) {
+    if (K % 256 != 0 || N <= 0) return nullptr;
+    constexpr int64_t BE = 256, BS = 54;
+    const size_t src_bytes = static_cast<size_t>(N) * (K / BE) * BS;
+    const uint64_t fp = repack_fingerprint_small(orig_data, src_bytes);
+
+    {
+        std::lock_guard<std::mutex> lock(repack_mutex());
+        if (const RepackEntry* e = cache_lookup(repack_cache_tq1_0(), orig_data, K, N, 4, fp))
+            return e->data;
+    }
+    // Build outside the lock so load-time prewarm can repack experts in parallel.
+    size_t bytes = 0;
+    uint8_t* data = repack_tq1_0_build(static_cast<const uint8_t*>(orig_data), K, N, &bytes,
+                                       parallel);
+    if (!data) return nullptr;
+
+    std::lock_guard<std::mutex> lock(repack_mutex());
+    auto& cache = repack_cache_tq1_0();
+    if (const RepackEntry* e = cache_lookup(cache, orig_data, K, N, 4, fp)) {
+        delete[] data;  // another thread repacked the same tensor first
+        return e->data;
+    }
+    cache_invalidate(cache, orig_data);
+    cache[orig_data] = make_entry(data, bytes, K, N, 4, fp);
+    return data;
+}
+
+const uint8_t* get_repacked_tq1_0(const void* orig_data, int64_t K, int64_t N) {
+    return get_repacked_tq1_0_impl(orig_data, K, N, /*parallel=*/true);
+}
+
+const uint8_t* get_repacked_tq1_0_serial(const void* orig_data, int64_t K, int64_t N) {
+    return get_repacked_tq1_0_impl(orig_data, K, N, /*parallel=*/false);
 }
 
 }  // namespace ops

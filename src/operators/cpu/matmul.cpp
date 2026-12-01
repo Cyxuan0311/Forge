@@ -1,5 +1,8 @@
 #include <cmath>
+#include <atomic>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <vector>
@@ -26,6 +29,35 @@
 
 namespace forge {
 namespace ops {
+
+namespace {
+// A/B switch: FORGE_NO_TQ1_FUSED=1 keeps the generic per-row dequant + dot
+// path so the fused TQ1_0 GEMV can be measured against it on the same build.
+bool tq1_0_fused_disabled() {
+    static const bool disabled = (std::getenv("FORGE_NO_TQ1_FUSED") != nullptr);
+    return disabled;
+}
+
+// 2-bit repack path switch. FORGE_NO_TQ1_REPACK=1 forces v1 (exact FP32
+// numerics, no extra memory); the engine may also turn it off at load when the
+// repack copy (~66 bytes per 256 weights) would not fit in available memory.
+std::atomic<bool>& tq1_0_repack_state() {
+    static std::atomic<bool> enabled{std::getenv("FORGE_NO_TQ1_REPACK") == nullptr};
+    return enabled;
+}
+
+bool tq1_0_repack_disabled() {
+    return !tq1_0_repack_state().load(std::memory_order_relaxed);
+}
+}  // namespace
+
+bool tq1_0_repack_enabled() {
+    return !tq1_0_repack_disabled();
+}
+
+void set_tq1_0_repack_enabled(bool enabled) {
+    tq1_0_repack_state().store(enabled, std::memory_order_relaxed);
+}
 
 // Re-quantize Q8_0 weight to Q4_0 (dequantize → requantize, ~1-2s for 7B output weight)
 TensorPtr requantize_q8_0_to_q4_0(const TensorPtr& q8_weight) {
@@ -251,6 +283,31 @@ static void apply_bias(TensorPtr& out, const TensorPtr& bias, int M, int N) {
             o_data[i] += bias_data[i];
         }
     }
+}
+
+void prewarm_tq1_0_repack(const TensorPtr& weight) {
+#ifdef USE_AVX2
+    if (!weight || weight->dtype() != DataType::TQ1_0 || weight->device() != DeviceType::CPU)
+        return;
+    const auto& shape = weight->shape();
+    if (shape.size() == 2) {
+        const int64_t N = shape[0], K = shape[1];
+        if (K % 256 == 0) get_repacked_tq1_0_serial(weight->data(), K, N);
+    } else if (shape.size() == 3) {
+        const int64_t E = shape[0], N = shape[1], K = shape[2];
+        if (K % 256 != 0 || E > INT32_MAX) return;
+        const size_t expert_bytes = static_cast<size_t>(N) * (K / 256) * 54;
+        const uint8_t* base = static_cast<const uint8_t*>(weight->data());
+        // Experts are independent: parallelize here and keep each build serial
+        // so the pool is not oversubscribed by nested regions.
+        cpu::parallel_for_chunks_dynamic(static_cast<int>(E), 4, [&](int e0, int e1) {
+            for (int e = e0; e < e1; ++e)
+                get_repacked_tq1_0_serial(base + static_cast<size_t>(e) * expert_bytes, K, N);
+        });
+    }
+#else
+    (void)weight;
+#endif
 }
 
 TensorPtr matmul(const TensorPtr& a, const TensorPtr& b, const TensorPtr& bias) {
@@ -858,6 +915,19 @@ TensorPtr matmul_transB(const TensorPtr& a, const TensorPtr& b, const TensorPtr&
                 PERF_SCOPE("matmul_transB/iq4_xs_q8k_fused_gemv");
                 gemv_iq4_xs_q8k_transB_avx2(a_data, static_cast<const uint8_t*>(b->data()),
                                             o_data, M, K, N);
+            } else if (b->dtype() == DataType::TQ1_0 && !tq1_0_fused_disabled()) {
+                // Maple MoE + attention projections: decode trits in registers
+                // instead of materializing an FP32 row per weight row.
+                const uint8_t* q_data = static_cast<const uint8_t*>(b->data());
+                const uint8_t* repacked =
+                    tq1_0_repack_disabled() ? nullptr : get_repacked_tq1_0(q_data, K, N);
+                if (repacked) {
+                    PERF_SCOPE("matmul_transB/tq1_0_2bit_gemv");
+                    cpu::gemv_tq1_0_2bit_transB_avx2(a_data, repacked, o_data, M, K, N);
+                } else {
+                    PERF_SCOPE("matmul_transB/tq1_0_fused_gemv");
+                    cpu::gemv_tq1_0_transB_avx2(a_data, q_data, o_data, M, K, N);
+                }
             } else
 #elif defined(USE_NEON)
             if (b->dtype() == DataType::Q4_0) {
