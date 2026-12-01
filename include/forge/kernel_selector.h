@@ -395,4 +395,22 @@ QuantExecutionPlan resolve_quant_execution_plan(DataType dt, size_t kv_cache_byt
 // explicit resolve_quant_execution_plan() above.
 void resolve_quant_policy_vram_aware(DataType dt, size_t safety_margin_bytes);
 
+// ---- Startup prefill calibration (measure once, never per request) ----
+// Time the MMQ (dp4a) and TensorCore (FP16 dequant + cuBLAS) candidates on
+// *real* weight data for (dt, M, N, K) once at startup and record the winner as
+// this dtype's path policy for the rest of the process. This is the piece the
+// static M-threshold cannot express: at long context (-c) the TensorCore
+// dequant no longer fits beside the KV cache and MMQ wins, while shorter
+// context keeps TC ahead -- the crossover depends on the VRAM regime, not on M.
+//
+// The dtype must already be TC-eligible (tensorcore_eligible) and have both an
+// MMQ kernel and an FP16 whole-matrix dequant. Returns true when a path was
+// recorded for the dtype -- either from a measurement, or an outright MMQ pin
+// when the VRAM headroom cannot host the TC scratch. Silently returns false
+// (leaving the static heuristic untouched) when an env override pins the path,
+// the dtype lacks a comparable pair, or the probe buffers cannot be allocated
+// -- degradation must never break startup.
+bool calibrate_quant_prefill(DataType dt, const void* b_data, int N, int K, int M,
+                             int repeats = 3);
+
 }  // namespace forge

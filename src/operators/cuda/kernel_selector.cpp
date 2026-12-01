@@ -729,6 +729,171 @@ void resolve_quant_policy_vram_aware(DataType dt, size_t safety_margin_bytes) {
     (void)resolve_quant_execution_plan(dt, 0, safety_margin_bytes);
 }
 
+namespace {
+
+// FP16 whole-matrix dequant for the dtypes the TensorCore candidate supports
+// (mirrors the switch in launch_cublas_gemm_quant_fp16).
+using DequantFp16Fn = void (*)(const void*, void*, int, int, cudaStream_t);
+DequantFp16Fn lookup_dequant_fp16(DataType dt) {
+    switch (dt) {
+    case DataType::Q4_0:
+        return cuda::launch_dequant_q4_0_matrix_fp16;
+    case DataType::Q4_K:
+        return cuda::launch_dequant_q4_k_matrix_fp16;
+    case DataType::Q5_K:
+        return cuda::launch_dequant_q5_k_matrix_fp16;
+    case DataType::Q6_K:
+        return cuda::launch_dequant_q6_k_matrix_fp16;
+    case DataType::Q8_0:
+        return cuda::launch_dequant_q8_0_matrix_fp16;
+    default:
+        return nullptr;
+    }
+}
+
+}  // namespace
+
+bool calibrate_quant_prefill(DataType dt, const void* b_data, int N, int K, int M,
+                             int repeats) {
+#if !FORGE_USE_CUBLAS
+    (void)dt;
+    (void)b_data;
+    (void)N;
+    (void)K;
+    (void)M;
+    (void)repeats;
+    return false;
+#else
+    if (!tensorcore_eligible(dt) || !b_data || M <= 1 || N <= 0 || K <= 0 || repeats < 1)
+        return false;
+    if (std::getenv("FORGE_NO_PREFILL_CALIB"))  // A/B switch: keep the static rule
+        return false;
+    // Benchmark / regression overrides pin the path and must keep winning.
+    if (env_prefill_forced())
+        return false;
+    auto mmq = ops::internal::lookup_mmq(dt);
+    auto dequant = lookup_dequant_fp16(dt);
+    if (!mmq || !dequant)
+        return false;
+
+    // Headroom gate comes first: a single-GEMM microbenchmark is NOT a faithful
+    // predictor here. Measured on RTX 4050 / Qwen2.5-7B Q4_0, the isolated
+    // FFN GEMM always prefers TensorCore (2.9ms vs 7.0ms), yet end-to-end
+    // prefill at -c 8192 is 3x faster on MMQ (13.4s vs 40s for ~1130 tokens).
+    // The TensorCore path's grow-only FP16 scratch (one representative weight)
+    // lives beside the KV cache for the whole forward, and at long context the
+    // remaining VRAM can no longer host the activation/logit buffers it needs,
+    // so it thrashes. The discriminator is therefore free VRAM vs the scratch it
+    // must hold, not GEMM timing.
+    //
+    // Reserve must cover the prefill activation peak the scratch does not: the
+    // per-token logits buffer alone is M(256) x vocab(152k) x 4B ~= 155MB, plus
+    // the MLP intermediates. 224MB sits between the measured regimes
+    // (vram_free 420MB at -c 4096 keeps TC, 308MB at -c 8192 needs MMQ) with
+    // margin on both sides. Model-sized because scratch_need scales with it.
+    const size_t b_bytes = static_cast<size_t>(N) * K * sizeof(uint16_t);
+    constexpr size_t kActivationReserveBytes = 224ULL * 1024 * 1024;
+    size_t free_mem = 0, total_mem = 0;
+    cudaMemGetInfo(&free_mem, &total_mem);
+    const bool headroom_ok = free_mem > b_bytes + kActivationReserveBytes;
+
+    register_quant_tc_dtype(dt, quant_tc_dtype_tag(dt));
+    if (!headroom_ok) {
+        // TensorCore cannot keep its scratch resident here: pin MMQ outright.
+        set_quant_matmul_policy(dt, QuantMatmulPolicy::MMQ);
+        LOG_WARN("prefill calibration: " + std::string(quant_tc_dtype_tag(dt)) + " M=" +
+                 std::to_string(M) + " N=" + std::to_string(N) + " K=" + std::to_string(K) +
+                 " -> mmq (scratch=" + std::to_string(b_bytes / (1024 * 1024)) +
+                 "MB + reserve=" + std::to_string(kActivationReserveBytes / (1024 * 1024)) +
+                 "MB > vram_free=" + std::to_string(free_mem / (1024 * 1024)) + "MB)");
+        return true;
+    }
+
+    float* a_data = nullptr;
+    float* o_data = nullptr;
+    void* b_fp16 = nullptr;
+    const size_t a_bytes = static_cast<size_t>(M) * K * sizeof(float);
+    const size_t o_bytes = static_cast<size_t>(M) * N * sizeof(float);
+    bool allocated = cudaMalloc(&a_data, a_bytes) == cudaSuccess;
+    if (allocated)
+        allocated = cudaMalloc(&o_data, o_bytes) == cudaSuccess;
+    if (allocated)
+        allocated = cudaMalloc(&b_fp16, b_bytes) == cudaSuccess;
+    if (!allocated) {
+        // Headroom said TC fits but the probe buffers would not allocate: keep
+        // the static rule (which selects TC here) rather than guess.
+        if (a_data) cudaFree(a_data);
+        if (o_data) cudaFree(o_data);
+        if (b_fp16) cudaFree(b_fp16);
+        LOG_WARN(std::string("prefill calibration skipped (probe alloc failed): ") +
+                 quant_tc_dtype_tag(dt) + " M=" + std::to_string(M) + " N=" +
+                 std::to_string(N) + " K=" + std::to_string(K) + " vram_free=" +
+                 std::to_string(free_mem / (1024 * 1024)) + "MB");
+        return false;
+    }
+    // Values are irrelevant to the timing; zero the activation so the GEMM sees
+    // finite inputs regardless of what the allocator handed back.
+    cudaMemsetAsync(a_data, 0, a_bytes, 0);
+
+    auto min_ms = [&](auto&& run) -> float {
+        run();  // warm-up (pulls in cuBLAS handles / dequant code paths)
+        cudaStreamSynchronize(0);
+        cudaEvent_t t0 = nullptr;
+        cudaEvent_t t1 = nullptr;
+        cudaEventCreate(&t0);
+        cudaEventCreate(&t1);
+        float best = 1e30f;
+        for (int i = 0; i < repeats; ++i) {
+            cudaEventRecord(t0, 0);
+            run();
+            cudaEventRecord(t1, 0);
+            cudaEventSynchronize(t1);
+            float ms = 0.f;
+            cudaEventElapsedTime(&ms, t0, t1);
+            if (ms < best)
+                best = ms;
+        }
+        cudaEventDestroy(t0);
+        cudaEventDestroy(t1);
+        return best;
+    };
+
+    // TensorCore candidate pays the whole-matrix FP16 dequant per forward under
+    // memory pressure (cache budget 0), so time dequant + GEMM together — that
+    // is exactly what real prefill does here.
+    const float tc_ms = min_ms([&] {
+        dequant(b_data, b_fp16, N, K, 0);
+        cuda::launch_cublas_gemm_fp16_fp32(a_data, b_fp16, o_data, M, K, N, /*transB=*/true, 0);
+    });
+    const float mmq_ms = min_ms([&] { mmq(a_data, b_data, o_data, M, K, N, 0); });
+
+    cudaFree(a_data);
+    cudaFree(o_data);
+    cudaFree(b_fp16);
+    cudaStreamSynchronize(0);
+
+    // 5% margin: only prefer the more memory-fragile TensorCore path when it is
+    // clearly ahead on this GPU, so run-to-run jitter cannot flip the decision.
+    const bool tc_wins = tc_ms < mmq_ms * 0.95f;
+    set_quant_matmul_policy(dt, tc_wins ? QuantMatmulPolicy::TensorCore
+                                        : QuantMatmulPolicy::MMQ);
+    const std::string msg =
+        "prefill calibration: " + std::string(quant_tc_dtype_tag(dt)) + " M=" +
+        std::to_string(M) + " N=" + std::to_string(N) + " K=" + std::to_string(K) +
+        " mmq=" + std::to_string(mmq_ms) + "ms tc=" + std::to_string(tc_ms) + "ms vram_free=" +
+        std::to_string(free_mem / (1024 * 1024)) + "MB -> " +
+        quant_matmul_policy_name(tc_wins ? QuantMatmulPolicy::TensorCore
+                                         : QuantMatmulPolicy::MMQ);
+    // Picking MMQ is a deliberate throughput trade; keep it visible by default
+    // (same policy as the execution-plan line). TC is the happy path.
+    if (tc_wins)
+        LOG_INFO(msg);
+    else
+        LOG_WARN(msg);
+    return true;
+#endif
+}
+
 QuantExecutionPlan quant_execution_plan() { return g_quant_plan; }
 
 bool kernel_autotune_eligible(const KernelProblem& problem) {
