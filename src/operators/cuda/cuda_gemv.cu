@@ -4,6 +4,8 @@
 #include "forge/cuda_kernels.h"
 #include "../cpu/common/quant_tables_iq13.h"  // iq1s_grid, iq3xxs_grid (host)
 #include <cstdlib>                            // getenv/atoi (A/B 调试开关)
+#include <mutex>                              // TQ1_0 2-bit attention repack cache
+#include <unordered_map>
 #include "forge/cuda_stream_route.h"  // CUDA Graph capture stream routing
 
 // IQ-type constant tables.
@@ -265,6 +267,84 @@ __global__ void quantize_q8_1_kernel(
     }
 }
 
+// ---- Two-component int8 activation (opt-in attention 2-bit path) ----
+// One Q8_1 plane keeps only ~8 bits of the activation (relative error ~1e-2),
+// which visibly degraded greedy output on Maple. Splitting x into
+// s_hi*q_hi + s_lo*q_lo (the second plane captures the first plane's rounding
+// residual) brings the per-element reconstruction error down to
+// ~max|x|/(127*508) (~1.5e-5) while keeping the dot on the dp4a fast path.
+// Both planes use one scale per 32 values and the same signed-max convention
+// as quantize_q8_1_kernel.
+__global__ void quantize_q8_1_i8x2_kernel(const float* __restrict__ x,
+                                          block_q8_1_gemv* __restrict__ hi,
+                                          block_q8_1_gemv* __restrict__ lo, int K, int M) {
+    const int subs = (K + 31) / 32;
+    const int bi = blockIdx.x * blockDim.x + threadIdx.x;
+    if (bi >= M * subs) return;
+    const int row = bi / subs;
+    const int s = bi - row * subs;
+    const int base = s * 32;
+    const int n_el = min(32, K - base);
+    const float* xr = x + (size_t)row * K + base;
+
+    float amax = 0.0f, mx = 0.0f;
+    for (int j = 0; j < n_el; ++j) {
+        const float ax = fabsf(xr[j]);
+        if (ax > amax) {
+            amax = ax;
+            mx = xr[j];
+        }
+    }
+    block_q8_1_gemv& hb = hi[bi];
+    block_q8_1_gemv& lb = lo[bi];
+    if (amax == 0.0f) {
+        hb.ds = make_float2(0.0f, 0.0f);
+        lb.ds = make_float2(0.0f, 0.0f);
+        for (int j = 0; j < 32; ++j) {
+            hb.qs[j] = 0;
+            lb.qs[j] = 0;
+        }
+        return;
+    }
+
+    const float isc = -127.0f / mx;
+    const float dh = 1.0f / isc;
+    float rmax = 0.0f, rmx = 0.0f;
+    for (int j = 0; j < 32; ++j) {
+        if (j < n_el) {
+            const int q = __float2int_rn(fminf(fmaxf(isc * xr[j], -127.0f), 127.0f));
+            hb.qs[j] = static_cast<int8_t>(q);
+            const float r = xr[j] - dh * static_cast<float>(q);
+            const float ar = fabsf(r);
+            if (ar > rmax) {
+                rmax = ar;
+                rmx = r;
+            }
+        } else {
+            hb.qs[j] = 0;
+        }
+    }
+    hb.ds = make_float2(dh, 0.0f);
+    if (rmax == 0.0f) {
+        lb.ds = make_float2(0.0f, 0.0f);
+        for (int j = 0; j < 32; ++j) lb.qs[j] = 0;
+        return;
+    }
+    const float isl = -127.0f / rmx;
+    const float dl = 1.0f / isl;
+    for (int j = 0; j < 32; ++j) {
+        if (j < n_el) {
+            const int q = __float2int_rn(fminf(fmaxf(isc * xr[j], -127.0f), 127.0f));
+            const float r = xr[j] - dh * static_cast<float>(q);
+            lb.qs[j] = static_cast<int8_t>(
+                __float2int_rn(fminf(fmaxf(isl * r, -127.0f), 127.0f)));
+        } else {
+            lb.qs[j] = 0;
+        }
+    }
+    lb.ds = make_float2(dl, 0.0f);
+}
+
 // ============================================================================
 // Phase 11-B4: shared-x quantization slot
 // ============================================================================
@@ -290,6 +370,19 @@ struct SharedXSlot {
 
 SharedXSlot g_shared_x;
 
+// Two-plane int8 activation slot for the opt-in attention 2-bit path. Draws
+// from the same scratch block as g_shared_x, so preparing either one
+// invalidates the other.
+struct I8X2Slot {
+    const float* src = nullptr;
+    int K = 0;
+    int M = 0;
+    int uses_left = 0;
+    block_q8_1_gemv* hi = nullptr;
+    block_q8_1_gemv* lo = nullptr;
+};
+I8X2Slot g_shared_x_i8x2;
+
 }  // namespace
 
 void gemv_prepare_shared_x(const float* x, int K, int M, int uses, cudaStream_t stream) {
@@ -305,6 +398,8 @@ void gemv_prepare_shared_x(const float* x, int K, int M, int uses, cudaStream_t 
     g_shared_x.M = M;
     g_shared_x.uses_left = uses;
     g_shared_x.q8 = buf;
+    g_shared_x_i8x2.uses_left = 0;  // scratch buffer was rewritten
+    g_shared_x_i8x2.src = nullptr;
 }
 
 // Returns the quantized x for this launcher: either the shared slot (consuming
@@ -319,6 +414,8 @@ block_q8_1_gemv* gemv_take_x_q8(const float* x, int K, int M, cudaStream_t strea
     }
     g_shared_x.uses_left = 0;
     g_shared_x.src = nullptr;
+    g_shared_x_i8x2.uses_left = 0;
+    g_shared_x_i8x2.src = nullptr;
 
     const int num_q8_blocks = (K + 31) / 32;
     const int nb = (K + 255) / 256;
@@ -329,6 +426,43 @@ block_q8_1_gemv* gemv_take_x_q8(const float* x, int K, int M, cudaStream_t strea
     const int q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
     quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, M);
     return x_q8;
+}
+
+void gemv_prepare_shared_x_i8x2(const float* x, int K, int M, int uses, cudaStream_t stream) {
+    const int subs = (K + 31) / 32;
+    const size_t nblk = static_cast<size_t>(M) * subs;
+    auto* base = static_cast<block_q8_1_gemv*>(
+        scratch_pool().ensure(2 * nblk * sizeof(block_q8_1_gemv)));
+    auto* hi = base;
+    auto* lo = base + nblk;
+    const int q8_threads = 256;
+    const int blocks = (static_cast<int>(nblk) + q8_threads - 1) / q8_threads;
+    quantize_q8_1_i8x2_kernel<<<blocks, q8_threads, 0, stream>>>(x, hi, lo, K, M);
+    g_shared_x.uses_left = 0;  // scratch buffer was rewritten
+    g_shared_x.src = nullptr;
+    g_shared_x_i8x2.src = x;
+    g_shared_x_i8x2.K = K;
+    g_shared_x_i8x2.M = M;
+    g_shared_x_i8x2.uses_left = uses;
+    g_shared_x_i8x2.hi = hi;
+    g_shared_x_i8x2.lo = lo;
+}
+
+// Returns the two activation planes for this launcher: the shared slot (when it
+// matches and still has uses left) or a fresh quantization of x.
+static void take_x_i8x2(const float* x, int K, int M, cudaStream_t stream,
+                        const block_q8_1_gemv** hi, const block_q8_1_gemv** lo) {
+    if (g_shared_x_i8x2.uses_left > 0 && g_shared_x_i8x2.src == x &&
+        g_shared_x_i8x2.K == K && g_shared_x_i8x2.M == M) {
+        --g_shared_x_i8x2.uses_left;
+        if (g_shared_x_i8x2.uses_left == 0) g_shared_x_i8x2.src = nullptr;
+    } else {
+        g_shared_x_i8x2.uses_left = 0;
+        g_shared_x_i8x2.src = nullptr;
+        gemv_prepare_shared_x_i8x2(x, K, M, 0, stream);
+    }
+    *hi = g_shared_x_i8x2.hi;
+    *lo = g_shared_x_i8x2.lo;
 }
 
 // Q3_K × Q8_1 GEMV kernel: one warp per output row
@@ -582,6 +716,180 @@ void launch_gemv_tq1_0_batch(const float* x, const void* q_weight, float* out, i
     const int blocks = (warps + warps_per_block - 1) / warps_per_block;
     gemv_tq1_0_kernel<<<dim3(blocks, M), threads, 0, stream>>>(
         x, static_cast<const uint8_t*>(q_weight), out, K, N, M);
+}
+
+// ---- TQ1_0 2-bit repack + two-plane int8 GEMV (Maple attention projections)
+// ----
+// Native TQ1_0 blocks are base-3 packed (52 digit bytes + fp16 scale), which
+// costs ~5 instructions per weight element. At -ngl 99 the attention
+// projections are the largest remaining decode kernel, and their weights are
+// only ~53 MB, so repacking JUST them to 2-bit codes (68 B per 256 weights)
+// costs ~67 MB of VRAM instead of the ~900 MB a full-model repack needs.
+// Layout per 256-trit block: 64 code bytes + fp16 scale + 2 pad bytes (keeps
+// every uint32 load 4-byte aligned). Within a 32-trit sub-block, byte m holds
+// the trits {16*(m/4) + 4*p + (m%4)} in code field p, so `((word >> 2p) &
+// 0x03030303) - 1` expands to four consecutive trits and maps directly to the
+// natural-order activation sub-block. The dot runs on dp4a against two int8
+// activation planes (see quantize_q8_1_i8x2_kernel) so the short decode feeds
+// the 4-way MAC instead of a scalar FP32 multiply-add.
+// Packs are cached per device weight pointer and built on first use.
+namespace {
+
+__device__ __forceinline__ int tq1_trit_ref(const uint8_t* __restrict__ blk, int j) {
+    const int kPow3[6] = {1, 3, 9, 27, 81, 243};
+    int byte, level;
+    if (j < 160) {
+        byte = j & 31;
+        level = j >> 5;
+    } else if (j < 240) {
+        const int r = j - 160;
+        byte = 32 + (r & 15);
+        level = r >> 4;
+    } else {
+        const int r = j - 240;
+        byte = 48 + (r & 3);
+        level = r >> 2;
+    }
+    const uint8_t q = static_cast<uint8_t>(blk[byte] * kPow3[level]);
+    return static_cast<int>((static_cast<uint16_t>(q) * 3u) >> 8) - 1;
+}
+
+constexpr int kTq1PackedBS = 68;  // 64 code bytes + fp16 scale + 2 pad
+constexpr size_t kTq1PackCapBytes = size_t(96) << 20;
+constexpr int64_t kTq1PackMaxElems = int64_t(8) << 20;  // per-tensor guard
+
+__global__ void tq1_0_repack_kernel(const uint8_t* __restrict__ src,
+                                    uint8_t* __restrict__ dst, int64_t nblocks) {
+    const int64_t b = static_cast<int64_t>(blockIdx.x);
+    if (b >= nblocks) return;
+    const uint8_t* blk = src + b * 54;
+    uint8_t* out = dst + b * kTq1PackedBS;
+    for (int t = threadIdx.x; t < 64; t += blockDim.x) {
+        const int sub = t >> 3;
+        const int m = t & 7;
+        const int base = (m >> 2) * 16 + (m & 3);  // word half + byte position
+        int code = 0;
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int trit = tq1_trit_ref(blk, sub * 32 + base + 4 * p);
+            code |= (trit + 1) << (2 * p);
+        }
+        out[t] = static_cast<uint8_t>(code);
+    }
+    if (threadIdx.x == 0) {
+        memcpy(out + 64, blk + 52, 2);
+        out[66] = 0;
+        out[67] = 0;
+    }
+}
+
+std::mutex g_tq1_pack_mu;
+std::unordered_map<const void*, void*> g_tq1_packs;
+size_t g_tq1_pack_bytes = 0;
+
+}  // namespace
+
+const void* tq1_0_2bit_get(const void* weight, int64_t numel, int K, cudaStream_t stream) {
+    if (!weight || numel <= 0 || numel > kTq1PackMaxElems || K % 256 != 0 || numel % 256 != 0)
+        return nullptr;
+    // Opt-in: the pack is exact (trit values + fp16 scale copied verbatim) and
+    // the two int8 activation planes are close enough to FP32 to keep greedy
+    // output aligned in practice, but the pack costs ~67 MB of VRAM and is
+    // built on first use. Gated until the default-on VRAM budget is settled.
+    static const bool enabled = (std::getenv("FORGE_ATTN_REPACK") != nullptr);
+    if (!enabled) return nullptr;
+
+    const int64_t nblocks = numel / 256;
+    const size_t bytes = static_cast<size_t>(nblocks) * kTq1PackedBS;
+    std::lock_guard<std::mutex> lock(g_tq1_pack_mu);
+    auto it = g_tq1_packs.find(weight);
+    if (it != g_tq1_packs.end()) return it->second;
+    if (g_tq1_pack_bytes + bytes > kTq1PackCapBytes) return nullptr;
+
+    void* buf = nullptr;
+    if (cudaMalloc(&buf, bytes) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return nullptr;
+    }
+    stream = ::forge::cuda::route(stream);
+    tq1_0_repack_kernel<<<static_cast<unsigned>(nblocks), 64, 0, stream>>>(
+        static_cast<const uint8_t*>(weight), static_cast<uint8_t*>(buf), nblocks);
+    if (cudaGetLastError() != cudaSuccess) {
+        cudaFree(buf);
+        (void)cudaGetLastError();
+        return nullptr;
+    }
+    g_tq1_packs.emplace(weight, buf);
+    g_tq1_pack_bytes += bytes;
+    return buf;
+}
+
+__global__ void gemv_tq1_0_2bit_i8x2_kernel(const block_q8_1_gemv* __restrict__ hi,
+                                            const block_q8_1_gemv* __restrict__ lo,
+                                            const uint8_t* __restrict__ q_weight,
+                                            float* __restrict__ out, int M, int K, int N) {
+    constexpr int BE = 256;
+    const int num_blocks = (K + BE - 1) / BE;
+    const int m = blockIdx.y;
+    if (m >= M) return;
+    const int lane = threadIdx.x & 31;
+    const int row_in_warp = lane / kTQ1LanesPerRow;
+    const int lane_in_row = lane % kTQ1LanesPerRow;
+    const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int row = warp * kTQ1RowsPerWarp + row_in_warp;
+    if (row >= N) return;  // whole 8-lane subgroup shares one row
+
+    const unsigned mask = ((1u << kTQ1LanesPerRow) - 1u) << (row_in_warp * kTQ1LanesPerRow);
+    const uint8_t* row_ptr = q_weight + (size_t)row * num_blocks * kTq1PackedBS;
+    // Activation planes are laid out row-major [M][K/32] like the slot.
+    const size_t m_off = (size_t)m * ((K + 31) / 32);
+    float sum = 0.0f;
+    for (int bi = lane_in_row; bi < num_blocks; bi += kTQ1LanesPerRow) {
+        const uint8_t* blk = row_ptr + (size_t)bi * kTq1PackedBS;
+        uint16_t d_bits;
+        memcpy(&d_bits, blk + 64, 2);
+        const float d = __half2float(reinterpret_cast<const __half&>(d_bits));
+        const block_q8_1_gemv* hb = hi + m_off + (size_t)bi * 8;
+        const block_q8_1_gemv* lb = lo + m_off + (size_t)bi * 8;
+        float bs = 0.0f;
+#pragma unroll
+        for (int sub = 0; sub < 8; ++sub) {
+            const uint32_t w0 = *reinterpret_cast<const uint32_t*>(blk + sub * 8);
+            const uint32_t w1 = *reinterpret_cast<const uint32_t*>(blk + sub * 8 + 4);
+            const int* ah = reinterpret_cast<const int*>(hb[sub].qs);
+            const int* al = reinterpret_cast<const int*>(lb[sub].qs);
+            const float dh = hb[sub].ds.x;
+            const float dl = lb[sub].ds.x;
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const int t0 =
+                    __vsubss4(static_cast<int>((w0 >> (2 * p)) & 0x03030303u), 0x01010101);
+                const int t1 =
+                    __vsubss4(static_cast<int>((w1 >> (2 * p)) & 0x03030303u), 0x01010101);
+                const int dot_h = __dp4a(t0, ah[p], __dp4a(t1, ah[4 + p], 0));
+                const int dot_l = __dp4a(t0, al[p], __dp4a(t1, al[4 + p], 0));
+                bs += dh * static_cast<float>(dot_h) + dl * static_cast<float>(dot_l);
+            }
+        }
+        sum += d * bs;
+    }
+#pragma unroll
+    for (int off = kTQ1LanesPerRow / 2; off > 0; off >>= 1)
+        sum += __shfl_down_sync(mask, sum, off, kTQ1LanesPerRow);
+    if (lane_in_row == 0) out[(size_t)m * N + row] = sum;
+}
+
+void launch_gemv_tq1_0_2bit(const float* x, const void* packed, float* out, int M, int K, int N,
+                            cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);
+    const block_q8_1_gemv* hi = nullptr;
+    const block_q8_1_gemv* lo = nullptr;
+    take_x_i8x2(x, K, M, stream, &hi, &lo);
+    constexpr int warps_per_block = 8;
+    const int warps = (N + kTQ1RowsPerWarp - 1) / kTQ1RowsPerWarp;
+    const int blocks = (warps + warps_per_block - 1) / warps_per_block;
+    gemv_tq1_0_2bit_i8x2_kernel<<<dim3(blocks, M), warps_per_block * 32, 0, stream>>>(
+        hi, lo, static_cast<const uint8_t*>(packed), out, M, K, N);
 }
 
 // Q2_K × Q8_1 GEMV kernel: one warp handles TWO output rows (16 lanes each).

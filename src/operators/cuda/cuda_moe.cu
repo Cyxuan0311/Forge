@@ -35,6 +35,12 @@ __global__ void moe_router_kernel(
     // Stage 1: softmax
     __shared__ float s_max_val;
     __shared__ float s_inv_sum;
+    // Per-block scratch: normalized scores + duplicate-suppression flags.
+    // Dynamic sizing keeps this valid for any n_expert (the launcher allocates
+    // n_expert * (sizeof(float) + 1) bytes).
+    extern __shared__ unsigned char smem_router[];
+    float* s_scores = reinterpret_cast<float*>(smem_router);
+    unsigned char* s_used = smem_router + (size_t)n_expert * sizeof(float);
 
     float my_val = (tid < n) ? s_logits[tid] : -FLT_MAX;
 
@@ -58,35 +64,64 @@ __global__ void moe_router_kernel(
     if (tid == 0) s_inv_sum = 1.0f / (my_exp + 1e-8f);
     __syncthreads();
 
-    if (tid < n) s_buf[tid] *= s_inv_sum;
-    __syncthreads();
-
-    // Stage 2: top-K selection (sequential, n_expert ≤ 256, n_expert_used ≤ 8)
-    int* s_indices = expert_indices + s * n_expert_used;
-    float* s_weights = expert_weights + s * n_expert_used;
-    __shared__ float s_inv_topk;
-
-    // Single-thread sequential selection. The per-thread variant raced on
-    // s_indices[k]: thread k read indices written by threads < k without a
-    // barrier, so the same expert was often selected twice.
-    if (tid == 0) {
-        float topk_sum = 0.0f;
-        for (int k = 0; k < n_expert_used; ++k) {
-            int best = -1;
-            float bv = -1.0f;
-            for (int e = 0; e < n_expert; ++e) {
-                bool used = false;
-                for (int j = 0; j < k; ++j)
-                    if (s_indices[j] == e) { used = true; break; }
-                if (!used && s_buf[e] > bv) { bv = s_buf[e]; best = e; }
-            }
-            s_indices[k] = best;
-            s_weights[k] = bv;
-            topk_sum += bv;
-        }
-        s_inv_topk = 1.0f / (topk_sum + 1e-8f);
+    if (tid < n) {
+        s_buf[tid] *= s_inv_sum;
+        s_scores[tid] = s_buf[tid];
+        s_used[tid] = 0;
     }
     __syncthreads();
+
+    // Stage 2: top-K selection (n_expert_used ≤ 8)
+    int* s_indices = expert_indices + s * n_expert_used;
+    float* s_weights = expert_weights + s * n_expert_used;
+    __shared__ float s_warp_val[32];  // one entry per warp (blockDim ≤ 1024)
+    __shared__ int s_warp_idx[32];
+    __shared__ float s_inv_topk;
+
+    // Each k is a block-wide max reduction: every thread scans its strided
+    // expert subset, warps reduce, then warp 0 picks the winner. The previous
+    // single-thread scan serialized ~2k dependent shared-memory loads per
+    // layer (~100 us). Tie-break (strict '>', lowest index wins) and the k
+    // order are unchanged, so indices/weights remain bit-identical.
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int nwarps = (blockDim.x + 31) >> 5;
+    float topk_sum = 0.0f;
+    for (int k = 0; k < n_expert_used; ++k) {
+        int best = -1;
+        float bv = -1.0f;
+        for (int e = tid; e < n; e += blockDim.x) {
+            if (s_used[e]) continue;
+            const float v = s_scores[e];
+            if (v > bv) { bv = v; best = e; }
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_down_sync(0xFFFFFFFFu, bv, off);
+            const int oi = __shfl_down_sync(0xFFFFFFFFu, best, off);
+            if (ov > bv || (ov == bv && oi >= 0 && (best < 0 || oi < best))) {
+                bv = ov;
+                best = oi;
+            }
+        }
+        if (lane == 0) { s_warp_val[warp] = bv; s_warp_idx[warp] = best; }
+        __syncthreads();
+        if (tid == 0) {
+            float fb = -1.0f;
+            int fi = -1;
+            for (int w = 0; w < nwarps; ++w) {
+                const float v = s_warp_val[w];
+                const int i = s_warp_idx[w];
+                if (v > fb || (v == fb && i >= 0 && (fi < 0 || i < fi))) { fb = v; fi = i; }
+            }
+            if (fi < 0) fi = 0;  // unreachable: every score is finite
+            s_indices[k] = fi;
+            s_weights[k] = fb;
+            s_used[fi] = 1;
+            topk_sum += fb;
+            s_inv_topk = 1.0f / (topk_sum + 1e-8f);
+        }
+        __syncthreads();
+    }
 
     // Stage 3: renormalize top-K weights
     if (tid < n_expert_used) s_weights[tid] *= s_inv_topk;
@@ -98,8 +133,11 @@ void launch_moe_router(
     cudaStream_t stream)
 {
     stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
-    int threads = min(n_expert, 256);
-    moe_router_kernel<<<seq_len, threads, 0, stream>>>(
+    // Whole warps only: the top-K block reduction shuffles full masks, so a
+    // partial last warp would shuffle lanes that never launched.
+    const int threads = min(((max(n_expert, 32) + 31) / 32) * 32, 256);
+    const size_t smem = (size_t)n_expert * (sizeof(float) + 1);
+    moe_router_kernel<<<seq_len, threads, smem, stream>>>(
         logits, expert_indices, expert_weights, softmax_buf,
         n_expert, n_expert_used, seq_len);
 }
@@ -462,6 +500,125 @@ __device__ __forceinline__ float moe_dot_q8_1<DataType::TQ1_0>(
     return d * sum;
 }
 
+// ============================================================================
+// Maple TQ1_0 row-parallel decode (MoE experts)
+// ============================================================================
+// The generic slot kernels put one warp on one row, so only nblk (= K/256) of
+// the 32 lanes are active: 8/32 for gate/up (K=2048) and 2/32 for down
+// (K=512). TQ1_0 blocks are independent, so one lane can own one block while a
+// warp covers 32/NBLK rows at once. The trit index j stays warp-uniform
+// (compile time inside moe_dot_q8_1<TQ1_0>), so the level decode stays
+// branch-free and fully unrolled. Splitting one block across lanes was tried
+// and rejected: every lane then needs its own runtime (j -> byte/level)
+// mapping, which diverges and loses the constant folding.
+template <int NBLK>
+__global__ void moe_gateup_tq1_rows_kernel(
+    const block_q8_1_gemv* __restrict__ x_q8, const uint8_t* __restrict__ q_gate,
+    const uint8_t* __restrict__ q_up, float* __restrict__ out_gate,
+    float* __restrict__ out_up, const int* __restrict__ expert_indices, int N, int n_expert_used,
+    int n_tokens, int num_q8_blocks, int rows_per_block) {
+    constexpr int BS = 54;
+    const int slot = blockIdx.x;
+    const int chunk = blockIdx.y;
+    if (slot >= n_tokens * n_expert_used) return;
+
+    const int token = slot / n_expert_used;
+    const int expert = expert_indices[slot];
+    const block_q8_1_gemv* x_row = x_q8 + (size_t)token * num_q8_blocks;
+    const uint8_t* g_base = q_gate + (size_t)expert * N * NBLK * BS;
+    const uint8_t* u_base = q_up + (size_t)expert * N * NBLK * BS;
+
+    constexpr int RPW = 32 / NBLK;  // rows covered by one warp
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int row_in_warp = lane / NBLK;
+    const int blk = lane % NBLK;  // this lane's 256-trit block
+    const unsigned rmask = ((1u << NBLK) - 1u) << (row_in_warp * NBLK);
+
+    const int row = chunk * rows_per_block + warp * RPW + row_in_warp;
+    const bool active = row < N;
+    const size_t off = (size_t)(active ? row : 0) * NBLK * BS;
+
+    float sg = moe_dot_q8_1<DataType::TQ1_0>(g_base + off, blk, x_row);
+    float su = moe_dot_q8_1<DataType::TQ1_0>(u_base + off, blk, x_row);
+#pragma unroll
+    for (int o = NBLK / 2; o > 0; o >>= 1) {
+        sg += __shfl_down_sync(rmask, sg, o, NBLK);
+        su += __shfl_down_sync(rmask, su, o, NBLK);
+    }
+    if (active && blk == 0) {
+        out_gate[(size_t)slot * N + row] = sg;
+        out_up[(size_t)slot * N + row] = su;
+    }
+}
+
+template <int NBLK>
+__global__ void moe_down_tq1_rows_kernel(
+    const block_q8_1_gemv* __restrict__ x_q8, const uint8_t* __restrict__ q_down,
+    float* __restrict__ out, const int* __restrict__ expert_indices,
+    const float* __restrict__ expert_weights, int N, int n_expert_used, int n_tokens,
+    int num_q8_blocks, int rows_per_block) {
+    constexpr int BS = 54;
+    const int token = blockIdx.x;
+    const int chunk = blockIdx.y;
+    if (token >= n_tokens) return;
+
+    constexpr int RPW = 32 / NBLK;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int row_in_warp = lane / NBLK;
+    const int blk = lane % NBLK;
+    const unsigned rmask = ((1u << NBLK) - 1u) << (row_in_warp * NBLK);
+
+    const int row = chunk * rows_per_block + warp * RPW + row_in_warp;
+    const bool active = row < N;
+
+    float acc = 0.0f;
+    // Slot order and the per-slot reduction are unchanged, so the weighted
+    // accumulation keeps the generic kernel's structure.
+    for (int k = 0; k < n_expert_used; ++k) {
+        const int slot = token * n_expert_used + k;
+        const int expert = expert_indices[slot];
+        const uint8_t* row_ptr = q_down + ((size_t)expert * N + (active ? row : 0)) * NBLK * BS;
+        const block_q8_1_gemv* x_slot = x_q8 + (size_t)slot * num_q8_blocks;
+        float s = moe_dot_q8_1<DataType::TQ1_0>(row_ptr, blk, x_slot);
+#pragma unroll
+        for (int o = NBLK / 2; o > 0; o >>= 1) s += __shfl_down_sync(rmask, s, o, NBLK);
+        if (blk == 0) acc += expert_weights[slot] * s;
+    }
+    if (active && blk == 0) out[(size_t)token * N + row] = acc;
+}
+
+// Row packing needs a power-of-two block count; anything else (or > 32
+// blocks per row) stays on the generic warp-per-row kernel.
+static inline bool tq1_rows_ok(int nblk) {
+    return nblk > 0 && nblk <= 32 && (nblk & (nblk - 1)) == 0;
+}
+
+template <int NBLK>
+static void launch_gateup_tq1_rows(const block_q8_1_gemv* x_q8, const uint8_t* g,
+                                   const uint8_t* u, float* og, float* ou, const int* indices,
+                                   int N, int n_expert_used, int n_tokens, int num_q8_blocks,
+                                   int slots, int warps, cudaStream_t stream) {
+    const int rpb = (32 / NBLK) * warps;
+    const int chunks = (N + rpb - 1) / rpb;
+    dim3 grid(slots, chunks);
+    moe_gateup_tq1_rows_kernel<NBLK><<<grid, warps * 32, 0, stream>>>(
+        x_q8, g, u, og, ou, indices, N, n_expert_used, n_tokens, num_q8_blocks, rpb);
+}
+
+template <int NBLK>
+static void launch_down_tq1_rows(const block_q8_1_gemv* x_q8, const uint8_t* w, float* out,
+                                 const int* indices, const float* weights, int N,
+                                 int n_expert_used, int n_tokens, int num_q8_blocks, int tokens,
+                                 int warps, cudaStream_t stream) {
+    const int rpb = (32 / NBLK) * warps;
+    const int chunks = (N + rpb - 1) / rpb;
+    dim3 grid(tokens, chunks);
+    moe_down_tq1_rows_kernel<NBLK><<<grid, warps * 32, 0, stream>>>(
+        x_q8, w, out, indices, weights, N, n_expert_used, n_tokens, num_q8_blocks, rpb);
+}
+
 template <>
 __device__ __forceinline__ float moe_dot_q8_1<DataType::IQ2_XS>(
     const uint8_t* __restrict__ row_ptr, int bi,
@@ -746,6 +903,32 @@ void launch_moe_expert_gateup_slots(const float* x, const void* q_gate, const vo
     const int threads = warps_per_block * 32;
     int chunks = (N + rows_per_block - 1) / rows_per_block;
     dim3 grid(n_tokens * n_expert_used, chunks);
+    if constexpr (DT == DataType::TQ1_0) {
+        // Row-parallel ternary decode: one lane per 256-trit block, so a warp
+        // covers 32/nblk rows (4 rows at K=2048) instead of running 8/32 lanes
+        // on a single row.
+        const int nblk = (K + 255) / 256;
+        if (tq1_rows_ok(nblk)) {
+            const auto* g = static_cast<const uint8_t*>(q_gate);
+            const auto* u = static_cast<const uint8_t*>(q_up);
+            const int slots = n_tokens * n_expert_used;
+#define FORGE_LAUNCH_GATEUP_TQ1(NB)                                                        \
+    launch_gateup_tq1_rows<NB>(x_q8, g, u, out_gate, out_up, expert_indices, N,            \
+                               n_expert_used, n_tokens, num_q8_blocks, slots,              \
+                               warps_per_block, stream)
+            switch (nblk) {
+            case 1: FORGE_LAUNCH_GATEUP_TQ1(1); break;
+            case 2: FORGE_LAUNCH_GATEUP_TQ1(2); break;
+            case 4: FORGE_LAUNCH_GATEUP_TQ1(4); break;
+            case 8: FORGE_LAUNCH_GATEUP_TQ1(8); break;
+            case 16: FORGE_LAUNCH_GATEUP_TQ1(16); break;
+            case 32: FORGE_LAUNCH_GATEUP_TQ1(32); break;
+            default: break;
+            }
+#undef FORGE_LAUNCH_GATEUP_TQ1
+            return;
+        }
+    }
     moe_expert_gateup_slots_kernel<DT><<<grid, threads, 0, stream>>>(
         x_q8, static_cast<const uint8_t*>(q_gate), static_cast<const uint8_t*>(q_up), out_gate,
         out_up, expert_indices, K, N, n_expert, n_expert_used, n_tokens, num_q8_blocks,
@@ -775,6 +958,29 @@ void launch_moe_expert_down_slots(const float* x, const void* q_down, float* out
     const int threads = warps_per_block * 32;
     int chunks = (N + rows_per_block - 1) / rows_per_block;
     dim3 grid(n_tokens, chunks);
+    if constexpr (DT == DataType::TQ1_0) {
+        // Row-parallel ternary decode: K=512 gives 2 blocks/row, so a warp
+        // covers 16 rows at once instead of using 2/32 lanes on one row.
+        const int nblk = (K + 255) / 256;
+        if (tq1_rows_ok(nblk)) {
+            const auto* w = static_cast<const uint8_t*>(q_down);
+#define FORGE_LAUNCH_DOWN_TQ1(NB)                                                          \
+    launch_down_tq1_rows<NB>(x_q8, w, out, expert_indices, expert_weights, N,              \
+                             n_expert_used, n_tokens, num_q8_blocks, n_tokens,             \
+                             warps_per_block, stream)
+            switch (nblk) {
+            case 1: FORGE_LAUNCH_DOWN_TQ1(1); break;
+            case 2: FORGE_LAUNCH_DOWN_TQ1(2); break;
+            case 4: FORGE_LAUNCH_DOWN_TQ1(4); break;
+            case 8: FORGE_LAUNCH_DOWN_TQ1(8); break;
+            case 16: FORGE_LAUNCH_DOWN_TQ1(16); break;
+            case 32: FORGE_LAUNCH_DOWN_TQ1(32); break;
+            default: break;
+            }
+#undef FORGE_LAUNCH_DOWN_TQ1
+            return;
+        }
+    }
     moe_expert_down_slots_kernel<DT><<<grid, threads, 0, stream>>>(
         x_q8, static_cast<const uint8_t*>(q_down), out, expert_indices, expert_weights, K, N,
         n_expert, n_expert_used, n_tokens, num_q8_blocks, rows_per_block);

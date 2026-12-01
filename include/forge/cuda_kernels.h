@@ -848,10 +848,11 @@ void launch_dequant_f16_matrix(const void* q_data, float* out, int num_rows, int
 
 // Graph-capture KV row write (decode, seq_len == 1): writes the K/V rows into
 // their stores. dtype_code = static_cast<int>(KVCacheDType): 0 = FP32 store,
-// 1 = F16 store (+ FP32 mirror, single-kernel round-trip). The write row is
+// 1 = F16 store (+ FP32 mirror, single-kernel round-trip), 3 = Q4_0 store
+// (+ FP32 mirror, single-kernel round-trip). The write row is
 // taken from *dev_pos when non-null (graph replay), else from host_row (plain
 // execute path). k_mirror/v_mirror may be null (FP32 stores have no separate
-// mirror; attention reads the store tensor directly).
+// mirror; attention reads the store tensor directly); Q4_0 requires both.
 void launch_kv_rows_write(const float* k_row, const float* v_row, void* k_store, void* v_store,
                           void* k_mirror, void* v_mirror, const int64_t* dev_pos, int64_t host_row,
                           int kv_dim, int max_rows, int dtype_code, cudaStream_t stream = 0);
@@ -923,6 +924,15 @@ void launch_fused_flash_attention_gqa_decode_q4_0(const float* Q, const void* q_
                                                   int num_kv_heads, int head_dim, size_t q_row_size,
                                                   const float* mask_row = nullptr,
                                                   cudaStream_t stream = 0);
+
+// Graph-capture variant of the Q4_0 decode kernel: kv_len comes from the
+// device-side dynamic param buffer, so graph replay tracks KV growth. Reads the
+// same contiguous Q4_0 store as the imperative decode path, keeping the graph
+// bit-identical to it.
+void launch_fused_flash_attention_gqa_decode_q4_0_dyn(
+    const float* Q, const void* q_K, const void* q_V, float* O, int kv_len, int num_heads,
+    int num_kv_heads, int head_dim, size_t q_row_size, const float* mask_row,
+    cudaStream_t stream, const int64_t* dev_kvlen);
 
 void launch_fused_flash_attention_gqa_decode_f16(const float* Q, const void* q_K, const void* q_V,
                                                  float* O, int kv_len, int num_heads,
@@ -1283,6 +1293,17 @@ void launch_ssm_silu_split(const float* conv_out, float* q, float* k, float* v, 
 
 void launch_ssm_per_head_l2norm(float* data, int seq_len, int num_heads, int head_dim, float eps,
                                 cudaStream_t stream = 0);
+
+// Decode-only (seq_len == 1) single-launch SSM prologue: preprocess + causal
+// conv1d + SiLU split + per-head L2 norm. Bit-identical to the four standalone
+// kernels. Requires head_dim == key_dim/num_k_heads == value_dim/num_v_heads,
+// head_dim >= num_v_heads and 2 <= d_conv <= 8.
+void launch_ssm_pre_conv_fused(const float* x, const float* conv_w, float* conv_state, float* y,
+                               const float* alpha, const float* beta, const float* dt_bias,
+                               const float* ssm_a, float* gate_out, float* beta_out, float* q,
+                               float* k, float* v, int num_k_heads, int num_v_heads, int head_dim,
+                               int key_dim, int value_dim, int d_conv, int conv_channels, float eps,
+                               cudaStream_t stream = 0);
 
 void launch_ssm_gated_delta_net(const float* q, const float* k, const float* v, const float* gate,
                                 const float* beta, float* ssm_state, float* output, int seq_len,

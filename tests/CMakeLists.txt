@@ -166,6 +166,15 @@ forge_link_native(forge-f16-gemv-test)
 target_include_directories(forge-f16-gemv-test PRIVATE ${PROJECT_SOURCE_DIR})
 add_test(NAME f16-gemv COMMAND forge-f16-gemv-test)
 
+# Fused TQ1_0 (Maple ternary) x FP32 GEMV on CPU. Pins the level-major byte
+# mapping and the 54-byte block tail against a scalar dequant reference, both
+# through the raw kernel and matmul_transB. Run with FORGE_NO_TQ1_FUSED=1 to
+# check the generic fallback against the same reference.
+add_executable(forge-tq1-0-gemv-test test_tq1_0_gemv.cpp)
+forge_link_native(forge-tq1-0-gemv-test)
+target_include_directories(forge-tq1-0-gemv-test PRIVATE ${PROJECT_SOURCE_DIR})
+add_test(NAME tq1-0-gemv COMMAND forge-tq1-0-gemv-test)
+
 # Hadamard activation rotation (Phase 5): orthonormality, self-inverse,
 # dot-product preservation, and the full attention identity on CPU and CUDA.
 add_executable(forge-attn-rot-test test_attn_rot.cpp)

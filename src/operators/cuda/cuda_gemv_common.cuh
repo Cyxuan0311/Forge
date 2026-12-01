@@ -490,7 +490,83 @@ static __device__ __forceinline__ int ptq1_0_trit_at(const uint8_t* db, int e) {
     return static_cast<int>((static_cast<uint16_t>(q) * 3u) >> 8) - 1;
 }
 
+// SWAR trit decode: four consecutive digit bytes that sit at ONE level decode
+// into four int8 trits packed in one int32, entirely in registers.
+//
+// Per byte the reference formula is
+//   q = (uint8_t)(b * 3^level);  trit = ((uint16_t)q * 3 >> 8) - 1
+// which is a per-byte function, so it decomposes into 16-bit lanes: put bytes
+// {0,2} in lanes of `a` and {1,3} in lanes of `c`, multiply, mask the low byte
+// of each lane, then take bits 8..9 (== q*3 >> 8) of each lane. `__byte_perm`
+// then gathers the four low bytes in element order.
+//
+// Bench on the 4050: the decode is instruction-issue bound (109 GB/s decode vs
+// 183 GB/s for the same 28B access pattern with trivial arithmetic), and a
+// shared-memory LUT made it WORSE (60 GB/s) because the dependent LDS latency
+// and bank conflicts cost more than the ALU it replaced.
+static __device__ __forceinline__ int32_t ptq1_0_trits4_swar(uint32_t b4, int level) {
+    constexpr int kPow3[5] = {1, 3, 9, 27, 81};
+    const uint32_t k = static_cast<uint32_t>(kPow3[level]);
+    const uint32_t a = b4 & 0x00FF00FFu;          // bytes 0 and 2 as 16-bit lanes
+    const uint32_t c = (b4 >> 8) & 0x00FF00FFu;   // bytes 1 and 3
+    // __vsub2 is a per-16-bit-lane subtract: a plain `- 0x00010001` borrows from
+    // lane 1 when lane 0 underflows (digit 0 -> -1), corrupting its trit.
+    constexpr uint32_t kOne = 0x00010001u;
+    const uint32_t ta =
+        __vsub2(((((a * k) & 0x00FF00FFu) * 3u >> 8) & 0x00030003u), kOne);
+    const uint32_t tc =
+        __vsub2(((((c * k) & 0x00FF00FFu) * 3u >> 8) & 0x00030003u), kOne);
+    // ta lanes -> trits 0,2; tc lanes -> trits 1,3. Gather x.b0, y.b0, x.b2, y.b2.
+    return static_cast<int32_t>(__byte_perm(ta, tc, 0x6240));
+}
+
 static __device__ __forceinline__ float vec_dot_ptq1_0_q8_1(
+    const uint8_t* __restrict__ block_ptr,
+    const block_q8_1_gemv* __restrict__ bq8_1)
+{
+    uint16_t d_bits;
+    memcpy(&d_bits, block_ptr + 26, sizeof(uint16_t));
+    const float d = __half2float(reinterpret_cast<const __half&>(d_bits));
+
+    int sumi[4] = {0, 0, 0, 0};
+    // e < 120: the four elements of each group are four CONSECUTIVE digit bytes
+    // at a single level, so one 32-bit load + one SWAR decode handles them.
+#pragma unroll
+    for (int e = 0; e < 120; e += 4) {
+        int byte0, level;
+        if (e < 80) {
+            byte0 = e % 16;
+            level = e / 16;
+        } else {
+            const int r = e - 80;
+            byte0 = 16 + (r % 8);
+            level = r / 8;
+        }
+        uint32_t b4;
+        memcpy(&b4, block_ptr + byte0, sizeof(uint32_t));
+        const int32_t packed = ptq1_0_trits4_swar(b4, level);
+        const int sb = e / 32;
+        sumi[sb] += forge::cuda::forge_dp4a(packed, get_int_b4(bq8_1[sb].qs, (e % 32) / 4), 0);
+    }
+    // e = 120..127: only bytes 24/25 remain and levels alternate within a
+    // four-element group, so decode these with the scalar reference.
+#pragma unroll
+    for (int e = 120; e < 128; e += 4) {
+        const int sb = 3;
+        const int32_t packed =
+            static_cast<int32_t>(static_cast<uint8_t>(ptq1_0_trit_at(block_ptr, e + 0))) |
+            (static_cast<int32_t>(static_cast<uint8_t>(ptq1_0_trit_at(block_ptr, e + 1))) << 8) |
+            (static_cast<int32_t>(static_cast<uint8_t>(ptq1_0_trit_at(block_ptr, e + 2))) << 16) |
+            (static_cast<int32_t>(static_cast<uint8_t>(ptq1_0_trit_at(block_ptr, e + 3))) << 24);
+        sumi[sb] += forge::cuda::forge_dp4a(packed, get_int_b4(bq8_1[sb].qs, (e % 32) / 4), 0);
+    }
+    return d * (bq8_1[0].ds.x * sumi[0] + bq8_1[1].ds.x * sumi[1] +
+                bq8_1[2].ds.x * sumi[2] + bq8_1[3].ds.x * sumi[3]);
+}
+
+// Scalar reference decode (pre-SWAR). Kept as the bit-exactness oracle: the
+// legacy GEMV kernel and the parity bench use it.
+static __device__ __forceinline__ float vec_dot_ptq1_0_q8_1_ref(
     const uint8_t* __restrict__ block_ptr,
     const block_q8_1_gemv* __restrict__ bq8_1)
 {

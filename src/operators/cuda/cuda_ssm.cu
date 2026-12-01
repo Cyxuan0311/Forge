@@ -188,6 +188,119 @@ void launch_ssm_per_head_l2norm(
 }
 
 // ============================================================================
+// Fused decode prologue: preprocess + causal conv1d + SiLU split + per-head
+// L2 norm in ONE launch (seq_len == 1 only).
+//
+// At seq_len == 1 the conv is pointwise per channel, so a block that owns a
+// head's channel slice can compute conv + SiLU in registers, write q/k/v, and
+// run the same deterministic tree reduction as ssm_per_head_l2norm_kernel.
+// The extra block (index 2*num_k_heads + num_v_heads) does the alpha/beta
+// post-processing, which is independent of the conv data. Every formula,
+// accumulate order and reduction order below matches the five standalone
+// kernels, so results are bit-identical; the old path stays available for
+// seq_len > 1 and for A/B (FORGE_NO_FUSED_SSM_PROLOGUE).
+// ============================================================================
+__global__ void ssm_pre_conv_fused_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ conv_w,
+    float* __restrict__ conv_state,
+    float* __restrict__ y,
+    const float* __restrict__ alpha,
+    const float* __restrict__ beta,
+    const float* __restrict__ dt_bias,
+    const float* __restrict__ ssm_a,
+    float* __restrict__ gate_out,
+    float* __restrict__ beta_out,
+    float* __restrict__ q,
+    float* __restrict__ k,
+    float* __restrict__ v,
+    int num_k_heads, int num_v_heads, int head_dim,
+    int key_dim, int value_dim, int d_conv, int conv_channels, float eps) {
+    const int region_blocks = 2 * num_k_heads + num_v_heads;
+    const int bid = blockIdx.x;
+    const int lane = threadIdx.x;
+
+    if (bid == region_blocks) {
+        const int j = lane;
+        if (j < num_v_heads) {
+            float t = alpha[j] + dt_bias[j];
+            t = logf(1.0f + expf(t));
+            t *= ssm_a[j];
+            gate_out[j] = t;
+            beta_out[j] = 1.0f / (1.0f + expf(-beta[j]));
+        }
+        return;
+    }
+
+    int base;
+    int out_base;
+    float* dst;
+    bool normalize;
+    if (bid < num_k_heads) {
+        base = bid * head_dim;
+        out_base = bid * head_dim;
+        dst = q;
+        normalize = true;
+    } else if (bid < 2 * num_k_heads) {
+        const int h = bid - num_k_heads;
+        base = key_dim + h * head_dim;
+        out_base = h * head_dim;
+        dst = k;
+        normalize = true;
+    } else {
+        const int h = bid - 2 * num_k_heads;
+        base = 2 * key_dim + h * head_dim;
+        out_base = h * head_dim;
+        dst = v;
+        normalize = false;
+    }
+
+    const int c = base + lane;
+    const int state_len = d_conv - 1;
+    float val = 0.0f;
+    for (int t = 0; t < state_len; ++t)
+        val += conv_state[t * conv_channels + c] * conv_w[c * d_conv + t];
+    val += x[c] * conv_w[c * d_conv + state_len];
+    y[c] = val;
+    for (int t = 0; t < state_len - 1; ++t)
+        conv_state[t * conv_channels + c] = conv_state[(t + 1) * conv_channels + c];
+    conv_state[(state_len - 1) * conv_channels + c] = x[c];
+
+    const float silu = val / (1.0f + expf(-val));
+    dst[out_base + lane] = silu;
+    if (!normalize)
+        return;
+
+    extern __shared__ float red[];
+    red[lane] = silu * silu;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (lane < stride)
+            red[lane] += red[lane + stride];
+        __syncthreads();
+    }
+    const float inv_rms = rsqrtf(red[0] + eps);
+    dst[out_base + lane] = silu * inv_rms;
+}
+
+void launch_ssm_pre_conv_fused(
+    const float* x, const float* conv_w,
+    float* conv_state, float* y,
+    const float* alpha, const float* beta,
+    const float* dt_bias, const float* ssm_a,
+    float* gate_out, float* beta_out,
+    float* q, float* k, float* v,
+    int num_k_heads, int num_v_heads, int head_dim,
+    int key_dim, int value_dim, int d_conv, int conv_channels, float eps,
+    cudaStream_t stream) {
+    const int total_blocks = 2 * num_k_heads + num_v_heads + 1;
+    const int threads = head_dim;
+    ssm_pre_conv_fused_kernel<<<total_blocks, threads, threads * sizeof(float), stream>>>(
+        x, conv_w, conv_state, y, alpha, beta, dt_bias, ssm_a, gate_out, beta_out, q, k, v,
+        num_k_heads, num_v_heads, head_dim, key_dim, value_dim, d_conv, conv_channels, eps);
+}
+
+// ============================================================================
 // Kernel 5: Gated Delta Net AR (core SSM recurrence)
 //   One block per V-head, each thread handles one column of S matrix
 // ============================================================================
@@ -237,21 +350,33 @@ __global__ void ssm_gated_delta_net_kernel(
         }
         __syncthreads();
 
+        // The j-loops walk the state column with a 512 B stride, one dependent
+        // 128 B warp load per iteration. Only 32 lanes x 1 load are in flight per
+        // warp and the block owns nothing else, so at DRAM latency the kernel is
+        // latency-bound: measured 2.3 ms/layer in-situ (48 layers = 110 ms/token)
+        // versus 0.04 ms when the same state stays L2-resident in the bench.
+        // Unrolling keeps the exact accumulation order (still `sum += ...`) but
+        // lets the compiler issue four loads before the first add, quadrupling
+        // the in-flight bytes per warp.
+#pragma unroll 4
         for (int j = 0; j < max_active_j; ++j) {
             S[j * head_v_dim + tid] *= g;
         }
 
         float sum = 0.0f;
+#pragma unroll 4
         for (int j = 0; j < head_k_dim; ++j) {
             sum += S[j * head_v_dim + tid] * smem_k_h[j];
         }
         float delta_val = (v_h[tid] - sum) * b;
 
+#pragma unroll 4
         for (int j = 0; j < max_active_j; ++j) {
             S[j * head_v_dim + tid] += smem_k_h[j] * delta_val;
         }
 
         float sum2 = 0.0f;
+#pragma unroll 4
         for (int j = 0; j < head_k_dim; ++j) {
             sum2 += S[j * head_v_dim + tid] * smem_q_h[j];
         }

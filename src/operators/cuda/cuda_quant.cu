@@ -2893,7 +2893,9 @@ void launch_repeat_penalty(float* logits, const int32_t* token_history, int n_hi
 // path). dtype_code = static_cast<int>(KVCacheDType); FP32 stores copy
 // straight through, F16 stores take the single-kernel round trip: quantize to
 // __half in the store AND dequantize back to the FP32 mirror, so both the
-// native-F16 and the FP32 readers stay coherent after the write.
+// native-F16 and the FP32 readers stay coherent after the write. Q4_0 stores
+// do the same with 18-byte blocks (fp16 scale + packed nibbles) and require a
+// non-null mirror, which is what the decode attention node reads.
 
 __global__ void kv_rows_write_f32_kernel(const float* __restrict__ k_row,
                                          const float* __restrict__ v_row,
@@ -2932,6 +2934,66 @@ __global__ void kv_rows_write_f16_kernel(const float* __restrict__ k_row,
         v_mirror[row * kv_dim + i] = __half2float(vh);
 }
 
+// Q4_0 store (18-byte blocks: fp16 scale + 16 packed bytes), decoded by the
+// graph path. One block per row write; thread `t` owns q4_0 block t of the row.
+// The row is quantized with exactly the same arithmetic as
+// quantize_q4_0_matrix_kernel, then each block is dequantized with exactly the
+// same arithmetic as dequant_q4_0_matrix_kernel into the FP32 mirror attention
+// reads — so (store bytes, mirror values) are bit-identical to the imperative
+// update() + dequantize_layer() pair the closure path runs.
+__device__ __forceinline__ void kv_q4_0_write_block(const float* __restrict__ src, int n,
+                                                    uint8_t* __restrict__ blk,
+                                                    float* __restrict__ deq) {
+    float amax = 0.0f;
+    for (int i = 0; i < n; ++i) amax = fmaxf(amax, fabsf(src[i]));
+    float d = amax / -8.0f;
+    if (d == 0.0f) d = -1.0f;
+    const float id = 1.0f / d;
+    __half scale_half = __float2half(d);
+    uint16_t s;
+    memcpy(&s, &scale_half, sizeof(uint16_t));
+    *reinterpret_cast<uint16_t*>(blk) = s;
+    uint8_t* qs = blk + 2;
+    for (int i = 0; i < 16; ++i) {
+        const float x0 = (i < n) ? src[i] * id : 0.0f;
+        const float x1 = (i + 16 < n) ? src[i + 16] * id : 0.0f;
+        const uint8_t xi0 = (uint8_t)min(15, max(0, (int)(x0 + 8.5f)));
+        const uint8_t xi1 = (uint8_t)min(15, max(0, (int)(x1 + 8.5f)));
+        qs[i] = (uint8_t)((xi0 & 0x0F) | ((xi1 & 0x0F) << 4));
+    }
+    // Dequantize the bytes we just wrote (NOT `d`): the imperative reader
+    // decodes the rounded fp16 scale from the store, so mirror must too.
+    const float scale = __half2float(reinterpret_cast<const __half&>(s));
+    for (int j = 0; j < n; ++j) deq[j] = static_cast<float>(q4_unpack(qs, j)) * scale;
+}
+
+__global__ void kv_rows_write_q4_0_kernel(const float* __restrict__ k_row,
+                                          const float* __restrict__ v_row,
+                                          uint8_t* __restrict__ k_store,
+                                          uint8_t* __restrict__ v_store,
+                                          float* __restrict__ k_mirror,
+                                          float* __restrict__ v_mirror, int kv_dim, int max_rows,
+                                          const int64_t* __restrict__ dev_row, int64_t host_row) {
+    constexpr int kBlockElems = 32;
+    constexpr int kBlockBytes = 18;  // fp16 scale + 16 packed nibbles
+    const int num_blocks_row = (kv_dim + kBlockElems - 1) / kBlockElems;
+
+    int64_t row = dev_row ? *dev_row : host_row;
+    if (max_rows > 0) row %= max_rows;
+
+    uint8_t* kq_row = k_store + row * static_cast<int64_t>(num_blocks_row) * kBlockBytes;
+    uint8_t* vq_row = v_store + row * static_cast<int64_t>(num_blocks_row) * kBlockBytes;
+    float* km_row = k_mirror + row * kv_dim;
+    float* vm_row = v_mirror + row * kv_dim;
+
+    for (int bi = threadIdx.x; bi < num_blocks_row; bi += blockDim.x) {
+        const int start = bi * kBlockElems;
+        const int n = min(kBlockElems, kv_dim - start);
+        kv_q4_0_write_block(k_row + start, n, kq_row + bi * kBlockBytes, km_row + start);
+        kv_q4_0_write_block(v_row + start, n, vq_row + bi * kBlockBytes, vm_row + start);
+    }
+}
+
 void launch_kv_rows_write(const float* k_row, const float* v_row, void* k_store, void* v_store,
                           void* k_mirror, void* v_mirror, const int64_t* dev_pos, int64_t host_row,
                           int kv_dim, int max_rows, int dtype_code, cudaStream_t stream) {
@@ -2951,9 +3013,21 @@ void launch_kv_rows_write(const float* k_row, const float* v_row, void* k_store,
             static_cast<float*>(k_mirror), static_cast<float*>(v_mirror), kv_dim, max_rows,
             dev_pos, host_row);
         break;
+    case 3:  // KVCacheDType::Q4_0
+        if (!k_mirror || !v_mirror) {
+            fprintf(stderr, "[ERROR] launch_kv_rows_write: Q4_0 store needs the FP32 mirror\n");
+            break;
+        }
+        // One block per row: the row's q4_0 blocks are distributed over threads
+        // (a q4_0 row is only a few hundred bytes; more blocks buys nothing).
+        kv_rows_write_q4_0_kernel<<<1, threads, 0, stream>>>(
+            k_row, v_row, static_cast<uint8_t*>(k_store), static_cast<uint8_t*>(v_store),
+            static_cast<float*>(k_mirror), static_cast<float*>(v_mirror), kv_dim, max_rows,
+            dev_pos, host_row);
+        break;
     default:
         fprintf(stderr, "[ERROR] launch_kv_rows_write: unsupported KV dtype_code=%d "
-                        "(dst KV write supports FP32/F16 stores only)\n",
+                        "(dst KV write supports FP32/F16/Q4_0 stores)\n",
                 dtype_code);
         break;
     }
@@ -3221,13 +3295,21 @@ __global__ void ptq1_0_wht_kernel(float* __restrict__ rx, int K) {
     for (int e = tid; e < H; e += blockDim.x)
         s[e] = rx[off + e];
     __syncthreads();
+    // Butterfly index b in [0, H/2): group base (b/h)*2h, lane b%h. Processing
+    // butterflies in parallel is bit-identical because the groups at each stage
+    // touch disjoint pairs, so no element sees a different operation order.
+    //
+    // The old form looped `i` over groups and `j = tid; j < h` inside, so at
+    // h=1 a single thread ran 512 butterflies while 255 lanes idled: ~67us of
+    // GPU time per call on the 4050, i.e. the dominant fixed cost of every
+    // PTQ1_0 GEMV. This form is H/2 butterflies per stage spread over the block.
+#pragma unroll
     for (int h = 1; h < H; h <<= 1) {
-        for (int i = 0; i < H; i += 2 * h) {
-            for (int j = tid; j < h; j += blockDim.x) {
-                const float a = s[i + j], c = s[i + j + h];
-                s[i + j] = a + c;
-                s[i + j + h] = a - c;
-            }
+        for (int b = tid; b < H / 2; b += blockDim.x) {
+            const int i = (b / h) * (2 * h) + (b % h);
+            const float a = s[i], c = s[i + h];
+            s[i] = a + c;
+            s[i + h] = a - c;
         }
         __syncthreads();
     }
@@ -3338,9 +3420,9 @@ __global__ void ptq1_0_gemv_act_batch_kernel(const uint8_t* __restrict__ q,
 // M == 1 dp4a GEMV: one warp per output row, dp4a dot of ternary weights with the
 // Q8_1-quantized (WHT-transformed) activation. Numerics match the FP32 ternary-dot
 // path to within Q8_1 quantization precision.
-__global__ void gemv_ptq1_0_q8_1_kernel(const block_q8_1_gemv* __restrict__ x_q8,
-                                        const uint8_t* __restrict__ q_weight,
-                                        float* __restrict__ out, int K, int N) {
+__global__ void gemv_ptq1_0_q8_1_kernel_legacy(const block_q8_1_gemv* __restrict__ x_q8,
+                                               const uint8_t* __restrict__ q_weight,
+                                               float* __restrict__ out, int K, int N) {
     constexpr int BLK_E = 128, BLK_B = 28, Q8S = 4;
     const int num_wblocks = K / BLK_E;
     const int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
@@ -3355,7 +3437,7 @@ __global__ void gemv_ptq1_0_q8_1_kernel(const block_q8_1_gemv* __restrict__ x_q8
         const int bi = b * 32 + lane;
         if (bi >= num_wblocks)
             break;
-        sum += vec_dot_ptq1_0_q8_1(row_ptr + bi * BLK_B, x_q8 + bi * Q8S);
+        sum += vec_dot_ptq1_0_q8_1_ref(row_ptr + bi * BLK_B, x_q8 + bi * Q8S);
     }
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 16);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 8);
@@ -3364,6 +3446,117 @@ __global__ void gemv_ptq1_0_q8_1_kernel(const block_q8_1_gemv* __restrict__ x_q8
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
     if (lane == 0)
         out[warp_id] = sum;
+}
+
+// Vectorized weight load: a PTQ1_0 row is 28 bytes per 128-element block, so
+// the whole row (1120 bytes at K=5120) is a multiple of 16 and can be read as
+// coalesced uint4 loads. The warp stages its own row(s) in shared memory with
+// all 32 lanes, then every lane runs the exact dp4a dot on its blocks.
+//
+// RPW output rows per warp: the single-row form issues only one dependent
+// weight stream per warp, which measures ~54 GB/s at DRAM scale on the 4050
+// while the two-stream FFN gate+up kernel reaches ~114 GB/s. Doubling the rows
+// per warp restores the second independent load stream (and the x_q8 reuse),
+// with the same per-row accumulation order, so outputs stay bit-identical.
+// Requires RPW*num_wblocks*BLK_B % 16 == 0; the launcher falls back otherwise.
+template <int RPW>
+__global__ void gemv_ptq1_0_q8_1_kernel(const block_q8_1_gemv* __restrict__ x_q8,
+                                        const uint8_t* __restrict__ q_weight,
+                                        float* __restrict__ out, int K, int N,
+                                        int row_u4) {
+    constexpr int BLK_E = 128, BLK_B = 28, Q8S = 4;
+    constexpr int WARPS_PER_BLOCK = 8;
+    const int num_wblocks = K / BLK_E;
+    const int row_bytes = row_u4 * 16;
+    const int warp = threadIdx.x / 32;
+    const int lane = threadIdx.x & 31;
+    const int n0 = (blockIdx.x * WARPS_PER_BLOCK + warp) * RPW;
+    if (n0 >= N)
+        return;
+    const int nr = (N - n0 < RPW) ? (N - n0) : RPW;
+
+    extern __shared__ uint4 smem4[];
+    uint4* warp_smem = smem4 + (size_t)warp * (size_t)(RPW * row_u4);
+    // Rows are contiguous in the transposed weight, so staging RPW of them is a
+    // single coalesced sweep.
+    const uint4* base4 = reinterpret_cast<const uint4*>(q_weight + (size_t)n0 * row_bytes);
+    const int total_u4 = nr * row_u4;
+    for (int c = lane; c < total_u4; c += 32)
+        warp_smem[c] = base4[c];
+    __syncwarp();
+
+    const uint8_t* row_smem = reinterpret_cast<const uint8_t*>(warp_smem);
+    float sum[RPW];
+#pragma unroll
+    for (int r = 0; r < RPW; ++r)
+        sum[r] = 0.0f;
+    for (int bi = lane; bi < num_wblocks; bi += 32) {
+        const block_q8_1_gemv* xb = x_q8 + (size_t)bi * Q8S;
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) {
+            if (r < nr)
+                sum[r] += vec_dot_ptq1_0_q8_1(
+                    row_smem + (size_t)r * row_bytes + bi * BLK_B, xb);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+        if (r >= nr)
+            break;
+        float v = sum[r];
+        v += __shfl_down_sync(0xFFFFFFFFu, v, 16);
+        v += __shfl_down_sync(0xFFFFFFFFu, v, 8);
+        v += __shfl_down_sync(0xFFFFFFFFu, v, 4);
+        v += __shfl_down_sync(0xFFFFFFFFu, v, 2);
+        v += __shfl_down_sync(0xFFFFFFFFu, v, 1);
+        if (lane == 0)
+            out[n0 + r] = v;
+    }
+}
+
+// Direct-global form of the same two-rows-per-warp dot: identical math and
+// reduction order, but weights are read straight from global instead of being
+// staged through shared memory. The FFN gate+up kernel reads global directly
+// and reaches ~117 GB/s at DRAM scale, while the shared-staging form tops out
+// near 68 GB/s, so both forms are kept and benchmarked.
+template <int RPW>
+__global__ void gemv_ptq1_0_q8_1_kernel_direct(const block_q8_1_gemv* __restrict__ x_q8,
+                                              const uint8_t* __restrict__ q_weight,
+                                              float* __restrict__ out, int K, int N) {
+    constexpr int BLK_E = 128, BLK_B = 28, Q8S = 4;
+    constexpr int WARPS_PER_BLOCK = 8;
+    const int num_wblocks = K / BLK_E;
+    const int warp = threadIdx.x / 32;
+    const int lane = threadIdx.x & 31;
+    const int n0 = (blockIdx.x * WARPS_PER_BLOCK + warp) * RPW;
+    if (n0 >= N)
+        return;
+    const int nr = (N - n0 < RPW) ? (N - n0) : RPW;
+    const uint8_t* row0 = q_weight + (size_t)n0 * num_wblocks * BLK_B;
+    const uint8_t* row1 = row0 + (size_t)num_wblocks * BLK_B;
+    float s0 = 0.0f, s1 = 0.0f;
+    for (int bi = lane; bi < num_wblocks; bi += 32) {
+        const block_q8_1_gemv* xb = x_q8 + (size_t)bi * Q8S;
+        s0 += vec_dot_ptq1_0_q8_1(row0 + bi * BLK_B, xb);
+        if (nr > 1)
+            s1 += vec_dot_ptq1_0_q8_1(row1 + bi * BLK_B, xb);
+    }
+    s0 += __shfl_down_sync(0xFFFFFFFFu, s0, 16);
+    s0 += __shfl_down_sync(0xFFFFFFFFu, s0, 8);
+    s0 += __shfl_down_sync(0xFFFFFFFFu, s0, 4);
+    s0 += __shfl_down_sync(0xFFFFFFFFu, s0, 2);
+    s0 += __shfl_down_sync(0xFFFFFFFFu, s0, 1);
+    if (lane == 0)
+        out[n0] = s0;
+    if (nr > 1) {
+        s1 += __shfl_down_sync(0xFFFFFFFFu, s1, 16);
+        s1 += __shfl_down_sync(0xFFFFFFFFu, s1, 8);
+        s1 += __shfl_down_sync(0xFFFFFFFFu, s1, 4);
+        s1 += __shfl_down_sync(0xFFFFFFFFu, s1, 2);
+        s1 += __shfl_down_sync(0xFFFFFFFFu, s1, 1);
+        if (lane == 0)
+            out[n0 + 1] = s1;
+    }
 }
 
 // M > 1 dp4a GEMV (prefill): one warp per (output row, batch row).
@@ -3441,9 +3634,35 @@ static void ptq1_launch_gemv(const float* x, const void* q_weight, float* out,
     const int warps_per_block = 8;
     const int threads = warps_per_block * 32;
     if (M == 1) {
-        const int grid_blocks = (N + warps_per_block - 1) / warps_per_block;
-        gemv_ptq1_0_q8_1_kernel<<<grid_blocks, threads, 0, stream>>>(
-            x_q8, static_cast<const uint8_t*>(q_weight), out, K, N);
+        const int num_wblocks = K / 128;
+        const int row_bytes = num_wblocks * 28;
+        // Vector staging needs a 16B-aligned row (K % 512 == 0 here) and must
+        // fit the per-block shared slice. Prefer two rows per warp (second
+        // independent weight stream -> ~2x DRAM bandwidth on this GPU), fall
+        // back to one row, then to the scalar-load legacy kernel.
+        const bool align_ok = (row_bytes % 16 == 0);
+        const size_t smem1 = (size_t)warps_per_block * row_bytes;
+        const size_t smem2 = 2 * smem1;
+        const int grid_rpw2 = (N + warps_per_block * 2 - 1) / (warps_per_block * 2);
+        const int grid_rpw1 = (N + warps_per_block - 1) / warps_per_block;
+        if (std::getenv("FORGE_NO_PTQ1_VECLOAD") || !align_ok) {
+            gemv_ptq1_0_q8_1_kernel_legacy<<<grid_rpw1, threads, 0, stream>>>(
+                x_q8, static_cast<const uint8_t*>(q_weight), out, K, N);
+        } else if (!std::getenv("FORGE_PTQ1_SMEM_STAGE")) {
+            // Default: read weights straight from global. Measured ~10-15%
+            // faster than shared staging at N=17408/69632 and on the head.
+            gemv_ptq1_0_q8_1_kernel_direct<2><<<grid_rpw2, threads, 0, stream>>>(
+                x_q8, static_cast<const uint8_t*>(q_weight), out, K, N);
+        } else if (smem2 <= 48 * 1024) {
+            gemv_ptq1_0_q8_1_kernel<2><<<grid_rpw2, threads, smem2, stream>>>(
+                x_q8, static_cast<const uint8_t*>(q_weight), out, K, N, row_bytes / 16);
+        } else if (smem1 <= 48 * 1024) {
+            gemv_ptq1_0_q8_1_kernel<1><<<grid_rpw1, threads, smem1, stream>>>(
+                x_q8, static_cast<const uint8_t*>(q_weight), out, K, N, row_bytes / 16);
+        } else {
+            gemv_ptq1_0_q8_1_kernel_legacy<<<grid_rpw1, threads, 0, stream>>>(
+                x_q8, static_cast<const uint8_t*>(q_weight), out, K, N);
+        }
     } else {
         const int total_warps = M * N;
         const int grid_blocks = (total_warps + warps_per_block - 1) / warps_per_block;
@@ -3549,33 +3768,54 @@ __global__ void ffn_up_fused_ptq1_0_kernel(const block_q8_1_gemv* __restrict__ x
         out[warp_id] = (sg / (1.0f + expf(-sg))) * su;
 }
 
-// Fused PTQ1_0 FFN down + residual add for decode.
+// Fused PTQ1_0 FFN down + residual add for decode. Two output rows per warp:
+// a single dependent weight stream only reaches ~54 GB/s at DRAM scale on the
+// 4050, while two independent streams reach ~114 GB/s. Rows n0 and n0+1 are
+// contiguous in the transposed weight, and each row keeps its own accumulation
+// order, so outputs stay bit-identical to the one-row form.
 __global__ void ffn_down_fused_ptq1_0_kernel(const block_q8_1_gemv* __restrict__ x_q8,
                                              const uint8_t* __restrict__ w_down,
                                              const float* __restrict__ residual,
                                              float* __restrict__ out, int K, int N) {
     constexpr int BLK_E = 128, BLK_B = 28, Q8S = 4;
+    constexpr int RPW = 2;
+    constexpr int WARPS_PER_BLOCK = 8;
     const int num_wblocks = K / BLK_E;
-    const int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    const int warp = threadIdx.x / 32;
     const int lane = threadIdx.x & 31;
-    if (warp_id >= N)
+    const int n0 = (blockIdx.x * WARPS_PER_BLOCK + warp) * RPW;
+    if (n0 >= N)
         return;
-    const uint8_t* row = w_down + (size_t)warp_id * num_wblocks * BLK_B;
-    float sum = 0.0f;
+    const int nr = (N - n0 < RPW) ? (N - n0) : RPW;
+    const uint8_t* row0 = w_down + (size_t)n0 * num_wblocks * BLK_B;
+    const uint8_t* row1 = row0 + (size_t)num_wblocks * BLK_B;
+    float s0 = 0.0f, s1 = 0.0f;
     const int blocks_per_thread = (num_wblocks + 31) / 32;
     for (int b = 0; b < blocks_per_thread; ++b) {
         const int bi = b * 32 + lane;
         if (bi >= num_wblocks)
             break;
-        sum += vec_dot_ptq1_0_q8_1(row + bi * BLK_B, x_q8 + bi * Q8S);
+        const block_q8_1_gemv* xb = x_q8 + (size_t)bi * Q8S;
+        s0 += vec_dot_ptq1_0_q8_1(row0 + bi * BLK_B, xb);
+        if (nr > 1)
+            s1 += vec_dot_ptq1_0_q8_1(row1 + bi * BLK_B, xb);
     }
-    sum += __shfl_down_sync(0xFFFFFFFFu, sum, 16);
-    sum += __shfl_down_sync(0xFFFFFFFFu, sum, 8);
-    sum += __shfl_down_sync(0xFFFFFFFFu, sum, 4);
-    sum += __shfl_down_sync(0xFFFFFFFFu, sum, 2);
-    sum += __shfl_down_sync(0xFFFFFFFFu, sum, 1);
+    s0 += __shfl_down_sync(0xFFFFFFFFu, s0, 16);
+    s0 += __shfl_down_sync(0xFFFFFFFFu, s0, 8);
+    s0 += __shfl_down_sync(0xFFFFFFFFu, s0, 4);
+    s0 += __shfl_down_sync(0xFFFFFFFFu, s0, 2);
+    s0 += __shfl_down_sync(0xFFFFFFFFu, s0, 1);
     if (lane == 0)
-        out[warp_id] = sum + residual[warp_id];
+        out[n0] = s0 + residual[n0];
+    if (nr > 1) {
+        s1 += __shfl_down_sync(0xFFFFFFFFu, s1, 16);
+        s1 += __shfl_down_sync(0xFFFFFFFFu, s1, 8);
+        s1 += __shfl_down_sync(0xFFFFFFFFu, s1, 4);
+        s1 += __shfl_down_sync(0xFFFFFFFFu, s1, 2);
+        s1 += __shfl_down_sync(0xFFFFFFFFu, s1, 1);
+        if (lane == 0)
+            out[n0 + 1] = s1 + residual[n0 + 1];
+    }
 }
 
 void launch_ffn_down_fused_ptq1_0(const float* x, const void* w_down, const float* residual,
@@ -3599,7 +3839,9 @@ void launch_ffn_down_fused_ptq1_0(const float* x, const void* w_down, const floa
     if (!x_q8)
         return;
     const int warps_per_block = 8;
-    const int grid_blocks = (N + warps_per_block - 1) / warps_per_block;
+    const int rows_per_warp = 2;  // keep in sync with RPW in the kernel
+    const int grid_blocks = (N + warps_per_block * rows_per_warp - 1) /
+                            (warps_per_block * rows_per_warp);
     ffn_down_fused_ptq1_0_kernel<<<grid_blocks, warps_per_block * 32, 0, stream>>>(
         x_q8, static_cast<const uint8_t*>(w_down), residual, out, K, N);
 }
