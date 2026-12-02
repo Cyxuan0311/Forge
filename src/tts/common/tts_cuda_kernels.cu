@@ -66,118 +66,6 @@ __global__ void rope_neox_kernel(float* x, int n_head, int d_head, int pos, floa
     }
 }
 
-__global__ void snake_kernel(float* x, const float* a, const float* b, int total, int channels) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= total) return;
-    const int c = i % channels;
-    const float s = sinf(a[c] * x[i]);
-    x[i] += s * s * b[c];
-}
-
-__global__ void dwconv_causal_kernel(const float* xfull, const float* w, const float* b, float* out,
-                                     int T_out, int C, int K) {
-    const int t = blockIdx.x;
-    for (int c = threadIdx.x; c < C; c += blockDim.x) {
-        float s = 0.f;
-        for (int k = 0; k < K; ++k) s += xfull[(size_t)(t + k) * C + c] * w[c * K + k];
-        out[(size_t)t * C + c] = s + (b ? b[c] : 0.f);
-    }
-}
-
-// One block per (query, head); 32 threads cooperate on the d_head dot product.
-__global__ void attn_decode_kernel(const float* q, const float* kc, const float* vc, float* out,
-                                   int kv_len, int n_head_kv, int group, int d_head, float scale) {
-    const int h = blockIdx.x;
-    const int hkv = h / group;  // GQA: `group` query heads share one kv head
-    const int lane = threadIdx.x;
-    const float* qh = q + (size_t)h * d_head;
-    __shared__ float scores[64];
-    __shared__ float total;
-
-    for (int p = 0; p < kv_len; ++p) {
-        const float* kh = kc + (size_t)p * (size_t)n_head_kv * d_head + (size_t)hkv * d_head;
-        float s = 0.f;
-        for (int i = lane; i < d_head; i += 32) s += qh[i] * kh[i];
-        s = warp_sum(s);
-        if (lane == 0) scores[p] = s * scale;
-    }
-    __syncthreads();
-    if (lane == 0) {
-        float mx = -1e30f;
-        for (int p = 0; p < kv_len; ++p) mx = fmaxf(mx, scores[p]);
-        float den = 0.f;
-        for (int p = 0; p < kv_len; ++p) {
-            scores[p] = expf(scores[p] - mx);
-            den += scores[p];
-        }
-        total = den;
-    }
-    __syncthreads();
-    float* oh = out + (size_t)h * d_head;
-    for (int i = lane; i < d_head; i += 32) oh[i] = 0.f;
-    __syncthreads();
-    for (int p = 0; p < kv_len; ++p) {
-        const float w = scores[p] / total;
-        const float* vh = vc + (size_t)p * (size_t)n_head_kv * d_head + (size_t)hkv * d_head;
-        for (int i = lane; i < d_head; i += 32) oh[i] += w * vh[i];
-    }
-}
-
-__global__ void attn_window_kernel(const float* q, const float* kwin, const float* vwin,
-                                   float* attn, int nkeys, int prefix, int n_head, int n_head_kv,
-                                   int d_head, int window, int tfm_pos, float scale) {
-    const int i = blockIdx.x;  // query index within the new chunk
-    const int h = blockIdx.y;  // head
-    const int group = n_head / n_head_kv;
-    const int hkv = h / group;
-    const int lane = threadIdx.x;
-    const int qd = n_head * d_head;
-    const int kvd = n_head_kv * d_head;
-    extern __shared__ float scores[];  // nkeys
-
-    const float* qh = q + (size_t)i * qd + (size_t)h * d_head;
-    for (int j = 0; j < nkeys; ++j) {
-        bool valid;
-        if (j < prefix) {
-            valid = ((float)(j + tfm_pos) > (float)(prefix - 0.5f)) && (j >= i);
-        } else {
-            const int t = j - prefix;
-            valid = (t <= i) && ((i - t) < window);
-        }
-        if (!valid) {
-            if (lane == 0) scores[j] = -1e30f;
-            continue;
-        }
-        const float* kh = kwin + (size_t)j * kvd + (size_t)hkv * d_head;
-        float s = 0.f;
-        for (int d = lane; d < d_head; d += 32) s += qh[d] * kh[d];
-        s = warp_sum(s);
-        if (lane == 0) scores[j] = s * scale;
-    }
-    __syncthreads();
-    __shared__ float total;
-    if (lane == 0) {
-        float mx = -1e30f;
-        for (int j = 0; j < nkeys; ++j) mx = fmaxf(mx, scores[j]);
-        float den = 0.f;
-        for (int j = 0; j < nkeys; ++j) {
-            scores[j] = scores[j] > -1e29f ? expf(scores[j] - mx) : 0.f;
-            den += scores[j];
-        }
-        total = den;
-    }
-    __syncthreads();
-    float* oh = attn + (size_t)i * qd + (size_t)h * d_head;
-    for (int d = lane; d < d_head; d += 32) oh[d] = 0.f;
-    __syncthreads();
-    for (int j = 0; j < nkeys; ++j) {
-        if (scores[j] <= 0.f) continue;  // masked / fully-masked row
-        const float w = scores[j] / total;
-        const float* vh = vwin + (size_t)j * kvd + (size_t)hkv * d_head;
-        for (int d = lane; d < d_head; d += 32) oh[d] += w * vh[d];
-    }
-}
-
 __global__ void convt_scatter_add_kernel(float* y_full, const float* yk, int T, int OC, int k,
                                          int stride) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -200,21 +88,6 @@ __global__ void convt_tail_kernel(const float* y, const float* tail, float* out,
 // ---- SNAC decoder ----
 // Tensors are [T, C] (time-major, channels contiguous), matching the GEMM
 // outputs produced by ops::matmul_transB.
-
-// Depthwise Conv1d with symmetric zero padding and dilation.
-__global__ void dwconv_same_kernel(const float* x, const float* w, const float* b, float* out,
-                                   int T, int C, int K, int dilation, int pad) {
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= T * C) return;
-    const int t = idx / C, c = idx % C;
-    float s = b ? b[c] : 0.f;
-    const float* wc = w + (size_t)c * K;
-    for (int k = 0; k < K; ++k) {
-        const int src = t + k * dilation - pad;
-        if (src >= 0 && src < T) s += x[(size_t)src * C + c] * wc[k];
-    }
-    out[idx] = s;
-}
 
 // Dense Conv1d with symmetric zero padding, for the small output layers
 // (768 -> 1 style shapes) where an im2col GEMM would be pointless.
@@ -289,7 +162,7 @@ void launch_layernorm_rows_inplace(float* x, const float* w, const float* b, int
 
 void launch_snake_inplace(float* x, const float* a, const float* b, int total, int channels) {
     if (total <= 0) return;
-    snake_kernel<<<cdiv(total, 256), 256>>>(x, a, b, total, channels);
+    ::forge::cuda::launch_snake_beta_inplace(x, a, b, total, channels, 0);
 }
 
 void launch_gelu_inplace(float* x, int n) {
@@ -322,9 +195,7 @@ void launch_add_bias_rows(float* x, const float* b, int rows, int cols) {
 void launch_dwconv_same(const float* x, const float* w, const float* b, float* out, int T, int C,
                         int K, int dilation) {
     if (T <= 0) return;
-    const int pad = ((K - 1) * dilation) / 2;
-    const int n = T * C;
-    dwconv_same_kernel<<<cdiv(n, 256), 256>>>(x, w, b, out, T, C, K, dilation, pad);
+    ::forge::cuda::launch_dwconv_same(x, w, b, out, T, C, K, dilation, 0);
 }
 
 void launch_conv1d_small(const float* x, const float* w, const float* b, float* out, int T, int IC,
@@ -355,25 +226,22 @@ void launch_tanh_inplace(float* x, int n) {
 void launch_dwconv_causal(const float* xfull, const float* w, const float* b, float* out, int T_out,
                           int C, int K) {
     if (T_out <= 0) return;
-    int threads = C < 32 ? 32 : (C > 1024 ? 1024 : C);
-    dwconv_causal_kernel<<<T_out, threads>>>(xfull, w, b, out, T_out, C, K);
+    ::forge::cuda::launch_dwconv_causal(xfull, w, b, out, T_out, C, K, 0);
 }
 
 void launch_attn_decode(const float* q, const float* kc, const float* vc, float* out, int kv_len,
                         int n_head, int n_head_kv, int d_head, float scale) {
     if (kv_len <= 0) return;
-    const int group = n_head / n_head_kv;
-    attn_decode_kernel<<<n_head, 32>>>(q, kc, vc, out, kv_len, n_head_kv, group, d_head, scale);
+    ::forge::cuda::launch_gqa_decode_attention(q, kc, vc, out, kv_len, n_head, n_head_kv,
+                                                d_head, scale, 0);
 }
 
 void launch_attn_window(const float* q, const float* kwin, const float* vwin, float* attn, int N,
                         int nkeys, int prefix, int n_head, int n_head_kv, int d_head, int window,
                         int tfm_pos, float scale) {
     if (N <= 0) return;
-    const size_t smem = (size_t)nkeys * sizeof(float);
-    dim3 grid(N, n_head);
-    attn_window_kernel<<<grid, 32, smem>>>(q, kwin, vwin, attn, nkeys, prefix, n_head, n_head_kv,
-                                           d_head, window, tfm_pos, scale);
+    ::forge::cuda::launch_window_attention(q, kwin, vwin, attn, N, nkeys, prefix, n_head,
+                                            n_head_kv, d_head, window, tfm_pos, scale, 0);
 }
 
 void launch_clamp(const float* src, float* dst, int n, float lo, float hi) {

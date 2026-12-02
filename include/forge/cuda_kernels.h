@@ -640,6 +640,25 @@ void launch_mul_channels(const float* x, const float* gamma, float* out, int seq
 // Snake activation: out = x + sin(alpha[c]*x)^2 / alpha[c].
 void launch_snake(const float* x, const float* alpha, float* out, int seq, int C,
                   cudaStream_t stream = 0);
+// SnakeBeta with pre-folded parameters: x[i] += sin(a[c]*x[i])^2 * b[c].
+void launch_snake_beta_inplace(float* x, const float* a, const float* b, int n, int channels,
+                               cudaStream_t stream = 0);
+// Depthwise Conv1d with symmetric zero padding and dilation.
+void launch_dwconv_same(const float* x, const float* w, const float* b, float* out,
+                        int T, int C, int K, int dilation, cudaStream_t stream = 0);
+// Causal depthwise Conv1d over an already padded/full input:
+// out[t,c] = sum_k xfull[(t+k)*C+c]*w[c*K+k] + b[c].
+void launch_dwconv_causal(const float* xfull, const float* w, const float* b, float* out,
+                          int T_out, int C, int K, cudaStream_t stream = 0);
+// Single-token GQA decode attention (q [n_head,d_head], k/v [kv_len,n_head_kv,d_head]).
+void launch_gqa_decode_attention(const float* q, const float* kc, const float* vc, float* out,
+                                 int kv_len, int n_head, int n_head_kv, int d_head, float scale,
+                                 cudaStream_t stream = 0);
+// Banded sliding-window attention over [prefix || N] keys.
+void launch_window_attention(const float* q, const float* kwin, const float* vwin, float* out,
+                             int N, int nkeys, int prefix, int n_head, int n_head_kv,
+                             int d_head, int window, int tfm_pos, float scale,
+                             cudaStream_t stream = 0);
 
 void launch_gelu_tanh_multiply(float* x, const float* y, int n_per, int n_layer, int layer_idx,
                                int seq_len, cudaStream_t stream = 0);

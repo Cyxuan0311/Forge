@@ -1,6 +1,6 @@
-// CPU/GPU parity gates for TTS kernels that are still TTS-specific.
-// No kernel is moved here: this test records the reference semantics first so
-// a later move into forge_ops cannot silently change numerics.
+// CPU/GPU parity gates for TTS kernels. Multiple shapes are exercised before
+// moving a kernel into forge_ops so a later migration cannot silently change
+// numerics or mask/layout conventions.
 
 #include <cmath>
 #include <cstdio>
@@ -57,9 +57,7 @@ bool cuda_ok(cudaError_t e, const char* what) {
 template <typename T>
 bool upload(const std::vector<T>& h, T** d, const char* what) {
     if (!cuda_ok(cudaMalloc(d, h.size() * sizeof(T)), what)) return false;
-    if (!cuda_ok(cudaMemcpy(*d, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice), what))
-        return false;
-    return true;
+    return cuda_ok(cudaMemcpy(*d, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice), what);
 }
 
 bool download(const float* d, size_t n, std::vector<float>& h, const char* what) {
@@ -67,16 +65,15 @@ bool download(const float* d, size_t n, std::vector<float>& h, const char* what)
     return cuda_ok(cudaMemcpy(h.data(), d, n * sizeof(float), cudaMemcpyDeviceToHost), what);
 }
 
-void test_snake() {
-    const int seq = 2, C = 3, total = seq * C;
-    const std::vector<float> x = {0.5f, -1.f, 0.2f, 1.f, -0.3f, 0.7f};
-    const std::vector<float> a = {1.f, 2.f, 0.5f};
-    const std::vector<float> b = {0.5f, 0.25f, 2.f};
+void snake_case(int seq, int C, const std::vector<float>& a,
+                const std::vector<float>& b, const char* label) {
+    const int total = seq * C;
+    std::vector<float> x(total);
+    for (int i = 0; i < total; ++i) x[i] = std::sin(0.37f * static_cast<float>(i + 1));
     std::vector<float> ref = x;
     for (int i = 0; i < total; ++i) {
-        const float v = x[i];
-        const float s = std::sin(a[i % C] * v);
-        ref[i] = v + s * s * b[i % C];
+        const float s = std::sin(a[i % C] * x[i]);
+        ref[i] = x[i] + s * s * b[i % C];
     }
 
     float *dx = nullptr, *da = nullptr, *db = nullptr;
@@ -85,34 +82,39 @@ void test_snake() {
         return;
     forge::tts::cuda::launch_snake_inplace(dx, da, db, total, C);
     std::vector<float> got;
-    if (download(dx, total, got, "snake readback"))
-        close_vec(ref, got, "tts snake_inplace parity");
+    if (download(dx, total, got, "snake readback")) close_vec(ref, got, label);
     cudaFree(dx);
     cudaFree(da);
     cudaFree(db);
+}
 
-    // s2pro uses the pre-folded form x + sin(a*x)^2 / a with an out buffer.
-    std::vector<float> sref(total);
+void s2pro_snake_case(int seq, int C, const std::vector<float>& alpha) {
+    const int total = seq * C;
+    std::vector<float> x(total);
+    for (int i = 0; i < total; ++i) x[i] = std::cos(0.29f * static_cast<float>(i + 1));
+    std::vector<float> ref(total);
     for (int i = 0; i < total; ++i) {
-        const float s = std::sin(a[i % C] * x[i]);
-        sref[i] = x[i] + s * s / a[i % C];
+        const float s = std::sin(alpha[i % C] * x[i]);
+        ref[i] = x[i] + s * s / alpha[i % C];
     }
     float *sx = nullptr, *sa = nullptr, *sout = nullptr;
-    if (!upload(x, &sx, "s2pro snake x") || !upload(a, &sa, "s2pro snake a")) return;
+    if (!upload(x, &sx, "s2pro snake x") || !upload(alpha, &sa, "s2pro snake a")) return;
     if (!cuda_ok(cudaMalloc(&sout, total * sizeof(float)), "s2pro snake out")) return;
     forge::tts::s2pro::gpu::snake_act(sx, sa, sout, seq, C, 0);
+    std::vector<float> got;
     if (download(sout, total, got, "s2pro snake readback"))
-        close_vec(sref, got, "s2pro snake_act parity");
+        close_vec(ref, got, "s2pro snake_act parity");
     cudaFree(sx);
     cudaFree(sa);
     cudaFree(sout);
 }
 
-void test_dwconv_same() {
-    const int T = 4, C = 2, K = 3, dilation = 1, pad = 1;
-    std::vector<float> x(T * C), w(C * K), b = {0.1f, -0.2f};
+void dwconv_case(int T, int C, int K, int dilation, const char* label) {
+    const int pad = ((K - 1) * dilation) / 2;
+    std::vector<float> x(T * C), w(C * K), b(C);
     for (size_t i = 0; i < x.size(); ++i) x[i] = std::sin(0.7f * static_cast<float>(i));
-    for (size_t i = 0; i < w.size(); ++i) w[i] = 0.25f * static_cast<float>(i % 3 + 1);
+    for (size_t i = 0; i < w.size(); ++i) w[i] = 0.25f * static_cast<float>(i % K + 1);
+    for (int c = 0; c < C; ++c) b[c] = 0.05f * static_cast<float>(c - 1);
 
     std::vector<float> ref(T * C, 0.f);
     for (int t = 0; t < T; ++t) {
@@ -133,16 +135,43 @@ void test_dwconv_same() {
     if (!cuda_ok(cudaMalloc(&dout, ref.size() * sizeof(float)), "dwconv out")) return;
     forge::tts::cuda::launch_dwconv_same(dx, dw, db, dout, T, C, K, dilation);
     std::vector<float> got;
-    if (download(dout, ref.size(), got, "dwconv readback"))
-        close_vec(ref, got, "dwconv_same parity");
+    if (download(dout, ref.size(), got, "dwconv readback")) close_vec(ref, got, label);
     cudaFree(dx);
     cudaFree(dw);
     cudaFree(db);
     cudaFree(dout);
 }
 
-void test_attn_decode() {
-    const int kv_len = 3, n_head = 2, n_head_kv = 1, d_head = 8;
+void dwconv_causal_case(int T_out, int C, int K, const char* label) {
+    std::vector<float> xfull((T_out + K - 1) * C), w(C * K), b(C);
+    for (size_t i = 0; i < xfull.size(); ++i) xfull[i] = std::sin(0.31f * static_cast<float>(i));
+    for (size_t i = 0; i < w.size(); ++i) w[i] = 0.2f * static_cast<float>(i % K + 1);
+    for (int c = 0; c < C; ++c) b[c] = 0.03f * static_cast<float>(c);
+
+    std::vector<float> ref(T_out * C, 0.f);
+    for (int t = 0; t < T_out; ++t) {
+        for (int c = 0; c < C; ++c) {
+            float s = b[c];
+            for (int k = 0; k < K; ++k)
+                s += xfull[(t + k) * C + c] * w[c * K + k];
+            ref[t * C + c] = s;
+        }
+    }
+    float *dx = nullptr, *dw = nullptr, *db = nullptr, *dout = nullptr;
+    if (!upload(xfull, &dx, "dwconv causal x") || !upload(w, &dw, "dwconv causal w") ||
+        !upload(b, &db, "dwconv causal b"))
+        return;
+    if (!cuda_ok(cudaMalloc(&dout, ref.size() * sizeof(float)), "dwconv causal out")) return;
+    forge::tts::cuda::launch_dwconv_causal(dx, dw, db, dout, T_out, C, K);
+    std::vector<float> got;
+    if (download(dout, ref.size(), got, "dwconv causal readback")) close_vec(ref, got, label);
+    cudaFree(dx);
+    cudaFree(dw);
+    cudaFree(db);
+    cudaFree(dout);
+}
+
+void attn_decode_case(int kv_len, int n_head, int n_head_kv, int d_head, const char* label) {
     const int group = n_head / n_head_kv;
     const float scale = 1.f / std::sqrt(static_cast<float>(d_head));
     std::vector<float> q(n_head * d_head), kc(kv_len * n_head_kv * d_head),
@@ -158,8 +187,7 @@ void test_attn_decode() {
         for (int p = 0; p < kv_len; ++p) {
             float s = 0.f;
             for (int d = 0; d < d_head; ++d)
-                s += q[h * d_head + d] *
-                     kc[(p * n_head_kv + hkv) * d_head + d];
+                s += q[h * d_head + d] * kc[(p * n_head_kv + hkv) * d_head + d];
             scores[p] = s * scale;
         }
         float mx = scores[0];
@@ -185,17 +213,16 @@ void test_attn_decode() {
     forge::tts::cuda::launch_attn_decode(dq, dk, dv, dout, kv_len, n_head, n_head_kv,
                                          d_head, scale);
     std::vector<float> got;
-    if (download(dout, ref.size(), got, "attn readback"))
-        close_vec(ref, got, "attn_decode parity");
+    if (download(dout, ref.size(), got, "attn readback")) close_vec(ref, got, label);
     cudaFree(dq);
     cudaFree(dk);
     cudaFree(dv);
     cudaFree(dout);
 }
 
-void test_attn_window() {
-    const int N = 2, n_head = 2, n_head_kv = 1, d_head = 4;
-    const int prefix = 2, added = 3, nkeys = prefix + added, window = 2, tfm_pos = 2;
+void attn_window_case(int N, int n_head, int n_head_kv, int d_head, int prefix,
+                      int added, int window, int tfm_pos, const char* label) {
+    const int nkeys = prefix + added;
     const float scale = 0.5f;
     const int qd = n_head * d_head, kvd = n_head_kv * d_head;
     std::vector<float> q(N * qd), kwin(nkeys * kvd), vwin(nkeys * kvd);
@@ -219,8 +246,7 @@ void test_attn_window() {
                 if (!valid) continue;
                 float s = 0.f;
                 for (int d = 0; d < d_head; ++d)
-                    s += q[i * qd + h * d_head + d] *
-                         kwin[j * kvd + hkv * d_head + d];
+                    s += q[i * qd + h * d_head + d] * kwin[j * kvd + hkv * d_head + d];
                 scores[j] = s * scale;
             }
             float mx = -1e30f;
@@ -248,8 +274,7 @@ void test_attn_window() {
     forge::tts::cuda::launch_attn_window(dq, dk, dv, dout, N, nkeys, prefix, n_head,
                                          n_head_kv, d_head, window, tfm_pos, scale);
     std::vector<float> got;
-    if (download(dout, ref.size(), got, "window readback"))
-        close_vec(ref, got, "attn_window parity");
+    if (download(dout, ref.size(), got, "window readback")) close_vec(ref, got, label);
     cudaFree(dq);
     cudaFree(dk);
     cudaFree(dv);
@@ -266,10 +291,21 @@ int main() {
         std::printf("SKIP: no CUDA device available\n");
         return 0;
     }
-    test_snake();
-    test_dwconv_same();
-    test_attn_decode();
-    test_attn_window();
+    snake_case(2, 3, {1.f, 2.f, 0.5f}, {0.5f, 0.25f, 2.f}, "snake parity 2x3");
+    snake_case(3, 4, {0.7f, 1.3f, 0.4f, 2.1f}, {1.f, 0.5f, 1.5f, 0.25f},
+               "snake parity 3x4");
+    s2pro_snake_case(2, 3, {1.f, 2.f, 0.5f});
+
+    dwconv_case(4, 2, 3, 1, "dwconv parity 4x2 k3 d1");
+    dwconv_case(5, 3, 3, 2, "dwconv parity 5x3 k3 d2");
+    dwconv_causal_case(4, 2, 3, "dwconv_causal parity 4x2 k3");
+
+    attn_decode_case(3, 2, 1, 8, "attn_decode parity 2h/1kv d8");
+    attn_decode_case(5, 4, 2, 16, "attn_decode parity 4h/2kv d16");
+
+    attn_window_case(2, 2, 1, 4, 2, 3, 2, 2, "attn_window parity 2q/2h");
+    attn_window_case(3, 2, 1, 8, 1, 4, 3, 1, "attn_window parity 3q/2h");
+
     std::printf("\n=== %d/%d checks passed ===\n", g_pass, g_pass + g_fail);
     return g_fail == 0 ? 0 : 1;
 #else
