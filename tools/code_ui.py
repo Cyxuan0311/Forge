@@ -133,8 +133,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
       <label>temp
         <input id="temp" type="range" min="0" max="1" step="0.1" value="0.1">
       </label>
-      <label><input id="realtime" type="checkbox"> 实时提示</label>
-      <button id="go">获取提示 (Ctrl+Enter)</button>
+      <label><input id="realtime" type="checkbox" checked> 实时提示 (1.5s)</label>
+      <button id="go">立即提示 (Ctrl+Enter)</button>
       <button id="clear" class="secondary">清空提示</button>
     </div>
     <div class="editor">
@@ -144,8 +144,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
         <textarea id="code" class="code-input" spellcheck="false"></textarea>
       </div>
     </div>
-    <div class="foot">输入时实时显示灰色补全；按 Tab 接受。<br>
-      选中代码后按 Ctrl+Enter，可用补全替换选区。</div>
+    <div class="foot">停止输入约 1.5 秒后自动显示灰色补全；按 Tab 接受，Esc 丢弃。<br>
+      选中代码后按 Ctrl+Enter，可用补全替换选区；实时模式不会因移动光标而请求。</div>
   </section>
 
   <section class="card">
@@ -175,6 +175,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
 
 <script>
 const $ = (id) => document.getElementById(id);
+const REALTIME_DEBOUNCE_MS = 1500;
 $("code").value = __DEFAULT_CODE__;
 let timer = null, seq = 0, controller = null, ghost = null;
 
@@ -293,7 +294,7 @@ function scheduleRealtime() {
   const ta = $("code");
   if (!$("realtime").checked || ta.selectionStart !== ta.selectionEnd) return;
   clearTimeout(timer);
-  timer = setTimeout(complete, 700);
+  timer = setTimeout(complete, REALTIME_DEBOUNCE_MS);
 }
 
 $("code").addEventListener("input", () => {
@@ -302,9 +303,11 @@ $("code").addEventListener("input", () => {
   scheduleRealtime();
 });
 $("code").addEventListener("keyup", (e) => {
-  if (e.key.startsWith("Arrow") || e.key === "Home" || e.key === "End") renderMirror();
-  scheduleRealtime();
+  // Cursor-only movement invalidates the anchored ghost but must not fire a
+  // new upstream request -- that halves avoidable server load.
+  if (e.key.startsWith("Arrow") || e.key === "Home" || e.key === "End") clearGhost();
 });
+$("code").addEventListener("click", clearGhost);
 $("code").addEventListener("select", clearGhost);
 $("code").addEventListener("scroll", renderMirror);
 $("code").addEventListener("keydown", (e) => {
@@ -326,7 +329,8 @@ $("clear").addEventListener("click", () => {
   $("detail").textContent = "";
 });
 $("realtime").addEventListener("change", () => {
-  if ($("realtime").checked) scheduleRealtime(); else clearTimeout(timer);
+  // Opening realtime does not fire a request by itself; the next edit does.
+  if (!$("realtime").checked) clearTimeout(timer);
 });
 
 updateGutter();
