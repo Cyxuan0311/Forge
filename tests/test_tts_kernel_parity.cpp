@@ -354,6 +354,72 @@ void shared_snake_beta_exp_case(int seq, int C) {
         close_vec(ref, got, "shared snake_beta_exp");
     cudaFree(dx); cudaFree(da); cudaFree(db); cudaFree(dout);
 }
+void shared_im2col_cf_case(int C, int T, int K, int stride, int dilation, int pad,
+                           bool reflect, const char* label) {
+    std::vector<float> x(static_cast<size_t>(C) * T);
+    for (size_t i = 0; i < x.size(); ++i) x[i] = std::sin(0.17f * static_cast<float>(i));
+    const long long n = static_cast<long long>(C) * K * T;
+    std::vector<float> ref(static_cast<size_t>(n));
+    for (int c = 0; c < C; ++c) {
+        for (int k = 0; k < K; ++k) {
+            for (int t = 0; t < T; ++t) {
+                const int si = t * stride + k * dilation - pad;
+                int xi = si;
+                if (reflect) {
+                    int p = si + 2;
+                    const int padded = T + 4;
+                    if (p < 0) p = 0;
+                    if (p >= padded) p = padded - 1;
+                    if (p == 0) xi = 2;
+                    else if (p == 1) xi = 1;
+                    else if (p == T + 2) xi = T - 2;
+                    else if (p == T + 3) xi = T - 3;
+                    else xi = p - 2;
+                    if (xi < 0) xi = 0;
+                    if (xi >= T) xi = T - 1;
+                }
+                const float v = (!reflect && (xi < 0 || xi >= T)) ? 0.f
+                                                                   : x[static_cast<size_t>(c) * T + xi];
+                ref[static_cast<size_t>((c * K + k) * T + t)] = v;
+            }
+        }
+    }
+    float *dx = nullptr, *dcols = nullptr;
+    if (!upload(x, &dx, "im2col cf x")) return;
+    if (!cuda_ok(cudaMalloc(&dcols, n * sizeof(float)), "im2col cf out")) return;
+    forge::cuda::launch_im2col_conv1d_cf(dx, dcols, T, C, K, T, stride, dilation, pad, reflect, 0);
+    std::vector<float> got;
+    if (download(dcols, static_cast<size_t>(n), got, "im2col cf readback"))
+        close_vec(ref, got, label);
+    cudaFree(dx);
+    cudaFree(dcols);
+}
+
+void shared_convt_scatter_cf_case(int Cout, int T, int K, int stride, int pad, const char* label) {
+    const long long n = static_cast<long long>(Cout) * K * T;
+    std::vector<float> contrib(static_cast<size_t>(n));
+    for (size_t i = 0; i < contrib.size(); ++i)
+        contrib[i] = 0.1f * static_cast<float>(i % 7 + 1);
+    const int Tout = T * stride;
+    std::vector<float> ref(static_cast<size_t>(Cout) * Tout, 0.f);
+    for (int co = 0; co < Cout; ++co)
+        for (int k = 0; k < K; ++k)
+            for (int t = 0; t < T; ++t) {
+                const int to = t * stride + k - pad;
+                if (to >= 0 && to < Tout)
+                    ref[static_cast<size_t>(co) * Tout + to] +=
+                        contrib[static_cast<size_t>((co * K + k) * T + t)];
+            }
+    float *dc = nullptr, *dout = nullptr;
+    if (!upload(contrib, &dc, "convt cf contrib")) return;
+    if (!cuda_ok(cudaMalloc(&dout, ref.size() * sizeof(float)), "convt cf out")) return;
+    if (!cuda_ok(cudaMemset(dout, 0, ref.size() * sizeof(float)), "convt cf zero")) return;
+    forge::cuda::launch_convt_scatter_cf(dc, dout, Cout, T, K, stride, pad, 0);
+    std::vector<float> got;
+    if (download(dout, ref.size(), got, "convt cf readback")) close_vec(ref, got, label);
+    cudaFree(dc);
+    cudaFree(dout);
+}
 #endif
 
 }  // namespace
@@ -383,6 +449,9 @@ int main() {
     shared_elementwise_case(64, 4, 7, 8, 8);
     shared_snake_beta_exp_case(2, 4);
     shared_snake_beta_exp_case(3, 6);
+    shared_im2col_cf_case(2, 6, 5, 1, 1, 2, true, "im2col_cf reflect parity");
+    shared_im2col_cf_case(3, 5, 3, 1, 2, 2, false, "im2col_cf zero-pad parity");
+    shared_convt_scatter_cf_case(3, 5, 4, 2, 3, "convt_scatter_cf parity");
 
     std::printf("\n=== %d/%d checks passed ===\n", g_pass, g_pass + g_fail);
     return g_fail == 0 ? 0 : 1;

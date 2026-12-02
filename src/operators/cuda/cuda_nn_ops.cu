@@ -375,5 +375,73 @@ void launch_snake_beta_exp(const float* x, const float* alpha, const float* beta
     snake_beta_exp_kernel<<<blocks, threads, 0, stream>>>(x, alpha, beta, out, seq, C);
 }
 
+__global__ void im2col_conv1d_cf_kernel(const float* x, float* cols, int seq, int C, int K,
+                                        int out_len, int stride, int dilation, int pad,
+                                        bool reflect) {
+    const long long idx = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const long long n = static_cast<long long>(C) * K * out_len;
+    if (idx >= n) return;
+    const int t = static_cast<int>(idx % out_len);
+    const int rest = static_cast<int>(idx / out_len);
+    const int k = rest % K;
+    const int c = rest / K;
+    const int si = t * stride + k * dilation - pad;
+    if (!reflect) {
+        cols[idx] = (si >= 0 && si < seq) ? x[static_cast<size_t>(c) * seq + si] : 0.0f;
+        return;
+    }
+    int p = si + 2;  // DiT's [x2,x1,x0..xT-1,xT-2,xT-3] padding
+    const int padded = seq + 4;
+    if (p < 0) p = 0;
+    if (p >= padded) p = padded - 1;
+    int xi;
+    if (p == 0) xi = 2;
+    else if (p == 1) xi = 1;
+    else if (p == seq + 2) xi = seq - 2;
+    else if (p == seq + 3) xi = seq - 3;
+    else xi = p - 2;
+    if (xi < 0) xi = 0;
+    if (xi >= seq) xi = seq - 1;
+    cols[idx] = x[static_cast<size_t>(c) * seq + xi];
+}
+
+void launch_im2col_conv1d_cf(const float* x, float* cols, int seq, int C, int K,
+                             int out_len, int stride, int dilation, int pad, bool reflect,
+                             cudaStream_t stream) {
+    if (seq <= 0 || C <= 0 || K <= 0 || out_len <= 0) return;
+    stream = ::forge::cuda::route(stream);
+    const long long n = static_cast<long long>(C) * K * out_len;
+    const int threads = 256;
+    const long long blocks = (n + threads - 1) / threads;
+    im2col_conv1d_cf_kernel<<<static_cast<unsigned int>(blocks), threads, 0, stream>>>(
+        x, cols, seq, C, K, out_len, stride, dilation, pad, reflect);
+}
+
+__global__ void convt_scatter_cf_kernel(const float* contrib, float* out, int Cout, int T,
+                                        int K, int stride, int pad) {
+    const long long idx = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const long long n = static_cast<long long>(Cout) * K * T;
+    if (idx >= n) return;
+    const int t = static_cast<int>(idx % T);
+    const int rest = static_cast<int>(idx / T);
+    const int k = rest % K;
+    const int co = rest / K;
+    const int to = t * stride + k - pad;
+    const int Tout = T * stride;
+    if (to >= 0 && to < Tout)
+        atomicAdd(out + static_cast<size_t>(co) * Tout + to, contrib[idx]);
+}
+
+void launch_convt_scatter_cf(const float* contrib, float* out, int Cout, int T,
+                             int K, int stride, int pad, cudaStream_t stream) {
+    if (Cout <= 0 || T <= 0 || K <= 0 || stride <= 0) return;
+    stream = ::forge::cuda::route(stream);
+    const long long n = static_cast<long long>(Cout) * K * T;
+    const int threads = 256;
+    const long long blocks = (n + threads - 1) / threads;
+    convt_scatter_cf_kernel<<<static_cast<unsigned int>(blocks), threads, 0, stream>>>(
+        contrib, out, Cout, T, K, stride, pad);
+}
+
 }  // namespace cuda
 }  // namespace forge

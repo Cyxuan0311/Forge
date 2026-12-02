@@ -104,28 +104,6 @@ __global__ void k_transpose_attn(const float* ob, float* attn, int T) {
     attn[idx] = ob[h * T * HD + t * HD + d];
 }
 
-// im2col: M[(ic*K+k)*T + t]
-__global__ void k_im2col(const float* x, float* M, int Cin, int T, int K, int pad, bool reflect) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= Cin * K * T) return;
-    int t = idx % T, rest = idx / T, k = rest % K, ic = rest / K;
-    int si = t + k - pad;
-    if (reflect) {
-        // CPU path: xpad[0]=x[2], xpad[1]=x[1], xpad[T+2]=x[T-2], xpad[T+3]=x[T-3]
-        int Tp = T + 4;
-        int p = si + 2;  // position in xpad
-        if (p < 0) p = 0; if (p >= Tp) p = Tp - 1;
-        // map xpad index back to x index (xpad[2+i]=x[i], xpad[0]=x[2], xpad[1]=x[1])
-        int xi;
-        if (p == 0) xi = 2; else if (p == 1) xi = 1;
-        else if (p == T+2) xi = T-2; else if (p == T+3) xi = T-3;
-        else xi = p - 2;
-        if (xi < 0) xi = 0; if (xi >= T) xi = T-1;
-        M[idx] = x[ic * T + xi];
-    } else {
-        M[idx] = (si >= 0 && si < T) ? x[ic * T + si] : 0.f;
-    }
-}
 __global__ void k_gated(const float* xi, const float* gcond, float* acts, int T, int C) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= C * T) return;
@@ -208,7 +186,7 @@ void IndexTtsDiTGpu::launches(int T, float t, float* dx, float* dprompt, float* 
                     int Cout, int K, int pad, float* out) {
         const int dim = Cin * K;
         float* M = buf("_im2col", (size_t)dim * T);
-        k_im2col<<<blocks(dim * T), 256>>>(x, M, Cin, T, K, pad, K == 5);
+        ::forge::cuda::launch_im2col_conv1d_cf(x, M, T, Cin, K, T, 1, 1, pad, K == 5, 0);
         // C[T,Cout] col-major == out[Cout,T] row-major
         cublasSgemm(ch, CUBLAS_OP_N, CUBLAS_OP_N, T, Cout, dim, &alpha,
                     M, T, W(wn), dim, &beta, out, T);

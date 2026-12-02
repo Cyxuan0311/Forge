@@ -668,6 +668,15 @@ void launch_add_bias_channels_inplace(float* data, const float* bias, int C, int
                                       cudaStream_t stream = 0);
 // x [rows,cols] -> out [cols,rows].
 void launch_transpose(const float* x, float* out, int rows, int cols, cudaStream_t stream = 0);
+// Channels-first im2col: x [C,seq] -> cols [(C*K+k)*out_len+t]. `reflect`
+// selects DiT's padded-reflect indexing instead of zero padding.
+void launch_im2col_conv1d_cf(const float* x, float* cols, int seq, int C, int K,
+                             int out_len, int stride, int dilation, int pad, bool reflect,
+                             cudaStream_t stream = 0);
+// Channels-first ConvTranspose scatter: contrib [(Cout*K+k)*T+t] ->
+// out[co*(T*stride) + (t*stride+k-pad)], accumulating. Caller pre-zeroes out.
+void launch_convt_scatter_cf(const float* contrib, float* out, int Cout, int T,
+                             int K, int stride, int pad, cudaStream_t stream = 0);
 // v[C] -> out[c*T+t] = v[c].
 void launch_replicate_rows(const float* v, float* out, int C, int T, cudaStream_t stream = 0);
 // BigVGAN SnakeBeta: a=exp(alpha[c]), b=exp(beta[c]),

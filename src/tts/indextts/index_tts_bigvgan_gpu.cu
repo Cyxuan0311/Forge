@@ -25,17 +25,6 @@ constexpr int RES_DIL[3][3] = {{1, 3, 5}, {1, 3, 5}, {1, 3, 5}};
 
 inline int blocks(int n) { return (n + 255) / 256; }
 
-// Conv1d im2col: x [Cin,T] channels-first -> M[(ic*K+k)*T+t] = x[ic,t*stride+k*dil-pad]
-// transpose [T,C] row-major -> [C,T] row-major
-__global__ void k_im2col(const float* x, float* M, int Cin, int T, int K,
-                         int stride, int pad, int dil) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= Cin * K * T) return;
-    int t = idx % T, rest = idx / T, k = rest % K, ic = rest / K;
-    int si = t * stride + k * dil - pad;
-    M[idx] = (si >= 0 && si < T) ? x[ic * T + si] : 0.f;
-}
-
 // Alias up FIR: in [C,T] replicate-padded by 5; convT K=12 stride=2, crop 15.
 // uz[ch,2T+k] = 2 * sum_{j: (15+k-j) even} up[ch,(15+k-j)/2] * uf[j],
 // where up[p] = in[ch, clamp(p-5,0,T-1)].
@@ -70,17 +59,6 @@ __global__ void k_alias_down(const float* uz, const float* df, float* out, int C
         s += chz[xi] * df[k];
     }
     out[idx] = s;
-}
-
-// transposed-conv scatter: R[(co*K+k)*T+t] -> out[co, t*rate+k-pad] += R.
-__global__ void k_convT_scatter(const float* R, float* out, int Cout, int T,
-                                int K, int rate, int pad) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= Cout * K * T) return;
-    int t = idx % T, rest = idx / T, k = rest % K, co = rest / K;
-    int to = t * rate + k - pad;
-    int Tout = T * rate;
-    if (to >= 0 && to < Tout) atomicAdd(&out[co * Tout + to], R[idx]);
 }
 
 }  // namespace
@@ -126,7 +104,7 @@ void IndexTtsBigVganGpu::launches(int T, float* dm, float* dout) {
                     const std::string& bn, int K, int pad, int dil, int stride, float* y) {
         const int dim = Cin * K;
         float* M = buf("_im2col", (size_t)dim * T);
-        k_im2col<<<blocks(dim * T), 256>>>(x, M, Cin, T, K, stride, pad, dil);
+        ::forge::cuda::launch_im2col_conv1d_cf(x, M, T, Cin, K, T, stride, dil, pad, false, 0);
         cublasSgemm(ch, CUBLAS_OP_N, CUBLAS_OP_N, T, Cout, dim, &alpha,
                     M, T, W(wn), dim, &beta, y, T);
         if (!bn.empty()) {
@@ -161,7 +139,7 @@ void IndexTtsBigVganGpu::launches(int T, float* dm, float* dout) {
         cublasSgemm(ch, CUBLAS_OP_N, CUBLAS_OP_N, T, cout * ker, cin, &alpha,
                     x, T, W("generator.ups." + std::to_string(ui) + ".0.weight__folded_t"),
                     cin, &beta, R, T);
-        k_convT_scatter<<<blocks(cout * ker * T), 256>>>(R, y, cout, T, ker, rate, pad);
+        ::forge::cuda::launch_convt_scatter_cf(R, y, cout, T, ker, rate, pad, 0);
         ::forge::cuda::launch_add_bias_channels_inplace(
             y, W("generator.ups." + std::to_string(ui) + ".0.bias"), cout, Tout, 0);
         x = y; T = Tout;
