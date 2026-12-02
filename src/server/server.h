@@ -377,6 +377,23 @@ private:
     // Guarded by inference_mutex_.
     std::unordered_map<std::string, SessionState> sessions_;
 
+    // ---- Vision embedding cache ----
+    // Encoding one image costs tens of seconds on a 4B tower (FP32 ViT over
+    // ~2300 patches) while reference-image workloads resend the same pictures
+    // across requests. Cache the encoder output keyed by a content hash of the
+    // compressed bytes; the byte cap bounds resident memory (one 596-feature
+    // image is ~6 MB at hidden=2560). Guarded by its own mutex because the
+    // batch path can build embeddings outside inference_mutex_.
+    static constexpr size_t kVisionCacheMaxBytes = 256ull * 1024 * 1024;
+    struct VisionCacheEntry {
+        std::vector<float> emb;
+        uint64_t stamp = 0;  // LRU clock
+    };
+    std::mutex vision_cache_mutex_;
+    std::unordered_map<uint64_t, VisionCacheEntry> vision_cache_;
+    size_t vision_cache_bytes_ = 0;
+    uint64_t vision_cache_clock_ = 0;
+
     // ---- Paged-mode radix prefix cache (B.2: ONE tree for both paths) ----
     // ServerState owns the single radix tree and passes a reference to the
     // RequestScheduler in start_batch_driver(), so prefixes registered by a

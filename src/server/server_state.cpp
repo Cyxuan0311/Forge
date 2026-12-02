@@ -64,6 +64,18 @@ bool decode_image_rgb(const std::vector<uint8_t>& bytes, int& w, int& h,
     stbi_image_free(px);
     return true;
 }
+
+// 64-bit FNV-1a over the compressed image bytes (mixed with the length).
+// Identical bytes decode to identical pixels and therefore identical vision
+// embeddings, so this doubles as a sound cache key for the encoder output.
+uint64_t image_bytes_hash(const std::vector<uint8_t>& bytes) {
+    uint64_t h = 1469598103934665603ull;
+    for (uint8_t b : bytes) {
+        h ^= b;
+        h *= 1099511628211ull;
+    }
+    return h ^ (static_cast<uint64_t>(bytes.size()) * 1099511628211ull);
+}
 }  // namespace
 
 ServerState::~ServerState() {
@@ -1103,13 +1115,45 @@ TensorPtr ServerState::build_mm_embeddings(std::vector<int32_t>& prompt_ids,
     std::vector<size_t> vis_counts;
     size_t total_vis = 0;
     for (const auto& img : images) {
-        int w = 0, h = 0;
-        std::vector<float> rgb;
-        if (!decode_image_rgb(img, w, h, rgb))
-            throw std::runtime_error(
-                "multimodal: failed to decode image (" + std::to_string(img.size()) +
-                " bytes); the server decodes PNG/JPEG/BMP/TGA/GIF.");
-        std::vector<float> emb = vision_->encode(rgb.data(), w, h, 3);
+        const uint64_t key = image_bytes_hash(img);
+        std::vector<float> emb;
+        {
+            std::lock_guard<std::mutex> lk(vision_cache_mutex_);
+            auto it = vision_cache_.find(key);
+            if (it != vision_cache_.end()) {
+                it->second.stamp = ++vision_cache_clock_;
+                emb = it->second.emb;
+                std::cout << "[mm] image embedding cache hit (" << emb.size() * sizeof(float) / (1024 * 1024)
+                          << " MB)\n";
+            }
+        }
+        if (emb.empty()) {
+            int w = 0, h = 0;
+            std::vector<float> rgb;
+            if (!decode_image_rgb(img, w, h, rgb))
+                throw std::runtime_error(
+                    "multimodal: failed to decode image (" + std::to_string(img.size()) +
+                    " bytes); the server decodes PNG/JPEG/BMP/TGA/GIF.");
+            emb = vision_->encode(rgb.data(), w, h, 3);
+            // Insert into the bounded LRU (evicting the oldest entries first).
+            // Oversized outputs are simply not cached.
+            const size_t add = emb.size() * sizeof(float);
+            if (add > 0 && add <= kVisionCacheMaxBytes) {
+                std::lock_guard<std::mutex> lk(vision_cache_mutex_);
+                while (!vision_cache_.empty() && vision_cache_bytes_ + add > kVisionCacheMaxBytes) {
+                    auto victim = vision_cache_.begin();
+                    for (auto it = vision_cache_.begin(); it != vision_cache_.end(); ++it)
+                        if (it->second.stamp < victim->second.stamp)
+                            victim = it;
+                    vision_cache_bytes_ -= victim->second.emb.size() * sizeof(float);
+                    vision_cache_.erase(victim);
+                }
+                auto& entry = vision_cache_[key];
+                entry.emb = emb;
+                entry.stamp = ++vision_cache_clock_;
+                vision_cache_bytes_ += add;
+            }
+        }
         const size_t nfeat = emb.size() / static_cast<size_t>(proj);
         if (emb.size() != nfeat * static_cast<size_t>(proj))
             throw std::runtime_error(
