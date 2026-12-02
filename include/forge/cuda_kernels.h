@@ -614,6 +614,18 @@ void launch_scale_to(const float* x, float* y, float s, int n, cudaStream_t stre
 
 void launch_scale_accumulate(const float* src, float* dst, float s, int n, cudaStream_t stream = 0);
 
+// In-place elementwise helpers used by TTS codec kernels but kept in the
+// shared operator library so both inference and TTS maintain one copy.
+void launch_add_inplace(float* dst, const float* src, int n, cudaStream_t stream = 0);
+// dst[i] += src[i] * (scale ? scale[i % cols] : 1.f) for [rows, cols] tensors.
+void launch_add_scaled_rows(float* dst, const float* src, const float* scale,
+                            int rows, int cols, cudaStream_t stream = 0);
+void launch_add_bias_rows_inplace(float* data, const float* bias, int rows, int cols,
+                                  cudaStream_t stream = 0);
+void launch_clamp(const float* src, float* dst, int n, float lo, float hi,
+                  cudaStream_t stream = 0);
+void launch_tanh_inplace(float* x, int n, cudaStream_t stream = 0);
+
 void launch_gelu_tanh_multiply(float* x, const float* y, int n_per, int n_layer, int layer_idx,
                                int seq_len, cudaStream_t stream = 0);
 

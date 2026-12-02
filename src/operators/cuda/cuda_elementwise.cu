@@ -336,6 +336,81 @@ void launch_scale_to(const float* x, float* y, float s, int n, cudaStream_t stre
     scale_to_kernel<<<blocks, threads, 0, stream>>>(x, y, s, n);
 }
 
+__global__ void add_inplace_kernel(float* dst, const float* src, int n) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) dst[idx] += src[idx];
+}
+
+void launch_add_inplace(float* dst, const float* src, int n, cudaStream_t stream) {
+    if (n <= 0) return;
+    stream = ::forge::cuda::route(stream);
+    const int threads = 256;
+    const int blocks = (n + threads - 1) / threads;
+    add_inplace_kernel<<<blocks, threads, 0, stream>>>(dst, src, n);
+}
+
+__global__ void add_scaled_rows_kernel(float* dst, const float* src, const float* scale,
+                                       long long n, int cols) {
+    long long idx = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    const float s = scale ? scale[static_cast<int>(idx % cols)] : 1.0f;
+    dst[idx] += src[idx] * s;
+}
+
+void launch_add_scaled_rows(float* dst, const float* src, const float* scale,
+                            int rows, int cols, cudaStream_t stream) {
+    if (rows <= 0 || cols <= 0) return;
+    stream = ::forge::cuda::route(stream);
+    const long long n = static_cast<long long>(rows) * cols;
+    const int threads = 256;
+    const long long blocks = (n + threads - 1) / threads;
+    add_scaled_rows_kernel<<<static_cast<unsigned int>(blocks), threads, 0, stream>>>(
+        dst, src, scale, n, cols);
+}
+
+__global__ void add_bias_rows_inplace_kernel(float* data, const float* bias,
+                                             long long n, int cols) {
+    long long idx = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < n) data[idx] += bias[static_cast<int>(idx % cols)];
+}
+
+void launch_add_bias_rows_inplace(float* data, const float* bias, int rows, int cols,
+                                  cudaStream_t stream) {
+    if (rows <= 0 || cols <= 0) return;
+    stream = ::forge::cuda::route(stream);
+    const long long n = static_cast<long long>(rows) * cols;
+    const int threads = 256;
+    const long long blocks = (n + threads - 1) / threads;
+    add_bias_rows_inplace_kernel<<<static_cast<unsigned int>(blocks), threads, 0, stream>>>(
+        data, bias, n, cols);
+}
+
+__global__ void clamp_kernel(const float* src, float* dst, int n, float lo, float hi) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) dst[idx] = fminf(hi, fmaxf(lo, src[idx]));
+}
+
+void launch_clamp(const float* src, float* dst, int n, float lo, float hi, cudaStream_t stream) {
+    if (n <= 0) return;
+    stream = ::forge::cuda::route(stream);
+    const int threads = 256;
+    const int blocks = (n + threads - 1) / threads;
+    clamp_kernel<<<blocks, threads, 0, stream>>>(src, dst, n, lo, hi);
+}
+
+__global__ void tanh_inplace_kernel(float* x, int n) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) x[idx] = tanhf(x[idx]);
+}
+
+void launch_tanh_inplace(float* x, int n, cudaStream_t stream) {
+    if (n <= 0) return;
+    stream = ::forge::cuda::route(stream);
+    const int threads = 256;
+    const int blocks = (n + threads - 1) / threads;
+    tanh_inplace_kernel<<<blocks, threads, 0, stream>>>(x, n);
+}
+
 // GELU(tanh) activation + element-wise multiply with per-layer embedding slice
 // x[i] = gelu_tanh(x[i]) * y[offset + i] for each token row
 __global__ void gelu_tanh_multiply_kernel(

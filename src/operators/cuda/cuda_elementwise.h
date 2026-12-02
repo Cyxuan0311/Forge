@@ -14,6 +14,17 @@ void launch_add_bias(const float* data, const float* bias, float* out, int n,
 
 void launch_multiply(const float* a, const float* b, float* out, int n, cudaStream_t stream);
 
+// In-place elementwise helpers shared by inference and TTS codec kernels.
+// `launch_add_scaled_rows` treats `scale` as a row-broadcast [cols] vector;
+// a null scale means all weights are 1.
+void launch_add_inplace(float* dst, const float* src, int n, cudaStream_t stream);
+void launch_add_scaled_rows(float* dst, const float* src, const float* scale,
+                            int rows, int cols, cudaStream_t stream);
+void launch_add_bias_rows_inplace(float* data, const float* bias, int rows, int cols,
+                                  cudaStream_t stream);
+void launch_clamp(const float* src, float* dst, int n, float lo, float hi, cudaStream_t stream);
+void launch_tanh_inplace(float* x, int n, cudaStream_t stream);
+
 void launch_silu_multiply(const float* gate, const float* up, float* out, int n,
                           cudaStream_t stream);
 

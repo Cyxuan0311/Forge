@@ -1,8 +1,12 @@
 // ============================================================================
 // Device kernels for the Qwen3-TTS codec GPU path (see tts_cuda_kernels.h).
+// Generic elementwise / norm launches are thin adapters over forge_ops; only
+// TTS-specific kernels (snake, conv, GQA/window attention) remain here.
 // ============================================================================
 
 #include "forge/tts/common/tts_cuda_kernels.h"
+
+#include "forge/cuda_kernels.h"
 
 #include <cuda_runtime.h>
 
@@ -62,105 +66,12 @@ __global__ void rope_neox_kernel(float* x, int n_head, int d_head, int pos, floa
     }
 }
 
-__global__ void rmsnorm_rows_kernel(float* x, const float* w, int cols, float eps) {
-    const int row = blockIdx.x;
-    float* r = x + (size_t)row * cols;
-    __shared__ float red[32];
-    float local = 0.f;
-    for (int i = threadIdx.x; i < cols; i += blockDim.x) local += r[i] * r[i];
-    local = warp_sum(local);
-    const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
-    if (lane == 0) red[wid] = local;
-    __syncthreads();
-    if (wid == 0) {
-        const int nw = (blockDim.x + 31) >> 5;
-        float v = (threadIdx.x < nw) ? red[threadIdx.x] : 0.f;
-        v = warp_sum(v);
-        if (threadIdx.x == 0) red[0] = rsqrtf(v / (float)cols + eps);
-    }
-    __syncthreads();
-    const float s = red[0];
-    for (int i = threadIdx.x; i < cols; i += blockDim.x) {
-        r[i] = w ? (r[i] * s * w[i]) : (r[i] * s);
-    }
-}
-
-__global__ void layernorm_rows_kernel(float* x, const float* w, const float* b, int cols,
-                                      float eps) {
-    const int row = blockIdx.x;
-    float* r = x + (size_t)row * cols;
-    __shared__ float red[64];
-    float s1 = 0.f, s2 = 0.f;
-    for (int i = threadIdx.x; i < cols; i += blockDim.x) {
-        s1 += r[i];
-        s2 += r[i] * r[i];
-    }
-    s1 = warp_sum(s1);
-    s2 = warp_sum(s2);
-    const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
-    if (lane == 0) {
-        red[wid] = s1;
-        red[32 + wid] = s2;
-    }
-    __syncthreads();
-    if (wid == 0) {
-        const int nw = (blockDim.x + 31) >> 5;
-        float v1 = (threadIdx.x < nw) ? red[threadIdx.x] : 0.f;
-        float v2 = (threadIdx.x < nw) ? red[32 + threadIdx.x] : 0.f;
-        v1 = warp_sum(v1);
-        v2 = warp_sum(v2);
-        if (threadIdx.x == 0) {
-            const float mean = v1 / (float)cols;
-            const float var = v2 / (float)cols - mean * mean;
-            red[0] = mean;
-            red[1] = rsqrtf(var + eps);
-        }
-    }
-    __syncthreads();
-    const float mean = red[0], inv = red[1];
-    for (int i = threadIdx.x; i < cols; i += blockDim.x) {
-        r[i] = (r[i] - mean) * inv * w[i] + b[i];
-    }
-}
-
 __global__ void snake_kernel(float* x, const float* a, const float* b, int total, int channels) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= total) return;
     const int c = i % channels;
     const float s = sinf(a[c] * x[i]);
     x[i] += s * s * b[c];
-}
-
-__global__ void gelu_kernel(float* x, int n) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    const float v = x[i];
-    x[i] = 0.5f * v * (1.f + erff(v * 0.70710678118654752f));
-}
-
-__global__ void silu_mul_kernel(float* g, const float* u, int n) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    const float v = g[i];
-    g[i] = (v / (1.f + expf(-v))) * u[i];
-}
-
-__global__ void add_kernel(float* dst, const float* src, int n) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) dst[i] += src[i];
-}
-
-__global__ void add_scaled_kernel(float* dst, const float* src, const float* ls, int cols, int n) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    const float s = ls ? ls[i % cols] : 1.f;
-    dst[i] += src[i] * s;
-}
-
-__global__ void add_bias_rows_kernel(float* x, const float* b, int cols, int n) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    x[i] += b[i % cols];
 }
 
 __global__ void dwconv_causal_kernel(const float* xfull, const float* w, const float* b, float* out,
@@ -267,11 +178,6 @@ __global__ void attn_window_kernel(const float* q, const float* kwin, const floa
     }
 }
 
-__global__ void clamp_kernel(const float* src, float* dst, int n, float lo, float hi) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) dst[i] = fminf(hi, fmaxf(lo, src[i]));
-}
-
 __global__ void convt_scatter_add_kernel(float* y_full, const float* yk, int T, int OC, int k,
                                          int stride) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -349,11 +255,6 @@ __global__ void repeat_interleave_add_kernel(float* z, const float* y, int T, in
     for (int r = 0; r < stride; ++r) z[(size_t)(t * stride + r) * C + c] += y[idx];
 }
 
-__global__ void tanh_kernel(float* x, int n) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) x[i] = tanhf(x[i]);
-}
-
 inline int cdiv(int a, int b) { return (a + b - 1) / b; }
 
 }  // namespace
@@ -373,15 +274,17 @@ void launch_rope_neox(float* x, int n_tok, int n_head, int d_head, int pos, floa
 
 void launch_rmsnorm_rows_inplace(float* x, const float* w, int rows, int cols, float eps) {
     if (rows <= 0) return;
-    int threads = cols < 32 ? 32 : (cols > 1024 ? 1024 : cols);
-    rmsnorm_rows_kernel<<<rows, threads>>>(x, w, cols, eps);
+    // TTS keeps its in-place API; the shared operator owns the actual kernel.
+    if (w)
+        ::forge::cuda::launch_rms_norm(x, w, x, rows, cols, eps, 0);
+    else
+        ::forge::cuda::launch_rms_norm_unweighted(x, x, rows, cols, eps, 0);
 }
 
 void launch_layernorm_rows_inplace(float* x, const float* w, const float* b, int rows, int cols,
                                    float eps) {
     if (rows <= 0) return;
-    int threads = cols < 32 ? 32 : (cols > 1024 ? 1024 : cols);
-    layernorm_rows_kernel<<<rows, threads>>>(x, w, b, cols, eps);
+    ::forge::cuda::launch_layer_norm(x, w, b, x, rows, cols, eps, 0);
 }
 
 void launch_snake_inplace(float* x, const float* a, const float* b, int total, int channels) {
@@ -391,29 +294,27 @@ void launch_snake_inplace(float* x, const float* a, const float* b, int total, i
 
 void launch_gelu_inplace(float* x, int n) {
     if (n <= 0) return;
-    gelu_kernel<<<cdiv(n, 256), 256>>>(x, n);
+    ::forge::cuda::launch_gelu(x, x, n, 0);
 }
 
 void launch_silu_mul_inplace(float* g, const float* u, int n) {
     if (n <= 0) return;
-    silu_mul_kernel<<<cdiv(n, 256), 256>>>(g, u, n);
+    ::forge::cuda::launch_silu_multiply(g, u, g, n, 0);
 }
 
 void launch_add_inplace(float* dst, const float* src, int n) {
     if (n <= 0) return;
-    add_kernel<<<cdiv(n, 256), 256>>>(dst, src, n);
+    ::forge::cuda::launch_add_inplace(dst, src, n, 0);
 }
 
 void launch_add_scaled_inplace(float* dst, const float* src, const float* ls, int rows, int cols) {
     if (rows <= 0) return;
-    const int n = rows * cols;
-    add_scaled_kernel<<<cdiv(n, 256), 256>>>(dst, src, ls, cols, n);
+    ::forge::cuda::launch_add_scaled_rows(dst, src, ls, rows, cols, 0);
 }
 
 void launch_add_bias_rows(float* x, const float* b, int rows, int cols) {
     if (!b || rows <= 0) return;
-    const int n = rows * cols;
-    add_bias_rows_kernel<<<cdiv(n, 256), 256>>>(x, b, cols, n);
+    ::forge::cuda::launch_add_bias_rows_inplace(x, b, rows, cols, 0);
 }
 
 // ---- SNAC decoder ----
@@ -448,7 +349,7 @@ void launch_repeat_interleave_add(float* z, const float* y, int T, int C, int st
 
 void launch_tanh_inplace(float* x, int n) {
     if (n <= 0) return;
-    tanh_kernel<<<cdiv(n, 256), 256>>>(x, n);
+    ::forge::cuda::launch_tanh_inplace(x, n, 0);
 }
 
 void launch_dwconv_causal(const float* xfull, const float* w, const float* b, float* out, int T_out,
@@ -477,7 +378,7 @@ void launch_attn_window(const float* q, const float* kwin, const float* vwin, fl
 
 void launch_clamp(const float* src, float* dst, int n, float lo, float hi) {
     if (n <= 0) return;
-    clamp_kernel<<<cdiv(n, 256), 256>>>(src, dst, n, lo, hi);
+    ::forge::cuda::launch_clamp(src, dst, n, lo, hi, 0);
 }
 
 void launch_convt_scatter_add(float* y_full, const float* yk, int T, int OC, int k, int stride) {
