@@ -6,6 +6,7 @@
 #include <cstdio>
 
 #include "forge/tts/common/nn_utils.h"
+#include "forge/tts/common/weight_norm.h"
 
 namespace forge {
 namespace tts {
@@ -89,16 +90,7 @@ bool IndexTtsBigVgan::load(GgufModel& gguf, std::string* err, GpuGemm* backend) 
     auto fold = [&](const std::string& p) {
         const auto* g = find_weight(w_, p + "weight_g");
         const auto* v = find_weight(w_, p + "weight_v");
-        if (!g || !v) return;
-        const size_t oc = g->size(), per = v->size() / oc;
-        auto& out = wn_w_[p + "weight__folded"];
-        out.resize(v->size());
-        for (size_t o = 0; o < oc; ++o) {
-            double ss = 0.0;
-            for (size_t k = 0; k < per; ++k) ss += (double)(*v)[o * per + k] * (*v)[o * per + k];
-            const float nm = static_cast<float>(std::sqrt(ss)) + 1e-12f;
-            for (size_t k = 0; k < per; ++k) out[o * per + k] = (*g)[o] * (*v)[o * per + k] / nm;
-        }
+        if (g && v) fold_weight_norm(*g, *v, wn_w_[p + "weight__folded"]);
     };
     fold("generator.conv_pre.");
     for (int ui = 0; ui < N_UP; ++ui) {
@@ -129,17 +121,8 @@ bool IndexTtsBigVgan::load(GgufModel& gguf, std::string* err, GpuGemm* backend) 
     {
         const auto* g = find_weight(w_, "generator.conv_post.weight_g");
         const auto* v = find_weight(w_, "generator.conv_post.weight_v");
-        if (g && v) {
-            const int K = 7, C = (int)(v->size() / K);
-            auto& out = wn_w_["generator.conv_post.weight__folded"];
-            out.resize(v->size());
-            for (int c = 0; c < C; ++c) {
-                double ss = 0.0;
-                for (int k = 0; k < K; ++k) ss += (double)(*v)[c * K + k] * (*v)[c * K + k];
-                const float nm = static_cast<float>(std::sqrt(ss)) + 1e-12f;
-                for (int k = 0; k < K; ++k) out[c * K + k] = (*g)[0] * (*v)[c * K + k] / nm;
-            }
-        }
+        if (g && v)
+            wn_w_["generator.conv_post.weight__folded"] = fold_weight_norm_per_input(*g, *v, 7);
     }
     auto all = w_;
     all.insert(wn_w_.begin(), wn_w_.end());
@@ -158,15 +141,7 @@ bool IndexTtsBigVgan::synthesize(const float* mel, int frames, std::vector<float
     }
     auto W = [&](const std::string& k) { return find_weight(w_, k); };
     auto combine_wn = [](const std::vector<float>& g, const std::vector<float>& v) {
-        std::vector<float> wv(v.size());
-        const size_t oc = g.size(), per = v.size() / oc;
-        for (size_t o = 0; o < oc; ++o) {
-            double ss = 0.0;
-            for (size_t k = 0; k < per; ++k) ss += (double)v[o * per + k] * v[o * per + k];
-            const float nm = static_cast<float>(std::sqrt(ss)) + 1e-12f;
-            for (size_t k = 0; k < per; ++k) wv[o * per + k] = g[o] * v[o * per + k] / nm;
-        }
-        return wv;
+        return fold_weight_norm(g, v);
     };
     auto wnconv = [&](const std::string& p, const float* in, int C_in, int T, int C_out,
                       int K, int stride, int pad, int dilation, std::vector<float>& out) {

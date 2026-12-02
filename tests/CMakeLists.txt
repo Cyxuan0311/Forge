@@ -163,6 +163,11 @@ add_executable(forge-tts-kernel-parity-test test_tts_kernel_parity.cpp)
 forge_link_native(forge-tts-kernel-parity-test forge_tts)
 add_test(NAME tts-kernel-parity COMMAND forge-tts-kernel-parity-test)
 
+# Shared TTS weight_norm folding helper.
+add_executable(forge-tts-weight-norm-test test_tts_weight_norm.cpp)
+forge_link_native(forge-tts-weight-norm-test forge_tts)
+add_test(NAME tts-weight-norm COMMAND forge-tts-weight-norm-test)
+
 # Native FP16/BF16 weight GEMV on CPU. The F16/BF16 models used to be expanded
 # to FP32 at load, doubling per-token memory traffic; this pins the in-register
 # widening that replaces it, including the K tail and the bf16-is-a-shift rule.

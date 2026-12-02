@@ -4,6 +4,7 @@
 #include <cstring>
 #include <limits>
 
+#include "forge/operator_activation.h"
 #include "forge/operator_matmul.h"
 #include "forge/operator_norm.h"
 
@@ -12,12 +13,6 @@ namespace tts {
 namespace indextts {
 
 namespace {
-
-constexpr float kSqrt2OverPi = 0.79788456080286536f;  // sqrt(2/pi)
-
-inline float gelu_new(float x) {
-    return 0.5f * x * (1.0f + std::tanh(kSqrt2OverPi * (x + 0.044715f * x * x * x)));
-}
 
 inline float half_to_float(uint16_t h) {
     const uint32_t sign = (h >> 15) & 1;
@@ -228,10 +223,8 @@ TensorPtr IndexTtsGpt::block_forward(const TensorPtr& h, int layer, bool write_c
 
     // ---- ln_2 -> c_fc -> gelu_new -> c_proj + residual ----
     auto hn2 = ops::layer_norm(h1, blk.ln2_w, blk.ln2_b, cfg_.layer_norm_eps);
-    auto fc = ops::matmul_transB(hn2, blk.mlp_c_fc_w, blk.mlp_c_fc_b);
-    float* fcp = static_cast<float*>(fc->data());
+    auto fc = ops::gelu_tanh(ops::matmul_transB(hn2, blk.mlp_c_fc_w, blk.mlp_c_fc_b));
     const int64_t F = fc->shape()[1];
-    for (size_t i = 0; i < static_cast<size_t>(S) * F; ++i) fcp[i] = gelu_new(fcp[i]);
     auto proj2 = ops::matmul_transB(fc, blk.mlp_c_proj_w, blk.mlp_c_proj_b);
     auto h2 = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{S, D},
                                        DeviceType::CPU);

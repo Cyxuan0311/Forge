@@ -419,6 +419,7 @@ add_library(
   forge_tts STATIC
   # common: shared NN/DSP operators (used by IndexTTS + ZONOS3)
   src/tts/common/nn_utils.cpp
+  src/tts/common/weight_norm.cpp
   # s2pro: Fish Speech S2 Pro dual-AR codec + tokenizer (WIP end-to-end)
   src/tts/s2pro/s2pro_config.cpp
   src/tts/s2pro/s2pro_codec.cpp

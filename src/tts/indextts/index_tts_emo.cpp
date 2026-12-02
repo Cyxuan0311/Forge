@@ -5,7 +5,11 @@
 #include <cstring>
 #include <limits>
 
+#include "forge/operator_activation.h"
+#include "forge/operator_elementwise.h"
+#include "forge/operator_norm.h"
 #include "forge/tts/common/nn_utils.h"
+#include "forge/tts/common/tensor_view.h"
 
 namespace forge {
 namespace tts {
@@ -19,7 +23,10 @@ constexpr int kD = IndexTtsEmo::kModelDim;
 // `tmp`. (Small helper so we can reuse one scratch buffer per block.)
 void ln_rows(const float* x, float* y, int rows, int dim, const float* g,
              const float* b) {
-    layer_norm_rows(x, y, rows, dim, g, b, 1e-5f);
+    auto normalized = ops::layer_norm(as_f32(x, {rows, dim}),
+                                      g ? as_f32(g, {dim}) : nullptr,
+                                      b ? as_f32(b, {dim}) : nullptr, 1e-5f);
+    std::memcpy(y, normalized->data(), static_cast<size_t>(rows) * dim * sizeof(float));
 }
 
 // RelPositionMultiHeadedAttention, no rel_shift (the reference comments it out
@@ -67,16 +74,12 @@ void rel_pos_attention(const float* x, int T, const float* pos,
                 attn[static_cast<size_t>(j)] = s;
                 max_s = std::max(max_s, s);
             }
-            float sum = 0.0f;
-            for (int j = 0; j < T; ++j) {
-                const float e = std::exp(attn[static_cast<size_t>(j)] - max_s);
-                attn[static_cast<size_t>(j)] = e;
-                sum += e;
-            }
-            const float inv = 1.0f / sum;
+            (void)max_s;
+            auto probs = ops::softmax(as_f32(attn.data(), {1, T}), 1.0f);
+            std::memcpy(attn.data(), probs->data(), static_cast<size_t>(T) * sizeof(float));
             float* ct = ctx.data() + static_cast<size_t>(t) * kD + off;
             for (int j = 0; j < T; ++j) {
-                const float a = attn[static_cast<size_t>(j)] * inv;
+                const float a = attn[static_cast<size_t>(j)];
                 const float* vj = vv.data() + static_cast<size_t>(j) * kD + off;
                 for (int d = 0; d < DK; ++d) ct[d] += a * vj[d];
             }
@@ -181,8 +184,9 @@ void perceiver_ff(const float* x,
     std::vector<float> gated(static_cast<size_t>(F));
     for (int i = 0; i < F; ++i) gated[static_cast<size_t>(i)] = h[static_cast<size_t>(i)];
     std::vector<float> gate(h.begin() + F, h.end());
-    gelu_inplace(gate.data(), gate.size());
-    for (int i = 0; i < F; ++i) gated[static_cast<size_t>(i)] *= gate[static_cast<size_t>(i)];
+    auto activated = ops::gelu(as_f32(gate.data(), {F}));
+    auto product = ops::multiply(as_f32(gated.data(), {F}), activated);
+    std::memcpy(gated.data(), product->data(), static_cast<size_t>(F) * sizeof(float));
     linear_rows(gated.data(), 1, F, w.at(p + ".2.weight").data(),
                 w.at(p + ".2.bias").data(), C, out);
 }
@@ -402,15 +406,11 @@ bool IndexTtsEmo::embed(const float* x, int frames, std::vector<float>& out,
                 scores[static_cast<size_t>(j)] = s;
                 max_s = std::max(max_s, s);
             }
-            float sum = 0.0f;
+            (void)max_s;
+            auto probs = ops::softmax(as_f32(scores.data(), {1, T + 1}), 1.0f);
+            std::memcpy(scores.data(), probs->data(), static_cast<size_t>(T + 1) * sizeof(float));
             for (int j = 0; j < T + 1; ++j) {
-                const float e = std::exp(scores[static_cast<size_t>(j)] - max_s);
-                scores[static_cast<size_t>(j)] = e;
-                sum += e;
-            }
-            const float inv = 1.0f / sum;
-            for (int j = 0; j < T + 1; ++j) {
-                const float a = scores[static_cast<size_t>(j)] * inv;
+                const float a = scores[static_cast<size_t>(j)];
                 const float* vj =
                     kv.data() + static_cast<size_t>(j) * 2 * PIN + PIN + off;
                 for (int d = 0; d < PDK; ++d) head[off + d] += a * vj[d];

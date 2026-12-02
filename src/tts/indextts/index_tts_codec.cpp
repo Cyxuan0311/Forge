@@ -5,27 +5,13 @@
 #include <cstring>
 
 #include "forge/tts/common/nn_utils.h"
+#include "forge/tts/common/weight_norm.h"
 
 namespace forge {
 namespace tts {
 namespace indextts {
 
 namespace {
-
-// torch.nn.utils.weight_norm: w = g * v / ||v|| over output dim (dim=0).
-// weight_v is [C_out, C_in, K] (or [C_out, C_in, 1] for 1x1 conv).
-std::vector<float> weight_norm(const std::vector<float>& g, const std::vector<float>& v) {
-    const size_t out = g.size();
-    const size_t per = v.size() / out;
-    std::vector<float> w(v.size());
-    for (size_t o = 0; o < out; ++o) {
-        double ss = 0.0;
-        for (size_t i = 0; i < per; ++i) ss += (double)v[o * per + i] * v[o * per + i];
-        const float norm = static_cast<float>(std::sqrt(ss)) + 1e-12f;
-        for (size_t i = 0; i < per; ++i) w[o * per + i] = g[o] * v[o * per + i] / norm;
-    }
-    return w;
-}
 
 constexpr int kDim = 1024;   // hidden_size
 constexpr int kVDim = 384;   // vocos dim
@@ -78,7 +64,7 @@ bool IndexTtsCodec::decode(const int64_t* codes, int n_codes, std::vector<float>
     const auto* ov = find_weight(w_, P + "quantizer.quantizers.0.out_project.weight_v");
     const auto* ob = find_weight(w_, P + "quantizer.quantizers.0.out_project.bias");
     if (!og || !ov) { if (err) *err = "codec: missing out_project"; return false; }
-    std::vector<float> out_w = weight_norm(*og, *ov);  // [1024,8,1]
+    std::vector<float> out_w = fold_weight_norm(*og, *ov);  // [1024,8,1]
     // transpose emb [T,8] -> [8,T] for conv1d
     std::vector<float> embc(static_cast<size_t>(kDim8) * n_codes);
     for (int t = 0; t < n_codes; ++t)

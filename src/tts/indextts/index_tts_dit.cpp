@@ -5,8 +5,13 @@
 #include <cstring>
 #include <cstdio>
 
-#include "forge/tts/indextts/index_tts_gpu_gemm.h"
+#include "forge/operator_activation.h"
+#include "forge/operator_elementwise.h"
+#include "forge/operator_norm.h"
 #include "forge/tts/common/nn_utils.h"
+#include "forge/tts/common/tensor_view.h"
+#include "forge/tts/common/weight_norm.h"
+#include "forge/tts/indextts/index_tts_gpu_gemm.h"
 
 namespace forge {
 namespace tts {
@@ -47,31 +52,6 @@ void rope_rows(float* x, int T, int heads, int hd) {
                 row[2 * k + 1] = b * c + a * s;
             }
         }
-    }
-}
-
-// Fold weight_norm(g,v) into a single conv/linear weight, once at load time.
-void fold_weight_norm(const std::vector<float>& g, const std::vector<float>& v,
-                      std::vector<float>& out) {
-    out.resize(v.size());
-    const size_t oc = g.size(), per = v.empty() ? 0 : v.size() / oc;
-    for (size_t o = 0; o < oc; ++o) {
-        double ss = 0.0;
-        for (size_t k = 0; k < per; ++k) ss += static_cast<double>(v[o * per + k]) * v[o * per + k];
-        const float nm = static_cast<float>(std::sqrt(ss)) + 1e-12f;
-        for (size_t k = 0; k < per; ++k) out[o * per + k] = g[o] * v[o * per + k] / nm;
-    }
-}
-
-// softmax over [rows,dim]
-void softmax2(float* x, int rows, int dim) {
-    for (int r = 0; r < rows; ++r) {
-        float* row = x + static_cast<size_t>(r) * dim;
-        float mx = row[0];
-        for (int i = 1; i < dim; ++i) mx = std::max(mx, row[i]);
-        float sum = 0.0f;
-        for (int i = 0; i < dim; ++i) { row[i] = std::exp(row[i] - mx); sum += row[i]; }
-        for (int i = 0; i < dim; ++i) row[i] /= sum;
     }
 }
 
@@ -188,20 +168,15 @@ bool IndexTtsDiT::forward(const float* x, const float* prompt_x, int T,
             const auto* gw = W(prefix + "norm.weight");
             std::vector<float> proj(2 * D);
             gemm_linear(t1.data(), 1, D, pw->data(), pb->data(), 2 * D, proj.data());
-            // RMSNorm
-            const float* gamma = gw->data();
             const float* weight = proj.data();
             const float* bias = proj.data() + D;
-            for (int i = 0; i < T; ++i) {
-                const float* row = &in[static_cast<size_t>(i) * D];
-                float ss = 0.0f;
-                for (int c = 0; c < D; ++c) ss += row[c] * row[c];
-                const float inv = 1.0f / std::sqrt(ss / D + 1e-5f);
-                for (int c = 0; c < D; ++c) {
-                    const float n = row[c] * inv * gamma[c];
-                    o[static_cast<size_t>(i) * D + c] = n * weight[c] + bias[c];
-                }
-            }
+            auto normalized = ops::rms_norm(as_f32(in.data(), {T, D}),
+                                            as_f32(gw->data(), {D}), 1e-5f);
+            const float* n = static_cast<const float*>(normalized->data());
+            for (int i = 0; i < T; ++i)
+                for (int c = 0; c < D; ++c)
+                    o[static_cast<size_t>(i) * D + c] =
+                        n[static_cast<size_t>(i) * D + c] * weight[c] + bias[c];
         };
         // Attention
         std::vector<float> an(static_cast<size_t>(T) * D);
@@ -234,7 +209,8 @@ bool IndexTtsDiT::forward(const float* x, const float* prompt_x, int T,
                     scores[static_cast<size_t>(i) * T + j] = s / std::sqrt((float)HD);
                 }
             }
-            softmax2(scores.data(), T, T);
+            auto probs = ops::softmax(as_f32(scores.data(), {T, T}), 1.0f);
+            std::memcpy(scores.data(), probs->data(), static_cast<size_t>(T) * T * sizeof(float));
             for (int i = 0; i < T; ++i) {
                 float* oi = &outh[static_cast<size_t>(hh * T + i) * HD];
                 for (int j = 0; j < T; ++j) {
@@ -259,7 +235,11 @@ bool IndexTtsDiT::forward(const float* x, const float* prompt_x, int T,
         std::vector<float> f1(static_cast<size_t>(T) * FF), f3(static_cast<size_t>(T) * FF);
         gemm_linear(fn.data(), T, D, W(P + "feed_forward.w1.weight")->data(), nullptr, FF, f1.data());
         gemm_linear(fn.data(), T, D, W(P + "feed_forward.w3.weight")->data(), nullptr, FF, f3.data());
-        for (size_t z = 0; z < f1.size(); ++z) f1[z] = f1[z] / (1.0f + std::exp(-f1[z])) * f3[z];
+        {
+            auto gated = ops::silu_multiply(as_f32(f1.data(), {T * FF}),
+                                            as_f32(f3.data(), {T * FF}));
+            std::memcpy(f1.data(), gated->data(), f1.size() * sizeof(float));
+        }
         std::vector<float> f2(static_cast<size_t>(T) * D);
         gemm_linear(f1.data(), T, FF, W(P + "feed_forward.w2.weight")->data(), nullptr, D, f2.data());
         for (size_t z = 0; z < f2.size(); ++z) h[z] += f2[z];
@@ -272,13 +252,14 @@ bool IndexTtsDiT::forward(const float* x, const float* prompt_x, int T,
         const auto* gw = W(P + "norm.weight");
         std::vector<float> proj(2 * D);
         gemm_linear(t1.data(), 1, D, pw->data(), pb->data(), 2 * D, proj.data());
-        for (int i = 0; i < T; ++i) {
-            float* row = &h[static_cast<size_t>(i) * D];
-            float ss = 0.0f;
-            for (int c = 0; c < D; ++c) ss += row[c] * row[c];
-            const float inv = 1.0f / std::sqrt(ss / D + 1e-5f);
-            for (int c = 0; c < D; ++c)
-                row[c] = (row[c] * inv * gw->data()[c]) * proj[c] + proj[D + c];
+        {
+            auto normalized = ops::rms_norm(as_f32(h.data(), {T, D}),
+                                            as_f32(gw->data(), {D}), 1e-5f);
+            const float* n = static_cast<const float*>(normalized->data());
+            for (int i = 0; i < T; ++i)
+                for (int c = 0; c < D; ++c)
+                    h[static_cast<size_t>(i) * D + c] =
+                        n[static_cast<size_t>(i) * D + c] * proj[c] + proj[D + c];
         }
     }
     // skip_linear(cat([h, x])) where x is mel [T,80]
@@ -410,25 +391,17 @@ bool IndexTtsDiT::forward(const float* x, const float* prompt_x, int T,
                     W("final_layer.adaLN_modulation.1.bias")->data(), 2 * WN_CH, mod.data());
         const float* shift = mod.data();
         const float* scale = mod.data() + WN_CH;
-        // wx is [C,T]; LayerNorm over C at each position, then modulate.
-        std::vector<float> outc(static_cast<size_t>(WN_CH) * T);
-        for (int k = 0; k < T; ++k) {
-            float mean = 0.0f, var = 0.0f;
-            for (int c = 0; c < WN_CH; ++c) mean += wx[static_cast<size_t>(c) * T + k];
-            mean /= WN_CH;
-            for (int c = 0; c < WN_CH; ++c) {
-                const float d = wx[static_cast<size_t>(c) * T + k] - mean;
-                var += d * d;
-            }
-            var /= WN_CH;
-            const float inv = 1.0f / std::sqrt(var + 1e-6f);
+        // wx is [C,T]; transpose to [T,C], LayerNorm over C, then modulate.
+        std::vector<float> wt(static_cast<size_t>(T) * WN_CH);
+        for (int k = 0; k < T; ++k)
             for (int c = 0; c < WN_CH; ++c)
-                outc[static_cast<size_t>(c) * T + k] = (wx[static_cast<size_t>(c) * T + k] - mean) * inv;
-        }
+                wt[static_cast<size_t>(k) * WN_CH + c] = wx[static_cast<size_t>(c) * T + k];
+        auto normalized = ops::layer_norm(as_f32(wt.data(), {T, WN_CH}), nullptr, nullptr, 1e-6f);
+        const float* n = static_cast<const float*>(normalized->data());
         for (int c = 0; c < WN_CH; ++c)
             for (int k = 0; k < T; ++k)
                 wx[static_cast<size_t>(c) * T + k] =
-                    outc[static_cast<size_t>(c) * T + k] * (1.0f + scale[c]) + shift[c];
+                    n[static_cast<size_t>(k) * WN_CH + c] * (1.0f + scale[c]) + shift[c];
     }
     // final linear (weight_norm 512->512, folded at load) then conv2 512->80
     {
