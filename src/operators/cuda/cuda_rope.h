@@ -61,5 +61,15 @@ void launch_rope_mrope(const float* x, float* x_out, int num_heads, int head_dim
                        int seq_len, int64_t pos, float theta, cudaStream_t stream = 0,
                        const int64_t* dev_pos = nullptr, const int64_t* pos3 = nullptr);
 
+// Vision MRoPE (Qwen3-VL ViT, ggml ROPE_TYPE_VISION): rotate-half pairs
+// (d, d + head_dim/2) for d in [0, head_dim/2). The frequency resets every
+// head_dim/4 pairs, and each of the first two sections reads its own absolute
+// coordinate from `positions` ([seq_len, 4] int32, section 0 = row/height,
+// section 1 = column/width). No sequence-position accumulation: the ViT
+// positions are already per-token. In-place (x == x_out) is supported.
+void launch_rope_mrope_vision(const float* x, float* x_out, int num_heads, int head_dim,
+                              int seq_len, const int32_t* positions, float theta,
+                              cudaStream_t stream = 0);
+
 }  // namespace cuda
 }  // namespace forge

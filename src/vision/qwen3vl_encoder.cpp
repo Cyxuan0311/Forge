@@ -568,12 +568,14 @@ void Qwen3VLViTEncoder::apply_mrope(float* data, int num_patches, int num_heads,
 
 TensorPtr Qwen3VLViTEncoder::forward_vit_block(const TensorPtr& hidden, const ViTLayerWeights& lw,
                                                  int num_heads, int head_dim,
-                                                 const int32_t* positions) {
+                                                 const int32_t* positions,
+                                                 const int32_t* positions_dev) {
     int num_patches = static_cast<int>(hidden->shape()[0]);
     int dim = num_heads * head_dim;
 
     // LayerNorm 1
     auto normed = ops::layer_norm(hidden, lw.ln1_weight, lw.ln1_bias, config_.layer_norm_epsilon);
+    const bool on_cuda = (normed->device() == DeviceType::CUDA);
 
     TensorPtr q, k, v;
 
@@ -581,40 +583,55 @@ TensorPtr Qwen3VLViTEncoder::forward_vit_block(const TensorPtr& hidden, const Vi
         // Fused QKV: [num_patches, 3*dim]
         auto qkv = ops::matmul_transB(normed, lw.attn_qkv_weight, lw.attn_qkv_bias);
 
-        // Split Q, K, V from fused output
-        auto qkv_cpu = qkv;
-        bool was_cuda = (qkv->device() == DeviceType::CUDA);
-        if (was_cuda) {
-            qkv_cpu = std::make_shared<Tensor>(DataType::FP32, qkv->shape(), DeviceType::CPU);
-            qkv_cpu->copy_from(*qkv);
-        }
-        const float* qkv_data = static_cast<const float*>(qkv_cpu->data());
-
-        q = std::make_shared<Tensor>(DataType::FP32,
-                                      std::vector<int64_t>{num_patches, dim}, DeviceType::CPU);
-        k = std::make_shared<Tensor>(DataType::FP32,
-                                      std::vector<int64_t>{num_patches, dim}, DeviceType::CPU);
-        v = std::make_shared<Tensor>(DataType::FP32,
-                                      std::vector<int64_t>{num_patches, dim}, DeviceType::CPU);
-        float* q_data = static_cast<float*>(q->data());
-        float* k_data = static_cast<float*>(k->data());
-        float* v_data = static_cast<float*>(v->data());
-
-        // Fused QKV layout: [num_patches, 3*dim]
-        // Q: [0, dim), K: [dim, 2*dim), V: [2*dim, 3*dim)
-        forge::cpu::parallel_for_chunks(num_patches, 1, [&](int i0, int i1) {
-            for (int i = i0; i < i1; ++i) {
-                const float* row = qkv_data + i * 3 * dim;
-                std::memcpy(q_data + i * dim, row, dim * sizeof(float));
-                std::memcpy(k_data + i * dim, row + dim, dim * sizeof(float));
-                std::memcpy(v_data + i * dim, row + 2 * dim, dim * sizeof(float));
+#ifdef USE_CUDA
+        if (on_cuda) {
+            // Split Q/K/V on the device. The host round trip this replaces
+            // copied the whole fused matrix down, sliced it, and pushed three
+            // tensors back up on every block (24 per image).
+            const std::vector<int64_t> qkv_shape{num_patches, dim};
+            q = std::make_shared<Tensor>(DataType::FP32, qkv_shape, DeviceType::CUDA);
+            k = std::make_shared<Tensor>(DataType::FP32, qkv_shape, DeviceType::CUDA);
+            v = std::make_shared<Tensor>(DataType::FP32, qkv_shape, DeviceType::CUDA);
+            cuda::launch_split_fused_qkv(
+                static_cast<const float*>(qkv->data()), static_cast<float*>(q->data()),
+                static_cast<float*>(k->data()), static_cast<float*>(v->data()), num_patches, dim);
+        } else
+#endif
+        {
+            auto qkv_cpu = qkv;
+            bool was_cuda = (qkv->device() == DeviceType::CUDA);
+            if (was_cuda) {
+                qkv_cpu = std::make_shared<Tensor>(DataType::FP32, qkv->shape(), DeviceType::CPU);
+                qkv_cpu->copy_from(*qkv);
             }
-        });
+            const float* qkv_data = static_cast<const float*>(qkv_cpu->data());
 
-        if (was_cuda) {
-            q = to_device(q, DeviceType::CUDA);
-            k = to_device(k, DeviceType::CUDA);
-            v = to_device(v, DeviceType::CUDA);
+            q = std::make_shared<Tensor>(DataType::FP32,
+                                          std::vector<int64_t>{num_patches, dim}, DeviceType::CPU);
+            k = std::make_shared<Tensor>(DataType::FP32,
+                                          std::vector<int64_t>{num_patches, dim}, DeviceType::CPU);
+            v = std::make_shared<Tensor>(DataType::FP32,
+                                          std::vector<int64_t>{num_patches, dim}, DeviceType::CPU);
+            float* q_data = static_cast<float*>(q->data());
+            float* k_data = static_cast<float*>(k->data());
+            float* v_data = static_cast<float*>(v->data());
+
+            // Fused QKV layout: [num_patches, 3*dim]
+            // Q: [0, dim), K: [dim, 2*dim), V: [2*dim, 3*dim)
+            forge::cpu::parallel_for_chunks(num_patches, 1, [&](int i0, int i1) {
+                for (int i = i0; i < i1; ++i) {
+                    const float* row = qkv_data + i * 3 * dim;
+                    std::memcpy(q_data + i * dim, row, dim * sizeof(float));
+                    std::memcpy(k_data + i * dim, row + dim, dim * sizeof(float));
+                    std::memcpy(v_data + i * dim, row + 2 * dim, dim * sizeof(float));
+                }
+            });
+
+            if (was_cuda) {
+                q = to_device(q, DeviceType::CUDA);
+                k = to_device(k, DeviceType::CUDA);
+                v = to_device(v, DeviceType::CUDA);
+            }
         }
     } else {
         // Separate Q, K, V
@@ -623,36 +640,22 @@ TensorPtr Qwen3VLViTEncoder::forward_vit_block(const TensorPtr& hidden, const Vi
         v = ops::matmul_transB(normed, lw.attn_v_weight, lw.attn_v_bias);
     }
 
-    // Reshape Q, K for M-RoPE: [num_patches, num_heads, head_dim]
-    // We need to apply M-RoPE on CPU
-    auto q_cpu = q;
-    auto k_cpu = k;
-    bool q_was_cuda = (q->device() == DeviceType::CUDA);
-    if (q_was_cuda) {
-        q_cpu = std::make_shared<Tensor>(DataType::FP32, q->shape(), DeviceType::CPU);
-        k_cpu = std::make_shared<Tensor>(DataType::FP32, k->shape(), DeviceType::CPU);
-        q_cpu->copy_from(*q);
-        k_cpu->copy_from(*k);
-    }
-
-    // Reshape from [num_patches, dim] to [num_patches, num_heads, head_dim]
-    // and apply M-RoPE
+    // M-RoPE on [num_patches, num_heads, head_dim]. The device path rotates in
+    // place; the host path is the CPU-only fallback.
+#ifdef USE_CUDA
+    if (on_cuda) {
+        constexpr float kRotaryTheta = 10000.0f;
+        cuda::launch_rope_mrope_vision(static_cast<const float*>(q->data()),
+                                       static_cast<float*>(q->data()), num_heads, head_dim,
+                                       num_patches, positions_dev, kRotaryTheta);
+        cuda::launch_rope_mrope_vision(static_cast<const float*>(k->data()),
+                                       static_cast<float*>(k->data()), num_heads, head_dim,
+                                       num_patches, positions_dev, kRotaryTheta);
+    } else
+#endif
     {
-        // The data in q_cpu is [num_patches, dim] in row-major.
-        // We need to treat it as [num_patches, num_heads, head_dim].
-        float* q_data = static_cast<float*>(q_cpu->data());
-        float* k_data = static_cast<float*>(k_cpu->data());
-
-        apply_mrope(q_data, num_patches, num_heads, head_dim, positions);
-        apply_mrope(k_data, num_patches, num_heads, head_dim, positions);
-    }
-
-    if (q_was_cuda) {
-        q = to_device(q_cpu, DeviceType::CUDA);
-        k = to_device(k_cpu, DeviceType::CUDA);
-    } else {
-        q = q_cpu;
-        k = k_cpu;
+        apply_mrope(static_cast<float*>(q->data()), num_patches, num_heads, head_dim, positions);
+        apply_mrope(static_cast<float*>(k->data()), num_patches, num_heads, head_dim, positions);
     }
 
     // Self-attention
@@ -893,6 +896,19 @@ std::vector<float> Qwen3VLViTEncoder::encode(const float* rgb_data, int width, i
         hidden = to_device(hidden, DeviceType::CUDA);
     }
 
+    // Keep the M-RoPE coordinates resident on the device for the whole block
+    // loop; otherwise every block would re-upload the same 36 KB table.
+    TensorPtr positions_dev;
+    const int32_t* positions_dev_ptr = nullptr;
+    if (dev == DeviceType::CUDA) {
+        auto pos_cpu = std::make_shared<Tensor>(
+            DataType::INT32, std::vector<int64_t>{static_cast<int64_t>(positions.size())},
+            DeviceType::CPU);
+        std::memcpy(pos_cpu->data(), positions.data(), positions.size() * sizeof(int32_t));
+        positions_dev = to_device(pos_cpu, DeviceType::CUDA);
+        positions_dev_ptr = static_cast<const int32_t*>(positions_dev->data());
+    }
+
     int num_heads = config_.head_count;
     int head_dim = config_.embedding_length / num_heads;
 
@@ -903,7 +919,8 @@ std::vector<float> Qwen3VLViTEncoder::encode(const float* rgb_data, int width, i
             // Materializes block i's FP32 weights into the shared scratch
             // (~50 MB) instead of holding an FP32 copy of all 24 blocks.
             const ViTLayerWeights& lw = load_block(i, dev);
-            hidden = forward_vit_block(hidden, lw, num_heads, head_dim, positions.data());
+            hidden = forward_vit_block(hidden, lw, num_heads, head_dim, positions.data(),
+                                       positions_dev_ptr);
 
             // DeepStack: collect side features at specific layers
             bool is_deepstack = false;

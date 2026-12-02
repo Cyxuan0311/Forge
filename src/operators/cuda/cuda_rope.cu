@@ -359,6 +359,52 @@ void launch_rope_mrope(const float* x, float* x_out, int num_heads, int head_dim
     }
 }
 
+// Vision MRoPE: unlike the text kernel above there is no `+s` accumulation and
+// the section layout is quarters of head_dim with n_dims = head_dim/2 pairs.
+// One thread handles one rotation pair, so in-place is safe (both elements are
+// read before either is written).
+__global__ void rope_mrope_vision_kernel(const float* x, float* x_out, int seq_len, int num_heads,
+                                         int head_dim, const int32_t* positions, float theta) {
+    const int n_dims = head_dim / 2;
+    const int section_dim = head_dim / 4;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = seq_len * num_heads * n_dims;
+    if (idx >= total)
+        return;
+
+    int d = idx % n_dims;
+    int h = (idx / n_dims) % num_heads;
+    int s = idx / (n_dims * num_heads);
+
+    // Section 0 (row/height) and section 1 (column/width) only; ggml never reads
+    // sections 2/3 in the vision rotary layout.
+    int sector = d / section_dim;
+    float pos = static_cast<float>(positions[s * 4 + sector]);
+    float freq = powf(theta, -2.0f * static_cast<float>(d % section_dim) / n_dims);
+    float angle = pos * freq;
+    float cos_a = cosf(angle);
+    float sin_a = sinf(angle);
+
+    int base = s * num_heads * head_dim + h * head_dim;
+    int i0 = base + d;
+    int i1 = base + d + n_dims;
+    float x0 = x[i0], x1 = x[i1];
+    x_out[i0] = x0 * cos_a - x1 * sin_a;
+    x_out[i1] = x0 * sin_a + x1 * cos_a;
+}
+
+void launch_rope_mrope_vision(const float* x, float* x_out, int num_heads, int head_dim,
+                              int seq_len, const int32_t* positions, float theta,
+                              cudaStream_t stream) {
+    int threads = 256;
+    int work = seq_len * num_heads * (head_dim / 2);
+    if (work <= 0)
+        return;
+    int blocks = (work + threads - 1) / threads;
+    rope_mrope_vision_kernel<<<blocks, threads, 0, stream>>>(x, x_out, seq_len, num_heads,
+                                                             head_dim, positions, theta);
+}
+
 // Gemma4-style RoPE: supports freq_factors (proportional RoPE) and q_scale (sqrt(head_dim))
 __global__ void rope_gemma4_kernel(
     const float* x, float* x_out,

@@ -247,11 +247,14 @@ private:
     // Add learned position embedding (with spatial merge applied to pos embd too)
     TensorPtr add_position_embedding(const TensorPtr& patches, int nx, int ny);
 
-    // Single ViT block with fused QKV + M-RoPE
+    // Single ViT block with fused QKV + M-RoPE.
+    // `positions` is the host [num_patches, 4] array (CPU path only);
+    // `positions_dev` is the same data resident on the device (CUDA path).
     TensorPtr forward_vit_block(const TensorPtr& hidden, const ViTLayerWeights& lw,
-                                int num_heads, int head_dim, const int32_t* positions);
+                                int num_heads, int head_dim, const int32_t* positions,
+                                const int32_t* positions_dev);
 
-    // Apply M-RoPE to Q or K tensor (4-section rotary embedding)
+    // Apply M-RoPE to Q or K tensor (CPU fallback; 4-section rotary embedding)
     void apply_mrope(float* data, int num_patches, int num_heads, int head_dim,
                      const int32_t* positions);
 

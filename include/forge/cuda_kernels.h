@@ -282,6 +282,15 @@ void launch_rope_mrope(const float* x, float* x_out, int num_heads, int head_dim
                        int seq_len, int64_t pos, float theta, cudaStream_t stream = 0,
                        const int64_t* dev_pos = nullptr, const int64_t* pos3 = nullptr);
 
+// Vision MRoPE (Qwen3-VL ViT): rotate-half pairs over head_dim/2 dims with the
+// frequency resetting every head_dim/4 pairs. `positions` is a device [seq_len,
+// 4] int32 array of absolute (row, col, _, _) grid coordinates per token. Unlike
+// the text MRoPE above there is no per-row position accumulation. In-place is
+// supported (x == x_out).
+void launch_rope_mrope_vision(const float* x, float* x_out, int num_heads, int head_dim,
+                              int seq_len, const int32_t* positions, float theta,
+                              cudaStream_t stream = 0);
+
 // Partial split-half RoPE (Spark-X2.5): rotate dims [0, n_rot) as pairs
 // (x[d], x[d + n_rot/2]), pass through dims [n_rot, head_dim).
 void launch_rope_partial_gqa(const float* q, const float* k, float* q_out, float* k_out,
@@ -624,6 +633,10 @@ void launch_split_q_gate(const float* q_full, float* q, float* gate, int seq_len
 // One half per launch: part 0 = q, 1 = gate (dst kernels have single outputs).
 void launch_split_q_half(const float* q_full, float* out, int seq_len, int num_heads, int head_dim,
                          int part, cudaStream_t stream = 0);
+
+// Fused [rows, 3*dim] QKV -> separate contiguous [rows, dim] Q/K/V.
+void launch_split_fused_qkv(const float* qkv, float* q, float* k, float* v, int rows, int dim,
+                            cudaStream_t stream = 0);
 
 void launch_sigmoid_multiply(const float* gate, float* data, int n, cudaStream_t stream = 0);
 

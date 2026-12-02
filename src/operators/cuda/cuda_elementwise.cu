@@ -436,6 +436,33 @@ void launch_split_q_half(const float* q_full, float* out, int seq_len, int num_h
                                                         part);
 }
 
+// Fused QKV -> contiguous Q/K/V for the vision tower. The fused layout is
+// [rows, 3*dim] with Q/K/V as column blocks, so one thread per output element
+// reads its three sources from the same row.
+__global__ void split_fused_qkv_kernel(const float* qkv, float* q, float* k, float* v, int rows,
+                                       int dim) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= rows * dim)
+        return;
+    int row = idx / dim;
+    int col = idx - row * dim;
+    const float* src = qkv + static_cast<size_t>(row) * 3 * dim + col;
+    q[idx] = src[0];
+    k[idx] = src[dim];
+    v[idx] = src[2 * dim];
+}
+
+void launch_split_fused_qkv(const float* qkv, float* q, float* k, float* v, int rows, int dim,
+                            cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);
+    int total = rows * dim;
+    if (total <= 0)
+        return;
+    int threads = 256;
+    int blocks = (total + threads - 1) / threads;
+    split_fused_qkv_kernel<<<blocks, threads, 0, stream>>>(qkv, q, k, v, rows, dim);
+}
+
 // Out-of-place gated attention: out = x * sigmoid(gate). (launch_sigmoid_multiply
 // is in-place on x; the dst kernel needs a separate planned output buffer.)
 __global__ void sigmoid_mul_kernel(const float* __restrict__ gate, const float* __restrict__ x,

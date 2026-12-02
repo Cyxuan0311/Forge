@@ -30,6 +30,12 @@ void launch_split_q_gate(const float* q_full, float* q, float* gate,
                          int seq_len, int num_heads, int head_dim,
                          cudaStream_t stream);
 
+// Split a fused [rows, 3*dim] QKV projection into three contiguous [rows, dim]
+// buffers. Keeps the ViT attention split on the device instead of round-tripping
+// the fused matrix through the host.
+void launch_split_fused_qkv(const float* qkv, float* q, float* k, float* v, int rows, int dim,
+                            cudaStream_t stream);
+
 void launch_sigmoid_multiply(const float* gate, float* data, int n,
                              cudaStream_t stream);
 
