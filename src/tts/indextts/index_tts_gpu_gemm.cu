@@ -1,5 +1,7 @@
 #include "forge/tts/indextts/index_tts_gpu_gemm.h"
 
+#include "forge/cuda_kernels.h"
+
 #include <cstring>
 
 #include "forge/tts/common/nn_utils.h"
@@ -14,16 +16,6 @@ namespace tts {
 namespace indextts {
 
 #ifdef USE_CUDA
-
-namespace {
-
-__global__ void add_bias_kernel(float* y, const float* b, int rows, int out) {
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    const int n = rows * out;
-    if (idx < n) y[idx] += b[idx % out];
-}
-
-}  // namespace
 
 #endif  // USE_CUDA
 
@@ -201,8 +193,7 @@ void GpuGemm::linear(const float* x, int rows, int in, const float* W, const flo
             cudaMemcpy(bbuf_.ptr, b, bb, cudaMemcpyHostToDevice);
             db = static_cast<const float*>(bbuf_.ptr);
         }
-        const int n = rows * out;
-        add_bias_kernel<<<(n + 255) / 256, 256>>>(dy, db, rows, out);
+        ::forge::cuda::launch_add_bias_rows_inplace(dy, db, rows, out, 0);
     }
 
     // Stage D2H through pinned memory: pageable transfers are ~10x slower.

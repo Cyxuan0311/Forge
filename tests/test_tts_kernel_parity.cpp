@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <vector>
 
+#include "forge/cuda_kernels.h"
 #include "forge/tts/common/tts_cuda_kernels.h"
 #include "forge/tts/s2pro/s2pro_gpu_kernels.h"
 
@@ -280,6 +281,79 @@ void attn_window_case(int N, int n_head, int n_head_kv, int d_head, int prefix,
     cudaFree(dv);
     cudaFree(dout);
 }
+
+void shared_elementwise_case(int n, int C, int T, int rows, int cols) {
+    std::vector<float> a(n), b(n), bias(C), v(C), x(static_cast<size_t>(rows) * cols);
+    for (int i = 0; i < n; ++i) { a[i] = 0.01f * i; b[i] = -0.02f * i; }
+    for (int c = 0; c < C; ++c) { bias[c] = 0.1f * c; v[c] = 0.2f * c; }
+    for (size_t i = 0; i < x.size(); ++i) x[i] = std::sin(0.23f * static_cast<float>(i));
+
+    float *da = nullptr, *db = nullptr, *dout = nullptr;
+    if (!upload(a, &da, "shared add a") || !upload(b, &db, "shared add b")) return;
+    if (!cuda_ok(cudaMalloc(&dout, n * sizeof(float)), "shared add out")) return;
+    forge::cuda::launch_add_arrays(da, db, dout, n, 0);
+    std::vector<float> got;
+    std::vector<float> ref(n);
+    for (int i = 0; i < n; ++i) ref[i] = a[i] + b[i];
+    if (download(dout, n, got, "shared add readback")) close_vec(ref, got, "shared add_arrays");
+    cudaFree(da); cudaFree(db); cudaFree(dout);
+
+    std::vector<float> ch(static_cast<size_t>(C) * T);
+    for (size_t i = 0; i < ch.size(); ++i) ch[i] = 0.03f * static_cast<float>(i);
+    float *dch = nullptr, *dbias = nullptr;
+    if (!upload(ch, &dch, "shared bias ch") || !upload(bias, &dbias, "shared bias")) return;
+    forge::cuda::launch_add_bias_channels_inplace(dch, dbias, C, T, 0);
+    std::vector<float> chref = ch;
+    for (int i = 0; i < C * T; ++i) chref[i] += bias[i / T];
+    if (download(dch, ch.size(), got, "shared bias readback"))
+        close_vec(chref, got, "shared add_bias_channels");
+    cudaFree(dch); cudaFree(dbias);
+
+    float *dx = nullptr, *dtr = nullptr;
+    if (!upload(x, &dx, "shared transpose x")) return;
+    if (!cuda_ok(cudaMalloc(&dtr, x.size() * sizeof(float)), "shared transpose out")) return;
+    forge::cuda::launch_transpose(dx, dtr, rows, cols, 0);
+    std::vector<float> trref(x.size());
+    for (int r = 0; r < rows; ++r)
+        for (int c = 0; c < cols; ++c)
+            trref[static_cast<size_t>(c) * rows + r] = x[static_cast<size_t>(r) * cols + c];
+    if (download(dtr, x.size(), got, "shared transpose readback"))
+        close_vec(trref, got, "shared transpose");
+    cudaFree(dx); cudaFree(dtr);
+
+    float *dv = nullptr, *drep = nullptr;
+    if (!upload(v, &dv, "shared replicate v")) return;
+    if (!cuda_ok(cudaMalloc(&drep, ch.size() * sizeof(float)), "shared replicate out")) return;
+    forge::cuda::launch_replicate_rows(dv, drep, C, T, 0);
+    std::vector<float> repref(static_cast<size_t>(C) * T);
+    for (int i = 0; i < C * T; ++i) repref[i] = v[i / T];
+    if (download(drep, repref.size(), got, "shared replicate readback"))
+        close_vec(repref, got, "shared replicate_rows");
+    cudaFree(dv); cudaFree(drep);
+}
+
+void shared_snake_beta_exp_case(int seq, int C) {
+    const int n = seq * C;
+    std::vector<float> x(n), alpha(C), beta(C);
+    for (int i = 0; i < n; ++i) x[i] = std::sin(0.19f * static_cast<float>(i));
+    for (int c = 0; c < C; ++c) { alpha[c] = 0.1f * c; beta[c] = -0.05f * c; }
+    std::vector<float> ref(n);
+    for (int i = 0; i < n; ++i) {
+        const float a = std::exp(alpha[i % C]), b = std::exp(beta[i % C]);
+        const float s = std::sin(x[i] * a);
+        ref[i] = x[i] + s * s / (b + 1e-9f);
+    }
+    float *dx = nullptr, *da = nullptr, *db = nullptr, *dout = nullptr;
+    if (!upload(x, &dx, "snake exp x") || !upload(alpha, &da, "snake exp a") ||
+        !upload(beta, &db, "snake exp b"))
+        return;
+    if (!cuda_ok(cudaMalloc(&dout, n * sizeof(float)), "snake exp out")) return;
+    forge::cuda::launch_snake_beta_exp(dx, da, db, dout, seq, C, 0);
+    std::vector<float> got;
+    if (download(dout, n, got, "snake exp readback"))
+        close_vec(ref, got, "shared snake_beta_exp");
+    cudaFree(dx); cudaFree(da); cudaFree(db); cudaFree(dout);
+}
 #endif
 
 }  // namespace
@@ -305,6 +379,10 @@ int main() {
 
     attn_window_case(2, 2, 1, 4, 2, 3, 2, 2, "attn_window parity 2q/2h");
     attn_window_case(3, 2, 1, 8, 1, 4, 3, 1, "attn_window parity 3q/2h");
+
+    shared_elementwise_case(64, 4, 7, 8, 8);
+    shared_snake_beta_exp_case(2, 4);
+    shared_snake_beta_exp_case(3, 6);
 
     std::printf("\n=== %d/%d checks passed ===\n", g_pass, g_pass + g_fail);
     return g_fail == 0 ? 0 : 1;

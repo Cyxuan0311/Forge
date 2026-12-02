@@ -289,5 +289,91 @@ void launch_window_attention(const float* q, const float* kwin, const float* vwi
                                                          tfm_pos, scale);
 }
 
+__global__ void add_arrays_kernel(const float* a, const float* b, float* out, int n) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) out[idx] = a[idx] + b[idx];
+}
+
+void launch_add_arrays(const float* a, const float* b, float* out, int n,
+                       cudaStream_t stream) {
+    if (n <= 0) return;
+    stream = ::forge::cuda::route(stream);
+    const int threads = 256;
+    const int blocks = (n + threads - 1) / threads;
+    add_arrays_kernel<<<blocks, threads, 0, stream>>>(a, b, out, n);
+}
+
+__global__ void add_bias_channels_inplace_kernel(float* data, const float* bias, long long n,
+                                                 int T) {
+    const long long idx = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < n) data[idx] += bias[static_cast<int>(idx / T)];
+}
+
+void launch_add_bias_channels_inplace(float* data, const float* bias, int C, int T,
+                                      cudaStream_t stream) {
+    if (C <= 0 || T <= 0) return;
+    stream = ::forge::cuda::route(stream);
+    const long long n = static_cast<long long>(C) * T;
+    const int threads = 256;
+    const long long blocks = (n + threads - 1) / threads;
+    add_bias_channels_inplace_kernel<<<static_cast<unsigned int>(blocks), threads, 0, stream>>>(
+        data, bias, n, T);
+}
+
+__global__ void transpose_kernel(const float* x, float* out, int rows, int cols) {
+    const long long idx = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const long long n = static_cast<long long>(rows) * cols;
+    if (idx >= n) return;
+    const int r = static_cast<int>(idx / cols);
+    const int c = static_cast<int>(idx % cols);
+    out[static_cast<long long>(c) * rows + r] = x[idx];
+}
+
+void launch_transpose(const float* x, float* out, int rows, int cols, cudaStream_t stream) {
+    if (rows <= 0 || cols <= 0) return;
+    stream = ::forge::cuda::route(stream);
+    const long long n = static_cast<long long>(rows) * cols;
+    const int threads = 256;
+    const long long blocks = (n + threads - 1) / threads;
+    transpose_kernel<<<static_cast<unsigned int>(blocks), threads, 0, stream>>>(x, out, rows, cols);
+}
+
+__global__ void replicate_rows_kernel(const float* v, float* out, long long n, int T) {
+    const long long idx = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < n) out[idx] = v[static_cast<int>(idx / T)];
+}
+
+void launch_replicate_rows(const float* v, float* out, int C, int T, cudaStream_t stream) {
+    if (C <= 0 || T <= 0) return;
+    stream = ::forge::cuda::route(stream);
+    const long long n = static_cast<long long>(C) * T;
+    const int threads = 256;
+    const long long blocks = (n + threads - 1) / threads;
+    replicate_rows_kernel<<<static_cast<unsigned int>(blocks), threads, 0, stream>>>(v, out, n, T);
+}
+
+__global__ void snake_beta_exp_kernel(const float* x, const float* alpha, const float* beta,
+                                      float* out, int seq, int C) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = seq * C;
+    if (idx >= total) return;
+    const int c = idx % C;
+    const float a = expf(alpha[c]);
+    const float b = expf(beta[c]);
+    const float v = x[idx];
+    const float s = sinf(v * a);
+    out[idx] = v + (s * s) / (b + 1e-9f);
+}
+
+void launch_snake_beta_exp(const float* x, const float* alpha, const float* beta, float* out,
+                           int seq, int C, cudaStream_t stream) {
+    if (seq <= 0 || C <= 0) return;
+    stream = ::forge::cuda::route(stream);
+    const int total = seq * C;
+    const int threads = 256;
+    const int blocks = (total + threads - 1) / threads;
+    snake_beta_exp_kernel<<<blocks, threads, 0, stream>>>(x, alpha, beta, out, seq, C);
+}
+
 }  // namespace cuda
 }  // namespace forge

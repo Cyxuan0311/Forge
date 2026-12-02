@@ -1,6 +1,8 @@
 #include "forge/tts/indextts/index_tts_bigvgan_gpu.h"
 #include "forge/tts/indextts/index_tts_gpu_gemm.h"
 
+#include "forge/cuda_kernels.h"
+
 #ifdef USE_CUDA
 
 #    include <cuda_runtime.h>
@@ -25,12 +27,6 @@ inline int blocks(int n) { return (n + 255) / 256; }
 
 // Conv1d im2col: x [Cin,T] channels-first -> M[(ic*K+k)*T+t] = x[ic,t*stride+k*dil-pad]
 // transpose [T,C] row-major -> [C,T] row-major
-__global__ void k_transpose_fc(const float* x, float* y, int C, int T) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= C * T) return;
-    int c = idx / T, t = idx % T;
-    y[c * T + t] = x[t * C + c];
-}
 __global__ void k_im2col(const float* x, float* M, int Cin, int T, int K,
                          int stride, int pad, int dil) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -60,16 +56,6 @@ __global__ void k_alias_up(const float* in, const float* uf, float* uz, int C, i
     uz[idx] = 2.f * s;
 }
 
-// SnakeBeta per channel: v + sin(v*a)^2/(b+1e-9), a=exp(alpha), b=exp(beta).
-__global__ void k_snake(float* uz, const float* alpha, const float* beta, int C, int T) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= C * 2 * T) return;
-    int ch = idx / (2 * T);
-    float a = expf(alpha[ch]), b = expf(beta[ch]);
-    float v = uz[idx], s = sinf(v * a);
-    uz[idx] = v + (s * s) / (b + 1e-9f);
-}
-
 // Alias down FIR: uz [C,2T] replicate-padded, conv K=12 stride=2.
 // out[ch,t] = sum_k uz[ch, clamp(t*2+k-5,0,2T-1)] * df[k].
 __global__ void k_alias_down(const float* uz, const float* df, float* out, int C, int T) {
@@ -95,23 +81,6 @@ __global__ void k_convT_scatter(const float* R, float* out, int Cout, int T,
     int to = t * rate + k - pad;
     int Tout = T * rate;
     if (to >= 0 && to < Tout) atomicAdd(&out[co * Tout + to], R[idx]);
-}
-
-__global__ void k_add(float* x, const float* y, int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) x[i] += y[i];
-}
-__global__ void k_scale(float* x, float s, int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) x[i] *= s;
-}
-__global__ void k_add_bias_cf(float* y, const float* b, int C, int T) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < C * T) y[i] += b[i / T];
-}
-__global__ void k_clamp(const float* x, float* y, int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) { float v = x[i]; y[i] = v < -1.f ? -1.f : (v > 1.f ? 1.f : v); }
 }
 
 }  // namespace
@@ -162,20 +131,21 @@ void IndexTtsBigVganGpu::launches(int T, float* dm, float* dout) {
                     M, T, W(wn), dim, &beta, y, T);
         if (!bn.empty()) {
             const float* bp = W(bn);
-            if (bp) k_add_bias_cf<<<blocks(Cout * T), 256>>>(y, bp, Cout, T);
+            if (bp) ::forge::cuda::launch_add_bias_channels_inplace(y, bp, Cout, T, 0);
         }
     };
     // alias_activation [C,T] -> [C,T]
     auto ALIAS = [&](const float* x, int C, const std::string& pre, float* out) {
         float* uz = buf("_uz", (size_t)C * 2 * T);
         k_alias_up<<<blocks(C * 2 * T), 256>>>(x, W(pre + "upsample.filter"), uz, C, T);
-        k_snake<<<blocks(C * 2 * T), 256>>>(uz, W(pre + "act.alpha"), W(pre + "act.beta"), C, T);
+        ::forge::cuda::launch_snake_beta_exp(uz, W(pre + "act.alpha"), W(pre + "act.beta"),
+                                              uz, 2 * T, C, 0);
         k_alias_down<<<blocks(C * T), 256>>>(uz, W(pre + "downsample.lowpass.filter"), out, C, T);
     };
 
     // conv_pre: mel [T,80] -> channels-first [80,T]
     float* dmcf = buf("dmcf", (size_t)MEL * T);
-    k_transpose_fc<<<blocks(MEL * T), 256>>>(dm, dmcf, MEL, T);
+    ::forge::cuda::launch_transpose(dm, dmcf, T, MEL, 0);
     float* x = buf("x", (size_t)INIT * T);
     CONV(dmcf, MEL, INIT, "generator.conv_pre.weight__folded", "generator.conv_pre.bias",
          7, 3, 1, 1, x);
@@ -192,8 +162,8 @@ void IndexTtsBigVganGpu::launches(int T, float* dm, float* dout) {
                     x, T, W("generator.ups." + std::to_string(ui) + ".0.weight__folded_t"),
                     cin, &beta, R, T);
         k_convT_scatter<<<blocks(cout * ker * T), 256>>>(R, y, cout, T, ker, rate, pad);
-        k_add_bias_cf<<<blocks(cout * Tout), 256>>>(
-            y, W("generator.ups." + std::to_string(ui) + ".0.bias"), cout, Tout);
+        ::forge::cuda::launch_add_bias_channels_inplace(
+            y, W("generator.ups." + std::to_string(ui) + ".0.bias"), cout, Tout, 0);
         x = y; T = Tout;
 
         const int CH = cout;
@@ -217,12 +187,12 @@ void IndexTtsBigVganGpu::launches(int T, float* dm, float* dout) {
                 ALIAS(y1, CH, A2, a2);
                 CONV(a2, CH, CH, B + "convs2." + std::to_string(c) + ".weight__folded",
                      B + "convs2." + std::to_string(c) + ".bias", Kc, Kc / 2, 1, 1, y2);
-                k_add<<<blocks(CH * T), 256>>>(xb, y2, (size_t)CH * T);
+                ::forge::cuda::launch_add_inplace(xb, y2, CH * T, 0);
             }
-            k_add<<<blocks(CH * T), 256>>>(xs, xb, (size_t)CH * T);
+            ::forge::cuda::launch_add_inplace(xs, xb, CH * T, 0);
         }
         float* xn = buf("xn", (size_t)CH * T);
-        k_scale<<<blocks(CH * T), 256>>>(xs, 1.f / 3.f, (size_t)CH * T);
+        ::forge::cuda::launch_scale(xs, 1.f / 3.f, CH * T, 0);
         // x = xs/3 — swap by copying
         cudaMemcpy(x, xs, (size_t)CH * T * sizeof(float), cudaMemcpyDeviceToDevice);
     }
@@ -235,7 +205,7 @@ void IndexTtsBigVganGpu::launches(int T, float* dm, float* dout) {
     float* post = buf("post", T);
     CONV(x, 24, 1, "generator.conv_post.weight__folded", "generator.conv_post.bias",
          7, 3, 1, 1, post);
-    k_clamp<<<blocks(T), 256>>>(post, dout, T);
+    ::forge::cuda::launch_clamp(post, dout, T, -1.f, 1.f, 0);
 #endif
 }
 

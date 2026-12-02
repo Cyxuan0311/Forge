@@ -660,6 +660,21 @@ void launch_window_attention(const float* q, const float* kwin, const float* vwi
                              int d_head, int window, int tfm_pos, float scale,
                              cudaStream_t stream = 0);
 
+// More shared helpers used by IndexTTS GPU stages.
+void launch_add_arrays(const float* a, const float* b, float* out, int n,
+                       cudaStream_t stream = 0);
+// data [C,T] channels-first, bias[c] broadcast over T.
+void launch_add_bias_channels_inplace(float* data, const float* bias, int C, int T,
+                                      cudaStream_t stream = 0);
+// x [rows,cols] -> out [cols,rows].
+void launch_transpose(const float* x, float* out, int rows, int cols, cudaStream_t stream = 0);
+// v[C] -> out[c*T+t] = v[c].
+void launch_replicate_rows(const float* v, float* out, int C, int T, cudaStream_t stream = 0);
+// BigVGAN SnakeBeta: a=exp(alpha[c]), b=exp(beta[c]),
+// out = x + sin(a*x)^2 / (b + 1e-9).
+void launch_snake_beta_exp(const float* x, const float* alpha, const float* beta, float* out,
+                           int seq, int C, cudaStream_t stream = 0);
+
 void launch_gelu_tanh_multiply(float* x, const float* y, int n_per, int n_layer, int layer_idx,
                                int seq_len, cudaStream_t stream = 0);
 

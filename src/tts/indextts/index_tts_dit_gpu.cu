@@ -1,6 +1,8 @@
 #include "forge/tts/indextts/index_tts_dit_gpu.h"
 #include "forge/tts/indextts/index_tts_gpu_gemm.h"
 
+#include "forge/cuda_kernels.h"
+
 #ifdef USE_CUDA
 
 #    include <cuda_runtime.h>
@@ -24,30 +26,6 @@ inline int blocks(int n) { return (n + 255) / 256; }
 __global__ void k_timestep(const float* freqs, float t, float* e) {
     int i = threadIdx.x;
     if (i < 128) { float a = 1000.f * t * freqs[i]; e[i] = cosf(a); e[i + 128] = sinf(a); }
-}
-__global__ void k_silu(float* x, int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) x[i] = x[i] / (1.f + expf(-x[i]));
-}
-__global__ void k_silu_mul(float* f1, const float* f3, int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) { float v = f1[i]; f1[i] = (v / (1.f + expf(-v))) * f3[i]; }
-}
-__global__ void k_add_bias_rows(float* y, const float* b, int rows, int out) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < rows * out) y[i] += b[i % out];
-}
-__global__ void k_add_bias_cf(float* y, const float* b, int C, int T) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < C * T) y[i] += b[i / T];
-}
-__global__ void k_copy_add(float* dst, const float* a, const float* b, int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) dst[i] = a[i] + b[i];
-}
-__global__ void k_add(float* x, const float* y, int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) x[i] += y[i];
 }
 __global__ void k_concat_xin(const float* x, const float* p, const float* cp,
                              const float* style, float* xin, int T) {
@@ -148,24 +126,6 @@ __global__ void k_im2col(const float* x, float* M, int Cin, int T, int K, int pa
         M[idx] = (si >= 0 && si < T) ? x[ic * T + si] : 0.f;
     }
 }
-__global__ void k_transpose_cf(const float* x, float* y, int C, int T) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= C * T) return;
-    int c = idx / T, t = idx % T;
-    y[t * C + c] = x[c * T + t];
-}
-// input [T,C] row-major -> output [C,T] row-major
-__global__ void k_transpose_fc(const float* x, float* y, int C, int T) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= C * T) return;
-    int c = idx / T, t = idx % T;
-    y[c * T + t] = x[t * C + c];
-}
-__global__ void k_replicate_rows(const float* v, float* out, int C, int T) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= C * T) return;
-    out[idx] = v[idx / T];
-}
 __global__ void k_gated(const float* xi, const float* gcond, float* acts, int T, int C) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= C * T) return;
@@ -241,7 +201,7 @@ void IndexTtsDiTGpu::launches(int T, float t, float* dx, float* dprompt, float* 
         const float* b = bn.empty() ? nullptr : W(bn);
         cublasSgemm(ch, CUBLAS_OP_T, CUBLAS_OP_N, out, rows, in, &alpha,
                     W(wn), in, x, in, &beta, y, out);
-        if (b) k_add_bias_rows<<<blocks(rows * out), 256>>>(y, b, rows, out);
+        if (b) ::forge::cuda::launch_add_bias_rows_inplace(y, b, rows, out, 0);
     };
     // CONV: channel-first [Cin,T] -> [Cout,T], via im2col + GEMM.
     auto CONV = [&](const float* x, int Cin, const std::string& wn, const std::string& bn,
@@ -252,7 +212,7 @@ void IndexTtsDiTGpu::launches(int T, float t, float* dx, float* dprompt, float* 
         // C[T,Cout] col-major == out[Cout,T] row-major
         cublasSgemm(ch, CUBLAS_OP_N, CUBLAS_OP_N, T, Cout, dim, &alpha,
                     M, T, W(wn), dim, &beta, out, T);
-        if (!bn.empty()) k_add_bias_cf<<<blocks(Cout * T), 256>>>(out, W(bn), Cout, T);
+        if (!bn.empty()) ::forge::cuda::launch_add_bias_channels_inplace(out, W(bn), Cout, T, 0);
     };
 
     // 1. timestep embeddings
@@ -260,7 +220,7 @@ void IndexTtsDiTGpu::launches(int T, float t, float* dx, float* dprompt, float* 
     k_timestep<<<1, 128>>>(W("t_embedder.freqs"), t, te);
     { float* hh = buf("_hh", D);
       G(te, 1, 256, "t_embedder.mlp.0.weight", "t_embedder.mlp.0.bias", D, hh);
-      k_silu<<<blocks(D), 256>>>(hh, D);
+      ::forge::cuda::launch_silu(hh, hh, D, 0);
       G(hh, 1, D, "t_embedder.mlp.2.weight", "t_embedder.mlp.2.bias", D, t1); }
 
     // 2. cond projection + merge
@@ -300,15 +260,15 @@ void IndexTtsDiTGpu::launches(int T, float t, float* dx, float* dprompt, float* 
             vb, HD, (long long)T * HD, scores, T, (long long)T * T, &beta, ob, HD, (long long)T * HD, H);
         k_transpose_attn<<<blocks(T * D), 256>>>(ob, attn, T);
         G(attn, T, D, P + "attention.wo.weight", "", D, ah);
-        k_add<<<blocks(T * D), 256>>>(h, ah, T * D);
+        ::forge::cuda::launch_add_inplace(h, ah, T * D, 0);
         G(t1, 1, D, P + "ffn_norm.project_layer.weight",
           P + "ffn_norm.project_layer.bias", 2 * D, proj);
         k_rmsnorm_adaln<<<T, D>>>(h, W(P + "ffn_norm.norm.weight"), proj, proj + D, fn, T);
         G(fn, T, D, P + "feed_forward.w1.weight", "", FF, f1);
         G(fn, T, D, P + "feed_forward.w3.weight", "", FF, f3);
-        k_silu_mul<<<blocks(T * FF), 256>>>(f1, f3, T * FF);
+        ::forge::cuda::launch_silu_multiply(f1, f3, f1, T * FF, 0);
         G(f1, T, FF, P + "feed_forward.w2.weight", "", D, f2);
-        k_add<<<blocks(T * D), 256>>>(h, f2, T * D);
+        ::forge::cuda::launch_add_inplace(h, f2, T * D, 0);
         if (li < NL / 2) {
             float* sk = buf("skip" + std::to_string(li), (size_t)T * D);
             cudaMemcpy(sk, h, (size_t)T * D * sizeof(float), cudaMemcpyDeviceToDevice);
@@ -326,20 +286,20 @@ void IndexTtsDiTGpu::launches(int T, float t, float* dx, float* dprompt, float* 
     float* cw = buf("cw", (size_t)T * WN_CH);
     G(h, T, D, "conv1.weight", "conv1.bias", WN_CH, cw);
     float* wx = buf("wx", (size_t)WN_CH * T);
-    k_transpose_fc<<<blocks(WN_CH * T), 256>>>(cw, wx, WN_CH, T);
+    ::forge::cuda::launch_transpose(cw, wx, T, WN_CH, 0);
 
     // t_embedder2
     float* te2 = buf("te2", 256), *t2emb = buf("t2emb", WN_CH);
     k_timestep<<<1, 128>>>(W("t_embedder2.freqs"), t, te2);
     { float* hh = buf("_hh", WN_CH);
       G(te2, 1, 256, "t_embedder2.mlp.0.weight", "t_embedder2.mlp.0.bias", WN_CH, hh);
-      k_silu<<<blocks(WN_CH), 256>>>(hh, WN_CH);
+      ::forge::cuda::launch_silu(hh, hh, WN_CH, 0);
       G(hh, 1, WN_CH, "t_embedder2.mlp.2.weight", "t_embedder2.mlp.2.bias", WN_CH, t2emb); }
 
     // cond_layer K=1 conv -> gcond [GCOUT,T]
     float* gcond = buf("gcond", (size_t)GCOUT * T);
     { float* t2c = buf("t2c", (size_t)WN_CH * T);
-      k_replicate_rows<<<blocks(WN_CH * T), 256>>>(t2emb, t2c, WN_CH, T);
+      ::forge::cuda::launch_replicate_rows(t2emb, t2c, WN_CH, T, 0);
       CONV(t2c, WN_CH, "wavenet.cond_layer.conv.conv.__folded",
            "wavenet.cond_layer.conv.conv.bias", GCOUT, 1, 0, gcond); }
     float* skip_acc = buf("skip_acc", (size_t)WN_CH * T);
@@ -353,20 +313,20 @@ void IndexTtsDiTGpu::launches(int T, float t, float* dx, float* dprompt, float* 
         std::string RP = "wavenet.res_skip_layers." + std::to_string(i) + ".conv.conv.";
         bool last = (i == WN_LAYERS - 1);
         CONV(acts, WN_CH, RP + "__folded", RP + "bias", last ? WN_CH : 2 * WN_CH, 1, 0, rs);
-        if (last) k_add<<<blocks(WN_CH * T), 256>>>(skip_acc, rs, WN_CH * T);
+        if (last) ::forge::cuda::launch_add_inplace(skip_acc, rs, WN_CH * T, 0);
         else k_res_skip_update<<<blocks(WN_CH * T), 256>>>(wx, rs, skip_acc, T, WN_CH);
     }
     // res_projection -> wx = skip_acc + rp
     { float* rp = buf("rp", (size_t)WN_CH * T);
       G(h, T, D, "res_projection.weight", "res_projection.bias", WN_CH, rp);
       float* rpt = buf("rpt", (size_t)WN_CH * T);
-      k_transpose_fc<<<blocks(WN_CH * T), 256>>>(rp, rpt, WN_CH, T);
-      k_copy_add<<<blocks(WN_CH * T), 256>>>(wx, skip_acc, rpt, WN_CH * T); }
+      ::forge::cuda::launch_transpose(rp, rpt, T, WN_CH, 0);
+      ::forge::cuda::launch_add_arrays(skip_acc, rpt, wx, WN_CH * T, 0); }
 
     // final adaLN modulation + LayerNorm over C
     { float* tc = buf("tc", D);
       cudaMemcpy(tc, t1, D * sizeof(float), cudaMemcpyDeviceToDevice);
-      k_silu<<<blocks(D), 256>>>(tc, D);
+      ::forge::cuda::launch_silu(tc, tc, D, 0);
       float* mod = buf("mod", 2 * WN_CH);
       G(tc, 1, D, "final_layer.adaLN_modulation.1.weight",
         "final_layer.adaLN_modulation.1.bias", 2 * WN_CH, mod);
@@ -374,7 +334,7 @@ void IndexTtsDiTGpu::launches(int T, float t, float* dx, float* dprompt, float* 
 
     // final linear (folded weight_norm) + conv2 -> out [T,MEL]
     { float* fin = buf("fin", (size_t)T * WN_CH);
-      k_transpose_cf<<<blocks(WN_CH * T), 256>>>(wx, fin, WN_CH, T);
+      ::forge::cuda::launch_transpose(wx, fin, WN_CH, T, 0);
       float* fo = buf("fo", (size_t)T * WN_CH);
       G(fin, T, WN_CH, "final_layer.linear.__folded", "final_layer.linear.bias", WN_CH, fo);
       G(fo, T, WN_CH, "conv2.weight", "conv2.bias", MEL, dout); }
