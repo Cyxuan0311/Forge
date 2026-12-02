@@ -52,7 +52,7 @@ function(forge_link_native target)
     set(group_close "-Wl,--end-group")
   endif()
   target_link_libraries(
-    ${target} PRIVATE ${group_open} ${FORGE_TEST_LIBS} ${group_close}
+    ${target} PRIVATE ${group_open} ${ARGN} ${FORGE_TEST_LIBS} ${group_close}
                       $<$<BOOL:${USE_OPENBLAS}>:${OPENBLAS_LIBRARIES}>)
   if(CUDAToolkit_FOUND)
     target_compile_definitions(${target} PRIVATE USE_CUDA)
@@ -157,6 +157,11 @@ add_test(NAME paged-kv-numerics COMMAND forge-paged-kv-numerics-test)
 add_executable(forge-q4-0-encoding-test test_q4_0_encoding.cpp)
 forge_link_native(forge-q4-0-encoding-test)
 add_test(NAME q4-0-encoding COMMAND forge-q4-0-encoding-test)
+
+# CPU/GPU parity gates for TTS-specific kernels before any further move.
+add_executable(forge-tts-kernel-parity-test test_tts_kernel_parity.cpp)
+forge_link_native(forge-tts-kernel-parity-test forge_tts)
+add_test(NAME tts-kernel-parity COMMAND forge-tts-kernel-parity-test)
 
 # Native FP16/BF16 weight GEMV on CPU. The F16/BF16 models used to be expanded
 # to FP32 at load, doubling per-token memory traffic; this pins the in-register

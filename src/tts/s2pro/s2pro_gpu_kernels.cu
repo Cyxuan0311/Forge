@@ -1,5 +1,7 @@
 #include "forge/tts/s2pro/s2pro_gpu_kernels.h"
 
+#include "forge/cuda_kernels.h"
+
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 
@@ -102,63 +104,23 @@ void add_const_i32(const int32_t* src, int32_t* dst, int n, int c, cudaStream_t 
     add_const_i32_kernel<<<(n + threads - 1) / threads, threads, 0, stream>>>(src, dst, n, c);
 }
 
-__global__ void conv_im2col_kernel(const float* x, float* cols, int seq, int C, int K,
-                                   int out_len, int stride, int dilation, int pad) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = out_len * C * K;
-    if (idx >= total) return;
-    int kk = idx % K;
-    int i = (idx / K) % C;
-    int t = idx / (C * K);
-    int pos = t * stride + kk * dilation - pad;
-    cols[idx] = (pos >= 0 && pos < seq) ? x[(size_t)pos * C + i] : 0.0f;
-}
 void conv_im2col(const float* x, float* cols, int seq, int C, int K,
                  int out_len, int stride, int dilation, int pad, cudaStream_t stream) {
-    int total = out_len * C * K, threads = 256;
-    conv_im2col_kernel<<<(total + threads - 1) / threads, threads, 0, stream>>>(
-        x, cols, seq, C, K, out_len, stride, dilation, pad);
+    ::forge::cuda::launch_im2col_conv1d(x, cols, seq, C, K, out_len, stride, dilation, pad,
+                                        stream);
 }
 
-__global__ void convT_scatter_kernel(const float* contrib, float* out, int seq, int Cout,
-                                     int stride, int kk, int out_len) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = seq * Cout;
-    if (idx >= total) return;
-    int t = idx / Cout, co = idx % Cout;
-    int pos = t * stride + kk;
-    if (pos >= 0 && pos < out_len) atomicAdd(out + (size_t)pos * Cout + co, contrib[idx]);
-}
 void convT_scatter(const float* contrib, float* out, int seq, int Cout,
                    int stride, int kk, int out_len, cudaStream_t stream) {
-    int total = seq * Cout, threads = 256;
-    convT_scatter_kernel<<<(total + threads - 1) / threads, threads, 0, stream>>>(
-        contrib, out, seq, Cout, stride, kk, out_len);
+    ::forge::cuda::launch_convt_scatter(contrib, out, seq, Cout, stride, kk, out_len, stream);
 }
 
-__global__ void mul_channels_kernel(const float* x, const float* gamma, float* out, int seq, int C) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = seq * C;
-    if (idx >= total) return;
-    out[idx] = x[idx] * gamma[idx % C];
-}
 void mul_channels(const float* x, const float* gamma, float* out, int seq, int C, cudaStream_t stream) {
-    int total = seq * C, threads = 256;
-    mul_channels_kernel<<<(total + threads - 1) / threads, threads, 0, stream>>>(x, gamma, out, seq, C);
+    ::forge::cuda::launch_mul_channels(x, gamma, out, seq, C, stream);
 }
 
-__global__ void snake_kernel(const float* x, const float* alpha, float* out, int seq, int C) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = seq * C;
-    if (idx >= total) return;
-    float a = alpha[idx % C];
-    float v = x[idx];
-    float s = sinf(a * v);
-    out[idx] = v + (s * s) / a;
-}
 void snake_act(const float* x, const float* alpha, float* out, int seq, int C, cudaStream_t stream) {
-    int total = seq * C, threads = 256;
-    snake_kernel<<<(total + threads - 1) / threads, threads, 0, stream>>>(x, alpha, out, seq, C);
+    ::forge::cuda::launch_snake(x, alpha, out, seq, C, stream);
 }
 
 __global__ void convt_weight_slice_kernel(const uint16_t* w, uint16_t* out, int Cin, int Cout, int K, int kk) {

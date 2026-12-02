@@ -4,7 +4,12 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <utility>
 
+#include "forge/operator_activation.h"
+#include "forge/operator_conv.h"
+#include "forge/operator_elementwise.h"
+#include "forge/operator_norm.h"
 #include "forge/quant_traits.h"
 
 namespace forge {
@@ -12,6 +17,11 @@ namespace tts {
 namespace indextts {
 
 namespace {
+
+TensorPtr view_f32(float* p, std::vector<int64_t> shape) {
+    return std::make_shared<Tensor>(
+        Tensor::from_buffer(p, DataType::FP32, std::move(shape), DeviceType::CPU, false));
+}
 
 inline float half_to_float_shared(uint16_t h) {
     const uint32_t sign = (h >> 15) & 1;
@@ -123,66 +133,23 @@ void batch_norm_2d(float* x, int N, int C, int H, int W, const float* mean,
 void conv1d(const float* x, int C_in, int T_in, const float* w, const float* b,
             int C_out, int K, int stride, int pad, int dilation, int groups,
             float* out, int& T_out) {
-    T_out = (T_in + 2 * pad - dilation * (K - 1) - 1) / stride + 1;
-    const int cin_g = C_in / groups;
-    const int cout_g = C_out / groups;
-    std::fill(out, out + static_cast<size_t>(C_out) * T_out, 0.0f);
-    for (int g = 0; g < groups; ++g) {
-        for (int oc = 0; oc < cout_g; ++oc) {
-            const int ochan = g * cout_g + oc;
-            const float* ow = w + static_cast<size_t>(ochan) * cin_g * K;
-            for (int ic = 0; ic < cin_g; ++ic) {
-                const float* in = x + static_cast<size_t>(g * cin_g + ic) * T_in;
-                for (int t = 0; t < T_out; ++t) {
-                    const int t0 = t * stride - pad;
-                    const float* kw = ow + static_cast<size_t>(ic) * K;
-                    float s = 0.0f;
-                    for (int k = 0; k < K; ++k) {
-                        const int ti = t0 + k * dilation;
-                        if (ti >= 0 && ti < T_in) s += kw[k] * in[ti];
-                    }
-                    out[static_cast<size_t>(ochan) * T_out + t] += s;
-                }
-            }
-            if (b) {
-                for (int t = 0; t < T_out; ++t)
-                    out[static_cast<size_t>(ochan) * T_out + t] += b[ochan];
-            }
-        }
-    }
+    auto xt = view_f32(const_cast<float*>(x), {C_in, T_in});
+    auto wt = view_f32(const_cast<float*>(w), {C_out, C_in / groups, K});
+    TensorPtr bt = b ? view_f32(const_cast<float*>(b), {C_out}) : nullptr;
+    auto yt = ops::conv1d(xt, wt, bt, stride, pad, dilation, groups);
+    T_out = static_cast<int>(yt->shape()[1]);
+    std::memcpy(out, yt->data(), static_cast<size_t>(C_out) * T_out * sizeof(float));
 }
 
 void conv1d_transpose(const float* x, int C_in, int T_in, const float* w, const float* b,
                       int C_out, int K, int stride, int pad, int output_pad,
                       int dilation, int groups, float* out, int& T_out) {
-    T_out = (T_in - 1) * stride - 2 * pad + dilation * (K - 1) + output_pad + 1;
-    const int cin_g = C_in / groups;
-    const int cout_g = C_out / groups;
-    std::fill(out, out + static_cast<size_t>(C_out) * T_out, 0.0f);
-    for (int g = 0; g < groups; ++g) {
-        for (int ic = 0; ic < cin_g; ++ic) {
-            const int ichan = g * cin_g + ic;
-            const float* in = x + static_cast<size_t>(ichan) * T_in;
-            for (int oc = 0; oc < cout_g; ++oc) {
-                const int ochan = g * cout_g + oc;
-                // PyTorch ConvTranspose1d weight layout: [C_in, C_out/groups, K]
-                const float* kw = w + (static_cast<size_t>(ichan) * cout_g + oc) * K;
-                float* o = out + static_cast<size_t>(ochan) * T_out;
-                for (int t = 0; t < T_in; ++t) {
-                    for (int k = 0; k < K; ++k) {
-                        const int ti = t * stride - pad + k * dilation;
-                        if (ti >= 0 && ti < T_out) o[ti] += in[t] * kw[k];
-                    }
-                }
-            }
-        }
-    }
-    if (b) {
-        for (int oc = 0; oc < C_out; ++oc) {
-            for (int t = 0; t < T_out; ++t)
-                out[static_cast<size_t>(oc) * T_out + t] += b[oc];
-        }
-    }
+    auto xt = view_f32(const_cast<float*>(x), {C_in, T_in});
+    auto wt = view_f32(const_cast<float*>(w), {C_in, C_out / groups, K});
+    TensorPtr bt = b ? view_f32(const_cast<float*>(b), {C_out}) : nullptr;
+    auto yt = ops::conv1d_transpose(xt, wt, bt, stride, pad, output_pad, dilation, groups);
+    T_out = static_cast<int>(yt->shape()[1]);
+    std::memcpy(out, yt->data(), static_cast<size_t>(C_out) * T_out * sizeof(float));
 }
 
 void conv2d(const float* x, int C_in, int H, int W, const float* w,
@@ -284,51 +251,34 @@ void global_avg_pool2d(const float* x, int C, int H, int W, float* out) {
 }
 
 void softmax_rows(const float* x, float* out, int rows, int dim) {
-    for (int r = 0; r < rows; ++r) {
-        const float* in = x + static_cast<size_t>(r) * dim;
-        float* o = out + static_cast<size_t>(r) * dim;
-        float mx = in[0];
-        for (int i = 1; i < dim; ++i) mx = std::max(mx, in[i]);
-        float sum = 0.0f;
-        for (int i = 0; i < dim; ++i) {
-            o[i] = std::exp(in[i] - mx);
-            sum += o[i];
-        }
-        for (int i = 0; i < dim; ++i) o[i] /= sum;
-    }
+    if (rows <= 0 || dim <= 0) return;
+    auto xt = view_f32(const_cast<float*>(x), {rows, dim});
+    auto yt = ops::softmax(xt, 1.0f);
+    std::memcpy(out, yt->data(), static_cast<size_t>(rows) * dim * sizeof(float));
 }
 
 void layer_norm_rows(const float* x, float* out, int rows, int dim,
                      const float* gamma, const float* beta, float eps) {
-    for (int r = 0; r < rows; ++r) {
-        const float* in = x + static_cast<size_t>(r) * dim;
-        float* o = out + static_cast<size_t>(r) * dim;
-        float mean = 0.0f;
-        for (int i = 0; i < dim; ++i) mean += in[i];
-        mean /= dim;
-        float var = 0.0f;
-        for (int i = 0; i < dim; ++i) var += (in[i] - mean) * (in[i] - mean);
-        var /= dim;
-        const float inv = 1.0f / std::sqrt(var + eps);
-        for (int i = 0; i < dim; ++i) {
-            float v = (in[i] - mean) * inv;
-            if (gamma) v *= gamma[i];
-            if (beta) v += beta[i];
-            o[i] = v;
-        }
-    }
+    if (rows <= 0 || dim <= 0) return;
+    auto xt = view_f32(const_cast<float*>(x), {rows, dim});
+    TensorPtr wt = gamma ? view_f32(const_cast<float*>(gamma), {dim}) : nullptr;
+    TensorPtr bt = beta ? view_f32(const_cast<float*>(beta), {dim}) : nullptr;
+    auto yt = ops::layer_norm(xt, wt, bt, eps);
+    std::memcpy(out, yt->data(), static_cast<size_t>(rows) * dim * sizeof(float));
 }
 
 void gelu_inplace(float* x, size_t n) {
-    // PyTorch GELU exact uses erf: 0.5*x*(1+erf(x/sqrt(2))).
-    static const float kInvSqrt2 = 0.7071067811865476f;
-    for (size_t i = 0; i < n; ++i)
-        x[i] = 0.5f * x[i] * (1.0f + std::erf(x[i] * kInvSqrt2));
+    if (n == 0) return;
+    auto xt = view_f32(x, {static_cast<int64_t>(n)});
+    auto yt = ops::gelu(xt);
+    std::memcpy(x, yt->data(), n * sizeof(float));
 }
 
 void silu_inplace(float* x, size_t n) {
-    for (size_t i = 0; i < n; ++i)
-        x[i] = x[i] / (1.0f + std::exp(-x[i]));
+    if (n == 0) return;
+    auto xt = view_f32(x, {static_cast<int64_t>(n)});
+    auto yt = ops::silu(xt);
+    std::memcpy(x, yt->data(), n * sizeof(float));
 }
 
 void mish_inplace(float* x, size_t n) {

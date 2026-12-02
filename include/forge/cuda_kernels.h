@@ -626,6 +626,21 @@ void launch_clamp(const float* src, float* dst, int n, float lo, float hi,
                   cudaStream_t stream = 0);
 void launch_tanh_inplace(float* x, int n, cudaStream_t stream = 0);
 
+// Shared NN-shaped CUDA helpers used by TTS codecs.
+// im2col for causal conv1d: cols[t, i*K+kk] = x[t*stride+kk*dilation-pad, i].
+void launch_im2col_conv1d(const float* x, float* cols, int seq, int C, int K,
+                          int out_len, int stride, int dilation, int pad,
+                          cudaStream_t stream = 0);
+// Accumulate one convolution tap into an output pre-zeroed by the caller.
+void launch_convt_scatter(const float* contrib, float* out, int seq, int Cout,
+                          int stride, int kk, int out_len, cudaStream_t stream = 0);
+// out[s, c] = x[s, c] * gamma[c] (per-channel scale).
+void launch_mul_channels(const float* x, const float* gamma, float* out, int seq, int C,
+                         cudaStream_t stream = 0);
+// Snake activation: out = x + sin(alpha[c]*x)^2 / alpha[c].
+void launch_snake(const float* x, const float* alpha, float* out, int seq, int C,
+                  cudaStream_t stream = 0);
+
 void launch_gelu_tanh_multiply(float* x, const float* y, int n_per, int n_layer, int layer_idx,
                                int seq_len, cudaStream_t stream = 0);
 

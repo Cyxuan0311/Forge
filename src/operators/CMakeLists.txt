@@ -36,6 +36,7 @@ if(CUDAToolkit_FOUND)
             cuda/matmul_cuda.cpp
             cuda/cuda_activation.cu
             cuda/cuda_elementwise.cu
+            cuda/cuda_nn_ops.cu
             cuda/cuda_rope.cu
             cuda/cuda_spark25.cu
             cuda/cuda_flash_attn.cu
