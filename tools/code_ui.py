@@ -33,11 +33,13 @@ DEFAULT_CODE = '''def fibonacci(n: int) -> int:
 '''
 
 SYSTEM_PROMPT = (
-    "You are a precise code assistant embedded in a small editor. "
-    "The user sends source code with a <CURSOR> marker and a task mode. "
-    "For 'complete', output ONLY the code that should be inserted at the cursor, "
-    "without markdown fences, explanations, or repeating existing code. "
-    "For 'review' or 'explain', answer concisely in the user's language."
+    "You are a code-completion engine inside an editor. "
+    "Input source contains either <CURSOR> or <SELECTION_START>...<SELECTION_END>. "
+    "In 'complete' mode output ONLY the missing fragment: for a cursor, the text "
+    "to insert; for a selection, the text that replaces it. "
+    "NEVER output the whole file, whole function, markdown fences, or explanations. "
+    "Example: source `def add(a,b): return <CURSOR>` -> output `a + b` only. "
+    "In 'review'/'explain' modes answer briefly in Chinese."
 )
 
 INDEX_HTML = r"""<!DOCTYPE html>
@@ -78,9 +80,14 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .gutter{margin:0;padding:12px 8px;text-align:right;color:#4d5b6d;
           font:12px/1.55 ui-monospace,Menlo,Consolas,monospace;user-select:none;
           border-right:1px solid var(--line);white-space:pre;overflow:hidden}
-  textarea#code{width:100%;height:440px;resize:vertical;border:0;outline:0;
-                background:transparent;color:var(--text);padding:12px;
-                font:13px/1.55 ui-monospace,Menlo,Consolas,monospace;tab-size:4}
+  .editor-area{position:relative;height:440px;min-width:0}
+  .mirror,.code-input{position:absolute;inset:0;margin:0;border:0;padding:12px;
+          font:13px/1.55 ui-monospace,Menlo,Consolas,monospace;tab-size:4;
+          white-space:pre-wrap;word-break:break-word;overflow:hidden}
+  .mirror{color:transparent;pointer-events:none;z-index:0}
+  #ghost{color:#7d8ca3;background:#1d2733;border-radius:3px}
+  textarea.code-input{width:100%;height:100%;resize:none;outline:0;
+          background:transparent;color:var(--text);z-index:1;overflow:auto}
   pre#hint{white-space:pre-wrap;word-break:break-word;min-height:280px;
            margin:0;padding:12px;background:#0c1016;border:1px solid var(--line);
            border-radius:8px;font:13px/1.6 ui-monospace,Menlo,Consolas,monospace}
@@ -132,9 +139,13 @@ INDEX_HTML = r"""<!DOCTYPE html>
     </div>
     <div class="editor">
       <pre id="gutter" class="gutter"></pre>
-      <textarea id="code" spellcheck="false"></textarea>
+      <div class="editor-area">
+        <pre id="mirror" class="mirror"></pre>
+        <textarea id="code" class="code-input" spellcheck="false"></textarea>
+      </div>
     </div>
-    <div class="foot">提示：把光标放到希望补全的位置；实时模式会在停止输入 700ms 后自动请求。</div>
+    <div class="foot">输入时实时显示灰色补全；按 Tab 接受。<br>
+      选中代码后按 Ctrl+Enter，可用补全替换选区。</div>
   </section>
 
   <section class="card">
@@ -165,11 +176,41 @@ INDEX_HTML = r"""<!DOCTYPE html>
 <script>
 const $ = (id) => document.getElementById(id);
 $("code").value = __DEFAULT_CODE__;
-let timer = null, seq = 0, controller = null;
+let timer = null, seq = 0, controller = null, ghost = null;
 
+function renderMirror() {
+  const ta = $("code"), m = $("mirror");
+  const pos = Math.min(ta.selectionStart, ta.selectionEnd);
+  m.replaceChildren(document.createTextNode(ta.value.slice(0, pos)));
+  if (ghost) {
+    const s = document.createElement("span");
+    s.id = "ghost";
+    s.textContent = ghost.text;
+    m.appendChild(s);
+  }
+  m.appendChild(document.createTextNode(ta.value.slice(pos)));
+  m.scrollTop = ta.scrollTop;
+  m.scrollLeft = ta.scrollLeft;
+}
+function clearGhost() { ghost = null; renderMirror(); }
 function updateGutter() {
-  const n = $("code").value.split("\n").length;
+  const ta = $("code");
+  const n = ta.value.split("\n").length;
   $("gutter").textContent = Array.from({length:n}, (_,i)=>i+1).join("\n");
+  $("gutter").scrollTop = ta.scrollTop;
+  renderMirror();
+}
+function acceptGhost() {
+  if (!ghost) return false;
+  const ta = $("code");
+  const {start, end, text} = ghost;
+  ta.value = ta.value.slice(0, start) + text + ta.value.slice(end);
+  const pos = start + text.length;
+  ta.selectionStart = ta.selectionEnd = pos;
+  clearGhost();
+  updateGutter();
+  ta.focus();
+  return true;
 }
 function setStatus(text, cls) {
   $("status").textContent = text;
@@ -196,6 +237,8 @@ async function complete() {
   if (controller) controller.abort();
   controller = new AbortController();
   const ta = $("code");
+  const selStart = ta.selectionStart, selEnd = ta.selectionEnd;
+  const codeAtRequest = ta.value;
   const t0 = performance.now();
   $("hint").textContent = "请求中…";
   setStatus("生成中…", "");
@@ -207,7 +250,9 @@ async function complete() {
       signal:controller.signal,
       body:JSON.stringify({
         code: ta.value,
-        cursor: ta.selectionStart,
+        cursor: selStart,
+        sel_start: selStart,
+        sel_end: selEnd,
         language: $("lang").value,
         mode: $("mode").value,
         max_tokens: parseInt($("maxTokens").value || "192", 10),
@@ -219,6 +264,12 @@ async function complete() {
     if (!d.ok) throw new Error(d.error || ("HTTP " + r.status));
     const e2e = performance.now() - t0;
     $("hint").textContent = d.text || "(空回复)";
+    if ($("mode").value === "complete" && d.text && ta.value === codeAtRequest) {
+      ghost = {text: d.text, start: d.sel_start, end: d.sel_end};
+      renderMirror();
+    } else {
+      clearGhost();
+    }
     const u = d.usage || {};
     $("mE2e").textContent = e2e.toFixed(1) + " ms";
     $("mServer").textContent = fmt(d.server_ms);
@@ -239,17 +290,29 @@ async function complete() {
 }
 
 function scheduleRealtime() {
-  if (!$("realtime").checked) return;
+  const ta = $("code");
+  if (!$("realtime").checked || ta.selectionStart !== ta.selectionEnd) return;
   clearTimeout(timer);
   timer = setTimeout(complete, 700);
 }
 
-$("code").addEventListener("input", () => { updateGutter(); scheduleRealtime(); });
-$("code").addEventListener("keyup", scheduleRealtime);
+$("code").addEventListener("input", () => {
+  clearGhost();
+  updateGutter();
+  scheduleRealtime();
+});
+$("code").addEventListener("keyup", (e) => {
+  if (e.key.startsWith("Arrow") || e.key === "Home" || e.key === "End") renderMirror();
+  scheduleRealtime();
+});
+$("code").addEventListener("select", clearGhost);
+$("code").addEventListener("scroll", renderMirror);
 $("code").addEventListener("keydown", (e) => {
-  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); complete(); }
+  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); complete(); return; }
+  if (e.key === "Escape") { clearGhost(); return; }
   if (e.key === "Tab") {
     e.preventDefault();
+    if (acceptGhost()) return;
     const ta = e.target, s = ta.selectionStart, en = ta.selectionEnd;
     ta.value = ta.value.slice(0, s) + "    " + ta.value.slice(en);
     ta.selectionStart = ta.selectionEnd = s + 4;
@@ -258,6 +321,7 @@ $("code").addEventListener("keydown", (e) => {
 });
 $("go").addEventListener("click", complete);
 $("clear").addEventListener("click", () => {
+  clearGhost();
   $("hint").textContent = "等待请求…";
   $("detail").textContent = "";
 });
@@ -274,15 +338,26 @@ setInterval(health, 10000);
 """
 
 
-def _prompt(code: str, cursor: int, language: str, mode: str) -> str:
+def _prompt(code: str, cursor: int, language: str, mode: str,
+            sel_start: int, sel_end: int) -> str:
     before, after = code[:cursor], code[cursor:]
     line = before.count("\n") + 1
     col = len(before.rsplit("\n", 1)[-1]) + 1
-    marked = before + "<CURSOR>" + after
+    has_selection = sel_end > sel_start
+    if has_selection:
+        marked = (
+            code[:sel_start] + "<SELECTION_START>" + code[sel_start:sel_end] +
+            "<SELECTION_END>" + code[sel_end:]
+        )
+    else:
+        marked = before + "<CURSOR>" + after
     if mode == "complete":
         task = (
-            "Complete the code at <CURSOR>. Output only the code to insert, "
-            "no markdown fences and no explanation."
+            "Output ONLY the short replacement fragment for <SELECTION_START>..."
+            "<SELECTION_END>. Do not repeat any code before or after the markers."
+            if has_selection else
+            "Output ONLY the short fragment to insert at <CURSOR>. "
+            "Do not repeat the function signature or existing code."
         )
     elif mode == "review":
         task = "Review the code briefly and list at most 3 concrete issues."
@@ -347,6 +422,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(400, {"ok": False, "error": "代码为空"})
                 return
             cursor = max(0, min(int(req.get("cursor", len(code))), len(code)))
+            sel_start = max(0, min(int(req.get("sel_start", cursor)), len(code)))
+            sel_end = max(sel_start, min(int(req.get("sel_end", cursor)), len(code)))
             language = str(req.get("language", "python"))[:24]
             mode = str(req.get("mode", "complete"))
             if mode not in ("complete", "review", "explain"):
@@ -358,7 +435,8 @@ class Handler(BaseHTTPRequestHandler):
                 "model": "default",
                 "messages": [
                     {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content": _prompt(code, cursor, language, mode)},
+                    {"role": "user",
+                     "content": _prompt(code, cursor, language, mode, sel_start, sel_end)},
                 ],
                 "max_tokens": max_tokens,
                 "temperature": temperature,
@@ -389,6 +467,8 @@ class Handler(BaseHTTPRequestHandler):
                 "model": payload.get("model", ""),
                 "usage": payload.get("usage", {}),
                 "server_ms": server_ms,
+                "sel_start": sel_start,
+                "sel_end": sel_end,
             })
         except urllib.error.HTTPError as e:
             detail = e.read().decode("utf-8", "replace")[:500]
