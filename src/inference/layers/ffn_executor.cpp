@@ -124,13 +124,14 @@ switch (cfg.ffn_type) {
                          lw.w1()->dtype() == DataType::IQ3_S && lw.w3()->dtype() == DataType::IQ3_S) {
                     ffn_mid = ops::matmul_transB_fused_ffn_up_iq3_s(x, lw.w1(), lw.w3());
                 }
-                // Fused CPU IQ2_S gate+up. Micro-benchmarks are faster, but
-                // end-to-end Muse-Glimmer decode regressed (371 vs 276 ms/tok),
-                // so keep it opt-in until the interaction with the decoder's
-                // other thread-pool users is understood.
+                // Fused CPU IQ2_S gate+up. Re-profiled after relinking the CLI:
+                // Muse-Glimmer-30B ffn_up drops from 1570 ms to 1450 ms and
+                // total decode from 264.8 to 260.7 ms/token. The earlier
+                // "regression" came from a stale CLI binary that still had
+                // the first, unguarded dispatch. Keep only an A/B opt-out.
                 else if (dev == DeviceType::CPU && seq_len == 1 && lw.w1() && lw.w3() &&
                          lw.w1()->dtype() == DataType::IQ2_S && lw.w3()->dtype() == DataType::IQ2_S &&
-                         std::getenv("FORGE_USE_FUSED_IQ2S_FFN_UP")) {
+                         !std::getenv("FORGE_NO_FUSED_IQ2S_FFN_UP")) {
                     ffn_mid = ops::matmul_transB_fused_ffn_up_iq2_s(x, lw.w1(), lw.w3());
                 }
                 // Fallback: two plain matmul_transB calls (repacked 8x8 GEMV).
