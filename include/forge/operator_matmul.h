@@ -123,6 +123,12 @@ TensorPtr matmul_transB_fused_attn_proj_residual_q3_k(const TensorPtr& input,
                                                        const TensorPtr& weight,
                                                        const TensorPtr& residual);
 
+// IQ3_S sandwich-norm attention output projection: RMSNorm(raw proj) is applied
+// BEFORE the residual add (Gemma2/Muse-Glimmer ordering).
+TensorPtr matmul_transB_fused_attn_proj_postnorm_residual_iq3_s(
+    const TensorPtr& input, const TensorPtr& weight, const TensorPtr& residual,
+    const TensorPtr& norm_weight, float eps);
+
 // Q4_K fused FFN gate+up: reads input once, produces SiLU(gate)*up directly.
 // Both weight tensors must be Q4_K with the same K and N.
 TensorPtr matmul_transB_fused_ffn_up_q4_k_repacked(const TensorPtr& input,

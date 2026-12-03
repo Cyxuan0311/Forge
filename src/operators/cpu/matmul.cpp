@@ -1993,6 +1993,53 @@ TensorPtr matmul_transB_fused_attn_proj_residual_q3_k(const TensorPtr& input,
     return out;
 }
 
+TensorPtr matmul_transB_fused_attn_proj_postnorm_residual_iq3_s(
+    const TensorPtr& input, const TensorPtr& weight, const TensorPtr& residual,
+    const TensorPtr& norm_weight, float eps) {
+    if (input->ndim() != 2 || weight->ndim() != 2 || residual->ndim() != 2)
+        throw std::runtime_error(
+            "matmul_transB_fused_attn_proj_postnorm_residual_iq3_s expects 2D tensors");
+    if (weight->dtype() != DataType::IQ3_S)
+        throw std::runtime_error(
+            "matmul_transB_fused_attn_proj_postnorm_residual_iq3_s requires IQ3_S weights");
+    if (input->device() != DeviceType::CPU)
+        throw std::runtime_error(
+            "matmul_transB_fused_attn_proj_postnorm_residual_iq3_s is CPU-only");
+    if (norm_weight &&
+        (norm_weight->dtype() != DataType::FP32 || norm_weight->device() != DeviceType::CPU))
+        throw std::runtime_error(
+            "matmul_transB_fused_attn_proj_postnorm_residual_iq3_s expects CPU FP32 norm weight");
+
+    const int M = static_cast<int>(input->shape()[0]);
+    const int K = static_cast<int>(input->shape()[1]);
+    const int N = static_cast<int>(weight->shape()[0]);
+    auto out = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{M, N},
+                                        DeviceType::CPU);
+
+#ifdef USE_AVX2
+    PERF_SCOPE("matmul_transB/attn_proj_postnorm_residual_iq3_s");
+    const float* a_data = static_cast<const float*>(input->data());
+    const float* r_data = static_cast<const float*>(residual->data());
+    float* o_data = static_cast<float*>(out->data());
+    gemv_iq3_s_q8k_transB_avx2(a_data, static_cast<const uint8_t*>(weight->data()), o_data, M, K,
+                               N);
+    const float* nw = norm_weight ? static_cast<const float*>(norm_weight->data()) : nullptr;
+    cpu::parallel_for_chunks(M, 1, [&](int m0, int m1) {
+        for (int m = m0; m < m1; ++m) {
+            float* row = o_data + static_cast<size_t>(m) * N;
+            cpu::rms_norm_row_f32(row, nw, row, N, eps);
+            const float* rrow = r_data + static_cast<size_t>(m) * N;
+            for (int n = 0; n < N; ++n) row[n] += rrow[n];
+        }
+    });
+#else
+    out = ops::matmul_transB(input, weight);
+    out = ops::rms_norm(out, norm_weight, eps);
+    out = ops::add(residual, out);
+#endif
+    return out;
+}
+
 TensorPtr matmul_transB_fused_qkv_q4_k(const TensorPtr& input, const TensorPtr& wq,
                                        const TensorPtr& wk, const TensorPtr& wv) {
     if (input->ndim() != 2 || wq->ndim() != 2 || wk->ndim() != 2 || wv->ndim() != 2)

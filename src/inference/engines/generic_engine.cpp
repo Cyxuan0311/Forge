@@ -650,9 +650,23 @@ TensorPtr GenericEngine::forward_layer(const TensorPtr& hidden,
     // ---- 7. Attention output projection (optionally fused with residual) ----
     TensorPtr attn_proj;
     bool fused_attn_residual = false;
+    bool fused_attn_postnorm = false;
     {
         PERF_SCOPE("layer/attn_proj");
-        if (dev == DeviceType::CPU && seq_len == 1 && lw.wo()->dtype() == DataType::Q4_0) {
+        if (dev == DeviceType::CPU && seq_len == 1 && lw.wo() &&
+            lw.wo()->dtype() == DataType::IQ3_S && cfg.has_post_attention_norm &&
+            std::getenv("FORGE_USE_FUSED_IQ3S_ATTN_PROJ")) {
+            auto post_norm = lw.attn_post_norm();
+            if (!post_norm) post_norm = lw.post_attention_norm();
+            if (post_norm) {
+                attn_proj = ops::matmul_transB_fused_attn_proj_postnorm_residual_iq3_s(
+                    attn_out, lw.wo(), hidden, post_norm, cfg.rms_norm_eps);
+                fused_attn_residual = true;
+                fused_attn_postnorm = true;
+            } else {
+                attn_proj = ops::matmul_transB(attn_out, lw.wo());
+            }
+        } else if (dev == DeviceType::CPU && seq_len == 1 && lw.wo()->dtype() == DataType::Q4_0) {
             attn_proj = ops::matmul_transB_fused_attn_proj_residual_q4_0(attn_out, lw.wo(), hidden);
             fused_attn_residual = true;
         } else if (dev == DeviceType::CPU && seq_len == 1 && lw.wo()->dtype() == DataType::Q4_K) {
@@ -687,7 +701,8 @@ TensorPtr GenericEngine::forward_layer(const TensorPtr& hidden,
     }
 
     // ---- 8. Post-attention norm (Gemma2) ----
-    if (cfg.has_post_attention_norm) {
+    // The fused IQ3_S path already applied RMSNorm before the residual add.
+    if (cfg.has_post_attention_norm && !fused_attn_postnorm) {
         PERF_SCOPE("layer/post_attn_norm");
         auto post_attn_norm = lw.attn_post_norm();
         if (!post_attn_norm) post_attn_norm = lw.post_attention_norm();

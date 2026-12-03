@@ -198,6 +198,11 @@ add_executable(forge-fused-kv-test test_fused_kv.cpp)
 forge_link_native(forge-fused-kv-test)
 add_test(NAME fused-kv COMMAND forge-fused-kv-test)
 
+# IQ3_S fused attention output + postnorm + residual parity.
+add_executable(forge-fused-attn-postnorm-test test_fused_attn_postnorm_iq3_s.cpp)
+forge_link_native(forge-fused-attn-postnorm-test)
+add_test(NAME fused-attn-postnorm COMMAND forge-fused-attn-postnorm-test)
+
 # Native FP16/BF16 weight GEMV on CPU. The F16/BF16 models used to be expanded
 # to FP32 at load, doubling per-token memory traffic; this pins the in-register
 # widening that replaces it, including the K tail and the bf16-is-a-shift rule.
