@@ -340,7 +340,7 @@ TensorPtr GenericEngine::forward_layer(const TensorPtr& hidden,
     }
 
     // ---- 2. QKV projection ----
-    TensorPtr q, k, v;
+    TensorPtr q, k, v, fused_gate;
     {
         PERF_SCOPE("layer/qkv_proj");
         auto qkv_result =
@@ -348,6 +348,7 @@ TensorPtr GenericEngine::forward_layer(const TensorPtr& hidden,
         q = qkv_result.q;
         k = qkv_result.k;
         v = qkv_result.v;
+        fused_gate = qkv_result.gate;
     }
 
     // 批量 decode: flat [rows, dim] 批式路径(行独立算子 + 批式 paged

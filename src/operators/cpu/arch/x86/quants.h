@@ -1003,6 +1003,48 @@ static void gemv_iq2_s_fused_ffn_up_avx2(const float* a, const uint8_t* w_gate,
     });
 }
 
+// IQ2_XXS attention Q + output-gate projections in one parallel region: the
+// Q8_K activation is quantized once and both weight stacks share the same
+// thread partition. Output layout is [q(Nq), gate(Ng)] per row.
+static void gemv_iq2_xxs_fused_q_gate_avx2(const float* a, const uint8_t* w_q,
+                                           const uint8_t* w_gate, float* out, int M, int K,
+                                           int Nq, int Ng) {
+    constexpr int QK_K = 256;
+    constexpr int IQ2_XXS_BLOCK_SIZE = 66;
+    const int nb = (K + QK_K - 1) / QK_K;
+    const size_t row_bytes = (size_t)nb * IQ2_XXS_BLOCK_SIZE;
+    const int total = Nq + Ng;
+    const size_t out_stride = (size_t)total;
+
+    if (M == 1) {
+        scratch_vec<block_q8_K> q8_buf(nb);
+        quantize_row_q8_K(a, q8_buf.data(), K);
+        parallel_for_chunks(total, 1, [&](int n0, int n1) {
+            for (int n = n0; n < n1; ++n) {
+                const uint8_t* row = (n < Nq)
+                    ? w_q + (size_t)n * row_bytes
+                    : w_gate + (size_t)(n - Nq) * row_bytes;
+                out[n] = ops::dot_iq2_xxs_q8_K_avx2(row, q8_buf.data(), nb);
+            }
+        });
+    } else {
+        scratch_vec<block_q8_K> q8_all((size_t)M * nb);
+        for (int m = 0; m < M; ++m)
+            quantize_row_q8_K(a + (size_t)m * K, q8_all.data() + (size_t)m * nb, K);
+        parallel_for_chunks(total, 1, [&](int n0, int n1) {
+            for (int n = n0; n < n1; ++n) {
+                const uint8_t* row = (n < Nq)
+                    ? w_q + (size_t)n * row_bytes
+                    : w_gate + (size_t)(n - Nq) * row_bytes;
+                for (int m = 0; m < M; ++m) {
+                    out[(size_t)m * out_stride + n] =
+                        ops::dot_iq2_xxs_q8_K_avx2(row, q8_all.data() + (size_t)m * nb, nb);
+                }
+            }
+        });
+    }
+}
+
 }  // namespace cpu
 }  // namespace forge
 

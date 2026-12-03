@@ -423,6 +423,27 @@ AttentionExecutor::QKVResult AttentionExecutor::project_qkv(const TensorPtr& x,
                 kd[i] += bd[i];
         }
     }
+    // CPU IQ2_XXS Q + output-gate fused decode: same activation, two weight
+    // stacks, one thread region. K/V still use their normal projections.
+    else if (dev == DeviceType::CPU && seq_len == 1 && x->device() == DeviceType::CPU &&
+             wq && lw.attn_gate() && wq->dtype() == DataType::IQ2_XXS &&
+             lw.attn_gate()->dtype() == DataType::IQ2_XXS &&
+             !(has_bias && bq && bq->numel() > 0) &&
+             !std::getenv("FORGE_NO_FUSED_ATTN_Q_GATE")) {
+        auto wg = lw.attn_gate();
+        const int Nq = static_cast<int>(wq->shape()[0]);
+        const int Ng = static_cast<int>(wg->shape()[0]);
+        auto fused = ops::matmul_transB_fused_q_gate_iq2_xxs(x, wq, wg);
+        const float* src = static_cast<const float*>(fused->data());
+        result.q = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, Nq},
+                                            DeviceType::CPU);
+        result.gate = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, Ng},
+                                               DeviceType::CPU);
+        std::memcpy(result.q->data(), src, static_cast<size_t>(Nq) * sizeof(float));
+        std::memcpy(result.gate->data(), src + Nq, static_cast<size_t>(Ng) * sizeof(float));
+        result.k = ops::matmul_transB(x, wk, bk);
+        result.v = ops::matmul_transB(x, wv, bv);
+    }
     // Generic fallback
     else {
         result.q = ops::matmul_transB(x, wq, bq);

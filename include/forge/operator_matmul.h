@@ -36,6 +36,12 @@ TensorPtr matmul_transB_fused_qkv_q4_0(const TensorPtr& input, const TensorPtr& 
 TensorPtr matmul_transB_fused_qkv_q8_0(const TensorPtr& input, const TensorPtr& wq,
                                        const TensorPtr& wk, const TensorPtr& wv);
 
+// Fused attention Q + output-gate projection for IQ2_XXS weights. Returns
+// [M, N_q + N_gate] with Q first, gate second. One activation quantization and
+// one parallel region are shared by both projections.
+TensorPtr matmul_transB_fused_q_gate_iq2_xxs(const TensorPtr& input, const TensorPtr& w_q,
+                                             const TensorPtr& w_gate);
+
 // Fused QKV projection for Q4_K weights: reads input once, shares Q8_K quantization
 // across Q, K, V projections. Returns concatenated [1, N_q+N_k+N_v].
 TensorPtr matmul_transB_fused_qkv_q4_k(const TensorPtr& input, const TensorPtr& wq,

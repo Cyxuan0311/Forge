@@ -178,6 +178,11 @@ add_executable(forge-fused-iq3xxs-ffn-test test_fused_ffn_down_iq3_xxs.cpp)
 forge_link_native(forge-fused-iq3xxs-ffn-test)
 add_test(NAME fused-iq3xxs-ffn COMMAND forge-fused-iq3xxs-ffn-test)
 
+# IQ2_XXS fused attention Q + output-gate projection.
+add_executable(forge-fused-q-gate-test test_fused_q_gate_iq2_xxs.cpp)
+forge_link_native(forge-fused-q-gate-test)
+add_test(NAME fused-q-gate COMMAND forge-fused-q-gate-test)
+
 # Native FP16/BF16 weight GEMV on CPU. The F16/BF16 models used to be expanded
 # to FP32 at load, doubling per-token memory traffic; this pins the in-register
 # widening that replaces it, including the K tail and the bf16-is-a-shift rule.

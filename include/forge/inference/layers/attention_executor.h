@@ -30,6 +30,8 @@ public:
 
     struct QKVResult {
         TensorPtr q, k, v;
+        // Optional: populated by the fused IQ2_XXS Q + output-gate kernel.
+        TensorPtr gate;
     };
 
     // QKV 投影, 含融合量化快路径。has_bias 由调用方根据权重是否存在决定。
