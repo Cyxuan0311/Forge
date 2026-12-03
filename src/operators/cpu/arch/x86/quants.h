@@ -978,6 +978,31 @@ static void gemv_iq3_s_fused_ffn_up_avx2(const float* a, const uint8_t* w_gate,
     });
 }
 
+// IQ2_S SiLUGated FFN gate+up in one parallel region: one activation
+// quantization, one barrier, and SiLU(gate)*up fused into the output.
+static void gemv_iq2_s_fused_ffn_up_avx2(const float* a, const uint8_t* w_gate,
+                                         const uint8_t* w_up, float* out, int K, int N) {
+    constexpr int QK_K = 256;
+    constexpr int IQ2_S_BLOCK_SIZE = 82;
+    const int nb = (K + QK_K - 1) / QK_K;
+
+    scratch_vec<block_q8_K> q8_buf(nb);
+    quantize_row_q8_K(a, q8_buf.data(), K);
+
+    auto silu = [](float x) -> float { return x / (1.0f + std::exp(-x)); };
+
+    parallel_for_chunks(N, 1, [&](int n0, int n1) {
+        for (int n = n0; n < n1; ++n) {
+            const uint8_t* gate_row = w_gate + (size_t)n * nb * IQ2_S_BLOCK_SIZE;
+            const uint8_t* up_row = w_up + (size_t)n * nb * IQ2_S_BLOCK_SIZE;
+
+            float gate_val = silu(ops::dot_iq2_s_q8_K_avx2(gate_row, q8_buf.data(), nb));
+            float up_val = ops::dot_iq2_s_q8_K_avx2(up_row, q8_buf.data(), nb);
+            out[n] = gate_val * up_val;
+        }
+    });
+}
+
 }  // namespace cpu
 }  // namespace forge
 

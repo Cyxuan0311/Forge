@@ -300,6 +300,25 @@ int main(int argc, char** argv) {
         report("gemv_iq2_s_q8k_transB", K, N, (double)K * N * bpe_iq2s, ms,
                any_bad(out.data(), out.size()));
 
+        {
+            auto wg = make_iq2_s(K, N), wu = make_iq2_s(K, N);
+            std::vector<float> gate((size_t)N), up((size_t)N), fused((size_t)N);
+            const double bytes2 = 2.0 * (double)K * N * bpe_iq2s;
+            double ms_sep = bench_ms([&] {
+                forge::ops::gemv_iq2_s_q8k_transB_avx2(a.data(), wg.data(), gate.data(), 1, (int)K, (int)N);
+                forge::ops::gemv_iq2_s_q8k_transB_avx2(a.data(), wu.data(), up.data(), 1, (int)K, (int)N);
+                for (int64_t i = 0; i < N; ++i)
+                    gate[i] = (gate[i] / (1.0f + std::exp(-gate[i]))) * up[i];
+            }, 100);
+            report("iq2_s gate+up separate", K, N, bytes2, ms_sep, any_bad(gate.data(), gate.size()));
+            double ms_fused = bench_ms([&] {
+                forge::cpu::gemv_iq2_s_fused_ffn_up_avx2(a.data(), wg.data(), wu.data(),
+                                                          fused.data(), (int)K, (int)N);
+            }, 100);
+            report("iq2_s gate+up fused", K, N, bytes2, ms_fused,
+                   any_bad(fused.data(), fused.size()));
+        }
+
         wi = make_iq2_xxs(K, N);
         ms = bench_ms([&] {
             forge::ops::gemv_iq2_xxs_q8k_transB_avx2(a.data(), wi.data(), out.data(), 1, (int)K, (int)N);

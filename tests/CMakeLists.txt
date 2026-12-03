@@ -168,6 +168,11 @@ add_executable(forge-tts-weight-norm-test test_tts_weight_norm.cpp)
 forge_link_native(forge-tts-weight-norm-test forge_tts)
 add_test(NAME tts-weight-norm COMMAND forge-tts-weight-norm-test)
 
+# Opt-in fused IQ2_S FFN gate+up correctness.
+add_executable(forge-fused-iq2s-ffn-test test_fused_ffn_up_iq2_s.cpp)
+forge_link_native(forge-fused-iq2s-ffn-test)
+add_test(NAME fused-iq2s-ffn COMMAND forge-fused-iq2s-ffn-test)
+
 # Native FP16/BF16 weight GEMV on CPU. The F16/BF16 models used to be expanded
 # to FP32 at load, doubling per-token memory traffic; this pins the in-register
 # widening that replaces it, including the K tail and the bf16-is-a-shift rule.
