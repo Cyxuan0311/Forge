@@ -26,6 +26,22 @@
 #include "forge/quant_traits.h"
 
 #include "cpu/common/thread_pool.h"
+#include "cpu/simd.h"
+
+namespace {
+
+// Optional config field: some branches add an output logit scale, HEAD does
+// not. Keep this optimization independent of that uncommitted config change.
+template <typename C>
+auto output_logit_scale_of(const C& cfg, int) -> decltype(cfg.f_output_logit_scale) {
+    return cfg.f_output_logit_scale;
+}
+template <typename C>
+float output_logit_scale_of(const C&, long) {
+    return 1.0f;
+}
+
+}  // namespace
 
 namespace forge {
 
@@ -131,8 +147,37 @@ TensorPtr GenericEngine::forward_request(const ForwardRequest& req) {
     if (kv_memory_)
         kv_memory_->storage().flush_pending_writes();
 
-    // Logit softcapping (Gemma2/Gemma4)
-    if (cfg.f_final_logit_softcapping > 0.0f && logits) {
+    // Logit scale (optional) then softcapping (Gemma2/Gemma4).
+    const float output_scale = output_logit_scale_of(cfg, 0);
+    const bool need_scale = output_scale != 1.0f;
+    const bool has_cap = cfg.f_final_logit_softcapping > 0.0f;
+    const bool fast_softcap = std::getenv("FORGE_NO_FUSED_LOGIT_SOFTCAP") == nullptr;
+    if ((need_scale || has_cap) && logits && fast_softcap) {
+        PERF_SCOPE("forward/logit_softcap");
+        const int vocab = static_cast<int>(logits->shape().back());
+        const int n = static_cast<int>(logits->numel());
+        const float cap = has_cap ? cfg.f_final_logit_softcapping : 1.0f;
+        float* data = static_cast<float*>(logits->data());
+        if (logits->device() == DeviceType::CUDA) {
+#ifdef USE_CUDA
+            // Softcap and scale stay on device: no D2H/H2D round trip.
+            for (int off = 0; off < n; off += vocab) {
+                cuda::launch_logit_softcap(data + off, cap, has_cap, nullptr, 0, vocab, 0,
+                                           output_scale);
+            }
+#endif
+        } else {
+#if defined(FORGE_ARCH_X86) && defined(USE_AVX2)
+            cpu::logit_softcap_inplace_avx2(data, n, output_scale, cap, has_cap);
+#else
+            for (int i = 0; i < n; ++i) {
+                float v = data[i] * output_scale;
+                data[i] = has_cap ? std::tanh(v / cap) * cap : v;
+            }
+#endif
+        }
+    } else if ((need_scale || has_cap) && logits) {
+        // A/B reference path: keep the original host round-trip semantics.
         PERF_SCOPE("forward/logit_softcap");
         DeviceType logits_dev = logits->device();
         if (logits_dev == DeviceType::CUDA) {
@@ -141,11 +186,12 @@ TensorPtr GenericEngine::forward_request(const ForwardRequest& req) {
             logits_cpu->copy_from(*logits);
             logits = logits_cpu;
         }
-        float cap_val = cfg.f_final_logit_softcapping;
-        int n = static_cast<int>(logits->numel());
+        const int n = static_cast<int>(logits->numel());
+        const float cap = has_cap ? cfg.f_final_logit_softcapping : 1.0f;
         float* data = static_cast<float*>(logits->data());
         for (int i = 0; i < n; ++i) {
-            data[i] = std::tanh(data[i] / cap_val) * cap_val;
+            float v = need_scale ? data[i] * output_scale : data[i];
+            data[i] = has_cap ? std::tanh(v / cap) * cap : v;
         }
         if (logits_dev == DeviceType::CUDA) {
             auto logits_back =

@@ -183,6 +183,11 @@ add_executable(forge-fused-q-gate-test test_fused_q_gate_iq2_xxs.cpp)
 forge_link_native(forge-fused-q-gate-test)
 add_test(NAME fused-q-gate COMMAND forge-fused-q-gate-test)
 
+# AVX2 logit scale + softcap numerical parity.
+add_executable(forge-logit-softcap-test test_logit_softcap.cpp)
+forge_link_native(forge-logit-softcap-test)
+add_test(NAME logit-softcap COMMAND forge-logit-softcap-test)
+
 # Native FP16/BF16 weight GEMV on CPU. The F16/BF16 models used to be expanded
 # to FP32 at load, doubling per-token memory traffic; this pins the in-register
 # widening that replaces it, including the K tail and the bf16-is-a-shift rule.

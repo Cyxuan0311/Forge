@@ -120,6 +120,51 @@ static inline void gelu_mul_f32_vec(const float* gate, const float* up, float* o
     }
 }
 
+// In-place logit scale + softcap: out = cap * tanh((x*scale)/cap).
+// Uses a degree-6 exp2 expansion for tanh, accurate to ~1e-6 over the logit
+// range; much faster than a scalar libm tanh call on a full vocab tensor.
+static inline void logit_softcap_inplace_avx2(float* data, int n, float scale,
+                                              float cap, bool apply_cap) {
+    const __m256 vscale = _mm256_set1_ps(scale);
+    const __m256 vcap = _mm256_set1_ps(cap);
+    const __m256 ln2 = _mm256_set1_ps(0.6931471805599453f);
+    const __m256 inv_ln2_x2 = _mm256_set1_ps(2.8853900817779268f);  // 2/ln2
+    const __m256 abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+    const __m256 sign_mask = _mm256_set1_ps(-0.0f);
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256 v = _mm256_mul_ps(_mm256_loadu_ps(data + i), vscale);
+        if (apply_cap) {
+            __m256 x = _mm256_div_ps(v, vcap);
+            __m256 ax = _mm256_and_ps(x, abs_mask);
+            ax = _mm256_min_ps(ax, _mm256_set1_ps(16.0f));
+            __m256 y = _mm256_mul_ps(ax, inv_ln2_x2);
+            __m256i in = _mm256_cvtps_epi32(y);
+            __m256 f = _mm256_sub_ps(y, _mm256_cvtepi32_ps(in));
+            __m256 z = _mm256_mul_ps(f, ln2);
+            __m256 p = _mm256_set1_ps(1.0f / 720.0f);
+            p = _mm256_fmadd_ps(p, z, _mm256_set1_ps(1.0f / 120.0f));
+            p = _mm256_fmadd_ps(p, z, _mm256_set1_ps(1.0f / 24.0f));
+            p = _mm256_fmadd_ps(p, z, _mm256_set1_ps(1.0f / 6.0f));
+            p = _mm256_fmadd_ps(p, z, _mm256_set1_ps(0.5f));
+            p = _mm256_fmadd_ps(p, z, _mm256_set1_ps(1.0f));
+            p = _mm256_fmadd_ps(p, z, _mm256_set1_ps(1.0f));
+            __m256i exp_bits =
+                _mm256_slli_epi32(_mm256_add_epi32(in, _mm256_set1_epi32(127)), 23);
+            __m256 e = _mm256_mul_ps(p, _mm256_castsi256_ps(exp_bits));
+            __m256 mag = _mm256_div_ps(_mm256_sub_ps(e, _mm256_set1_ps(1.0f)),
+                                       _mm256_add_ps(e, _mm256_set1_ps(1.0f)));
+            mag = _mm256_mul_ps(mag, vcap);
+            v = _mm256_or_ps(_mm256_and_ps(x, sign_mask), mag);
+        }
+        _mm256_storeu_ps(data + i, v);
+    }
+    for (; i < n; ++i) {
+        float v = data[i] * scale;
+        data[i] = apply_cap ? std::tanh(v / cap) * cap : v;
+    }
+}
+
 #endif  // USE_AVX2
 
 }  // namespace cpu

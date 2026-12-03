@@ -726,7 +726,8 @@ void launch_gumbel_sample(const float* logits, int32_t* out_token, float tempera
 
 // ---- Logit Softcap ----
 void launch_logit_softcap(float* logits, float cap, bool apply_softcap, const int* suppress_tokens,
-                          int num_suppress, int vocab_size, cudaStream_t stream = 0);
+                          int num_suppress, int vocab_size, cudaStream_t stream = 0,
+                          float scale = 1.0f);
 
 void launch_dequant_q4_0_matrix(const void* q_data, float* out, int N, int K,
                                 cudaStream_t stream = 0);
