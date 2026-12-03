@@ -42,6 +42,11 @@ TensorPtr matmul_transB_fused_qkv_q8_0(const TensorPtr& input, const TensorPtr& 
 TensorPtr matmul_transB_fused_q_gate_iq2_xxs(const TensorPtr& input, const TensorPtr& w_q,
                                              const TensorPtr& w_gate);
 
+// Fused K (IQ4_XS) + V (Q5_K) projections for decode. Returns
+// [M, N_k + N_v] with K first, V second.
+TensorPtr matmul_transB_fused_kv_iq4_xs_q5_k(const TensorPtr& input, const TensorPtr& w_k,
+                                             const TensorPtr& w_v);
+
 // Fused QKV projection for Q4_K weights: reads input once, shares Q8_K quantization
 // across Q, K, V projections. Returns concatenated [1, N_q+N_k+N_v].
 TensorPtr matmul_transB_fused_qkv_q4_k(const TensorPtr& input, const TensorPtr& wq,

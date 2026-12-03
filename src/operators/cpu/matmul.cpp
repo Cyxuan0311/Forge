@@ -1397,6 +1397,44 @@ TensorPtr matmul_transB_fused_q_gate_iq2_xxs(const TensorPtr& input, const Tenso
     return out;
 }
 
+TensorPtr matmul_transB_fused_kv_iq4_xs_q5_k(const TensorPtr& input, const TensorPtr& w_k,
+                                             const TensorPtr& w_v) {
+    if (input->ndim() != 2 || w_k->ndim() != 2 || w_v->ndim() != 2)
+        throw std::runtime_error("matmul_transB_fused_kv_iq4_xs_q5_k expects 2D tensors");
+    if (w_k->dtype() != DataType::IQ4_XS || w_v->dtype() != DataType::Q5_K)
+        throw std::runtime_error(
+            "matmul_transB_fused_kv_iq4_xs_q5_k requires IQ4_XS K and Q5_K V weights");
+    if (input->device() != DeviceType::CPU)
+        throw std::runtime_error("matmul_transB_fused_kv_iq4_xs_q5_k is CPU-only");
+
+    const int M = static_cast<int>(input->shape()[0]);
+    const int K = static_cast<int>(input->shape()[1]);
+    const int Nk = static_cast<int>(w_k->shape()[0]);
+    const int Nv = static_cast<int>(w_v->shape()[0]);
+    if (w_k->shape()[1] != K || w_v->shape()[1] != K)
+        throw std::runtime_error("matmul_transB_fused_kv_iq4_xs_q5_k: K mismatch");
+
+    auto out = std::make_shared<Tensor>(DataType::FP32,
+                                        std::vector<int64_t>{M, static_cast<int64_t>(Nk + Nv)},
+                                        DeviceType::CPU);
+#ifdef USE_AVX2
+    PERF_SCOPE("matmul_transB/fused_kv_iq4_xs_q5_k");
+    float* od = static_cast<float*>(out->data());
+    cpu::gemv_kv_iq4_xs_q5_k_avx2(
+        static_cast<const float*>(input->data()), static_cast<const uint8_t*>(w_k->data()),
+        static_cast<const uint8_t*>(w_v->data()), od, od + static_cast<size_t>(M) * Nk, M, K, Nk,
+        Nv);
+#else
+    auto k = ops::matmul_transB(input, w_k);
+    auto v = ops::matmul_transB(input, w_v);
+    float* od = static_cast<float*>(out->data());
+    std::memcpy(od, k->data(), static_cast<size_t>(M) * Nk * sizeof(float));
+    std::memcpy(od + static_cast<size_t>(M) * Nk, v->data(),
+                static_cast<size_t>(M) * Nv * sizeof(float));
+#endif
+    return out;
+}
+
 TensorPtr matmul_transB_fused_qkv_q4_0(const TensorPtr& input, const TensorPtr& wq,
                                        const TensorPtr& wk, const TensorPtr& wv) {
     // All three weights must be Q4_0, same K dimension

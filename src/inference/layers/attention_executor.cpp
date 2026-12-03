@@ -19,6 +19,35 @@
 
 namespace forge {
 
+namespace {
+
+// IQ4_XS K + Q5_K V share the same activation in decode. Returns false when
+// the model does not match (bias, device, seq_len) so callers keep the generic
+// path unchanged.
+bool project_kv_fused(const TensorPtr& x, const TensorPtr& wk, const TensorPtr& wv,
+                      bool has_bias, const TensorPtr& bk, const TensorPtr& bv, DeviceType dev,
+                      int seq_len, TensorPtr& out_k, TensorPtr& out_v) {
+    if (dev != DeviceType::CPU || seq_len != 1 || !x || x->device() != DeviceType::CPU || !wk ||
+        !wv || wk->dtype() != DataType::IQ4_XS || wv->dtype() != DataType::Q5_K)
+        return false;
+    if (has_bias && ((bk && bk->numel() > 0) || (bv && bv->numel() > 0))) return false;
+    if (std::getenv("FORGE_NO_FUSED_ATTN_KV")) return false;
+
+    const int Nk = static_cast<int>(wk->shape()[0]);
+    const int Nv = static_cast<int>(wv->shape()[0]);
+    auto fused = ops::matmul_transB_fused_kv_iq4_xs_q5_k(x, wk, wv);
+    const float* src = static_cast<const float*>(fused->data());
+    out_k = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, Nk},
+                                     DeviceType::CPU);
+    out_v = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, Nv},
+                                     DeviceType::CPU);
+    std::memcpy(out_k->data(), src, static_cast<size_t>(Nk) * sizeof(float));
+    std::memcpy(out_v->data(), src + Nk, static_cast<size_t>(Nv) * sizeof(float));
+    return true;
+}
+
+}  // namespace
+
 AttentionExecutor::QKVResult AttentionExecutor::project_qkv(const TensorPtr& x,
                                                             const LayerWeights& lw, bool has_bias,
                                                             DeviceType dev, int seq_len) {
@@ -441,14 +470,18 @@ AttentionExecutor::QKVResult AttentionExecutor::project_qkv(const TensorPtr& x,
                                                DeviceType::CPU);
         std::memcpy(result.q->data(), src, static_cast<size_t>(Nq) * sizeof(float));
         std::memcpy(result.gate->data(), src + Nq, static_cast<size_t>(Ng) * sizeof(float));
-        result.k = ops::matmul_transB(x, wk, bk);
-        result.v = ops::matmul_transB(x, wv, bv);
+        if (!project_kv_fused(x, wk, wv, has_bias, bk, bv, dev, seq_len, result.k, result.v)) {
+            result.k = ops::matmul_transB(x, wk, bk);
+            result.v = ops::matmul_transB(x, wv, bv);
+        }
     }
     // Generic fallback
     else {
         result.q = ops::matmul_transB(x, wq, bq);
-        result.k = ops::matmul_transB(x, wk, bk);
-        result.v = ops::matmul_transB(x, wv, bv);
+        if (!project_kv_fused(x, wk, wv, has_bias, bk, bv, dev, seq_len, result.k, result.v)) {
+            result.k = ops::matmul_transB(x, wk, bk);
+            result.v = ops::matmul_transB(x, wv, bv);
+        }
     }
 
     return result;

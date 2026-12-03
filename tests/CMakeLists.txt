@@ -193,6 +193,11 @@ add_executable(forge-qk-norm-pair-test test_qk_norm_pair.cpp)
 forge_link_native(forge-qk-norm-pair-test)
 add_test(NAME qk-norm-pair COMMAND forge-qk-norm-pair-test)
 
+# IQ4_XS K + Q5_K V fused projection parity.
+add_executable(forge-fused-kv-test test_fused_kv.cpp)
+forge_link_native(forge-fused-kv-test)
+add_test(NAME fused-kv COMMAND forge-fused-kv-test)
+
 # Native FP16/BF16 weight GEMV on CPU. The F16/BF16 models used to be expanded
 # to FP32 at load, doubling per-token memory traffic; this pins the in-register
 # widening that replaces it, including the K tail and the bf16-is-a-shift rule.

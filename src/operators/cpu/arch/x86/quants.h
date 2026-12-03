@@ -1045,6 +1045,56 @@ static void gemv_iq2_xxs_fused_q_gate_avx2(const float* a, const uint8_t* w_q,
     }
 }
 
+// IQ4_XS K + Q5_K V projections in one parallel region. The two formats use
+// different dot kernels, but share the same Q8_K activation quantization.
+static void gemv_kv_iq4_xs_q5_k_avx2(const float* a, const uint8_t* w_k, const uint8_t* w_v,
+                                     float* out_k, float* out_v, int M, int K, int Nk, int Nv) {
+    constexpr int QK_K = 256;
+    constexpr int IQ4_XS_BLOCK_SIZE = 136;
+    constexpr int Q5_K_BLOCK_SIZE = 176;
+    const int nb = (K + QK_K - 1) / QK_K;
+    const size_t k_row_bytes = (size_t)nb * IQ4_XS_BLOCK_SIZE;
+    const size_t v_row_bytes = (size_t)nb * Q5_K_BLOCK_SIZE;
+    const int total = Nk + Nv;
+
+    if (M == 1) {
+        scratch_vec<block_q8_K> q8_buf(nb);
+        quantize_row_q8_K(a, q8_buf.data(), K);
+        parallel_for_chunks(total, 1, [&](int n0, int n1) {
+            for (int n = n0; n < n1; ++n) {
+                if (n < Nk) {
+                    out_k[n] = ops::dot_iq4_xs_q8_K_avx2(w_k + (size_t)n * k_row_bytes,
+                                                         q8_buf.data(), nb);
+                } else {
+                    out_v[n - Nk] = dot_q5_K_q8_K_avx2(w_v + (size_t)(n - Nk) * v_row_bytes,
+                                                       q8_buf.data(), nb);
+                }
+            }
+        });
+    } else {
+        scratch_vec<block_q8_K> q8_all((size_t)M * nb);
+        for (int m = 0; m < M; ++m)
+            quantize_row_q8_K(a + (size_t)m * K, q8_all.data() + (size_t)m * nb, K);
+        parallel_for_chunks(total, 1, [&](int n0, int n1) {
+            for (int n = n0; n < n1; ++n) {
+                if (n < Nk) {
+                    const uint8_t* row = w_k + (size_t)n * k_row_bytes;
+                    for (int m = 0; m < M; ++m) {
+                        out_k[(size_t)m * Nk + n] =
+                            ops::dot_iq4_xs_q8_K_avx2(row, q8_all.data() + (size_t)m * nb, nb);
+                    }
+                } else {
+                    const uint8_t* row = w_v + (size_t)(n - Nk) * v_row_bytes;
+                    for (int m = 0; m < M; ++m) {
+                        out_v[(size_t)m * Nv + (n - Nk)] =
+                            dot_q5_K_q8_K_avx2(row, q8_all.data() + (size_t)m * nb, nb);
+                    }
+                }
+            }
+        });
+    }
+}
+
 }  // namespace cpu
 }  // namespace forge
 
