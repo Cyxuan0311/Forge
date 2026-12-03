@@ -213,6 +213,19 @@ TensorPtr matmul_transB_fused_ffn_down_residual_q2_k(const TensorPtr& input,
 TensorPtr matmul_transB_fused_ffn_down_residual_q3_k(const TensorPtr& input,
                                                      const TensorPtr& weight,
                                                      const TensorPtr& residual);
+
+// IQ3_XXS fused FFN down-projection + residual: computes input @ weight + residual.
+// Weight tensor must be IQ3_XXS.
+TensorPtr matmul_transB_fused_ffn_down_residual_iq3_xxs(const TensorPtr& input,
+                                                        const TensorPtr& weight,
+                                                        const TensorPtr& residual);
+
+// Sandwich-norm variant: RMSNorm(weight) is applied to the raw down projection
+// BEFORE the residual add, matching Gemma2/Muse-Glimmer ordering.
+TensorPtr matmul_transB_fused_ffn_down_postnorm_residual_iq3_xxs(
+    const TensorPtr& input, const TensorPtr& weight, const TensorPtr& residual,
+    const TensorPtr& norm_weight, float eps);
+
 TensorPtr dequantize_q4_0_weight(const TensorPtr& q_weight);
 TensorPtr dequantize_q4_1_weight(const TensorPtr& q_weight);
 

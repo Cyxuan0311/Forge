@@ -2843,6 +2843,88 @@ TensorPtr matmul_transB_fused_ffn_down_residual_q3_k(const TensorPtr& input,
     return out;
 }
 
+TensorPtr matmul_transB_fused_ffn_down_residual_iq3_xxs(const TensorPtr& input,
+                                                        const TensorPtr& weight,
+                                                        const TensorPtr& residual) {
+    if (input->ndim() != 2 || weight->ndim() != 2 || residual->ndim() != 2)
+        throw std::runtime_error(
+            "matmul_transB_fused_ffn_down_residual_iq3_xxs expects 2D tensors");
+    if (weight->dtype() != DataType::IQ3_XXS)
+        throw std::runtime_error(
+            "matmul_transB_fused_ffn_down_residual_iq3_xxs requires IQ3_XXS weights");
+    if (input->device() != DeviceType::CPU)
+        throw std::runtime_error("matmul_transB_fused_ffn_down_residual_iq3_xxs is CPU-only");
+
+    const int M = static_cast<int>(input->shape()[0]);
+    const int K = static_cast<int>(input->shape()[1]);
+    const int N = static_cast<int>(weight->shape()[0]);
+    auto out = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{M, N},
+                                        DeviceType::CPU);
+
+#ifdef USE_AVX2
+    PERF_SCOPE("matmul_transB/ffn_down_residual_iq3_xxs");
+    const float* a_data = static_cast<const float*>(input->data());
+    const float* r_data = static_cast<const float*>(residual->data());
+    float* o_data = static_cast<float*>(out->data());
+    gemv_iq3_xxs_q8k_transB_avx2(a_data, static_cast<const uint8_t*>(weight->data()),
+                                 o_data, M, K, N);
+    for (size_t i = 0; i < static_cast<size_t>(M) * N; ++i)
+        o_data[i] += r_data[i];
+#else
+    out = ops::matmul_transB(input, weight);
+    out = ops::add(residual, out);
+#endif
+    return out;
+}
+
+TensorPtr matmul_transB_fused_ffn_down_postnorm_residual_iq3_xxs(
+    const TensorPtr& input, const TensorPtr& weight, const TensorPtr& residual,
+    const TensorPtr& norm_weight, float eps) {
+    if (input->ndim() != 2 || weight->ndim() != 2 || residual->ndim() != 2)
+        throw std::runtime_error(
+            "matmul_transB_fused_ffn_down_postnorm_residual_iq3_xxs expects 2D tensors");
+    if (weight->dtype() != DataType::IQ3_XXS)
+        throw std::runtime_error(
+            "matmul_transB_fused_ffn_down_postnorm_residual_iq3_xxs requires IQ3_XXS weights");
+    if (input->device() != DeviceType::CPU)
+        throw std::runtime_error(
+            "matmul_transB_fused_ffn_down_postnorm_residual_iq3_xxs is CPU-only");
+    if (norm_weight &&
+        (norm_weight->dtype() != DataType::FP32 || norm_weight->device() != DeviceType::CPU))
+        throw std::runtime_error(
+            "matmul_transB_fused_ffn_down_postnorm_residual_iq3_xxs expects CPU FP32 norm weight");
+
+    const int M = static_cast<int>(input->shape()[0]);
+    const int K = static_cast<int>(input->shape()[1]);
+    const int N = static_cast<int>(weight->shape()[0]);
+    auto out = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{M, N},
+                                        DeviceType::CPU);
+
+#ifdef USE_AVX2
+    PERF_SCOPE("matmul_transB/ffn_down_postnorm_residual_iq3_xxs");
+    const float* a_data = static_cast<const float*>(input->data());
+    const float* r_data = static_cast<const float*>(residual->data());
+    float* o_data = static_cast<float*>(out->data());
+    gemv_iq3_xxs_q8k_transB_avx2(a_data, static_cast<const uint8_t*>(weight->data()),
+                                 o_data, M, K, N);
+    const float* nw = norm_weight ? static_cast<const float*>(norm_weight->data()) : nullptr;
+    // Sandwich-norm order: rms_norm(raw_down) + residual, not down + residual.
+    cpu::parallel_for_chunks(M, 1, [&](int m0, int m1) {
+        for (int m = m0; m < m1; ++m) {
+            float* row = o_data + static_cast<size_t>(m) * N;
+            cpu::rms_norm_row_f32(row, nw, row, N, eps);
+            const float* rrow = r_data + static_cast<size_t>(m) * N;
+            for (int n = 0; n < N; ++n) row[n] += rrow[n];
+        }
+    });
+#else
+    out = ops::matmul_transB(input, weight);
+    out = ops::rms_norm(out, norm_weight, eps);
+    out = ops::add(residual, out);
+#endif
+    return out;
+}
+
 TensorPtr matmul_transB_fused_ffn_up_q4_0(const TensorPtr& input, const TensorPtr& w_gate,
                                           const TensorPtr& w_up) {
     if (input->ndim() != 2 || w_gate->ndim() != 2 || w_up->ndim() != 2)

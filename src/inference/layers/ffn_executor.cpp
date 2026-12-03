@@ -15,6 +15,13 @@ namespace forge {
 bool FfnExecutor::residual_fused(const ModelConfig& cfg, const LayerWeights& lw, int seq_len,
                                  DeviceType dev) {
     if (cfg.ffn_type != FFNType::SiLUGated) return false;
+    // IQ3_XXS CPU has a postnorm-aware fused down kernel, so it is valid even
+    // for sandwich-norm models (Muse-Glimmer). Keep an A/B opt-out.
+    if (dev == DeviceType::CPU && seq_len == 1 && lw.w2() &&
+        lw.w2()->dtype() == DataType::IQ3_XXS &&
+        !std::getenv("FORGE_NO_FUSED_IQ3XXS_FFN_DOWN")) {
+        return true;
+    }
     // Sandwich-norm architectures (LFM2.5/LFM3, Qwen3-Next) apply
     // rms_norm(post_ffn_norm) to the FFN output BEFORE the residual add
     // (llama.cpp lfm3.cpp: cur = add(cur, rms_norm(ffn_out, ffn_post_norm))).
@@ -197,6 +204,19 @@ switch (cfg.ffn_type) {
                         ffn_out = ops::matmul_transB(ffn_mid, lw.w2());
                     }
 #endif
+                } else if (dev == DeviceType::CPU && seq_len == 1 && lw.w2() &&
+                           lw.w2()->dtype() == DataType::IQ3_XXS &&
+                           !std::getenv("FORGE_NO_FUSED_IQ3XXS_FFN_DOWN")) {
+                    // Muse-Glimmer is sandwich-norm: norm the raw FFN output
+                    // before adding the residual. Non-sandwich models use the
+                    // plain fused down + residual variant.
+                    if (lw.post_ffn_norm()) {
+                        ffn_out = ops::matmul_transB_fused_ffn_down_postnorm_residual_iq3_xxs(
+                            ffn_mid, lw.w2(), residual, lw.post_ffn_norm(), cfg.rms_norm_eps);
+                    } else {
+                        ffn_out = ops::matmul_transB_fused_ffn_down_residual_iq3_xxs(
+                            ffn_mid, lw.w2(), residual);
+                    }
                 } else if (dev == DeviceType::CPU && seq_len == 1 &&
                            fused_down_ok && lw.w2()->dtype() == DataType::Q4_0) {
                     ffn_out = ops::matmul_transB_fused_ffn_down_residual_q4_0(ffn_mid, lw.w2(),

@@ -690,8 +690,10 @@ TensorPtr GenericEngine::forward_layer(const TensorPtr& hidden,
             ffn_out = FfnExecutor::apply(ffn_normed, hidden_after_attn, cfg, lw, seq_len, dev);
         }
 
-        // Post-FFN norm (Gemma2)
-        if (cfg.has_post_ffn_norm) {
+        // Post-FFN norm (Gemma2). A fused IQ3_XXS down kernel applies the same
+        // RMSNorm before its residual add, so skip the separate pass there.
+        if (cfg.has_post_ffn_norm &&
+            !FfnExecutor::residual_fused(cfg, lw, seq_len, dev)) {
             PERF_SCOPE("layer/post_ffn_norm");
             auto post_ffn_norm = lw.post_ffn_norm();
             if (post_ffn_norm) {
