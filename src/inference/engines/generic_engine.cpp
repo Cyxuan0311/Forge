@@ -414,6 +414,13 @@ TensorPtr GenericEngine::forward_layer(const TensorPtr& hidden,
     const bool defer_qk_norm = cfg.use_qk_norm && cfg.qk_norm_after_rope && !batch_decode;
     auto apply_qk_norm_now = [&](const TensorPtr& qq, const TensorPtr& kk) {
         auto q2 = qq, k2 = kk;
+        if (lw.attn_q_norm() && lw.attn_k_norm() && q2 && k2 &&
+            !std::getenv("FORGE_NO_FUSED_QK_NORM_PAIR")) {
+            auto r = NormExecutor::apply_qk_norm_pair(
+                q2, k2, lw.attn_q_norm(), lw.attn_k_norm(), num_heads, num_kv_heads, head_dim,
+                cfg.rms_norm_eps, dev);
+            return std::pair<TensorPtr, TensorPtr>(r.q, r.k);
+        }
         if (lw.attn_q_norm() && q2) {
             q2 = NormExecutor::apply_qk_norm(q2, lw.attn_q_norm(), num_heads, head_dim,
                                              cfg.rms_norm_eps, dev);

@@ -85,4 +85,88 @@ TensorPtr NormExecutor::apply_qk_norm(const TensorPtr& x, const TensorPtr& norm_
     return result;
 }
 
+NormExecutor::QKNormResult NormExecutor::apply_qk_norm_pair(
+    const TensorPtr& q, const TensorPtr& k, const TensorPtr& q_norm,
+    const TensorPtr& k_norm, int num_q_heads, int num_kv_heads, int head_dim, float eps,
+    DeviceType dev) {
+    QKNormResult out;
+    if (!q && !k) return out;
+    if (!q) {
+        out.k = apply_qk_norm(k, k_norm, num_kv_heads, head_dim, eps, dev);
+        return out;
+    }
+    if (!k) {
+        out.q = apply_qk_norm(q, q_norm, num_q_heads, head_dim, eps, dev);
+        return out;
+    }
+
+#ifdef USE_CUDA
+    if (dev == DeviceType::CUDA && q->device() == DeviceType::CUDA &&
+        k->device() == DeviceType::CUDA) {
+        out.q = apply_qk_norm(q, q_norm, num_q_heads, head_dim, eps, dev);
+        out.k = apply_qk_norm(k, k_norm, num_kv_heads, head_dim, eps, dev);
+        return out;
+    }
+#endif
+
+    if (q->ndim() != 2 || k->ndim() != 2 ||
+        q->shape()[1] != static_cast<int64_t>(num_q_heads) * head_dim ||
+        k->shape()[1] != static_cast<int64_t>(num_kv_heads) * head_dim)
+        throw std::runtime_error("apply_qk_norm_pair: unexpected q/k shape");
+
+    auto copy_norm_weight = [&](const TensorPtr& nw, std::vector<float>& dst) {
+        dst.assign(head_dim, 1.0f);
+        if (!nw || nw->dtype() != DataType::FP32) return;
+        const float* src = nullptr;
+        TensorPtr tmp;
+        if (nw->device() == DeviceType::CUDA) {
+            tmp = std::make_shared<Tensor>(DataType::FP32, nw->shape(), DeviceType::CPU);
+            tmp->copy_from(*nw);
+            src = static_cast<const float*>(tmp->data());
+        } else {
+            src = static_cast<const float*>(nw->data());
+        }
+        std::memcpy(dst.data(), src, static_cast<size_t>(head_dim) * sizeof(float));
+    };
+    std::vector<float> qw, kw;
+    copy_norm_weight(q_norm, qw);
+    copy_norm_weight(k_norm, kw);
+
+    TensorPtr q_cpu = q, k_cpu = k;
+    if (q_cpu->device() != DeviceType::CPU) {
+        q_cpu = std::make_shared<Tensor>(DataType::FP32, q->shape(), DeviceType::CPU);
+        q_cpu->copy_from(*q);
+    }
+    if (k_cpu->device() != DeviceType::CPU) {
+        k_cpu = std::make_shared<Tensor>(DataType::FP32, k->shape(), DeviceType::CPU);
+        k_cpu->copy_from(*k);
+    }
+
+    out.q = std::make_shared<Tensor>(DataType::FP32, q_cpu->shape(), DeviceType::CPU);
+    out.k = std::make_shared<Tensor>(DataType::FP32, k_cpu->shape(), DeviceType::CPU);
+    std::memcpy(out.q->data(), q_cpu->data(), out.q->nbytes());
+    std::memcpy(out.k->data(), k_cpu->data(), out.k->nbytes());
+
+    float* qo = static_cast<float*>(out.q->data());
+    float* ko = static_cast<float*>(out.k->data());
+    const int seq_len = static_cast<int>(q->shape()[0]);
+    const int total_heads = num_q_heads + num_kv_heads;
+    cpu::parallel_for_chunks(seq_len * total_heads, 1, [&](int r0, int r1) {
+        for (int r = r0; r < r1; ++r) {
+            const int s = r / total_heads;
+            const int h = r % total_heads;
+            const bool is_q = h < num_q_heads;
+            float* head = is_q
+                ? qo + (static_cast<size_t>(s) * num_q_heads + h) * head_dim
+                : ko + (static_cast<size_t>(s) * num_kv_heads + (h - num_q_heads)) * head_dim;
+            const float* w = is_q ? qw.data() : kw.data();
+            float norm_sq = 0.0f;
+            for (int d = 0; d < head_dim; ++d) norm_sq += head[d] * head[d];
+            const float inv_rms = 1.0f / std::sqrt(norm_sq / head_dim + eps);
+            for (int d = 0; d < head_dim; ++d) head[d] *= inv_rms * w[d];
+        }
+    });
+    return out;
+}
+
 }  // namespace forge

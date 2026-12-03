@@ -19,6 +19,16 @@ public:
     // per-head RMSNorm (Llama/Qwen3VL/Gemma4 的 QK-Norm)。
     static TensorPtr apply_qk_norm(const TensorPtr& x, const TensorPtr& norm_weight, int num_heads,
                                    int head_dim, float eps, DeviceType dev);
+
+    struct QKNormResult {
+        TensorPtr q, k;
+    };
+    // Same math as two apply_qk_norm() calls, but CPU heads are normalized in
+    // one thread region (one barrier and one allocation pass).
+    static QKNormResult apply_qk_norm_pair(const TensorPtr& q, const TensorPtr& k,
+                                           const TensorPtr& q_norm, const TensorPtr& k_norm,
+                                           int num_q_heads, int num_kv_heads, int head_dim,
+                                           float eps, DeviceType dev);
 };
 
 }  // namespace forge
