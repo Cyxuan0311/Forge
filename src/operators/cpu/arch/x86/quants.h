@@ -112,7 +112,7 @@ static void gemv_iq2_s_q8k_transB_avx2(const float* a, const uint8_t* w, float* 
     const int nb = (K + QK_K - 1) / QK_K;
 
     if (M == 1) {
-        std::vector<cpu::block_q8_K> q8_buf(nb);
+        cpu::scratch_vec<cpu::block_q8_K> q8_buf(nb);
         cpu::quantize_row_q8_K(a, q8_buf.data(), K);
 
         cpu::parallel_for_chunks(N, 1, [&](int n0, int n1) {
@@ -122,7 +122,7 @@ static void gemv_iq2_s_q8k_transB_avx2(const float* a, const uint8_t* w, float* 
             }
         });
     } else {
-        std::vector<cpu::block_q8_K> q8_all((size_t)M * nb);
+        cpu::scratch_vec<cpu::block_q8_K> q8_all((size_t)M * nb);
         for (int m = 0; m < M; ++m)
             cpu::quantize_row_q8_K(a + m * K, q8_all.data() + (size_t)m * nb, K);
 
@@ -273,7 +273,7 @@ static void gemv_iq2_xs_q8k_transB_avx2(const float* a, const uint8_t* w, float*
     const int nb = (K + QK_K - 1) / QK_K;
 
     if (M == 1) {
-        std::vector<cpu::block_q8_K> q8_buf(nb);
+        cpu::scratch_vec<cpu::block_q8_K> q8_buf(nb);
         cpu::quantize_row_q8_K(a, q8_buf.data(), K);
 
         cpu::parallel_for_chunks(N, 1, [&](int n0, int n1) {
@@ -283,7 +283,7 @@ static void gemv_iq2_xs_q8k_transB_avx2(const float* a, const uint8_t* w, float*
             }
         });
     } else {
-        std::vector<cpu::block_q8_K> q8_all((size_t)M * nb);
+        cpu::scratch_vec<cpu::block_q8_K> q8_all((size_t)M * nb);
         for (int m = 0; m < M; ++m)
             cpu::quantize_row_q8_K(a + m * K, q8_all.data() + (size_t)m * nb, K);
 
@@ -366,7 +366,7 @@ static void gemv_iq3_s_q8k_transB_avx2(const float* a, const uint8_t* w, float* 
     const int nb = (K + QK_K - 1) / QK_K;
 
     if (M == 1) {
-        std::vector<cpu::block_q8_K> q8_buf(nb);
+        cpu::scratch_vec<cpu::block_q8_K> q8_buf(nb);
         cpu::quantize_row_q8_K(a, q8_buf.data(), K);
 
         cpu::parallel_for_chunks(N, 1, [&](int n0, int n1) {
@@ -376,7 +376,7 @@ static void gemv_iq3_s_q8k_transB_avx2(const float* a, const uint8_t* w, float* 
             }
         });
     } else {
-        std::vector<cpu::block_q8_K> q8_all((size_t)M * nb);
+        cpu::scratch_vec<cpu::block_q8_K> q8_all((size_t)M * nb);
         for (int m = 0; m < M; ++m)
             cpu::quantize_row_q8_K(a + m * K, q8_all.data() + (size_t)m * nb, K);
 
@@ -464,7 +464,7 @@ static void gemv_iq2_xxs_q8k_transB_avx2(const float* a, const uint8_t* w, float
     const size_t row_bytes = (size_t)nb * IQ2_XXS_BLOCK_SIZE;
 
     if (M == 1) {
-        std::vector<cpu::block_q8_K> q8_buf(nb);
+        cpu::scratch_vec<cpu::block_q8_K> q8_buf(nb);
         cpu::quantize_row_q8_K(a, q8_buf.data(), K);
 
         cpu::parallel_for_chunks(N, 1, [&](int n0, int n1) {
@@ -474,7 +474,7 @@ static void gemv_iq2_xxs_q8k_transB_avx2(const float* a, const uint8_t* w, float
             }
         });
     } else {
-        std::vector<cpu::block_q8_K> q8_all((size_t)M * nb);
+        cpu::scratch_vec<cpu::block_q8_K> q8_all((size_t)M * nb);
         for (int m = 0; m < M; ++m)
             cpu::quantize_row_q8_K(a + (size_t)m * K, q8_all.data() + (size_t)m * nb, K);
 
@@ -566,7 +566,7 @@ static void gemv_iq3_xxs_q8k_transB_avx2(const float* a, const uint8_t* w, float
     const size_t row_bytes = (size_t)nb * IQ3_XXS_BLOCK_SIZE;
 
     if (M == 1) {
-        std::vector<cpu::block_q8_K> q8_buf(nb);
+        cpu::scratch_vec<cpu::block_q8_K> q8_buf(nb);
         cpu::quantize_row_q8_K(a, q8_buf.data(), K);
 
         cpu::parallel_for_chunks(N, 1, [&](int n0, int n1) {
@@ -576,7 +576,7 @@ static void gemv_iq3_xxs_q8k_transB_avx2(const float* a, const uint8_t* w, float
             }
         });
     } else {
-        std::vector<cpu::block_q8_K> q8_all((size_t)M * nb);
+        cpu::scratch_vec<cpu::block_q8_K> q8_all((size_t)M * nb);
         for (int m = 0; m < M; ++m)
             cpu::quantize_row_q8_K(a + (size_t)m * K, q8_all.data() + (size_t)m * nb, K);
 
@@ -714,7 +714,7 @@ static void gemv_iq1_m_q8k_transB_avx2(const float* a, const uint8_t* w, float* 
     const size_t row_bytes = (size_t)nb * IQ1_M_BLOCK_SIZE;
 
     if (M == 1) {
-        std::vector<cpu::block_q8_K> q8_buf(nb);
+        cpu::scratch_vec<cpu::block_q8_K> q8_buf(nb);
         cpu::quantize_row_q8_K(a, q8_buf.data(), K);
 
         cpu::parallel_for_chunks(N, 1, [&](int n0, int n1) {
@@ -724,7 +724,7 @@ static void gemv_iq1_m_q8k_transB_avx2(const float* a, const uint8_t* w, float* 
             }
         });
     } else {
-        std::vector<cpu::block_q8_K> q8_all((size_t)M * nb);
+        cpu::scratch_vec<cpu::block_q8_K> q8_all((size_t)M * nb);
         for (int m = 0; m < M; ++m)
             cpu::quantize_row_q8_K(a + (size_t)m * K, q8_all.data() + (size_t)m * nb, K);
 
@@ -882,7 +882,7 @@ static void gemv_iq4_xs_q8k_transB_avx2(const float* a, const uint8_t* w, float*
     const size_t row_bytes = (size_t)nb * IQ4_XS_BLOCK_SIZE;
 
     if (M == 1) {
-        std::vector<cpu::block_q8_K> q8_buf(nb);
+        cpu::scratch_vec<cpu::block_q8_K> q8_buf(nb);
         cpu::quantize_row_q8_K(a, q8_buf.data(), K);
 
         cpu::parallel_for_chunks(N, 1, [&](int n0, int n1) {
@@ -892,7 +892,7 @@ static void gemv_iq4_xs_q8k_transB_avx2(const float* a, const uint8_t* w, float*
             }
         });
     } else {
-        std::vector<cpu::block_q8_K> q8_all((size_t)M * nb);
+        cpu::scratch_vec<cpu::block_q8_K> q8_all((size_t)M * nb);
         for (int m = 0; m < M; ++m)
             cpu::quantize_row_q8_K(a + m * K, q8_all.data() + (size_t)m * nb, K);
 
@@ -993,7 +993,7 @@ static void gemv_iq4_nl_q8k_transB_avx2(const float* a, const uint8_t* w, float*
     const size_t row_bytes = (size_t)(K + IQ4_NL_BLOCK_EL - 1) / IQ4_NL_BLOCK_EL * IQ4_NL_BLOCK_SIZE;
 
     if (M == 1) {
-        std::vector<cpu::block_q8_K> q8_buf(nb);
+        cpu::scratch_vec<cpu::block_q8_K> q8_buf(nb);
         cpu::quantize_row_q8_K(a, q8_buf.data(), K);
 
         cpu::parallel_for_chunks(N, 1, [&](int n0, int n1) {
@@ -1003,7 +1003,7 @@ static void gemv_iq4_nl_q8k_transB_avx2(const float* a, const uint8_t* w, float*
             }
         });
     } else {
-        std::vector<cpu::block_q8_K> q8_all((size_t)M * nb);
+        cpu::scratch_vec<cpu::block_q8_K> q8_all((size_t)M * nb);
         for (int m = 0; m < M; ++m)
             cpu::quantize_row_q8_K(a + m * K, q8_all.data() + (size_t)m * nb, K);
 
@@ -1125,7 +1125,7 @@ static void gemv_q3_k_q4_k_fused_qkv_avx2(const float* a, const uint8_t* wq, con
     constexpr int Q4_K_BLOCK_BYTES = 144;
     const int nb = (K + QK_K - 1) / QK_K;
 
-    std::vector<cpu::block_q8_K> q8_buf(nb);
+    cpu::scratch_vec<cpu::block_q8_K> q8_buf(nb);
     cpu::quantize_row_q8_K(a, q8_buf.data(), K);
 
     // Q and K use Q3_K Q8_K dot product
@@ -1258,7 +1258,7 @@ static void gemv_q5_k_transB_avx2(const float* a, const uint8_t* w, float* out, 
     const int nb = (K + QK_K - 1) / QK_K;
 
     if (M == 1) {
-        std::vector<cpu::block_q8_K> q8_buf(nb);
+        cpu::scratch_vec<cpu::block_q8_K> q8_buf(nb);
         cpu::quantize_row_q8_K(a, q8_buf.data(), K);
 
         cpu::parallel_for_chunks(N, 1, [&](int n0, int n1) {
@@ -1271,7 +1271,7 @@ static void gemv_q5_k_transB_avx2(const float* a, const uint8_t* w, float* out, 
     } else {
         for (int m_start = 0; m_start < M; m_start += nrc) {
             int m_cur = (m_start + nrc <= M) ? nrc : (M - m_start);
-            std::vector<cpu::block_q8_K> q8_tile(m_cur * nb);
+            cpu::scratch_vec<cpu::block_q8_K> q8_tile(m_cur * nb);
             for (int m = 0; m < m_cur; ++m)
                 cpu::quantize_row_q8_K(a + (m_start + m) * K, q8_tile.data() + m * nb, K);
 
@@ -1292,7 +1292,7 @@ static void gemv_q5_k_fused_ffn_up_avx2(const float* a, const uint8_t* w_gate,
     constexpr int Q5_K_BLOCK_BYTES = 176;
     const int nb = (K + QK_K - 1) / QK_K;
 
-    std::vector<cpu::block_q8_K> q8_buf(nb);
+    cpu::scratch_vec<cpu::block_q8_K> q8_buf(nb);
     cpu::quantize_row_q8_K(a, q8_buf.data(), K);
 
     auto silu = [](float x) -> float { return x / (1.0f + std::exp(-x)); };
@@ -1315,7 +1315,7 @@ static void gemv_q2_k_fused_ffn_up_avx2(const float* a, const uint8_t* w_gate,
     constexpr int Q2_K_BLOCK_BYTES = 84;
     const int nb = (K + QK_K - 1) / QK_K;
 
-    std::vector<cpu::block_q8_K> q8_buf(nb);
+    cpu::scratch_vec<cpu::block_q8_K> q8_buf(nb);
     cpu::quantize_row_q8_K(a, q8_buf.data(), K);
 
     auto silu = [](float x) -> float { return x / (1.0f + std::exp(-x)); };

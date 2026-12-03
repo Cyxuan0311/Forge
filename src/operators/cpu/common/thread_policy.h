@@ -49,9 +49,13 @@ inline ThreadPoolPolicy arch_policy_defaults() {
     p.spin_limit = 4096;
     p.pin = ThreadPinMode::None;
 #if defined(FORGE_ARCH_X86)
-    // AVX2 GEMV is bandwidth-bound with short rows, so fine-grained stealing
-    // wins. Hybrid P/E parts keep pin == None so workers are never parked on
+    // AVX2 GEMV is bandwidth-bound but the decode loop waits on many short
+    // jobs. Muse-Glimmer-30B IQ2_XXS (30 GPU layers, 16 CPU threads) measured
+    // ~274-311 ms/tok at spin=4096 versus ~257-261 ms/tok at spin=16384.
+    // A longer spin avoids waking parked workers between GEMV chunks.
+    // Hybrid P/E parts keep pin == None so workers are never parked on
     // efficiency cores.
+    p.spin_limit = 16384;
 #elif defined(FORGE_ARCH_ARM64)
     // big.LITTLE has the same asymmetry as x86 hybrids: no hard pinning.
 #elif defined(FORGE_ARCH_PPC64)

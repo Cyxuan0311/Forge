@@ -34,6 +34,7 @@
 
 #include "cpu/arch/x86/gemm_microkernel.h"
 #include "cpu/arch/x86/fused.h"
+#include "cpu/arch/x86/quants.h"
 
 using namespace forge::cpu;
 using clk = std::chrono::steady_clock;
@@ -79,6 +80,46 @@ static std::vector<uint8_t> make_q6_K(int64_t K, int64_t N) {
         for (int i = 0; i < 208; ++i) w[off + i] = (uint8_t)rnd();
         const uint16_t d = 0x3800;  // fp16 0.5
         std::memcpy(w.data() + off + 208, &d, 2);
+    }
+    return w;
+}
+
+// IQ2_S block: 82 bytes / 256 elems (d + qs + signs + qh + sc).
+static std::vector<uint8_t> make_iq2_s(int64_t K, int64_t N) {
+    const int64_t nb = K / 256;
+    std::vector<uint8_t> w((size_t)N * nb * 82);
+    for (size_t off = 0; off < w.size(); off += 82) {
+        const uint16_t d = 0x3C00;
+        std::memcpy(w.data() + off, &d, 2);
+        for (int i = 2; i < 82; ++i) w[off + i] = (uint8_t)rnd();
+    }
+    return w;
+}
+
+// IQ2_XXS block: 66 bytes / 256 elems (d + 16 grid/sign words + scales).
+static std::vector<uint8_t> make_iq2_xxs(int64_t K, int64_t N) {
+    const int64_t nb = K / 256;
+    std::vector<uint8_t> w((size_t)N * nb * 66);
+    for (size_t off = 0; off < w.size(); off += 66) {
+        const uint16_t d = 0x3C00;
+        std::memcpy(w.data() + off, &d, 2);
+        for (int i = 0; i < 16; ++i) {
+            const uint16_t q = (uint16_t)(rnd() & 0x01FF);
+            std::memcpy(w.data() + off + 2 + i * 2, &q, 2);
+        }
+        for (int i = 34; i < 66; ++i) w[off + i] = (uint8_t)(rnd() & 0x0F);
+    }
+    return w;
+}
+
+// IQ3_XXS block: 98 bytes / 256 elems (d + qs[64] + gas[32]).
+static std::vector<uint8_t> make_iq3_xxs(int64_t K, int64_t N) {
+    const int64_t nb = K / 256;
+    std::vector<uint8_t> w((size_t)N * nb * 98);
+    for (size_t off = 0; off < w.size(); off += 98) {
+        const uint16_t d = 0x3800;
+        std::memcpy(w.data() + off, &d, 2);
+        for (int i = 2; i < 98; ++i) w[off + i] = (uint8_t)rnd();
     }
     return w;
 }
@@ -220,11 +261,19 @@ int main(int argc, char** argv) {
     {
         const int64_t K = 3584, N = 152064;  // vocab
         auto w = make_q6_K(K, N);
+        auto a = make_act(K);
+        std::vector<float> native_out((size_t)N), q6_res((size_t)N, 0.5f);
+        double native_ms = bench_ms([&] {
+            forge::cpu::gemv_q6_k_attn_proj_residual_avx2(
+                a.data(), w.data(), q6_res.data(), native_out.data(), (int)K, (int)N);
+        }, 30);
+        report("gemv_q6_k_native_residual", K, N, (double)K * N * BPE_Q6_K, native_ms,
+               any_bad(native_out.data(), native_out.size()));
+
         auto r = repack_q6_K_weights(w.data(), K, N);
         if (!r.first) {
             std::printf("  output_proj: repack failed\n");
         } else {
-            auto a = make_act(K);
             std::vector<float> out((size_t)N);
             double ms = bench_ms([&] {
                 gemv_q6_K_8x8_q8_K_avx2(a.data(), r.first, out.data(), (int)K, (int)N);
@@ -233,6 +282,37 @@ int main(int argc, char** argv) {
                    any_bad(out.data(), out.size()));
             delete[] r.first;
         }
+    }
+
+    // ---- IQ quantized GEMV (the 6-bit-and-under decode path) ----
+    {
+        const int64_t K = 4096, N = 8192;
+        const double bpe_iq2s = 82.0 / 256.0;
+        const double bpe_iq2xxs = 66.0 / 256.0;
+        const double bpe_iq3xxs = 98.0 / 256.0;
+        auto a = make_act(K);
+        std::vector<float> out((size_t)N);
+
+        auto wi = make_iq2_s(K, N);
+        double ms = bench_ms([&] {
+            forge::ops::gemv_iq2_s_q8k_transB_avx2(a.data(), wi.data(), out.data(), 1, (int)K, (int)N);
+        }, 100);
+        report("gemv_iq2_s_q8k_transB", K, N, (double)K * N * bpe_iq2s, ms,
+               any_bad(out.data(), out.size()));
+
+        wi = make_iq2_xxs(K, N);
+        ms = bench_ms([&] {
+            forge::ops::gemv_iq2_xxs_q8k_transB_avx2(a.data(), wi.data(), out.data(), 1, (int)K, (int)N);
+        }, 100);
+        report("gemv_iq2_xxs_q8k_transB", K, N, (double)K * N * bpe_iq2xxs, ms,
+               any_bad(out.data(), out.size()));
+
+        wi = make_iq3_xxs(K, N);
+        ms = bench_ms([&] {
+            forge::ops::gemv_iq3_xxs_q8k_transB_avx2(a.data(), wi.data(), out.data(), 1, (int)K, (int)N);
+        }, 100);
+        report("gemv_iq3_xxs_q8k_transB", K, N, (double)K * N * bpe_iq3xxs, ms,
+               any_bad(out.data(), out.size()));
     }
 
     // ---- sweep: bandwidth as a function of matrix size ----
