@@ -830,6 +830,47 @@ ModelConfig parse_flint_config(ModelLoader& loader, const std::string& arch) {
     return cfg;
 }
 
+// MiniCPM5-MoE: plain GQA with an elementwise attention output gate,
+// sigmoid top-k MoE with routing bias + one shared expert, and one leading
+// dense block. Mirrors llama.cpp minicpm5-moe semantics.
+ModelConfig parse_minicpm5_moe_config(ModelLoader& loader, const std::string& arch) {
+    auto cfg = parse_common_gguf_config(loader, arch);
+    cfg.ffn_type = FFNType::MoE;
+    cfg.ffn_activation = ActivationType::SiLU_GELU;
+    cfg.use_neox_rope = true;
+    cfg.rope_type = RopeType::NeoX;
+    cfg.use_qk_norm = false;
+    cfg.has_attn_sinks = false;
+    cfg.rope_dim_count = cfg.head_dim;
+    cfg.rope_dimension_count = cfg.head_dim;
+    cfg.n_layer_kv_from_start = cfg.num_layers;
+
+    cfg.n_expert = static_cast<int>(loader.get_metadata_int(arch + ".expert_count", 0));
+    cfg.n_expert_used = static_cast<int>(loader.get_metadata_int(arch + ".expert_used_count", 1));
+    cfg.n_ff_exp = static_cast<int>(
+        loader.get_metadata_int(arch + ".expert_feed_forward_length", 512));
+    cfg.moe_gating_func =
+        static_cast<int>(loader.get_metadata_int(arch + ".expert_gating_func", 2));
+    cfg.moe_weights_scale =
+        static_cast<float>(loader.get_metadata_float(arch + ".expert_weights_scale", 0.0f));
+    cfg.moe_weights_norm = loader.get_metadata_int(arch + ".expert_weights_norm", 0) != 0;
+    cfg.expert_shared_count =
+        static_cast<int>(loader.get_metadata_int(arch + ".expert_shared_count", 1));
+    cfg.expert_shared_feed_forward_length =
+        static_cast<int>(loader.get_metadata_int(arch + ".expert_shared_feed_forward_length",
+                                                 cfg.n_ff_exp));
+    cfg.leading_dense_block_count =
+        static_cast<int>(loader.get_metadata_int(arch + ".leading_dense_block_count", 0));
+    cfg.has_routing_bias = loader.has_tensor("blk.1.exp_probs_b.bias");
+
+    LOG_INFO("minicpm5_moe: n_expert=" + std::to_string(cfg.n_expert) +
+             " topk=" + std::to_string(cfg.n_expert_used) +
+             " n_ff_exp=" + std::to_string(cfg.n_ff_exp) +
+             " scale=" + std::to_string(cfg.moe_weights_scale) +
+             " dense_lead=" + std::to_string(cfg.leading_dense_block_count));
+    return cfg;
+}
+
 // Xing4.0 (China Telecom): DeepSeek-V3 style absorbed MLA + sigmoid-routed MoE,
 // wrapped in Manifold-Constrained Hyper-Connections (mHC): a 4-way residual
 // stream mixed per layer by hc_{attn,ffn}_{fn,scale,base} tensors (Sinkhorn-

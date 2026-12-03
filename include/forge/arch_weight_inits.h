@@ -19,7 +19,9 @@ void init_bailingmoe3_layer_weights(LayerWeightInitContext& ctx);
 void init_xing4_0_layer_weights(LayerWeightInitContext& ctx);
 void init_deepseek2_layer_weights(LayerWeightInitContext& ctx);
 void init_flint_layer_weights(LayerWeightInitContext& ctx);
+void init_minicpm5_moe_layer_weights(LayerWeightInitContext& ctx);
 void init_olala_layer_weights(LayerWeightInitContext& ctx);
 void init_inkling2_layer_weights(LayerWeightInitContext& ctx);
+void init_muse_glimmer_layer_weights(LayerWeightInitContext& ctx);
 
 }  // namespace forge

@@ -19,6 +19,7 @@ const char* to_string(EngineKind k) {
         case EngineKind::Phimoe:       return "phimoe";
         case EngineKind::Bailingmoe3:  return "bailingmoe3";
         case EngineKind::Flint:        return "flint";
+        case EngineKind::MiniCpm5:     return "minicpm5_moe";
     }
     return "?";
 }
@@ -120,6 +121,7 @@ const char* engine_name_for(EngineKind kind) {
         case EngineKind::Phimoe:       return "phimoe";
         case EngineKind::Bailingmoe3:  return "bailingmoe3";
         case EngineKind::Flint:        return "flint";
+        case EngineKind::MiniCpm5:     return "minicpm5_moe";
     }
     return "llama";
 }
@@ -143,6 +145,12 @@ ExecutionPlan build_execution_plan(const std::string& arch, const ModelConfig& c
         // pattern + SWA + lead-dense/sigmoid-MoE + shared expert.
         plan.attention_kind = AttentionKind::GQA;
         plan.engine_kind = EngineKind::Flint;
+        plan.memory_kind = MemoryKind::KV;
+    } else if (arch == "minicpm5_moe") {
+        // Plain GQA + attention output gate + lead-dense/sigmoid-MoE with
+        // routing bias and one shared expert.
+        plan.attention_kind = AttentionKind::GQA;
+        plan.engine_kind = EngineKind::MiniCpm5;
         plan.memory_kind = MemoryKind::KV;
     } else if (arch == "bailingmoe3") {
         // BailingMoE3 (Ling 3.0): hybrid of absorbed MLA + GDN/KDA recurrent

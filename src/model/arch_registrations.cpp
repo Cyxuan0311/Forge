@@ -457,6 +457,20 @@ static ArchCapabilityAutoRegister _cap_flint("flint",
                                                             .ffn_activation = ActivationType::SiLU_GELU,
                                                             .use_qk_norm = true});
 
+// MiniCPM5-MoE: plain GQA + attention output gate + sigmoid MoE with routing
+// bias/shared expert. Reuses FlintEngine's MoE path with bias/gate support.
+static EngineAutoRegister _eng_minicpm5_moe(
+    "minicpm5_moe", [](Model& m, InferenceContext& c) -> std::unique_ptr<InferenceEngine> {
+        return std::make_unique<FlintEngine>(m, c);
+    });
+static ConfigParserAutoRegister _cfg_minicpm5_moe("minicpm5_moe", parse_minicpm5_moe_config);
+static WeightInitAutoRegister _winit_minicpm5_moe("minicpm5_moe",
+                                                  init_minicpm5_moe_layer_weights);
+static ArchCapabilityAutoRegister _cap_minicpm5_moe(
+    "minicpm5_moe", ArchCapability{.use_gqa = true,
+                                   .use_neox_rope = true,
+                                   .ffn_activation = ActivationType::SiLU_GELU});
+
 // ============================================================================
 // DFlash / DSPark (standalone lightweight drafter for speculative decoding)
 // ============================================================================

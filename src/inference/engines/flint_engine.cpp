@@ -216,23 +216,10 @@ TensorPtr FlintEngine::forward_layer(const TensorPtr& hidden, const LayerExecuti
         }
 #endif  // USE_CUDA
     } else if (cfg.has_rope(lctx.layer_idx)) {
-        q_rope = std::make_shared<Tensor>(DataType::FP32, q->shape(), dev);
-        k_rope = std::make_shared<Tensor>(DataType::FP32, k->shape(), dev);
-        if (dev == DeviceType::CUDA) {
-#ifdef USE_CUDA
-            cuda::launch_rope_gqa(static_cast<const float*>(q->data()),
-                                  static_cast<const float*>(k->data()),
-                                  static_cast<float*>(q_rope->data()),
-                                  static_cast<float*>(k_rope->data()), num_heads, num_kv_heads,
-                                  head_dim, seq_len, lctx.rope_pos(), cfg.rope_theta);
-#endif
-        } else {
-            apply_rope_standard(static_cast<const float*>(q->data()),
-                                static_cast<const float*>(k->data()),
-                                static_cast<float*>(q_rope->data()),
-                                static_cast<float*>(k_rope->data()), seq_len, num_heads,
-                                num_kv_heads, head_dim, lctx.rope_pos(), cfg.rope_theta);
-        }
+        PERF_SCOPE("layer/rope");
+        auto rope_result = rope_executor_.apply(q, k, cfg, lctx.rope_pos(), seq_len, dev);
+        q_rope = rope_result.q_rope;
+        k_rope = rope_result.k_rope;
     }
 
     // ---- KV write (storage-aware: paged PagedKVStorage or contiguous KVCache) ----
@@ -295,6 +282,33 @@ TensorPtr FlintEngine::forward_layer(const TensorPtr& hidden, const LayerExecuti
     }
 
     stage_stats(attn_out, "attn_raw");
+
+    // Optional per-head attention output gate (MiniCPM5): attn_out *= sigmoid(gate).
+    // Computed from the same pre-attention norm, before the wo projection.
+    if (lw.attn_gate() && attn_out) {
+        PERF_SCOPE("layer/attn_gate");
+        auto gated = std::make_shared<Tensor>(DataType::FP32, attn_out->shape(), dev);
+        if (dev == DeviceType::CUDA) {
+#ifdef USE_CUDA
+            auto gate_dev = restore_device(lw.attn_gate(), DeviceType::CUDA);
+            cuda::launch_sigmoid_mul(static_cast<const float*>(gate_dev->data()),
+                                     static_cast<const float*>(attn_out->data()),
+                                     static_cast<float*>(gated->data()),
+                                     static_cast<int>(attn_out->numel()), 0);
+#endif
+        } else {
+            auto gate_cpu = ensure_cpu(lw.attn_gate());
+            auto attn_cpu = ensure_cpu(attn_out);
+            const float* g = static_cast<const float*>(gate_cpu->data());
+            const float* a = static_cast<const float*>(attn_cpu->data());
+            float* o = static_cast<float*>(gated->data());
+            const int64_t n = attn_out->numel();
+            for (int64_t i = 0; i < n; ++i)
+                o[i] = a[i] / (1.0f + std::exp(-g[i]));
+        }
+        attn_out = gated;
+    }
+
     // ---- wo 投影 + 残差 ----
     {
         PERF_SCOPE("layer/attn_proj");
@@ -392,6 +406,20 @@ TensorPtr FlintEngine::apply_moe_ffn(const TensorPtr& x, const LayerExecutionCon
 
     TensorPtr router_logits = ops::matmul_transB(ffn_normed, lw.ffn_gate_inp());  // [seq, n_expert]
 
+    // Optional routing bias (MiniCPM5: exp_probs_b.bias). Used only for top-k
+    // selection; expert weights still use the unbiased sigmoid probabilities.
+    TensorPtr bias_cpu_holder, bias_dev_holder;
+    const float* bias_host = nullptr;
+    const float* bias_dev = nullptr;
+    if (lw.ffn_exp_probs_b()) {
+        bias_cpu_holder = ensure_cpu(lw.ffn_exp_probs_b());
+        bias_host = static_cast<const float*>(bias_cpu_holder->data());
+        if (on_cuda) {
+            bias_dev_holder = restore_device(lw.ffn_exp_probs_b(), DeviceType::CUDA);
+            bias_dev = static_cast<const float*>(bias_dev_holder->data());
+        }
+    }
+
     const int n_ids = seq_len * n_expert_used;
     if (!moe_.idx_h || moe_.idx_h->numel() < n_ids) {
         moe_.idx_h = std::make_shared<Tensor>(DataType::INT32,
@@ -436,7 +464,7 @@ TensorPtr FlintEngine::apply_moe_ffn(const TensorPtr& x, const LayerExecutionCon
         PERF_SCOPE("moe/router");
         // 设备端路由: sigmoid + 无分组 top-k + renorm + scale, n_group=0。
         cuda::launch_moe_router_sigmoid(
-            static_cast<const float*>(router_logits->data()), nullptr,
+            static_cast<const float*>(router_logits->data()), bias_dev,
             static_cast<int*>(moe_.idx_d->data()), static_cast<float*>(moe_.w_d->data()),
             n_expert, n_expert_used, 0, 0, cfg.moe_weights_norm ? 1 : 0, cfg.moe_weights_scale,
             seq_len, 0);
@@ -497,9 +525,11 @@ TensorPtr FlintEngine::apply_moe_ffn(const TensorPtr& x, const LayerExecutionCon
 
     for (int s = 0; s < seq_len; ++s) {
         const float* lrow = rl + s * n_expert;
-        std::vector<float> probs(n_expert);
-        for (int e = 0; e < n_expert; ++e)
+        std::vector<float> probs(n_expert), sel(n_expert);
+        for (int e = 0; e < n_expert; ++e) {
             probs[e] = 1.0f / (1.0f + std::exp(-lrow[e]));
+            sel[e] = bias_host ? probs[e] + bias_host[e] : probs[e];
+        }
 
         std::vector<int> idx(n_expert);
         for (int e = 0; e < n_expert; ++e)
@@ -507,7 +537,7 @@ TensorPtr FlintEngine::apply_moe_ffn(const TensorPtr& x, const LayerExecutionCon
         // 降序 stable top-k (平局取小 index, 顺序扫描严格 > 即保持)。
         std::partial_sort(idx.begin(), idx.begin() + n_expert_used, idx.end(),
                           [&](int a, int b) {
-                              if (probs[a] != probs[b]) return probs[a] > probs[b];
+                              if (sel[a] != sel[b]) return sel[a] > sel[b];
                               return a < b;
                           });
         float topk_sum = 0.0f;
@@ -615,6 +645,9 @@ TensorPtr FlintEngine::apply_moe_ffn(const TensorPtr& x, const LayerExecutionCon
 
 bool FlintEngine::batch_decode_supported(const ModelConfig& cfg) const {
     if (cfg.norm_type != NormType::RMSNorm)
+        return false;
+    // MiniCPM5-style variants without per-head sinks use the per-sequence path.
+    if (!cfg.has_attn_sinks)
         return false;
     return true;
 }

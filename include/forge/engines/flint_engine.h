@@ -16,6 +16,7 @@
 
 #include "forge/engines/transformer_engine.h"
 #include "forge/inference/layers/attention_executor.h"
+#include "forge/inference/layers/rope_executor.h"
 
 namespace forge {
 
@@ -50,6 +51,7 @@ private:
     void ensure_batch_sinks_dev();
 
     AttentionExecutor attn_;  // KVCache 引用自基类 kv_cache_
+    RopeExecutor rope_executor_;
     TensorPtr batch_sinks_dev_;
 
     // MoE CUDA scratch (按需扩容, 跨层/跨步复用; 布局与 bailingmoe3 相同)。
