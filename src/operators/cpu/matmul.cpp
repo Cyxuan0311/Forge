@@ -1321,6 +1321,13 @@ TensorPtr ffn_up_fused(const TensorPtr& input, const TensorPtr& w1, const Tensor
         out = cuda_ffn_up_fused(input, w1, w3, out, M, K, intermediate_dim);
 #endif
     } else {
+#ifdef USE_AVX2
+        if (M == 1 && w1 && w3 && w1->dtype() == DataType::IQ4_XS &&
+            w3->dtype() == DataType::IQ4_XS && !std::getenv("FORGE_NO_IQ4XS_FUSED_FFN_UP")) {
+            auto fused = ops::matmul_transB_fused_ffn_up_iq4_xs(input, w1, w3);
+            if (fused) return fused;
+        }
+#endif
         auto gate = ops::matmul_transB(input, w1);
         auto up = ops::matmul_transB(input, w3);
         out = ops::silu_multiply(gate, up);

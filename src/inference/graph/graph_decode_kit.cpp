@@ -917,9 +917,15 @@ int emit_ffn_qwen35_tail(const GraphBuildContext& bctx, int after_attn_idx) {
                                     {ref(after_attn_idx), post_norm_w_idx}, eps_params, dev);
     }
 
-    // FFN 融合内核默认关闭（FORGE_FFN_FUSED=1 opt-in）。
+    // FFN 融合内核默认关闭（FORGE_FFN_FUSED=1 opt-in）。CPU IQ4_XS decode
+    // 的 fused FFN up 已在 AVX2 内核里实现，默认启用，保留 opt-out。
     const bool ffn_fused_enabled = (std::getenv("FORGE_FFN_FUSED") != nullptr);
+    const bool cpu_iq4xs_fused =
+        dev == DeviceType::CPU && seq_len == 1 && lw.w1() && lw.w3() &&
+        lw.w1()->dtype() == DataType::IQ4_XS && lw.w3()->dtype() == DataType::IQ4_XS &&
+        !std::getenv("FORGE_NO_IQ4XS_FUSED_FFN_UP");
     bool use_ffn_up_fused =
+        cpu_iq4xs_fused ||
         (ffn_fused_enabled && dev == DeviceType::CUDA && seq_len == 1 && lw.w1() && lw.w3() &&
          ((lw.w1()->dtype() == DataType::Q4_0 && lw.w3()->dtype() == DataType::Q4_0) ||
           (lw.w1()->dtype() == DataType::Q4_K && lw.w3()->dtype() == DataType::Q4_K) ||

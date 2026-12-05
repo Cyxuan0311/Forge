@@ -213,6 +213,11 @@ add_executable(forge-prepacked-gemv-test test_prepacked_gemv.cpp)
 forge_link_native(forge-prepacked-gemv-test)
 add_test(NAME prepacked-gemv COMMAND forge-prepacked-gemv-test)
 
+# IQ4_XS fused FFN gate+up parity (dynamic chunks + AVX2 SiLU).
+add_executable(forge-fused-iq4xs-ffn-test test_fused_ffn_up_iq4_xs.cpp)
+forge_link_native(forge-fused-iq4xs-ffn-test)
+add_test(NAME fused-iq4xs-ffn COMMAND forge-fused-iq4xs-ffn-test)
+
 # Native FP16/BF16 weight GEMV on CPU. The F16/BF16 models used to be expanded
 # to FP32 at load, doubling per-token memory traffic; this pins the in-register
 # widening that replaces it, including the K tail and the bf16-is-a-shift rule.
