@@ -8,6 +8,9 @@
 
 #include "cpu/common/thread_pool.h"
 #include "cpu/gdn.h"  // ops::expert_quant_view (逐专家回退路径)
+#ifdef USE_AVX2
+#    include "cpu/arch/x86/repack.h"  // ops::get_repacked_q4_K/q6_K
+#endif
 #include "cuda/cuda_gemv.h"  // grouped IQ MoE (gateup/down _dt) + moe_accumulate (cuda_gdn.h)
 #include "cuda/cuda_gdn.h"
 #include "forge/cuda_kernels.h"
@@ -63,6 +66,94 @@ FlintEngine::FlintEngine(Model& model, InferenceContext& ctx)
 }
 
 bool FlintEngine::init_weights() { return weights_.init(model_.weights(), model_.config()); }
+
+std::shared_ptr<FlintEngine::PrepackedExperts>
+FlintEngine::get_prepacked_experts(const LayerWeights& lw, int layer_idx) {
+    std::lock_guard<std::mutex> lock(prepack_mutex_);
+    auto it = prepack_cache_.find(layer_idx);
+    if (it != prepack_cache_.end()) return it->second;
+
+    auto cache = std::make_shared<PrepackedExperts>();
+#ifdef USE_AVX2
+    auto gate = lw.ffn_gate_exps();
+    auto up = lw.ffn_up_exps();
+    auto down = lw.ffn_down_exps();
+    if (gate && up && down && gate->device() == DeviceType::CPU &&
+        up->device() == DeviceType::CPU && down->device() == DeviceType::CPU &&
+        gate->dtype() == DataType::Q4_K && up->dtype() == DataType::Q4_K &&
+        (down->dtype() == DataType::Q4_K || down->dtype() == DataType::Q6_K) &&
+        gate->ndim() == 3 && up->ndim() == 3 && down->ndim() == 3) {
+        const int n_expert = static_cast<int>(gate->shape()[0]);
+        // gate/up: [n_expert, n_ff, hidden]; down: [n_expert, hidden, n_ff].
+        const int N = static_cast<int>(gate->shape()[1]);
+        const int K = static_cast<int>(gate->shape()[2]);
+        const int down_N = static_cast<int>(down->shape()[1]);
+        const int down_K = static_cast<int>(down->shape()[2]);
+        if (N > 0 && K % 256 == 0 && N % 16 == 0 && n_expert > 0 &&
+            up->shape()[0] == n_expert && down->shape()[0] == n_expert &&
+            up->shape()[1] == N && up->shape()[2] == K &&
+            down_N > 0 && down_N % 8 == 0 && down_K == N) {
+            cache->valid = true;
+            cache->K = K;
+            cache->N = N;
+            cache->down_K = down_K;
+            cache->down_N = down_N;
+            cache->down_dtype = down->dtype();
+            cache->gate_w = gate;
+            cache->up_w = up;
+            cache->down_w = down;
+            cache->n_expert = n_expert;
+            cache->gate.reset(new std::atomic<const uint8_t*>[n_expert]);
+            cache->up.reset(new std::atomic<const uint8_t*>[n_expert]);
+            cache->down.reset(new std::atomic<const uint8_t*>[n_expert]);
+            for (int e = 0; e < n_expert; ++e) {
+                cache->gate[e].store(nullptr, std::memory_order_relaxed);
+                cache->up[e].store(nullptr, std::memory_order_relaxed);
+                cache->down[e].store(nullptr, std::memory_order_relaxed);
+            }
+        }
+    }
+#endif
+    prepack_cache_[layer_idx] = cache;
+    return cache;
+}
+
+bool FlintEngine::ensure_prepacked_expert(const std::shared_ptr<PrepackedExperts>& cache, int e) {
+#ifdef USE_AVX2
+    if (!cache || !cache->valid || e < 0 || e >= cache->n_expert) return false;
+    if (cache->gate[e].load(std::memory_order_acquire) &&
+        cache->up[e].load(std::memory_order_acquire) &&
+        cache->down[e].load(std::memory_order_acquire))
+        return true;
+    {
+        std::lock_guard<std::mutex> lock(cache->mutex);
+        if (!cache->gate[e].load(std::memory_order_relaxed)) {
+            const int n_expert = static_cast<int>(cache->gate_w->shape()[0]);
+            auto gv = ops::expert_quant_view(cache->gate_w, e, n_expert);
+            auto uv = ops::expert_quant_view(cache->up_w, e, n_expert);
+            auto dv = ops::expert_quant_view(cache->down_w, e, n_expert);
+            if (!gv || !uv || !dv) return false;
+            cache->gate[e].store(ops::get_repacked_q4_K(gv->data(), cache->K, cache->N),
+                                 std::memory_order_release);
+            cache->up[e].store(ops::get_repacked_q4_K(uv->data(), cache->K, cache->N),
+                               std::memory_order_release);
+            cache->down[e].store(cache->down_dtype == DataType::Q4_K
+                                     ? ops::get_repacked_q4_K(dv->data(), cache->down_K,
+                                                              cache->down_N)
+                                     : ops::get_repacked_q6_K(dv->data(), cache->down_K,
+                                                              cache->down_N),
+                                 std::memory_order_release);
+        }
+    }
+    return cache->gate[e].load(std::memory_order_acquire) &&
+           cache->up[e].load(std::memory_order_acquire) &&
+           cache->down[e].load(std::memory_order_acquire);
+#else
+    (void)cache; (void)e;
+    return false;
+#endif
+}
+
 
 // ============================================================================
 // forward_layer: 条件 RoPE attn(+sinks) + lead-dense / 无分组 sigmoid MoE
@@ -575,22 +666,15 @@ TensorPtr FlintEngine::apply_moe_ffn(const TensorPtr& x, const LayerExecutionCon
         std::fill_n(eo, static_cast<size_t>(seq_len) * hidden_dim, 0.0f);
     }
 
+    std::shared_ptr<PrepackedExperts> prepacked;
+    if (!on_cuda && !std::getenv("FORGE_NO_PREPACK_EXPERTS"))
+        prepacked = get_prepacked_experts(lw, lctx.layer_idx);
+
     for (int s = 0; s < seq_len; ++s) {
         float* orow = eo + s * hidden_dim;
         for (int k = 0; k < n_expert_used; ++k) {
             const int e = h_idx[s * n_expert_used + k];
             const float w = h_w[s * n_expert_used + k];
-
-            // Expert weights are already [n_expert, rows, cols] contiguous; do NOT
-            // flatten_rows() here — that collapses to [n_expert, rows*cols] and
-            // extract_expert() can no longer recover the per-expert sub-shape.
-            // Borrowed quantized views feed matmul_transB's fused dot kernels
-            // directly (zero dequant per token; llama.cpp mul_mat semantics).
-            auto gw = ops::expert_quant_view(gate3d, e, n_expert);
-            auto uw = ops::expert_quant_view(up3d, e, n_expert);
-            auto dw = ops::expert_quant_view(down3d, e, n_expert);
-            if (!gw || !uw || !dw)
-                continue;
 
             // 每 token 输入行: CUDA 模式下在设备内做 D2D 拷贝, 让专家 GEMM
             // 全部留在 GPU (专家权重也在设备上)。
@@ -608,10 +692,34 @@ TensorPtr FlintEngine::apply_moe_ffn(const TensorPtr& x, const LayerExecutionCon
             } else {
                 std::memcpy(th->data(), row_src, hidden_dim * sizeof(float));
             }
-            TensorPtr g = ops::matmul_transB(th, gw);
-            TensorPtr u = ops::matmul_transB(th, uw);
-            TensorPtr gated = ops::silu_multiply(g, u);
-            TensorPtr er = ops::matmul_transB(gated, dw);
+            TensorPtr gated, er;
+            const bool use_prepacked = prepacked && prepacked->valid && e >= 0 &&
+                                       e < prepacked->n_expert;
+            if (use_prepacked && ensure_prepacked_expert(prepacked, e)) {
+                const uint8_t* gp = prepacked->gate[e].load(std::memory_order_acquire);
+                const uint8_t* up = prepacked->up[e].load(std::memory_order_acquire);
+                const uint8_t* dp = prepacked->down[e].load(std::memory_order_acquire);
+                auto g = ops::matmul_transB_prepacked_q4_k(th, gp, prepacked->K, prepacked->N);
+                auto u = ops::matmul_transB_prepacked_q4_k(th, up, prepacked->K, prepacked->N);
+                if (g && u) gated = ops::silu_multiply(g, u);
+                if (gated) {
+                    er = prepacked->down_dtype == DataType::Q4_K
+                        ? ops::matmul_transB_prepacked_q4_k(gated, dp, prepacked->down_K,
+                                                            prepacked->down_N)
+                        : ops::matmul_transB_prepacked_q6_k(gated, dp, prepacked->down_K,
+                                                            prepacked->down_N);
+                }
+            }
+            if (!gated || !er) {
+                auto gw = ops::expert_quant_view(gate3d, e, n_expert);
+                auto uw = ops::expert_quant_view(up3d, e, n_expert);
+                auto dw = ops::expert_quant_view(down3d, e, n_expert);
+                if (!gw || !uw || !dw) continue;
+                auto g = ops::matmul_transB(th, gw);
+                auto u = ops::matmul_transB(th, uw);
+                gated = ops::silu_multiply(g, u);
+                er = ops::matmul_transB(gated, dw);
+            }
 #ifdef USE_CUDA
             if (on_cuda) {
                 // 设备端加权累加: expert_out[s,:] += w * er

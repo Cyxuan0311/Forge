@@ -203,6 +203,16 @@ add_executable(forge-fused-attn-postnorm-test test_fused_attn_postnorm_iq3_s.cpp
 forge_link_native(forge-fused-attn-postnorm-test)
 add_test(NAME fused-attn-postnorm COMMAND forge-fused-attn-postnorm-test)
 
+# MiniCPM5-MoE architecture registration.
+add_executable(forge-minicpm5-reg-test test_minicpm5_registration.cpp)
+forge_link_native(forge-minicpm5-reg-test)
+add_test(NAME minicpm5-registration COMMAND forge-minicpm5-reg-test)
+
+# Pre-repacked Q4_K/Q6_K expert GEMV parity.
+add_executable(forge-prepacked-gemv-test test_prepacked_gemv.cpp)
+forge_link_native(forge-prepacked-gemv-test)
+add_test(NAME prepacked-gemv COMMAND forge-prepacked-gemv-test)
+
 # Native FP16/BF16 weight GEMV on CPU. The F16/BF16 models used to be expanded
 # to FP32 at load, doubling per-token memory traffic; this pins the in-register
 # widening that replaces it, including the K tail and the bf16-is-a-shift rule.

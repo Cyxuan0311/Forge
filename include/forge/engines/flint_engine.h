@@ -12,6 +12,11 @@
 //       TransformerEngine 基类的 per-layer 实现。MoE 无分组路由
 //       (moe_group_count=0): sigmoid 门控 + 可选 top-k 权重归一 + scale。
 
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
 #include <vector>
 
 #include "forge/engines/transformer_engine.h"
@@ -44,6 +49,20 @@ private:
     TensorPtr apply_dense_ffn(const TensorPtr& x, const LayerExecutionContext& lctx);
     TensorPtr apply_moe_ffn(const TensorPtr& x, const LayerExecutionContext& lctx);
 
+    struct PrepackedExperts {
+        bool valid = false;
+        DataType down_dtype = DataType::FP32;
+        int K = 0, N = 0;              // gate/up: [N, K]
+        int down_K = 0, down_N = 0;    // down:    [down_N, down_K]
+        int n_expert = 0;
+        TensorPtr gate_w, up_w, down_w;
+        std::mutex mutex;              // guards lazy pointer fills only
+        std::unique_ptr<std::atomic<const uint8_t*>[]> gate, up, down;
+    };
+    std::shared_ptr<PrepackedExperts> get_prepacked_experts(const LayerWeights& lw,
+                                                            int layer_idx);
+    bool ensure_prepacked_expert(const std::shared_ptr<PrepackedExperts>& cache, int e);
+
     // ---- 批量 decode(paged)支持 ----
     bool batch_decode_supported(const ModelConfig& cfg) const override;
     // 惰性构建 [num_layers, num_heads] FP32 CUDA sinks 表(decode 入口图外
@@ -62,6 +81,9 @@ private:
         TensorPtr expert_out;                   // device [seq, hidden]
     };
     MoeCudaScratch moe_;
+
+    std::mutex prepack_mutex_;
+    std::unordered_map<int, std::shared_ptr<PrepackedExperts>> prepack_cache_;
 };
 
 }  // namespace forge

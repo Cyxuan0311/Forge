@@ -134,6 +134,14 @@ TensorPtr matmul_transB_fused_attn_proj_postnorm_residual_iq3_s(
 TensorPtr matmul_transB_fused_ffn_up_q4_k_repacked(const TensorPtr& input,
                                                     const TensorPtr& w_gate, const TensorPtr& w_up);
 
+// pre-repacked expert variants: pointers come from ops::get_repacked_q4_K/q6_K
+// and must stay alive for the lifetime of the model. Avoids per-token cache
+// lookup/fingerprint in MoE decode hot loops.
+TensorPtr matmul_transB_prepacked_q4_k(const TensorPtr& input, const uint8_t* w_repacked, int K,
+                                       int N);
+TensorPtr matmul_transB_prepacked_q6_k(const TensorPtr& input, const uint8_t* w_repacked, int K,
+                                       int N);
+
 TensorPtr matmul_transB_fused_ffn_up_q4_k(const TensorPtr& input, const TensorPtr& w_gate,
                                           const TensorPtr& w_up);
 

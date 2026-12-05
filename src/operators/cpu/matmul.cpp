@@ -2314,6 +2314,38 @@ TensorPtr matmul_transB_fused_ffn_up_q4_k_repacked(const TensorPtr& input,
 #endif
 }
 
+TensorPtr matmul_transB_prepacked_q4_k(const TensorPtr& input, const uint8_t* w_repacked, int K,
+                                       int N) {
+#ifdef USE_AVX2
+    if (!w_repacked || input->shape()[0] != 1) return nullptr;
+    auto out = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, N},
+                                        DeviceType::CPU);
+    PERF_SCOPE("matmul_transB/q4_k_gemm_8x8_repacked");
+    cpu::gemv_q4_K_8x8_q8_K_avx2(static_cast<const float*>(input->data()), w_repacked,
+                                 static_cast<float*>(out->data()), K, N);
+    return out;
+#else
+    (void)input; (void)w_repacked; (void)K; (void)N;
+    return nullptr;
+#endif
+}
+
+TensorPtr matmul_transB_prepacked_q6_k(const TensorPtr& input, const uint8_t* w_repacked, int K,
+                                       int N) {
+#ifdef USE_AVX2
+    if (!w_repacked || input->shape()[0] != 1) return nullptr;
+    auto out = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, N},
+                                        DeviceType::CPU);
+    PERF_SCOPE("matmul_transB/q6_k_gemm_8x8_repacked");
+    cpu::gemv_q6_K_8x8_q8_K_avx2(static_cast<const float*>(input->data()), w_repacked,
+                                 static_cast<float*>(out->data()), K, N);
+    return out;
+#else
+    (void)input; (void)w_repacked; (void)K; (void)N;
+    return nullptr;
+#endif
+}
+
 TensorPtr matmul_transB_fused_ffn_up_q4_k(const TensorPtr& input, const TensorPtr& w_gate,
                                           const TensorPtr& w_up) {
     if (input->ndim() != 2 || w_gate->ndim() != 2 || w_up->ndim() != 2)
