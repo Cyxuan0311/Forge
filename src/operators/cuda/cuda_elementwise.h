@@ -12,6 +12,10 @@ namespace cuda {
 void launch_add_bias(const float* data, const float* bias, float* out, int n,
                      cudaStream_t stream);
 
+// Row-broadcast bias: out[r, c] = data[r, c] + bias[c], one launch.
+void launch_add_bias_row(const float* data, const float* bias, float* out, int rows, int cols,
+                         cudaStream_t stream);
+
 void launch_multiply(const float* a, const float* b, float* out, int n, cudaStream_t stream);
 
 // In-place elementwise helpers shared by inference and TTS codec kernels.

@@ -229,6 +229,14 @@ bool ServerState::load(const ServerOptions& opt, std::string& error) {
             // did not, so Qwen3-VL requests failed the projection check with
             // "vision projection_dim (0) != model hidden_dim (2560)".
             vis_cfg.projection_dim = model_->config().hidden_dim;
+            // Cap the ViT input grid. The Qwen3-VL mmproj is trained at 768
+            // (48x48 patches = 2304 patch tokens, 576 after the 2x2 merge);
+            // 640 gives 40x40 -> 400 tokens, which trims the ViT blocks and the
+            // image-token prefill that dominates a cache hit. The learned
+            // position table is bilinearly resampled for the smaller grid in
+            // Qwen3VLViTEncoder::add_position_embedding().
+            if (vis_cfg.image_size > 640)
+                vis_cfg.image_size = 640;
             vision_ = VisionEncoderRegistry::instance().create(vis_arch).release();
             if (!vision_) {
                 std::cerr << "Warning: no vision encoder registered for arch '" << vis_arch
@@ -1455,6 +1463,17 @@ ChatCompletionResult ServerState::chat_completion(
             for (const auto& im : m.images) all_images.push_back(im);
         if (vision_ && !all_images.empty()) {
             mm_embeddings = build_mm_embeddings(prompt_ids, all_images);
+            // Hand the tower's device weights (~792 MB for a 4B model) back to
+            // the allocator when the configured context is long enough that
+            // they no longer fit beside the KV cache. Measured on a 6 GB card:
+            // at -c 8192 the resident tower pushed the LLM weights out of VRAM,
+            // so the following prefill re-read them from host and ran 2.4x
+            // slower (4213 ms vs 1761 ms for 412 tokens); at -c 4096 there is
+            // enough room and releasing only costs a re-stage, so it stays
+            // resident. Host masters are kept: a later image that misses the
+            // embedding cache re-stages transparently.
+            if (kv_capacity >= 8192)
+                vision_->release_device_weights();
             multimodal = true;
             std::cout << "[server] multimodal: injected " << all_images.size()
                       << " image(s) through the vision encoder\n";

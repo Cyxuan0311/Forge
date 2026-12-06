@@ -26,6 +26,30 @@ void launch_add_bias(const float* data, const float* bias, float* out, int n, cu
     add_bias_kernel<<<blocks, threads, 0, stream>>>(data, bias, out, n);
 }
 
+// Row-broadcast variant: out[r, c] = data[r, c] + bias[c]. One launch for the
+// whole [rows, cols] matrix instead of a per-row add_bias launch, which the
+// vision tower needs (1600 rows x 4 GEMMs x 24 blocks would otherwise be ~150k
+// launches per image).
+__global__ void add_bias_row_kernel(const float* data, const float* bias, float* out, long long rows,
+                                    int cols) {
+    long long idx = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    long long total = rows * cols;
+    if (idx < total) {
+        int c = static_cast<int>(idx % cols);
+        out[idx] = data[idx] + bias[c];
+    }
+}
+
+void launch_add_bias_row(const float* data, const float* bias, float* out, int rows, int cols,
+                         cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
+    long long total = static_cast<long long>(rows) * cols;
+    int threads = 256;
+    long long blocks = (total + threads - 1) / threads;
+    add_bias_row_kernel<<<static_cast<unsigned int>(blocks), threads, 0, stream>>>(
+        data, bias, out, rows, cols);
+}
+
 __global__ void multiply_kernel(const float* a, const float* b, float* out, int n) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx < n) {

@@ -494,8 +494,14 @@ void cuda_apply_bias(const TensorPtr& out, const TensorPtr& bias, int M, int N) 
 
     if (bias->ndim() == 1) {
         int bias_size = static_cast<int>(bias->shape()[0]);
-        for (int m = 0; m < M; ++m) {
-            cuda::launch_add_bias(o_data + m * N, bias_data, o_data + m * N, bias_size);
+        if (bias_size == N) {
+            // Single launch for the whole matrix (prefill shapes reach thousands
+            // of rows; the per-row loop was one kernel launch per row).
+            cuda::launch_add_bias_row(o_data, bias_data, o_data, M, N);
+        } else {
+            for (int m = 0; m < M; ++m) {
+                cuda::launch_add_bias(o_data + m * N, bias_data, o_data + m * N, bias_size);
+            }
         }
     } else {
         int total = static_cast<int>(out->numel());

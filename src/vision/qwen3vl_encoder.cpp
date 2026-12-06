@@ -187,8 +187,34 @@ void Qwen3VLViTEncoder::prepare_weights(DeviceType dev) {
     cached_patch_b_ = dequant_to_fp32_cpu(weights_.patch_embd_bias);
     cached_pos_embd_ = dequant_to_fp32_cpu(weights_.position_embd_weight);
 
+    // Transpose both conv matrices [embed][K] -> [K][embed] once. The original
+    // per-output stride-K gather measured ~0.95 s/image at 640 on a 16-core
+    // host; contiguous rows bring the same math down to ~20 ms.
+    auto transpose_patch = [&](const TensorPtr& src) -> TensorPtr {
+        if (!src)
+            return nullptr;
+        const int64_t D = config_.embedding_length;
+        const int64_t K = 3 * static_cast<int64_t>(config_.patch_size) * config_.patch_size;
+        if (src->dtype() != DataType::FP32 || src->numel() != D * K)
+            return nullptr;  // unexpected layout: patch_embedding keeps the strided path
+        auto t = std::make_shared<Tensor>(DataType::FP32,
+                                          std::vector<int64_t>{K, D}, DeviceType::CPU);
+        const float* s = static_cast<const float*>(src->data());
+        float* o = static_cast<float*>(t->data());
+        forge::cpu::parallel_for_chunks(static_cast<int>(K), 1, [&](int k0, int k1) {
+            for (int k = k0; k < k1; ++k) {
+                const float* col = s + k;
+                float* row = o + static_cast<size_t>(k) * D;
+                for (int64_t d = 0; d < D; ++d) row[d] = col[d * K];
+            }
+        });
+        return t;
+    };
+    cached_patch_w0_t_ = transpose_patch(cached_patch_w0_);
+    cached_patch_w1_t_ = transpose_patch(cached_patch_w1_);
+
     // Post-LN and the projector biases are FP32 already; the two projector
-    // matrices stay FP16 masters and are materialized per image in project().
+    // matrices stay FP16 masters and feed matmul_transB directly on CUDA.
     pst_ln_w_ = stage_native(weights_.post_ln_weight);
     pst_ln_b_ = stage_native(weights_.post_ln_bias);
     mm0_b_ = stage_native(weights_.mm0_bias);
@@ -203,6 +229,36 @@ void Qwen3VLViTEncoder::prepare_weights(DeviceType dev) {
     weights_device_ = dev;
     weights_prepared_ = true;
     loaded_block_ = -1;
+}
+
+// Drop the device staging so the LLM can reclaim the VRAM between image
+// requests. weights_ keeps the host masters, and the CPU-only caches
+// (patch/position embeddings, their transposed forms) cost no VRAM, so only the
+// device tensors are cleared. prepare_weights() re-stages on the next encode().
+void Qwen3VLViTEncoder::release_device_weights() {
+    if (!weights_prepared_)
+        return;
+    cached_layers_.clear();  // vector<ViTLayerWeights> holds only device tensors
+    cached_deepstack_.clear();
+    pst_ln_w_.reset();
+    pst_ln_b_.reset();
+    mm0_master_.reset();
+    mm2_master_.reset();
+    mm0_b_.reset();
+    mm2_b_.reset();
+    scratch_qkv_.reset();
+    scratch_out_.reset();
+    scratch_ffn_up_.reset();
+    scratch_ffn_down_.reset();
+    scratch_q_.reset();
+    scratch_k_.reset();
+    scratch_v_.reset();
+    scratch_mm0_.reset();
+    scratch_mm2_.reset();
+    active_layer_ = ViTLayerWeights{};
+    loaded_block_ = -1;
+    weights_prepared_ = false;
+    weights_device_ = DeviceType::CPU;
 }
 
 // Materialize `master` (FP16, resident) as an FP32 tensor on `dev`, reusing
@@ -259,13 +315,28 @@ const ViTLayerWeights& Qwen3VLViTEncoder::load_block(int i, DeviceType dev) {
     dst.ffn_up_bias = src.ffn_up_bias;
     dst.ffn_down_bias = src.ffn_down_bias;
 
-    dst.attn_qkv_weight = fp32_from_master(src.attn_qkv_weight, scratch_qkv_, dev);
-    dst.attn_out_weight = fp32_from_master(src.attn_out_weight, scratch_out_, dev);
-    dst.ffn_up_weight = fp32_from_master(src.ffn_up_weight, scratch_ffn_up_, dev);
-    dst.ffn_down_weight = fp32_from_master(src.ffn_down_weight, scratch_ffn_down_, dev);
-    dst.attn_q_weight = fp32_from_master(src.attn_q_weight, scratch_q_, dev);
-    dst.attn_k_weight = fp32_from_master(src.attn_k_weight, scratch_k_, dev);
-    dst.attn_v_weight = fp32_from_master(src.attn_v_weight, scratch_v_, dev);
+    // On CUDA, hand matmul_transB the resident FP16 masters directly: the
+    // FP32-activation x FP16-weight route narrows A and runs a Tensor Core GEMM
+    // with FP32 accumulate (cuda_matmul_transB), whereas materializing FP32
+    // copies here kept the whole tower on the FP32 SIMT path (the startup log's
+    // "not_tc_eligible"). The CPU fallback still needs the FP32 copies.
+    if (dev == DeviceType::CUDA) {
+        dst.attn_qkv_weight = src.attn_qkv_weight;
+        dst.attn_out_weight = src.attn_out_weight;
+        dst.ffn_up_weight = src.ffn_up_weight;
+        dst.ffn_down_weight = src.ffn_down_weight;
+        dst.attn_q_weight = src.attn_q_weight;
+        dst.attn_k_weight = src.attn_k_weight;
+        dst.attn_v_weight = src.attn_v_weight;
+    } else {
+        dst.attn_qkv_weight = fp32_from_master(src.attn_qkv_weight, scratch_qkv_, dev);
+        dst.attn_out_weight = fp32_from_master(src.attn_out_weight, scratch_out_, dev);
+        dst.ffn_up_weight = fp32_from_master(src.ffn_up_weight, scratch_ffn_up_, dev);
+        dst.ffn_down_weight = fp32_from_master(src.ffn_down_weight, scratch_ffn_down_, dev);
+        dst.attn_q_weight = fp32_from_master(src.attn_q_weight, scratch_q_, dev);
+        dst.attn_k_weight = fp32_from_master(src.attn_k_weight, scratch_k_, dev);
+        dst.attn_v_weight = fp32_from_master(src.attn_v_weight, scratch_v_, dev);
+    }
 
     loaded_block_ = i;
     return dst;
@@ -344,6 +415,13 @@ TensorPtr Qwen3VLViTEncoder::patch_embedding(const TensorPtr& pixel_values) {
     if (cached_patch_w1_) {
         w1_data = static_cast<const float*>(cached_patch_w1_->data());
     }
+    // Contiguous [K][embed] copies (see prepare_weights); preferred when present.
+    const float* w0t = cached_patch_w0_t_
+                           ? static_cast<const float*>(cached_patch_w0_t_->data())
+                           : nullptr;
+    const float* w1t = cached_patch_w1_t_
+                           ? static_cast<const float*>(cached_patch_w1_t_->data())
+                           : nullptr;
 
     // Bias
     std::vector<float> bias(embed_dim, 0.0f);
@@ -370,12 +448,18 @@ TensorPtr Qwen3VLViTEncoder::patch_embedding(const TensorPtr& pixel_values) {
                     for (int c = 0; c < 3; ++c) {
                         float pixel_val = px[c * img_size * img_size + img_y * img_size + img_x];
                         int kv_idx = c * ps * ps + dy * ps + dx;
-                        if (w0_data) {
+                        if (w0t) {
+                            const float* wr = w0t + static_cast<size_t>(kv_idx) * embed_dim;
+                            for (int d = 0; d < embed_dim; ++d) patch_out[d] += pixel_val * wr[d];
+                        } else if (w0_data) {
                             for (int d = 0; d < embed_dim; ++d) {
                                 patch_out[d] += pixel_val * w0_data[d * 3 * ps * ps + kv_idx];
                             }
                         }
-                        if (w1_data) {
+                        if (w1t) {
+                            const float* wr = w1t + static_cast<size_t>(kv_idx) * embed_dim;
+                            for (int d = 0; d < embed_dim; ++d) patch_out[d] += pixel_val * wr[d];
+                        } else if (w1_data) {
                             for (int d = 0; d < embed_dim; ++d) {
                                 patch_out[d] += pixel_val * w1_data[d * 3 * ps * ps + kv_idx];
                             }
@@ -454,30 +538,68 @@ TensorPtr Qwen3VLViTEncoder::add_position_embedding(const TensorPtr& patches, in
 
     // Determine if position embedding is [dim, max_patches] or [max_patches, dim]
     bool transposed = (pos_shape.size() == 2 && pos_shape[0] == dim);
+    int max_patches = transposed ? static_cast<int>(pos_shape[1])
+                                 : static_cast<int>(pos_total / std::max<int64_t>(dim, 1));
 
-    if (transposed) {
-        // [dim, max_patches] — each column is a position's embedding
-        int max_patches = static_cast<int>(pos_shape[1]);
-        forge::cpu::parallel_for_chunks(num_patches, 1, [&](int i0, int i1) {
-            for (int i = i0; i < i1; ++i) {
+    // The table is a base_grid x base_grid map (48x48 for the 768-trained
+    // mmproj). When the encoder runs a smaller grid -- server caps the input at
+    // 640 -> 40x40 -- resample that map bilinearly instead of truncating it to
+    // the first nx*ny entries, which would give each patch the embedding of an
+    // unrelated position. g == base_grid keeps the exact-index behavior.
+    const int base_grid = static_cast<int>(std::lround(std::sqrt(static_cast<double>(max_patches))));
+    const bool resample = (nx == ny && base_grid > 0 && base_grid * base_grid == max_patches &&
+                           nx != base_grid);
+
+    forge::cpu::parallel_for_chunks(num_patches, 1, [&](int i0, int i1) {
+        for (int i = i0; i < i1; ++i) {
+            float* row = h_data + i * dim;
+            if (!resample) {
                 int pos_idx = std::min(i, max_patches - 1);
                 for (int d = 0; d < dim; ++d) {
-                    h_data[i * dim + d] += pd[d * max_patches + pos_idx];
+                    row[d] += transposed ? pd[static_cast<size_t>(d) * max_patches + pos_idx]
+                                         : pd[static_cast<size_t>(pos_idx) * dim + d];
                 }
+                continue;
             }
-        });
-    } else {
-        // [max_patches, dim] — standard row-major
-        int max_patches = static_cast<int>(pos_total / dim);
-        forge::cpu::parallel_for_chunks(num_patches, 1, [&](int i0, int i1) {
-            for (int i = i0; i < i1; ++i) {
-                int pos_idx = std::min(i, max_patches - 1);
-                for (int d = 0; d < dim; ++d) {
-                    h_data[i * dim + d] += pd[pos_idx * dim + d];
+
+            // Pixel-center mapping (align_corners=false) from the target grid to
+            // the table grid; index layout matches spatial_merge's orig_idx.
+            const int gx = i / ny;
+            const int gy = i % ny;
+            float sx = (gx + 0.5f) * base_grid / nx - 0.5f;
+            float sy = (gy + 0.5f) * base_grid / ny - 0.5f;
+            int x0 = static_cast<int>(std::floor(sx));
+            int y0 = static_cast<int>(std::floor(sy));
+            float fx = sx - x0;
+            float fy = sy - y0;
+            int x1 = std::min(std::max(x0 + 1, 0), base_grid - 1);
+            int y1 = std::min(std::max(y0 + 1, 0), base_grid - 1);
+            x0 = std::min(std::max(x0, 0), base_grid - 1);
+            y0 = std::min(std::max(y0, 0), base_grid - 1);
+            const int i00 = x0 * base_grid + y0;
+            const int i01 = x0 * base_grid + y1;
+            const int i10 = x1 * base_grid + y0;
+            const int i11 = x1 * base_grid + y1;
+            const float w00 = (1.0f - fx) * (1.0f - fy);
+            const float w01 = (1.0f - fx) * fy;
+            const float w10 = fx * (1.0f - fy);
+            const float w11 = fx * fy;
+
+            for (int d = 0; d < dim; ++d) {
+                float v;
+                if (transposed) {
+                    const float* col = pd + static_cast<size_t>(d) * max_patches;
+                    v = col[i00] * w00 + col[i01] * w01 + col[i10] * w10 + col[i11] * w11;
+                } else {
+                    v = pd[static_cast<size_t>(i00) * dim + d] * w00 +
+                        pd[static_cast<size_t>(i01) * dim + d] * w01 +
+                        pd[static_cast<size_t>(i10) * dim + d] * w10 +
+                        pd[static_cast<size_t>(i11) * dim + d] * w11;
                 }
+                row[d] += v;
             }
-        });
-    }
+        }
+    });
     return patches;
 }
 
@@ -791,12 +913,17 @@ TensorPtr Qwen3VLViTEncoder::project(const TensorPtr& hidden, int num_patches, i
         }
     });
 
-    // mm projector: mm.0 (GELU) + mm.2. The matrices are FP16 masters staged in
-    // prepare_weights; their FP32 forms are materialized here, once per image,
-    // rather than held resident (~104 MB for the 4B tower).
+    // mm projector: mm.0 (GELU) + mm.2. Same policy as the ViT blocks: on CUDA
+    // the FP16 masters go straight into the Tensor Core route, so no per-image
+    // FP32 materialization (~104 MB of conversion traffic per image) happens.
+    // The host fallback converts them to FP32 for the CPU GEMM path.
     auto h = to_device(concat_tokens, dev);
-    auto mm0_w = fp32_from_master(mm0_master_, scratch_mm0_, dev);
-    auto mm2_w = fp32_from_master(mm2_master_, scratch_mm2_, dev);
+    TensorPtr mm0_w = mm0_master_;
+    TensorPtr mm2_w = mm2_master_;
+    if (dev != DeviceType::CUDA) {
+        mm0_w = fp32_from_master(mm0_master_, scratch_mm0_, dev);
+        mm2_w = fp32_from_master(mm2_master_, scratch_mm2_, dev);
+    }
     if (mm0_w && mm2_w) {
         auto up = ops::matmul_transB(h, mm0_w, mm0_b_);
         up = ops::gelu(up);

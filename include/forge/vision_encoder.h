@@ -152,6 +152,12 @@ public:
 
     virtual const VisionConfig& config() const = 0;
     virtual std::string name() const = 0;
+
+    // Drop any device-resident weight staging. Host masters stay intact, so the
+    // next encode() re-stages transparently. Used by the server to hand VRAM
+    // back between image requests: on a 6 GB card the tower's ~792 MB residency
+    // is what pushes the LLM weights out of VRAM at long context.
+    virtual void release_device_weights() {}
 };
 
 // ============================================================================
@@ -234,6 +240,8 @@ public:
     const VisionConfig& config() const override { return config_; }
     std::string name() const override { return "qwen3vl"; }
 
+    void release_device_weights() override;
+
 private:
     // Preprocess raw image -> normalized [3, H, W]
     TensorPtr preprocess(const float* rgb_data, int width, int height, int channels) const;
@@ -300,6 +308,9 @@ private:
     TensorPtr scratch_q_, scratch_k_, scratch_v_;
     TensorPtr cached_pos_embd_;
     TensorPtr cached_patch_w0_, cached_patch_w1_, cached_patch_b_;
+    // Same conv weights transposed to [3*patch^2][embed], so the per-patch
+    // accumulation walks contiguous rows instead of a stride-3*patch^2 gather.
+    TensorPtr cached_patch_w0_t_, cached_patch_w1_t_;
     // cached mm projector: FP16 masters + FP32 biases, FP32 matrices staged
     // per image (see project()).
     TensorPtr mm0_master_, mm2_master_, mm0_b_, mm2_b_;

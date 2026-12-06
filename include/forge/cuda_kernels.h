@@ -603,6 +603,11 @@ void launch_dequant_q4_0_kv(const void* q_key, const void* q_value, float* key_o
 void launch_add_bias(const float* data, const float* bias, float* out, int n,
                      cudaStream_t stream = 0);
 
+// Row-broadcast bias: out[r, c] = data[r, c] + bias[c], one launch for the whole
+// [rows, cols] matrix.
+void launch_add_bias_row(const float* data, const float* bias, float* out, int rows, int cols,
+                         cudaStream_t stream = 0);
+
 void launch_multiply(const float* a, const float* b, float* out, int n, cudaStream_t stream = 0);
 
 void launch_scale(float* data, float s, int n, cudaStream_t stream = 0);
