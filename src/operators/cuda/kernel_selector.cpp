@@ -380,7 +380,17 @@ KernelVariant select_matmul(const KernelProblem& p) {
     //   * TensorCore  — dequantize the whole B to FP16 once, then a cuBLAS FP16
     //                    GEMM with FP32 accumulate on sm80+ Tensor Cores.
     const bool sm80_plus = effective_sm_arch(p) >= 80;
-    if (sm80_plus && prefer_tensor_core(p.M, p.dtype))
+    // A whole-weight FP16 dequant only pays off for moderate matrices; its
+    // grow-only scratch stays resident for the rest of the forward. The tied
+    // vocab embedding (e.g. 151936 x 2560) would need ~780 MB for a single
+    // logits GEMM, which at long context squeezes the activation buffers the
+    // FFN TensorCore path needs and makes prefill thrash. Keep such weights on
+    // MMQ, which reads the quantized matrix directly.
+    constexpr size_t kMaxWholeDequantBytes = 256ULL * 1024 * 1024;
+    const size_t b_fp16_bytes = static_cast<size_t>(p.N) * static_cast<size_t>(p.K) *
+                                sizeof(uint16_t);
+    const bool dequant_worthwhile = b_fp16_bytes <= kMaxWholeDequantBytes;
+    if (sm80_plus && dequant_worthwhile && prefer_tensor_core(p.M, p.dtype))
         return KernelVariant::MMQ_TENSORCORE;
     if (p.dtype == DataType::PTQ1_0 && std::getenv("FORGE_NO_PTQ1_MMQ"))
         return KernelVariant::MATMUL_BATCH_GEMV;

@@ -14,10 +14,14 @@
 // static definition, leaving the tables all-zeros here.  Define local static
 // copies for ALL I-quant GEMV kernels and upload the data from this TU.
 static __constant__ uint8_t  c_kmask_iq2xs[8];
-static __constant__ uint64_t c_iq2xxs_grid[256];
-static __constant__ uint64_t c_iq2s_grid[1024];
+// IQ2_XXS / IQ2_S grid tables are indexed by DATA (per-lane divergent): querying
+// them through __constant__ serializes the 32 distinct addresses of a warp.
+// Keep them in global memory instead (L1-resident, 2KB / 8KB); the decode GEMV
+// kernels additionally stage the table into shared memory.
+static __device__ uint64_t d_iq2xxs_grid[256];
+static __device__ uint64_t d_iq2s_grid[1024];
 static __constant__ uint32_t c_iq3s_grid[512];
-static __constant__ uint32_t c_iq3xxs_grid[256];
+static __device__ uint32_t d_iq3xxs_grid[256];
 static __constant__ uint64_t c_iq1s_grid[2048];
 
 // IQ1_M delta correction (matches llama.cpp IQ1M_DELTA = 0.125f).
@@ -41,13 +45,13 @@ static bool gemv_iq_tables_uploaded = false;
 static void ensure_gemv_iq_tables() {
     if (gemv_iq_tables_uploaded) return;
     cudaMemcpyToSymbol(c_kmask_iq2xs, h_kmask_iq2xs_gemv, sizeof(h_kmask_iq2xs_gemv));
-    cudaMemcpyToSymbol(c_iq2xxs_grid, forge::ops::iq2xxs_grid, sizeof(uint64_t) * 256);
-    cudaMemcpyToSymbol(c_iq2s_grid, forge::ops::iq2s_grid, sizeof(uint64_t) * 1024);
+    cudaMemcpyToSymbol(d_iq2xxs_grid, forge::ops::iq2xxs_grid, sizeof(uint64_t) * 256);
+    cudaMemcpyToSymbol(d_iq2s_grid, forge::ops::iq2s_grid, sizeof(uint64_t) * 1024);
     cudaMemcpyToSymbol(c_kvalues_iq4nl, forge::ops::kvalues_iq4nl, sizeof(int8_t) * 16);
     cudaMemcpyToSymbol(c_ksigns_iq2xs, h_ksigns_iq2xs_gemv, sizeof(h_ksigns_iq2xs_gemv));
     cudaMemcpyToSymbol(c_iq2xs_grid, forge::ops::iq2xs_grid, sizeof(uint64_t) * 512);
     cudaMemcpyToSymbol(c_iq3s_grid, forge::ops::iq3s_grid, sizeof(uint32_t) * 512);
-    cudaMemcpyToSymbol(c_iq3xxs_grid, forge::ops::iq3xxs_grid, sizeof(uint32_t) * 256);
+    cudaMemcpyToSymbol(d_iq3xxs_grid, forge::ops::iq3xxs_grid, sizeof(uint32_t) * 256);
     cudaMemcpyToSymbol(c_iq1s_grid, forge::ops::iq1s_grid, sizeof(uint64_t) * 2048);
     gemv_iq_tables_uploaded = true;
 }
@@ -488,21 +492,16 @@ __global__ void gemv_q3_k_q8_1_kernel(
     const int q8_stride_per_q3k = GEMV_QR3_K * GEMV_QI3_K / GEMV_QI8_1;  // = 8
 
     float sum = 0.0f;
-    int blocks_per_thread = (num_blocks_row + 31) / 32;
-
-    for (int b = 0; b < blocks_per_thread; ++b) {
-        int bi = b * 32 + lane;
-        if (bi >= num_blocks_row) break;
-
+    // Distribute (block, iqs) dot tasks across all 32 lanes. The legacy
+    // block-per-lane mapping left most lanes idle for small K (K=2048 → 8
+    // blocks → 24/32 lanes idle), making decode GEMV issue-bound.
+    const int tasks_per_block = GEMV_QI3_K;  // iqs step is 1
+    const int total_tasks = num_blocks_row * tasks_per_block;
+    for (int t = lane; t < total_tasks; t += 32) {
+        int bi = t / tasks_per_block;
+        int iqs = t % tasks_per_block;
         const block_q8_1_gemv* row_q8 = x_q8 + (size_t)bi * q8_stride_per_q3k;
-
-        // Iterate over iqs = 0..QI3_K-1 (0..15)
-        // Each call processes QR3_K * 4 = 16 elements
-        // QI3_K calls = 16 * 16 = 256 = Q3K_BE elements total
-#pragma unroll
-        for (int iqs = 0; iqs < GEMV_QI3_K; ++iqs) {
-            sum += vec_dot_q3_K_q8_1(row_ptr, row_q8, bi, iqs);
-        }
+        sum += vec_dot_q3_K_q8_1(row_ptr, row_q8, bi, iqs);
     }
 
     // Warp reduce
@@ -515,6 +514,157 @@ __global__ void gemv_q3_k_q8_1_kernel(
     if (lane == 0) out[warp_id] = sum;
 }
 
+// ---- Q3_K prepared-layout GEMV (decode, M=1) ----
+// The canonical 110-byte Q3_K block packs 16 six-bit scales into 12 bytes, so
+// every 16-element dot re-reads those bytes and re-does the nibble/extra-bit
+// unpack (~40 instructions per warp iteration). Profiling shows that makes the
+// Q3_K GEMV ~2x slower per byte than Q4_K/Q5_K/Q6_K (92 vs ~172 GB/s on the
+// same shape). Repacking each block to 114 bytes with the 16 scales pre-decoded
+// to int8 removes the unpack from the hot loop while keeping the weight values
+// bit-identical (same int8 scales, same 2-bit quants, same hmask, same fp16 d).
+// Layout: scales[16] | qs[64] | hmask[32] | d(2) -- every 2-byte access stays
+// 2-byte aligned because 114 is even. Only the decode GEMV uses this copy; the
+// canonical tensor is untouched for prefill/MMQ.
+namespace {
+
+constexpr int kQ3kGemvBS = 114;
+
+__global__ void q3k_gemv_repack_kernel(const uint8_t* __restrict__ src,
+                                       uint8_t* __restrict__ dst, int64_t nblocks) {
+    const int64_t b = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (b >= nblocks) return;
+    const uint8_t* in = src + b * 110;
+    uint8_t* out = dst + b * kQ3kGemvBS;
+#pragma unroll
+    for (int isc = 0; isc < 16; ++isc) {
+        const int lo = (in[96 + (isc & 7)] >> (4 * (isc >> 3))) & 0xF;
+        const int hi = ((in[104 + (isc & 3)] >> (2 * (isc >> 2))) & 3) << 4;
+        out[isc] = static_cast<uint8_t>(static_cast<int8_t>((lo | hi) - 32));
+    }
+    for (int i = 0; i < 64; i += 2) {
+        uint16_t t;
+        memcpy(&t, in + 32 + i, 2);
+        memcpy(out + 16 + i, &t, 2);
+    }
+    for (int i = 0; i < 32; i += 2) {
+        uint16_t t;
+        memcpy(&t, in + i, 2);
+        memcpy(out + 80 + i, &t, 2);
+    }
+    uint16_t d;
+    memcpy(&d, in + 108, 2);
+    memcpy(out + 112, &d, 2);
+}
+
+std::mutex g_q3k_prep_mu;
+std::unordered_map<const void*, void*> g_q3k_preps;
+size_t g_q3k_prep_bytes = 0;
+constexpr size_t kQ3kPrepCapBytes = size_t(768) << 20;
+
+// Returns the prepared copy for `weight` (2048/8192-column Q3_K tensors used by
+// the decode GEMV), building it on first use. Never allocates during graph
+// capture: the first eager decode step populates the cache, later replays hit.
+const void* q3k_gemv_prepared(const void* weight, size_t nblocks, cudaStream_t stream) {
+    static const bool enabled = (std::getenv("FORGE_NO_Q3K_PREP") == nullptr);
+    if (!enabled || !weight || nblocks == 0) return nullptr;
+    std::lock_guard<std::mutex> lock(g_q3k_prep_mu);
+    auto it = g_q3k_preps.find(weight);
+    if (it != g_q3k_preps.end()) return it->second;
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess &&
+        cap != cudaStreamCaptureStatusNone) {
+        return nullptr;
+    }
+    const size_t bytes = nblocks * kQ3kGemvBS;
+    if (g_q3k_prep_bytes + bytes > kQ3kPrepCapBytes) return nullptr;
+    void* buf = nullptr;
+    if (cudaMalloc(&buf, bytes) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return nullptr;
+    }
+    const int threads = 128;
+    const int64_t nb = static_cast<int64_t>(nblocks);
+    const unsigned grid = static_cast<unsigned>((nb + threads - 1) / threads);
+    q3k_gemv_repack_kernel<<<grid, threads, 0, stream>>>(
+        static_cast<const uint8_t*>(weight), static_cast<uint8_t*>(buf), nb);
+    if (cudaGetLastError() != cudaSuccess) {
+        cudaFree(buf);
+        (void)cudaGetLastError();
+        return nullptr;
+    }
+    g_q3k_preps.emplace(weight, buf);
+    g_q3k_prep_bytes += bytes;
+    return buf;
+}
+
+__device__ __forceinline__ float vec_dot_q3k_prep(const uint8_t* __restrict__ b,
+                                                  const block_q8_1_gemv* __restrict__ bq8_1,
+                                                  const int& iqs) {
+    const int bq8_offset = GEMV_QR3_K * (iqs / (GEMV_QI3_K / 2));
+    const int scale_offset = iqs - iqs % GEMV_QI8_1 + (iqs % GEMV_QI8_1) / (GEMV_QI8_1 / 2);
+
+    uint16_t d_bits;
+    memcpy(&d_bits, b + 112, 2);
+    const float d = __half2float(reinterpret_cast<const __half&>(d_bits));
+
+    const int vl = get_int_b2(b + 16, iqs);
+    const int vh = ~get_int_b2(b + 80, iqs % (GEMV_QI3_K / 2)) >> bq8_offset;
+
+    int u[GEMV_QR3_K];
+    float d8[GEMV_QR3_K];
+#pragma unroll
+    for (int i = 0; i < GEMV_QR3_K; ++i) {
+        u[i] = get_int_b4(bq8_1[bq8_offset + i].qs, iqs % GEMV_QI8_1);
+        d8[i] = bq8_1[bq8_offset + i].ds.x;
+    }
+
+    const int8_t* scales = reinterpret_cast<const int8_t*>(b);
+    float sumf = 0.0f;
+#pragma unroll
+    for (int i = 0; i < GEMV_QR3_K; ++i) {
+        const int sc = static_cast<int>(scales[scale_offset + 2 * i]);
+        const int vil = (vl >> (2 * i)) & 0x03030303;
+        const int vih = ((vh >> i) << 2) & 0x04040404;
+        const int vi = __vsubss4(vil, vih);
+        sumf += d8[i] * (forge_dp4a(vi, u[i], 0) * sc);
+    }
+    return d * sumf;
+}
+
+__global__ void gemv_q3k_prep_kernel(const block_q8_1_gemv* __restrict__ x_q8,
+                                     const uint8_t* __restrict__ q_weight,
+                                     float* __restrict__ out, int K, int N) {
+    constexpr int BE = 256;
+    int num_blocks_row = (K + BE - 1) / BE;
+
+    int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    int lane = threadIdx.x % 32;
+    if (warp_id >= N) return;
+
+    const uint8_t* row_ptr = q_weight + (size_t)warp_id * num_blocks_row * kQ3kGemvBS;
+    const int q8_stride = GEMV_QR3_K * GEMV_QI3_K / GEMV_QI8_1;
+
+    float sum = 0.0f;
+    const int tasks_per_block = GEMV_QI3_K;
+    const int total_tasks = num_blocks_row * tasks_per_block;
+    for (int t = lane; t < total_tasks; t += 32) {
+        int bi = t / tasks_per_block;
+        int iqs = t % tasks_per_block;
+        const block_q8_1_gemv* row_q8 = x_q8 + (size_t)bi * q8_stride;
+        sum += vec_dot_q3k_prep(row_ptr + (size_t)bi * kQ3kGemvBS, row_q8, iqs);
+    }
+
+    sum += __shfl_down_sync(0xFFFFFFFF, sum, 16);
+    sum += __shfl_down_sync(0xFFFFFFFF, sum, 8);
+    sum += __shfl_down_sync(0xFFFFFFFF, sum, 4);
+    sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
+    sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
+
+    if (lane == 0) out[warp_id] = sum;
+}
+
+}  // namespace
+
 void launch_gemv_q3_k_smem(const float* x, const void* q_weight, float* out,
                             int K, int N, cudaStream_t stream) {
     // Step 1: Quantize x to Q8_1 (shared-x slot aware; self-quantizes on miss)
@@ -524,8 +674,15 @@ void launch_gemv_q3_k_smem(const float* x, const void* q_weight, float* out,
     int warps_per_block = 8;
     int threads = warps_per_block * 32;
     int grid_blocks = (N + warps_per_block - 1) / warps_per_block;
-    gemv_q3_k_q8_1_kernel<<<grid_blocks, threads, 0, stream>>>(
-        x_q8, static_cast<const uint8_t*>(q_weight), out, K, N);
+    const int nb = (K + 255) / 256;
+    const void* prepared = q3k_gemv_prepared(q_weight, (size_t)N * nb, stream);
+    if (prepared) {
+        gemv_q3k_prep_kernel<<<grid_blocks, threads, 0, stream>>>(
+            x_q8, static_cast<const uint8_t*>(prepared), out, K, N);
+    } else {
+        gemv_q3_k_q8_1_kernel<<<grid_blocks, threads, 0, stream>>>(
+            x_q8, static_cast<const uint8_t*>(q_weight), out, K, N);
+    }
 }
 
 // ============================================================================
@@ -1890,15 +2047,15 @@ __global__ void gemv_q6_k_q8_1_kernel(
     if (warp_id >= N) return;
     const uint8_t* row_ptr = q_weight + (size_t)warp_id * num_blocks_row * BS;
     float sum = 0.0f;
-    int blocks_per_thread = (num_blocks_row + 31) / 32;
-    for (int b = 0; b < blocks_per_thread; ++b) {
-        int bi = b * 32 + lane;
-        if (bi >= num_blocks_row) break;
+    // Same lane-balancing as the Q4_K GEMV: K=2048 has only 8 Q6_K blocks, so
+    // the legacy block-per-lane loop used 8/32 lanes (issue-bound lm_head).
+    const int tasks_per_block = GEMV_QI6_K;  // iqs step is 1
+    const int total_tasks = num_blocks_row * tasks_per_block;
+    for (int t = lane; t < total_tasks; t += 32) {
+        int bi = t / tasks_per_block;
+        int iqs = t % tasks_per_block;
         const block_q8_1_gemv* row_q8 = x_q8 + (size_t)bi * q8_stride;
-#pragma unroll
-        for (int iqs = 0; iqs < GEMV_QI6_K; ++iqs) {
-            sum += vec_dot_q6_K_q8_1(row_ptr, row_q8, bi, iqs);
-        }
+        sum += vec_dot_q6_K_q8_1(row_ptr, row_q8, bi, iqs);
     }
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 16);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 8);
@@ -2408,7 +2565,7 @@ void launch_gemv_iq4_xs_q8_1_batch(const float* x, const void* q_weight, float* 
 
 static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(
     const void* __restrict__ vbq, const block_q8_1_gemv* __restrict__ bq8_1,
-    const int& kbx, const int& iqs)
+    const int& kbx, const int& iqs, const uint64_t* __restrict__ grid)
 {
     const uint8_t* bq2 = (const uint8_t*)vbq + kbx * 66;
 
@@ -2419,7 +2576,7 @@ static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(
     int sumi = 0;
 #pragma unroll
     for (int k0 = 0; k0 < 8; k0 += 2) {
-        const uint2 grid_pos = ((const uint2*)c_iq2xxs_grid)[aux8[k0 / 2]];
+        const uint2 grid_pos = ((const uint2*)grid)[aux8[k0 / 2]];
         const uint32_t signs = unpack_ksigns(aux32 >> (7 * k0 / 2));
 
         const int signs0 = __vcmpne4(signs & 0x08040201, 0);
@@ -2444,23 +2601,32 @@ __global__ void gemv_iq2_xxs_q8_1_kernel(
     const block_q8_1_gemv* __restrict__ x_q8,
     const uint8_t* __restrict__ q_weight, float* __restrict__ out, int K, int N)
 {
-    constexpr int BE = 256, BS = 66, QI = 16;
+    constexpr int BE = 256, BS = 66;
     int num_blocks_row = (K + BE - 1) / BE;
     const int q8_stride = 8;
+    // Data-dependent (divergent) grid lookup: __constant__ serializes a warp's
+    // 32 distinct addresses, so stage the 2KB table in shared memory first.
+    // Must run before the early return to keep __syncthreads uniform.
+    __shared__ uint64_t s_iq2xxs_grid[256];
+    for (int t = threadIdx.x; t < 256; t += blockDim.x)
+        s_iq2xxs_grid[t] = d_iq2xxs_grid[t];
+    __syncthreads();
+
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     int lane = threadIdx.x % 32;
     if (warp_id >= N) return;
     const uint8_t* row_ptr = q_weight + (size_t)warp_id * num_blocks_row * BS;
     float sum = 0.0f;
-    int blocks_per_thread = (num_blocks_row + 31) / 32;
-    for (int b = 0; b < blocks_per_thread; ++b) {
-        int bi = b * 32 + lane;
-        if (bi >= num_blocks_row) break;
+    // 8 vec_dot tasks per super-block (iqs = 0,2,..,14). Spread them over the
+    // warp as (bi, iqs): the 8 tasks of one block land on adjacent lanes so the
+    // block's 66 bytes are read in coalesced chunks. The old lane-per-block map
+    // put adjacent lanes 66B apart (~30 GB/s measured).
+    const int total_tasks = num_blocks_row * 8;
+    for (int t = lane; t < total_tasks; t += 32) {
+        const int bi = t >> 3;
+        const int iqs = (t & 7) * 2;
         const block_q8_1_gemv* row_q8 = x_q8 + (size_t)bi * q8_stride;
-#pragma unroll
-        for (int iqs = 0; iqs < QI; iqs += 2) {
-            sum += vec_dot_iq2_xxs_q8_1(row_ptr, row_q8, bi, iqs);
-        }
+        sum += vec_dot_iq2_xxs_q8_1(row_ptr, row_q8, bi, iqs, s_iq2xxs_grid);
     }
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 16);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 8);
@@ -2502,7 +2668,7 @@ __global__ void gemv_iq2_xxs_q8_1_batch_kernel(
         const block_q8_1_gemv* row_q8 = x_row + (size_t)bi * q8_stride;
 #pragma unroll
         for (int iqs = 0; iqs < QI; iqs += 2) {
-            sum += vec_dot_iq2_xxs_q8_1(w_row, row_q8, bi, iqs);
+            sum += vec_dot_iq2_xxs_q8_1(w_row, row_q8, bi, iqs, d_iq2xxs_grid);
         }
     }
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 16);
@@ -2537,7 +2703,7 @@ void launch_gemv_iq2_xxs_q8_1_batch(const float* x, const void* q_weight, float*
 
 static __device__ __forceinline__ float vec_dot_iq2_s_q8_1(
     const void* __restrict__ vbq, const block_q8_1_gemv* __restrict__ bq8_1,
-    const int& kbx, const int& iqs)
+    const int& kbx, const int& iqs, const uint64_t* __restrict__ grid)
 {
     const uint8_t* bq2 = (const uint8_t*)vbq + kbx * 82;
 
@@ -2554,7 +2720,7 @@ static __device__ __forceinline__ float vec_dot_iq2_s_q8_1(
     int sumi0 = 0, sumi1 = 0;
 #pragma unroll
     for (int l0 = 0; l0 < 8; l0 += 2) {
-        const int* grid_pos = (const int*)(c_iq2s_grid + (qs[l0 / 2] | ((qh << (8 - l0)) & 0x300)));
+        const int* grid_pos = (const int*)(grid + (qs[l0 / 2] | ((qh << (8 - l0)) & 0x300)));
 
         const int signs0 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x03) << 7) |
                                       ((signs_packed_8[l0 / 2] & 0x0C) << 21), 0);
@@ -2586,23 +2752,32 @@ __global__ void gemv_iq2_s_q8_1_kernel(
     const block_q8_1_gemv* __restrict__ x_q8,
     const uint8_t* __restrict__ q_weight, float* __restrict__ out, int K, int N)
 {
-    constexpr int BE = 256, BS = 82, QI = 16;
+    constexpr int BE = 256, BS = 82;
     int num_blocks_row = (K + BE - 1) / BE;
     const int q8_stride = 8;
+    // Data-dependent (divergent) grid lookup: __constant__ serializes a warp's
+    // 32 distinct addresses, so stage the 8KB table in shared memory first.
+    // Must run before the early return to keep __syncthreads uniform.
+    __shared__ uint64_t s_iq2s_grid[1024];
+    for (int t = threadIdx.x; t < 1024; t += blockDim.x)
+        s_iq2s_grid[t] = d_iq2s_grid[t];
+    __syncthreads();
+
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     int lane = threadIdx.x % 32;
     if (warp_id >= N) return;
     const uint8_t* row_ptr = q_weight + (size_t)warp_id * num_blocks_row * BS;
     float sum = 0.0f;
-    int blocks_per_thread = (num_blocks_row + 31) / 32;
-    for (int b = 0; b < blocks_per_thread; ++b) {
-        int bi = b * 32 + lane;
-        if (bi >= num_blocks_row) break;
+    // 8 vec_dot tasks per super-block (iqs = 0,2,..,14). Spread them over the
+    // warp as (bi, iqs): the 8 tasks of one block land on adjacent lanes so the
+    // block's 82 bytes are read in coalesced chunks. The old lane-per-block map
+    // put adjacent lanes 82B apart (~15 GB/s measured on the 4050).
+    const int total_tasks = num_blocks_row * 8;
+    for (int t = lane; t < total_tasks; t += 32) {
+        const int bi = t >> 3;
+        const int iqs = (t & 7) * 2;
         const block_q8_1_gemv* row_q8 = x_q8 + (size_t)bi * q8_stride;
-#pragma unroll
-        for (int iqs = 0; iqs < QI; iqs += 2) {
-            sum += vec_dot_iq2_s_q8_1(row_ptr, row_q8, bi, iqs);
-        }
+        sum += vec_dot_iq2_s_q8_1(row_ptr, row_q8, bi, iqs, s_iq2s_grid);
     }
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 16);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 8);
@@ -2644,7 +2819,7 @@ __global__ void gemv_iq2_s_q8_1_batch_kernel(
         const block_q8_1_gemv* row_q8 = x_row + (size_t)bi * q8_stride;
 #pragma unroll
         for (int iqs = 0; iqs < QI; iqs += 2) {
-            sum += vec_dot_iq2_s_q8_1(w_row, row_q8, bi, iqs);
+            sum += vec_dot_iq2_s_q8_1(w_row, row_q8, bi, iqs, d_iq2s_grid);
         }
     }
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 16);
@@ -2727,8 +2902,8 @@ __global__ void moe_expert_iq2_s_gateup_kernel(
             const block_q8_1_gemv* row_q8 = x_row + (size_t)bi * 8;
 #pragma unroll
             for (int iqs = 0; iqs < QI; iqs += 2) {
-                sg += vec_dot_iq2_s_q8_1(g_row, row_q8, bi, iqs);
-                su += vec_dot_iq2_s_q8_1(u_row, row_q8, bi, iqs);
+                sg += vec_dot_iq2_s_q8_1(g_row, row_q8, bi, iqs, d_iq2s_grid);
+                su += vec_dot_iq2_s_q8_1(u_row, row_q8, bi, iqs, d_iq2s_grid);
             }
         }
         sg += __shfl_down_sync(0xFFFFFFFF, sg, 16);
@@ -2790,7 +2965,7 @@ __global__ void moe_expert_iq2_s_down_kernel(
                 const block_q8_1_gemv* row_q8 = x_row + (size_t)bi * 8;
 #pragma unroll
                 for (int iqs = 0; iqs < QI; iqs += 2) {
-                    sd += vec_dot_iq2_s_q8_1(d_row, row_q8, bi, iqs);
+                    sd += vec_dot_iq2_s_q8_1(d_row, row_q8, bi, iqs, d_iq2s_grid);
                 }
             }
             sd += __shfl_down_sync(0xFFFFFFFF, sd, 16);
@@ -2904,7 +3079,7 @@ static inline int moe_rows_per_block_env() {
 // Forward decls: iq3_xxs / iq1_m definitions live further down in this TU.
 static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
     const void* __restrict__ vbq, const block_q8_1_gemv* __restrict__ bq8_1,
-    const int& kbx, const int& iqs);
+    const int& kbx, const int& iqs, const uint32_t* __restrict__ grid);
 static __device__ __forceinline__ float vec_dot_iq1_m_q8_1(
     const void* __restrict__ vbq, const block_q8_1_gemv* __restrict__ bq8_1,
     const int& kbx, const int& iqs);
@@ -2921,11 +3096,11 @@ __device__ __forceinline__ float moe_iq_vec_dot(
     const int& bi, const int& iqs)
 {
     if constexpr (DT == DataType::IQ2_XXS)
-        return vec_dot_iq2_xxs_q8_1(w_row, row_q8, bi, iqs);
+        return vec_dot_iq2_xxs_q8_1(w_row, row_q8, bi, iqs, d_iq2xxs_grid);
     else if constexpr (DT == DataType::IQ2_S)
-        return vec_dot_iq2_s_q8_1(w_row, row_q8, bi, iqs);
+        return vec_dot_iq2_s_q8_1(w_row, row_q8, bi, iqs, d_iq2s_grid);
     else if constexpr (DT == DataType::IQ3_XXS)
-        return vec_dot_iq3_xxs_q8_1(w_row, row_q8, bi, iqs);
+        return vec_dot_iq3_xxs_q8_1(w_row, row_q8, bi, iqs, d_iq3xxs_grid);
     else if constexpr (DT == DataType::IQ1_S)
         return vec_dot_iq1_s_q8_1(w_row, row_q8, bi, iqs);
     else if constexpr (DT == DataType::IQ4_XS)
@@ -3479,7 +3654,7 @@ void launch_gemv_iq3_s_q8_1_batch(const float* x, const void* q_weight, float* o
 
 static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
     const void* __restrict__ vbq, const block_q8_1_gemv* __restrict__ bq8_1,
-    const int& kbx, const int& iqs)
+    const int& kbx, const int& iqs, const uint32_t* __restrict__ grid)
 {
     const uint8_t* bq3 = (const uint8_t*)vbq + kbx * 98;
     const int2 q3_packed = make_int2(get_int_b2(bq3 + 2, iqs),
@@ -3490,8 +3665,8 @@ static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
     int sumi = 0;
 #pragma unroll
     for (int l0 = 0; l0 < 8; l0 += 2) {
-        const int2 grid_pos = make_int2(c_iq3xxs_grid[q3[l0 + 0]],
-                                        c_iq3xxs_grid[q3[l0 + 1]]);
+        const int2 grid_pos = make_int2((int)grid[q3[l0 + 0]],
+                                        (int)grid[q3[l0 + 1]]);
         const uint32_t signs = unpack_ksigns(aux32 >> (7 * l0 / 2));
         const int signs0 = __vcmpne4(signs & 0x08040201, 0);
         const int grid_l = __vsub4(grid_pos.x ^ signs0, signs0);
@@ -3513,23 +3688,30 @@ __global__ void gemv_iq3_xxs_q8_1_kernel(
     const block_q8_1_gemv* __restrict__ x_q8,
     const uint8_t* __restrict__ q_weight, float* __restrict__ out, int K, int N)
 {
-    constexpr int BE = 256, BS = 98, QI = 16;
+    constexpr int BE = 256, BS = 98;
     int num_blocks_row = (K + BE - 1) / BE;
     const int q8_stride = 8;
+    // Data-dependent (divergent) grid lookup: __constant__ serializes a warp's
+    // 32 distinct addresses, so stage the 1KB table in shared memory first.
+    // Must run before the early return to keep __syncthreads uniform.
+    __shared__ uint32_t s_iq3xxs_grid[256];
+    for (int t = threadIdx.x; t < 256; t += blockDim.x)
+        s_iq3xxs_grid[t] = d_iq3xxs_grid[t];
+    __syncthreads();
+
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     int lane = threadIdx.x % 32;
     if (warp_id >= N) return;
     const uint8_t* row_ptr = q_weight + (size_t)warp_id * num_blocks_row * BS;
     float sum = 0.0f;
-    int blocks_per_thread = (num_blocks_row + 31) / 32;
-    for (int b = 0; b < blocks_per_thread; ++b) {
-        int bi = b * 32 + lane;
-        if (bi >= num_blocks_row) break;
+    // 8 vec_dot tasks per super-block (iqs = 0,2,..,14), spread over the warp
+    // as (bi, iqs) so one block's 98 bytes are read in coalesced chunks.
+    const int total_tasks = num_blocks_row * 8;
+    for (int t = lane; t < total_tasks; t += 32) {
+        const int bi = t >> 3;
+        const int iqs = (t & 7) * 2;
         const block_q8_1_gemv* row_q8 = x_q8 + (size_t)bi * q8_stride;
-#pragma unroll
-        for (int iqs = 0; iqs < QI; iqs += 2) {
-            sum += vec_dot_iq3_xxs_q8_1(row_ptr, row_q8, bi, iqs);
-        }
+        sum += vec_dot_iq3_xxs_q8_1(row_ptr, row_q8, bi, iqs, s_iq3xxs_grid);
     }
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 16);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 8);
@@ -3571,7 +3753,7 @@ __global__ void gemv_iq3_xxs_q8_1_batch_kernel(
         const block_q8_1_gemv* row_q8 = x_row + (size_t)bi * q8_stride;
 #pragma unroll
         for (int iqs = 0; iqs < QI; iqs += 2) {
-            sum += vec_dot_iq3_xxs_q8_1(w_row, row_q8, bi, iqs);
+            sum += vec_dot_iq3_xxs_q8_1(w_row, row_q8, bi, iqs, d_iq3xxs_grid);
         }
     }
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 16);
