@@ -410,8 +410,8 @@ ModelConfig parse_qwen35_config(ModelLoader& loader, const std::string& arch) {
 // ============================================================================
 ModelConfig parse_aion_config(ModelLoader& loader, const std::string& arch) {
     auto cfg = parse_common_gguf_config(loader, arch);
-    cfg.use_neox_rope = false;
-    cfg.rope_type = RopeType::Standard;
+    cfg.use_neox_rope = true;
+    cfg.rope_type = RopeType::NeoX;
     cfg.ffn_type = FFNType::SiLUGated;
     cfg.ffn_activation = ActivationType::SiLU_GELU;
     cfg.tie_embeddings = false;
@@ -837,8 +837,12 @@ ModelConfig parse_minicpm5_moe_config(ModelLoader& loader, const std::string& ar
     auto cfg = parse_common_gguf_config(loader, arch);
     cfg.ffn_type = FFNType::MoE;
     cfg.ffn_activation = ActivationType::SiLU_GELU;
-    cfg.use_neox_rope = true;
-    cfg.rope_type = RopeType::NeoX;
+    // A/B: treat the GGUF Q/K matrices as already split-half (rotate_half) and
+    // skip inverse_neox_permute_rows. With use_neox_rope=true the executor both
+    // forces NeoX and permutes the weights at load time; setting rope_type alone
+    // would therefore be a no-op.
+    cfg.use_neox_rope = false;
+    cfg.rope_type = RopeType::Standard;
     cfg.use_qk_norm = false;
     cfg.has_attn_sinks = false;
     cfg.rope_dim_count = cfg.head_dim;
