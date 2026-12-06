@@ -1064,22 +1064,31 @@ static void gemv_iq2_xxs_fused_q_gate_avx2(const float* a, const uint8_t* w_q,
     const int total = Nq + Ng;
     const size_t out_stride = (size_t)total;
 
+    // Decode and prefill share this kernel; P/E hybrid cores need dynamic
+    // chunks. Keep the old static partition as an A/B reference.
+    static const bool use_dynamic = std::getenv("FORGE_IQ2XXS_QGATE_STATIC") == nullptr;
+    constexpr int kIq2XxsQGateChunk = 32;
+
     if (M == 1) {
         scratch_vec<block_q8_K> q8_buf(nb);
         quantize_row_q8_K(a, q8_buf.data(), K);
-        parallel_for_chunks(total, 1, [&](int n0, int n1) {
+        auto body = [&](int n0, int n1) {
             for (int n = n0; n < n1; ++n) {
                 const uint8_t* row = (n < Nq)
                     ? w_q + (size_t)n * row_bytes
                     : w_gate + (size_t)(n - Nq) * row_bytes;
                 out[n] = ops::dot_iq2_xxs_q8_K_avx2(row, q8_buf.data(), nb);
             }
-        });
+        };
+        if (use_dynamic)
+            parallel_for_chunks_dynamic(total, kIq2XxsQGateChunk, body);
+        else
+            parallel_for_chunks(total, 1, body);
     } else {
         scratch_vec<block_q8_K> q8_all((size_t)M * nb);
         for (int m = 0; m < M; ++m)
             quantize_row_q8_K(a + (size_t)m * K, q8_all.data() + (size_t)m * nb, K);
-        parallel_for_chunks(total, 1, [&](int n0, int n1) {
+        auto body = [&](int n0, int n1) {
             for (int n = n0; n < n1; ++n) {
                 const uint8_t* row = (n < Nq)
                     ? w_q + (size_t)n * row_bytes
@@ -1089,7 +1098,11 @@ static void gemv_iq2_xxs_fused_q_gate_avx2(const float* a, const uint8_t* w_q,
                         ops::dot_iq2_xxs_q8_K_avx2(row, q8_all.data() + (size_t)m * nb, nb);
                 }
             }
-        });
+        };
+        if (use_dynamic)
+            parallel_for_chunks_dynamic(total, kIq2XxsQGateChunk, body);
+        else
+            parallel_for_chunks(total, 1, body);
     }
 }
 
