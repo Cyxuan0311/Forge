@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -515,6 +516,36 @@ bool GgufModel::has_tensor(const std::string& name) const {
     return name_index_.find(name) != name_index_.end();
 }
 
+void GgufModel::release_host_pages(const void* ptr, size_t len) const {
+    if (!mapped_data_ || !ptr || len == 0)
+        return;
+    // Escape hatch for debugging / for filesystems where dropping the mapping
+    // makes later faults very slow.
+    if (std::getenv("FORGE_KEEP_HOST_PAGES") != nullptr)
+        return;
+
+    const uintptr_t base = reinterpret_cast<uintptr_t>(mapped_data_);
+    const uintptr_t map_end = base + mapped_size_;
+    constexpr uintptr_t kPage = 4096;
+    uintptr_t begin = reinterpret_cast<uintptr_t>(ptr) & ~(kPage - 1);
+    uintptr_t end = (reinterpret_cast<uintptr_t>(ptr) + len + kPage - 1) & ~(kPage - 1);
+    if (begin < base)
+        begin = base;
+    if (end > map_end)
+        end = map_end;
+    if (end <= begin)
+        return;
+
+    static std::atomic<uint64_t> dropped{0};
+    const uint64_t before = dropped.fetch_add(end - begin, std::memory_order_relaxed);
+    forge_release_pages(reinterpret_cast<void*>(begin), end - begin, fd_,
+                        static_cast<long long>(begin - base));
+    if ((before >> 30) != ((before + (end - begin)) >> 30)) {
+        LOG_INFO("released host pages of GPU-resident weights: " +
+                 std::to_string((before + (end - begin)) >> 20) + " MB");
+    }
+}
+
 TensorPtr GgufModel::get_tensor(const std::string& name, DeviceType device) const {
     auto it = name_index_.find(name);
     if (it == name_index_.end())
@@ -662,6 +693,11 @@ TensorPtr GgufModel::get_tensor(const std::string& name, DeviceType device) cons
         if (tensor->data() && lt.data_size > 0) {
             size_t copy_size = std::min(static_cast<size_t>(lt.data_size), tensor->nbytes());
             cudaMemcpy(tensor->data(), src, copy_size, cudaMemcpyHostToDevice);
+            // The mmap copy of this tensor is dead weight now (it lives in VRAM
+            // and is never read on the host again). Release it; on a 16 GB host
+            // that is the difference between keeping the CPU-resident layers
+            // hot and thrashing the page cache.
+            release_host_pages(src, copy_size);
         }
         return tensor;
 #else

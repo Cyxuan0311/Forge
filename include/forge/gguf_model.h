@@ -110,6 +110,10 @@ public:
     void prefetch_pages(int nthreads = 0);
 
 private:
+    // Drop the host pages backing [ptr, ptr+len) after a tensor has been copied
+    // to the GPU. No-op when FORGE_KEEP_HOST_PAGES is set or no mmap is active.
+    void release_host_pages(const void* ptr, size_t len) const;
+
     int fd_ = -1;
     void* mapped_data_ = nullptr;
     size_t mapped_size_ = 0;

@@ -74,6 +74,14 @@ static inline int forge_mlock(const void* addr, size_t length) {
 static inline int forge_munlock(const void* addr, size_t length) {
     return VirtualUnlock(const_cast<LPVOID>(addr), length) ? 0 : -1;
 }
+// No-op: Windows has no cheap equivalent of MADV_DONTNEED + POSIX_FADV_DONTNEED
+// for a read-only file mapping (the pages are dropped when the view is unmapped).
+static inline void forge_release_pages(void* addr, size_t length, int fd, long long file_offset) {
+    (void)addr;
+    (void)length;
+    (void)fd;
+    (void)file_offset;
+}
 
 #else
 #include <fcntl.h>
@@ -99,6 +107,17 @@ static inline int forge_mlock(const void* addr, size_t length) {
 }
 static inline int forge_munlock(const void* addr, size_t length) {
     return munlock(addr, length);
+}
+// Drop this process' mapping of [addr, addr+length) and the backing page-cache
+// pages. Called once a weight tensor has been copied to the GPU: the host copy
+// is never read again, and on a RAM-tight machine (model size ~= RAM) keeping
+// those pages evicts the weights of the layers that stayed on the CPU.
+static inline void forge_release_pages(void* addr, size_t length, int fd, long long file_offset) {
+    if (addr && length > 0)
+        madvise(addr, length, MADV_DONTNEED);
+    if (fd >= 0 && length > 0)
+        posix_fadvise(fd, static_cast<off_t>(file_offset), static_cast<off_t>(length),
+                      POSIX_FADV_DONTNEED);
 }
 #define FORGE_MAP_FAILED MAP_FAILED
 static inline int forge_open(const char* path, int flags) {
