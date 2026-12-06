@@ -871,6 +871,100 @@ __global__ void moe_expert_down_slots_kernel(
     }
 }
 
+// ---- Row-parallel gate/up slots ----
+// 通用 slot 内核把 lane 铺在 K 方向块上: K=2048 的 Q4_K 只有 8 个块, 一个 warp
+// 只有 8/32 lane 干活。这里改成 LANES 个 lane 负责一行 (一个 lane 一个 K 块),
+// 每个 warp 同时处理 32/LANES 行, 行内做宽度 LANES 的 shfl 归约。
+template <DataType DT>
+void launch_moe_expert_gateup_slots(const float* x, const void* q_gate, const void* q_up,
+                                    float* out_gate, float* out_up, const int* expert_indices,
+                                    int K, int N, int n_expert, int n_expert_used,
+                                    int n_tokens, cudaStream_t stream);
+
+template <DataType DT, int LANES>
+__global__ void moe_expert_gateup_slots_rp_kernel(
+    const block_q8_1_gemv* __restrict__ x_q8,
+    const uint8_t* __restrict__ q_gate, const uint8_t* __restrict__ q_up,
+    float* __restrict__ out_gate, float* __restrict__ out_up,
+    const int* __restrict__ expert_indices, int nb, int N, int num_q8_blocks,
+    int n_expert_used) {
+    constexpr int BS = CudaQuantTraits<DT>::block_size;
+    const int slot = blockIdx.x;
+    const int rows_per_block = blockDim.x / LANES;
+    const int lg = threadIdx.x % LANES;
+    const int row = blockIdx.y * rows_per_block + threadIdx.x / LANES;
+    if (row >= N) return;
+
+    const int token = slot / n_expert_used;
+    const int expert = expert_indices[slot];
+    const block_q8_1_gemv* x_row = x_q8 + (size_t)token * num_q8_blocks;
+    const uint8_t* g_row =
+        q_gate + (size_t)expert * N * nb * BS + (size_t)row * nb * BS;
+    const uint8_t* u_row =
+        q_up + (size_t)expert * N * nb * BS + (size_t)row * nb * BS;
+
+    float sg = 0.0f, su = 0.0f;
+    if (lg < nb) {
+        sg = moe_dot_q8_1<DT>(g_row, lg, x_row);
+        su = moe_dot_q8_1<DT>(u_row, lg, x_row);
+    }
+#pragma unroll
+    for (int off = LANES / 2; off > 0; off >>= 1) {
+        sg += __shfl_down_sync(0xffffffffu, sg, off, LANES);
+        su += __shfl_down_sync(0xffffffffu, su, off, LANES);
+    }
+    if (lg == 0) {
+        out_gate[(size_t)slot * N + row] = sg;
+        out_up[(size_t)slot * N + row] = su;
+    }
+}
+
+template <DataType DT, int LANES>
+static void launch_gateup_slots_rp(const block_q8_1_gemv* x_q8, const uint8_t* g,
+                                   const uint8_t* u, float* og, float* ou, const int* idx,
+                                   int nb, int N, int n_expert_used, int n_tokens,
+                                   int num_q8_blocks, cudaStream_t stream) {
+    const int threads = 256;
+    const int rows_per_block = threads / LANES;
+    dim3 grid(n_tokens * n_expert_used, (N + rows_per_block - 1) / rows_per_block);
+    moe_expert_gateup_slots_rp_kernel<DT, LANES><<<grid, threads, 0, stream>>>(
+        x_q8, g, u, og, ou, idx, nb, N, num_q8_blocks, n_expert_used);
+}
+
+template <DataType DT>
+void launch_moe_expert_gateup_slots_rp(const float* x, const void* q_gate, const void* q_up,
+                                       float* out_gate, float* out_up,
+                                       const int* expert_indices, int K, int N, int n_expert,
+                                       int n_expert_used, int n_tokens, cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);
+    const int nb = (K + CudaQuantTraits<DT>::block_elements - 1) /
+                   CudaQuantTraits<DT>::block_elements;
+    if (nb > 8) {
+        // 块数太多时行并行会把 x 的复用打散, 退回通用 slot 内核。
+        launch_moe_expert_gateup_slots<DT>(x, q_gate, q_up, out_gate, out_up, expert_indices, K,
+                                           N, n_expert, n_expert_used, n_tokens, stream);
+        return;
+    }
+    const int num_q8_blocks = (K + 31) / 32;
+    const size_t q8_bytes = (size_t)n_tokens * num_q8_blocks * sizeof(block_q8_1_gemv);
+    auto* x_q8 = static_cast<block_q8_1_gemv*>(scratch_pool().ensure(q8_bytes));
+    const int q_threads = 256;
+    const int q_groups = (n_tokens * num_q8_blocks + q_threads - 1) / q_threads;
+    quantize_q8_1_batch_kernel<<<q_groups, q_threads, 0, stream>>>(x, x_q8, K, n_tokens);
+
+    const auto* g = static_cast<const uint8_t*>(q_gate);
+    const auto* u = static_cast<const uint8_t*>(q_up);
+    if (nb <= 2)
+        launch_gateup_slots_rp<DT, 2>(x_q8, g, u, out_gate, out_up, expert_indices, nb, N,
+                                      n_expert_used, n_tokens, num_q8_blocks, stream);
+    else if (nb <= 4)
+        launch_gateup_slots_rp<DT, 4>(x_q8, g, u, out_gate, out_up, expert_indices, nb, N,
+                                      n_expert_used, n_tokens, num_q8_blocks, stream);
+    else
+        launch_gateup_slots_rp<DT, 8>(x_q8, g, u, out_gate, out_up, expert_indices, nb, N,
+                                      n_expert_used, n_tokens, num_q8_blocks, stream);
+}
+
 // 每块行数可用 FORGE_MOE_SLOTS_RPB 覆盖（A/B 并行度）。默认 32（4 行/warp）：
 // 128 会让每 warp 串行 16 行、warp 总数不足以填满 SM —— 4B MoE decode 的小 N
 // 下实测慢 ~18%（41.7 vs 34.3 ms/tok，Phi-mini-MoE）；8 又偏碎（35.8）。
@@ -1080,6 +1174,20 @@ FORGE_INSTANTIATE_MOE_SLOTS(DataType::IQ4_NL)
 FORGE_INSTANTIATE_MOE_SLOTS(DataType::TQ1_0)
 
 #undef FORGE_INSTANTIATE_MOE_SLOTS
+
+#define FORGE_INSTANTIATE_MOE_GATEUP_RP(DT)                                                       \
+    template void launch_moe_expert_gateup_slots_rp<DT>(                                           \
+        const float*, const void*, const void*, float*, float*, const int*, int, int, int, int,   \
+        int, cudaStream_t);
+
+FORGE_INSTANTIATE_MOE_GATEUP_RP(DataType::Q4_0)
+FORGE_INSTANTIATE_MOE_GATEUP_RP(DataType::Q4_K)
+FORGE_INSTANTIATE_MOE_GATEUP_RP(DataType::Q5_0)
+FORGE_INSTANTIATE_MOE_GATEUP_RP(DataType::Q5_K)
+FORGE_INSTANTIATE_MOE_GATEUP_RP(DataType::Q6_K)
+FORGE_INSTANTIATE_MOE_GATEUP_RP(DataType::Q8_0)
+
+#undef FORGE_INSTANTIATE_MOE_GATEUP_RP
 
 // ============================================================================
 // GeGLU Split Kernel — gate_up fused: split + GELU(tanh) + multiply

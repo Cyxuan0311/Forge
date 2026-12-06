@@ -50,6 +50,80 @@ bool moe_dt_supported(DataType dt) {
     }
 }
 
+// K-quant 专家 dtype 走 slot 语义的分组 GEMM 内核 (Q4_K_M 常态:
+// gate/up=Q4_K, down=Q6_K), 与逐专家回退路径的数学一致, 但路由留在设备端。
+bool moe_slots_dt_supported(DataType dt) {
+    switch (dt) {
+    case DataType::Q4_0:
+    case DataType::Q4_K:
+    case DataType::Q5_0:
+    case DataType::Q5_K:
+    case DataType::Q6_K:
+    case DataType::Q8_0:
+        return true;
+    default:
+        return false;
+    }
+}
+
+#ifdef USE_CUDA
+// slot 语义 gate/up: 输出按 [n_tokens*n_expert_used, N] 逐专家存放。
+// use_rp: 行并行内核 (K 方向每 lane 一块), 仅 decode 小 M 使用。
+void moe_slots_gateup(DataType dt, const float* x, const void* q_gate, const void* q_up,
+                      float* out_gate, float* out_up, const int* expert_indices, int K, int N,
+                      int n_expert, int n_expert_used, int n_tokens, bool use_rp) {
+#define FORGE_MOE_GATEUP_CASE(DT)                                                                  \
+    do {                                                                                           \
+        if (use_rp)                                                                                \
+            cuda::launch_moe_expert_gateup_slots_rp<DT>(                                           \
+                x, q_gate, q_up, out_gate, out_up, expert_indices, K, N, n_expert, n_expert_used,  \
+                n_tokens, 0);                                                                      \
+        else                                                                                       \
+            cuda::launch_moe_expert_gateup_slots<DT>(x, q_gate, q_up, out_gate, out_up,            \
+                                                     expert_indices, K, N, n_expert,               \
+                                                     n_expert_used, n_tokens, 0);                  \
+    } while (0)
+    switch (dt) {
+    case DataType::Q4_0: FORGE_MOE_GATEUP_CASE(DataType::Q4_0); break;
+    case DataType::Q5_0: FORGE_MOE_GATEUP_CASE(DataType::Q5_0); break;
+    case DataType::Q4_K: FORGE_MOE_GATEUP_CASE(DataType::Q4_K); break;
+    case DataType::Q5_K: FORGE_MOE_GATEUP_CASE(DataType::Q5_K); break;
+    case DataType::Q6_K: FORGE_MOE_GATEUP_CASE(DataType::Q6_K); break;
+    case DataType::Q8_0: FORGE_MOE_GATEUP_CASE(DataType::Q8_0); break;
+    default: break;
+    }
+#undef FORGE_MOE_GATEUP_CASE
+}
+
+// slot 语义 down: 同一 token 的 top-k 专家按 slot 序加权累加到 out[token, :]。
+// use_v3: 逐 slot 行并行内核 (K 方向块少时远快于通用 slot 内核) + 归约,
+// 仅 decode 小 M 使用; prefill 走通用内核。
+void moe_slots_down(DataType dt, const float* x, const void* q_down, float* out, float* part,
+                    const int* expert_indices, const float* expert_weights, int K, int N,
+                    int n_expert, int n_expert_used, int n_tokens, bool use_v3) {
+#define FORGE_MOE_DOWN_CASE(DT)                                                                    \
+    do {                                                                                           \
+        if (use_v3)                                                                                \
+            cuda::launch_moe_expert_down_slots_v3<DT>(x, q_down, out, part, expert_indices,        \
+                                                      expert_weights, K, N, n_expert,              \
+                                                      n_expert_used, n_tokens, 0);                 \
+        else                                                                                       \
+            cuda::launch_moe_expert_down_slots<DT>(x, q_down, out, expert_indices, expert_weights, \
+                                                   K, N, n_expert, n_expert_used, n_tokens, 0);    \
+    } while (0)
+    switch (dt) {
+    case DataType::Q4_0: FORGE_MOE_DOWN_CASE(DataType::Q4_0); break;
+    case DataType::Q5_0: FORGE_MOE_DOWN_CASE(DataType::Q5_0); break;
+    case DataType::Q4_K: FORGE_MOE_DOWN_CASE(DataType::Q4_K); break;
+    case DataType::Q5_K: FORGE_MOE_DOWN_CASE(DataType::Q5_K); break;
+    case DataType::Q6_K: FORGE_MOE_DOWN_CASE(DataType::Q6_K); break;
+    case DataType::Q8_0: FORGE_MOE_DOWN_CASE(DataType::Q8_0); break;
+    default: break;
+    }
+#undef FORGE_MOE_DOWN_CASE
+}
+#endif  // USE_CUDA
+
 // 排障逃生门: FORGE_MOE_NO_FUSE=1 强制逐专家回退 (host 路由 + matmul_transB),
 // 用于区分"融化内核组成"与"注意力/其它层"导致的数值偏差。默认走融化路径。
 bool moe_fuse_disabled() {
@@ -154,7 +228,6 @@ bool FlintEngine::ensure_prepacked_expert(const std::shared_ptr<PrepackedExperts
 #endif
 }
 
-
 // ============================================================================
 // forward_layer: 条件 RoPE attn(+sinks) + lead-dense / 无分组 sigmoid MoE
 // ============================================================================
@@ -202,6 +275,20 @@ TensorPtr FlintEngine::forward_layer(const TensorPtr& hidden, const LayerExecuti
 
     TensorPtr q, k, v;
     TensorPtr q_norm_w_h, k_norm_w_h;  // CPU 路径保活
+
+    // MiniCPM5 attention gate is a PROJECTION, not a per-channel vector:
+    //   gate = sigmoid(attn_norm(x) @ W_gate^T)   // [seq, n_heads*head_dim]
+    //   attn_out *= gate                           // before wo
+    // llama.cpp minicpm5-moe builds it from the same normalized input as Q/K/V.
+    TensorPtr attn_gate_proj;
+    if (lw.attn_gate()) {
+        PERF_SCOPE("layer/attn_gate_proj");
+        attn_gate_proj = ops::matmul_transB(normed, lw.attn_gate());
+        if (dev == DeviceType::CUDA)
+            attn_gate_proj = restore_device(attn_gate_proj, DeviceType::CUDA);
+        else
+            attn_gate_proj = ensure_cpu(attn_gate_proj);
+    }
     if (dev == DeviceType::CUDA) {
 #ifdef USE_CUDA
         PERF_SCOPE("layer/attn_proj");
@@ -375,20 +462,21 @@ TensorPtr FlintEngine::forward_layer(const TensorPtr& hidden, const LayerExecuti
     stage_stats(attn_out, "attn_raw");
 
     // Optional per-head attention output gate (MiniCPM5): attn_out *= sigmoid(gate).
-    // Computed from the same pre-attention norm, before the wo projection.
-    if (lw.attn_gate() && attn_out) {
+    // `gate` here is the projected [seq, num_heads*head_dim] activation computed
+    // above (W_attn_gate is a full matrix), applied before the wo projection.
+    if (attn_gate_proj && attn_out) {
         PERF_SCOPE("layer/attn_gate");
         auto gated = std::make_shared<Tensor>(DataType::FP32, attn_out->shape(), dev);
         if (dev == DeviceType::CUDA) {
 #ifdef USE_CUDA
-            auto gate_dev = restore_device(lw.attn_gate(), DeviceType::CUDA);
+            auto gate_dev = restore_device(attn_gate_proj, DeviceType::CUDA);
             cuda::launch_sigmoid_mul(static_cast<const float*>(gate_dev->data()),
                                      static_cast<const float*>(attn_out->data()),
                                      static_cast<float*>(gated->data()),
                                      static_cast<int>(attn_out->numel()), 0);
 #endif
         } else {
-            auto gate_cpu = ensure_cpu(lw.attn_gate());
+            auto gate_cpu = ensure_cpu(attn_gate_proj);
             auto attn_cpu = ensure_cpu(attn_out);
             const float* g = static_cast<const float*>(gate_cpu->data());
             const float* a = static_cast<const float*>(attn_cpu->data());
@@ -534,10 +622,21 @@ TensorPtr FlintEngine::apply_moe_ffn(const TensorPtr& x, const LayerExecutionCon
     const bool gu_fusable =
         gate3d && up3d && gate3d->device() == DeviceType::CUDA &&
         up3d->device() == DeviceType::CUDA && gate3d->dtype() == up3d->dtype() &&
-        moe_dt_supported(gate3d->dtype());
+        (moe_dt_supported(gate3d->dtype()) || moe_slots_dt_supported(gate3d->dtype()));
     const bool down_fusable = down3d && down3d->device() == DeviceType::CUDA &&
-                              moe_dt_supported(down3d->dtype());
-    const bool fused = on_cuda && gu_fusable && down_fusable && !moe_fuse_disabled();
+                              (moe_dt_supported(down3d->dtype()) ||
+                               moe_slots_dt_supported(down3d->dtype()));
+    // K-quant 的 slot 分组内核只在小 M (decode) 下优于逐专家批量 GEMV;
+    // prefill 的 M 较大时保留逐专家 matmul_transB。
+    const bool kq_slot_ok = seq_len <= 8;
+    // gate/up 行并行内核按 lane 切 K 块, 专家权重已溢出到 host 共享内存时
+    // (显存放不下) 这种多流访问比通用内核的顺序读更慢, 故默认关闭, 由
+    // FORGE_MOE_GATEUP_RP=1 在确认整层驻留显存后开启。
+    static const bool gateup_rp = (std::getenv("FORGE_MOE_GATEUP_RP") != nullptr);
+    const bool use_rp = kq_slot_ok && gateup_rp;
+    const bool fused = on_cuda && gu_fusable && down_fusable &&
+                       (moe_dt_supported(gate3d->dtype()) || kq_slot_ok) &&
+                       !moe_fuse_disabled();
 
 #ifdef USE_CUDA
     // 混合 offload (-ngl 部分) 时首个层可能是 CPU: host scratch 已建, CUDA scratch
@@ -577,12 +676,21 @@ TensorPtr FlintEngine::apply_moe_ffn(const TensorPtr& x, const LayerExecutionCon
         // gate/up: 激活量化一次, 每 (token, slot) 两个投影 (gate/up 同 dtype)。
         {
             PERF_SCOPE("moe/gateup");
-            cuda::launch_moe_expert_iq_gateup_dt(
-                gate3d->dtype(), static_cast<const float*>(ffn_normed->data()), gate3d->data(),
-                up3d->data(), static_cast<float*>(moe_.gate_out->data()),
-                static_cast<float*>(moe_.up_out->data()),
-                static_cast<const int*>(moe_.idx_d->data()), hidden_dim, n_ff, n_expert,
-                n_expert_used, seq_len, 0);
+            if (moe_dt_supported(gate3d->dtype())) {
+                cuda::launch_moe_expert_iq_gateup_dt(
+                    gate3d->dtype(), static_cast<const float*>(ffn_normed->data()),
+                    gate3d->data(), up3d->data(), static_cast<float*>(moe_.gate_out->data()),
+                    static_cast<float*>(moe_.up_out->data()),
+                    static_cast<const int*>(moe_.idx_d->data()), hidden_dim, n_ff, n_expert,
+                    n_expert_used, seq_len, 0);
+            } else {
+                moe_slots_gateup(gate3d->dtype(), static_cast<const float*>(ffn_normed->data()),
+                                 gate3d->data(), up3d->data(),
+                                 static_cast<float*>(moe_.gate_out->data()),
+                                 static_cast<float*>(moe_.up_out->data()),
+                                 static_cast<const int*>(moe_.idx_d->data()), hidden_dim, n_ff,
+                                 n_expert, n_expert_used, seq_len, use_rp);
+            }
         }
         {
             PERF_SCOPE("moe/silu");
@@ -594,12 +702,27 @@ TensorPtr FlintEngine::apply_moe_ffn(const TensorPtr& x, const LayerExecutionCon
         // down: 逐 token 加权累加, slot 顺序确定性覆盖写 (内部重量化 gated)。
         {
             PERF_SCOPE("moe/down");
-            cuda::launch_moe_expert_iq_down_dt(
-                down3d->dtype(), static_cast<const float*>(moe_.gated_out->data()),
-                down3d->data(), static_cast<float*>(moe_.expert_out->data()),
-                static_cast<const int*>(moe_.idx_d->data()),
-                static_cast<const float*>(moe_.w_d->data()), n_ff, hidden_dim, n_expert,
-                n_expert_used, seq_len, 0);
+            if (moe_dt_supported(down3d->dtype())) {
+                cuda::launch_moe_expert_iq_down_dt(
+                    down3d->dtype(), static_cast<const float*>(moe_.gated_out->data()),
+                    down3d->data(), static_cast<float*>(moe_.expert_out->data()),
+                    static_cast<const int*>(moe_.idx_d->data()),
+                    static_cast<const float*>(moe_.w_d->data()), n_ff, hidden_dim, n_expert,
+                    n_expert_used, seq_len, 0);
+            } else {
+                const size_t part_n = static_cast<size_t>(n_ids) * hidden_dim;
+                if (!moe_.down_part || static_cast<size_t>(moe_.down_part->numel()) < part_n)
+                    moe_.down_part = std::make_shared<Tensor>(
+                        DataType::FP32, std::vector<int64_t>{n_ids, hidden_dim},
+                        DeviceType::CUDA);
+                moe_slots_down(
+                    down3d->dtype(), static_cast<const float*>(moe_.gated_out->data()),
+                    down3d->data(), static_cast<float*>(moe_.expert_out->data()),
+                    static_cast<float*>(moe_.down_part->data()),
+                    static_cast<const int*>(moe_.idx_d->data()),
+                    static_cast<const float*>(moe_.w_d->data()), n_ff, hidden_dim, n_expert,
+                    n_expert_used, seq_len, kq_slot_ok);
+            }
         }
 
         // Residual: llama.cpp does `cur = add(moe, shared); cur = add(cur, ffn_inp)`.
@@ -670,67 +793,132 @@ TensorPtr FlintEngine::apply_moe_ffn(const TensorPtr& x, const LayerExecutionCon
     if (!on_cuda && !std::getenv("FORGE_NO_PREPACK_EXPERTS"))
         prepacked = get_prepacked_experts(lw, lctx.layer_idx);
 
-    for (int s = 0; s < seq_len; ++s) {
-        float* orow = eo + s * hidden_dim;
-        for (int k = 0; k < n_expert_used; ++k) {
-            const int e = h_idx[s * n_expert_used + k];
-            const float w = h_w[s * n_expert_used + k];
-
-            // 每 token 输入行: CUDA 模式下在设备内做 D2D 拷贝, 让专家 GEMM
-            // 全部留在 GPU (专家权重也在设备上)。
+    if (!on_cuda) {
+        // CPU 逐专家回退: 每个 token 只开一个并行区。任务粒度是"一段连续专家"
+        // (任务数=物理线程数), 内部用 SerialRegion 关闭线程池分发, 让三个 GEMV
+        // 留在本线程执行。之前每专家一个小 GEMV、各自唤醒/汇合线程池, 实测
+        // 48 次/层, 有效带宽只有 4-8 GB/s。
+        std::vector<float> weighted(static_cast<size_t>(n_expert_used) * hidden_dim);
+        const int n_workers = std::max(1, std::min(n_expert_used, cpu::get_num_threads()));
+        for (int s = 0; s < seq_len; ++s) {
+            float* orow = eo + static_cast<int64_t>(s) * hidden_dim;
+            // 同一 token 的所有专家共用同一行输入: 只分配/拷贝一次。
             TensorPtr th = std::make_shared<Tensor>(DataType::FP32,
                                                     std::vector<int64_t>{1, hidden_dim},
-                                                    on_cuda ? DeviceType::CUDA : DeviceType::CPU);
-            const char* row_src =
-                static_cast<const char*>(ffn_normed->data()) +
-                static_cast<int64_t>(s) * hidden_dim * sizeof(float);
-            if (on_cuda) {
-#ifdef USE_CUDA
-                cudaMemcpy(th->data(), row_src, hidden_dim * sizeof(float),
-                           cudaMemcpyDeviceToDevice);
-#endif
-            } else {
-                std::memcpy(th->data(), row_src, hidden_dim * sizeof(float));
-            }
-            TensorPtr gated, er;
-            const bool use_prepacked = prepacked && prepacked->valid && e >= 0 &&
-                                       e < prepacked->n_expert;
-            if (use_prepacked && ensure_prepacked_expert(prepacked, e)) {
-                const uint8_t* gp = prepacked->gate[e].load(std::memory_order_acquire);
-                const uint8_t* up = prepacked->up[e].load(std::memory_order_acquire);
-                const uint8_t* dp = prepacked->down[e].load(std::memory_order_acquire);
-                auto g = ops::matmul_transB_prepacked_q4_k(th, gp, prepacked->K, prepacked->N);
-                auto u = ops::matmul_transB_prepacked_q4_k(th, up, prepacked->K, prepacked->N);
-                if (g && u) gated = ops::silu_multiply(g, u);
-                if (gated) {
-                    er = prepacked->down_dtype == DataType::Q4_K
-                        ? ops::matmul_transB_prepacked_q4_k(gated, dp, prepacked->down_K,
-                                                            prepacked->down_N)
-                        : ops::matmul_transB_prepacked_q6_k(gated, dp, prepacked->down_K,
-                                                            prepacked->down_N);
+                                                    DeviceType::CPU);
+            std::memcpy(th->data(),
+                        static_cast<const char*>(ffn_normed->data()) +
+                            static_cast<int64_t>(s) * hidden_dim * sizeof(float),
+                        hidden_dim * sizeof(float));
+
+            cpu::parallel_for_dynamic(n_workers, 1, [&](int w) {
+                cpu::SerialRegion serial;
+                const int k0 = static_cast<int>(static_cast<int64_t>(n_expert_used) * w / n_workers);
+                const int k1 =
+                    static_cast<int>(static_cast<int64_t>(n_expert_used) * (w + 1) / n_workers);
+                for (int k = k0; k < k1; ++k) {
+                    const int e = h_idx[s * n_expert_used + k];
+                    const float wgt = h_w[s * n_expert_used + k];
+                    float* dst = weighted.data() + static_cast<size_t>(k) * hidden_dim;
+
+                    TensorPtr gw, uw, dw;
+                    auto ensure_views = [&]() {
+                        // Expert weights are already [n_expert, rows, cols] contiguous;
+                        // do NOT flatten_rows() here — extract_expert() needs the
+                        // per-expert shape.
+                        if (!gw) gw = ops::expert_quant_view(gate3d, e, n_expert);
+                        if (!uw) uw = ops::expert_quant_view(up3d, e, n_expert);
+                        if (!dw) dw = ops::expert_quant_view(down3d, e, n_expert);
+                    };
+
+                    TensorPtr gated, er;
+                    const bool use_prepacked = prepacked && prepacked->valid && e >= 0 &&
+                                               e < prepacked->n_expert;
+                    if (use_prepacked && ensure_prepacked_expert(prepacked, e)) {
+                        const uint8_t* gp = prepacked->gate[e].load(std::memory_order_acquire);
+                        const uint8_t* up = prepacked->up[e].load(std::memory_order_acquire);
+                        const uint8_t* dp = prepacked->down[e].load(std::memory_order_acquire);
+                        auto g = ops::matmul_transB_prepacked_q4_k(th, gp, prepacked->K,
+                                                                   prepacked->N);
+                        auto u = ops::matmul_transB_prepacked_q4_k(th, up, prepacked->K,
+                                                                   prepacked->N);
+                        if (g && u) gated = ops::silu_multiply(g, u);
+                        if (gated) {
+                            er = prepacked->down_dtype == DataType::Q4_K
+                                ? ops::matmul_transB_prepacked_q4_k(
+                                      gated, dp, prepacked->down_K, prepacked->down_N)
+                                : ops::matmul_transB_prepacked_q6_k(
+                                      gated, dp, prepacked->down_K, prepacked->down_N);
+                        }
+                    }
+                    if (!gated || !er) {
+                        ensure_views();
+                        if (!gw || !uw || !dw) {
+                            std::fill_n(dst, hidden_dim, 0.0f);
+                            continue;
+                        }
+                        if (!gated) {
+                            TensorPtr g = ops::matmul_transB(th, gw);
+                            TensorPtr u = ops::matmul_transB(th, uw);
+                            gated = ops::silu_multiply(g, u);
+                        }
+                        if (!er) er = ops::matmul_transB(gated, dw);
+                    }
+                    const float* erd = static_cast<const float*>(er->data());
+                    for (int d = 0; d < hidden_dim; ++d)
+                        dst[d] = wgt * erd[d];
                 }
+            });
+            // 按专家升序累加, 与逐专家路径的累加顺序一致。
+            for (int k = 0; k < n_expert_used; ++k) {
+                const float* src = weighted.data() + static_cast<size_t>(k) * hidden_dim;
+                for (int d = 0; d < hidden_dim; ++d)
+                    orow[d] += src[d];
             }
-            if (!gated || !er) {
+        }
+    } else {
+        for (int s = 0; s < seq_len; ++s) {
+            float* orow = eo + s * hidden_dim;
+            for (int k = 0; k < n_expert_used; ++k) {
+                const int e = h_idx[s * n_expert_used + k];
+                const float w = h_w[s * n_expert_used + k];
+
+                // Expert weights are already [n_expert, rows, cols] contiguous; do NOT
+                // flatten_rows() here — that collapses to [n_expert, rows*cols] and
+                // extract_expert() can no longer recover the per-expert sub-shape.
+                // Borrowed quantized views feed matmul_transB's fused dot kernels
+                // directly (zero dequant per token; llama.cpp mul_mat semantics).
                 auto gw = ops::expert_quant_view(gate3d, e, n_expert);
                 auto uw = ops::expert_quant_view(up3d, e, n_expert);
                 auto dw = ops::expert_quant_view(down3d, e, n_expert);
-                if (!gw || !uw || !dw) continue;
-                auto g = ops::matmul_transB(th, gw);
-                auto u = ops::matmul_transB(th, uw);
-                gated = ops::silu_multiply(g, u);
-                er = ops::matmul_transB(gated, dw);
-            }
+                if (!gw || !uw || !dw)
+                    continue;
+
+                // 每 token 输入行: CUDA 模式下在设备内做 D2D 拷贝, 让专家 GEMM
+                // 全部留在 GPU (专家权重也在设备上)。
+                TensorPtr th = std::make_shared<Tensor>(DataType::FP32,
+                                                        std::vector<int64_t>{1, hidden_dim},
+                                                        DeviceType::CUDA);
+                {
+                    PERF_SCOPE("moe/expert_prep");
+                    const char* row_src =
+                        static_cast<const char*>(ffn_normed->data()) +
+                        static_cast<int64_t>(s) * hidden_dim * sizeof(float);
 #ifdef USE_CUDA
-            if (on_cuda) {
+                    cudaMemcpy(th->data(), row_src, hidden_dim * sizeof(float),
+                               cudaMemcpyDeviceToDevice);
+#endif
+                }
+                TensorPtr g = ops::matmul_transB(th, gw);
+                TensorPtr u = ops::matmul_transB(th, uw);
+                TensorPtr gated = ops::silu_multiply(g, u);
+                TensorPtr er = ops::matmul_transB(gated, dw);
+                PERF_SCOPE("moe/expert_accum");
+#ifdef USE_CUDA
                 // 设备端加权累加: expert_out[s,:] += w * er
                 cuda::moe_accumulate_launch(orow, static_cast<const float*>(er->data()), w,
                                             hidden_dim);
-            } else
 #endif
-            {
-                const float* erd = static_cast<const float*>(er->data());
-                for (int d = 0; d < hidden_dim; ++d)
-                    orow[d] += w * erd[d];
             }
         }
     }

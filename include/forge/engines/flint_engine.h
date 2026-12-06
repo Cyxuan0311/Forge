@@ -79,6 +79,7 @@ private:
         TensorPtr idx_d, w_d;                   // device [seq*k]
         TensorPtr gate_out, up_out, gated_out;  // device [seq*k, n_ff]
         TensorPtr expert_out;                   // device [seq, hidden]
+        TensorPtr down_part;                    // device [seq*k, hidden] (v3 down 逐 slot 部分和)
     };
     MoeCudaScratch moe_;
 

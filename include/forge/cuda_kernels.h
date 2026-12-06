@@ -1319,6 +1319,16 @@ void launch_moe_expert_down_slots_v3(const float* x, const void* q_down, float* 
                                      int N, int n_expert, int n_expert_used, int n_tokens,
                                      cudaStream_t stream = 0);
 
+// Row-parallel gate/up slots: LANES lanes cooperate on one output row (one K
+// block per lane), so K=2048 Q4_K uses all 32 lanes of a warp instead of 8.
+// Same slot output layout as launch_moe_expert_gateup_slots; falls back to the
+// generic slot kernel when the K direction has more than 8 blocks.
+template <DataType DT>
+void launch_moe_expert_gateup_slots_rp(const float* x, const void* q_gate, const void* q_up,
+                                       float* out_gate, float* out_up,
+                                       const int* expert_indices, int K, int N, int n_expert,
+                                       int n_expert_used, int n_tokens, cudaStream_t stream = 0);
+
 // ---- GeGLU Split ----
 void launch_gelu_tanh_multiply_split(const float* gate_up, float* out, int half_dim, int n_tokens,
                                      cudaStream_t stream = 0);
