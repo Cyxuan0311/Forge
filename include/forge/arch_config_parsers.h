@@ -44,5 +44,6 @@ ModelConfig parse_raon1_config(ModelLoader& loader, const std::string& arch);
 ModelConfig parse_olala_config(ModelLoader& loader, const std::string& arch);
 ModelConfig parse_inkling2_config(ModelLoader& loader, const std::string& arch);
 ModelConfig parse_muse_glimmer_config(ModelLoader& loader, const std::string& arch);
+ModelConfig parse_muse_spark_config(ModelLoader& loader, const std::string& arch);
 
 }  // namespace forge

@@ -23,5 +23,6 @@ void init_minicpm5_moe_layer_weights(LayerWeightInitContext& ctx);
 void init_olala_layer_weights(LayerWeightInitContext& ctx);
 void init_inkling2_layer_weights(LayerWeightInitContext& ctx);
 void init_muse_glimmer_layer_weights(LayerWeightInitContext& ctx);
+void init_muse_spark_layer_weights(LayerWeightInitContext& ctx);
 
 }  // namespace forge

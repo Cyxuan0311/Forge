@@ -5,6 +5,7 @@
 #include "forge/inference/graph/gemma4_graph_builder.h"
 #include "forge/inference/graph/llama_graph_builder.h"
 #include "forge/inference/graph/lfm_graph_builder.h"
+#include "forge/inference/graph/muse_spark_graph_builder.h"
 #include "forge/inference/graph/phimoe_graph_builder.h"
 #include "forge/inference/graph/qwen35_graph_builder.h"
 #include "forge/inference/graph/qwen3vl_graph_builder.h"
@@ -23,6 +24,13 @@ std::shared_ptr<LayerGraphBuilder> create_graph_builder(const std::string& arch)
     if (arch == "llama" || arch == "mistral" || arch == "qwen" ||
         arch == "qwen2" || arch == "yi" || arch == "k2-horizon") {
         return std::make_shared<LlamaGraphBuilder>();
+    }
+
+    // Muse-Spark (MobileLLM-R2): typed per-layer graph (QK-norm + weightless
+    // per-head attention norm + sigmoid gate + residual alpha/beta + latent MoE).
+    // All nodes are capture-safe, enabling CUDA Graph replay for decode.
+    if (arch == "muse-spark") {
+        return std::make_shared<MuseSparkGraphBuilder>();
     }
 
     // Gemma4: whole-layer closure builder (graph path, bit-identical to the

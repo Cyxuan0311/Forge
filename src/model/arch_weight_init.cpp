@@ -72,6 +72,19 @@ void init_gqa_layer_weights(LayerWeightInitContext& ctx) {
     load_if_present(store, lw, "dflash_ffn_conv_proj", base + ".dflash_ffn_conv_proj");
 }
 
+// Muse-Glimmer: llama-shaped GQA slots plus per-head QK norms (loaded by
+// init_gqa_layer_weights), sandwich post norms and the elementwise attention
+// output gate.
+void init_muse_glimmer_layer_weights(LayerWeightInitContext& ctx) {
+    init_gqa_layer_weights(ctx);
+    const auto& store = ctx.store;
+    auto& lw = ctx.lw;
+    std::string base = "layers." + std::to_string(ctx.layer_idx);
+    load_if_present(store, lw, "post_attention_norm", base + ".post_attention_norm");
+    load_if_present(store, lw, "post_ffn_norm", base + ".post_ffn_norm");
+    load_if_present(store, lw, "attn_gate", base + ".attn_gate");
+}
+
 void init_mla_layer_weights(LayerWeightInitContext& ctx) {
     const auto& store = ctx.store;
     auto& lw = ctx.lw;
@@ -571,6 +584,31 @@ void init_olala_layer_weights(LayerWeightInitContext& ctx) {
     load_if_present(store, lw, "ffn_down_exps", base + ".ffn_down_exps");
     load_if_present(store, lw, "ffn_up_shexp", base + ".ffn_up_shexp");
     load_if_present(store, lw, "ffn_down_shexp", base + ".ffn_down_shexp");
+}
+
+// Muse-Spark: llama-shaped GQA slots (loaded by init_gqa_layer_weights, which
+// includes the per-head QK norms) plus the attention output gate, the
+// norm-preserving residual scalings and the latent-MoE FFN slots.
+void init_muse_spark_layer_weights(LayerWeightInitContext& ctx) {
+    init_gqa_layer_weights(ctx);
+    const auto& store = ctx.store;
+    auto& lw = ctx.lw;
+    std::string base = "layers." + std::to_string(ctx.layer_idx);
+    load_if_present(store, lw, "attn_gate", base + ".attn_gate");
+    load_if_present(store, lw, "attn_resid_alpha", base + ".attn_resid_alpha");
+    load_if_present(store, lw, "attn_resid_beta", base + ".attn_resid_beta");
+    load_if_present(store, lw, "post_ffn_norm", base + ".post_ffn_norm");
+    load_if_present(store, lw, "ffn_resid_alpha", base + ".ffn_resid_alpha");
+    load_if_present(store, lw, "ffn_resid_beta", base + ".ffn_resid_beta");
+    load_if_present(store, lw, "ffn_latent_down", base + ".ffn_latent_down");
+    load_if_present(store, lw, "ffn_latent_up", base + ".ffn_latent_up");
+    load_if_present(store, lw, "ffn_pre_exp_norm", base + ".ffn_pre_exp_norm");
+    load_if_present(store, lw, "ffn_post_exp_norm", base + ".ffn_post_exp_norm");
+    load_if_present(store, lw, "ffn_gate_inp", base + ".ffn_gate_inp");
+    load_if_present(store, lw, "ffn_exp_probs_b", base + ".ffn_exp_probs_b");
+    load_if_present(store, lw, "ffn_gate_exps", base + ".ffn_gate_exps");
+    load_if_present(store, lw, "ffn_up_exps", base + ".ffn_up_exps");
+    load_if_present(store, lw, "ffn_down_exps", base + ".ffn_down_exps");
 }
 
 }  // namespace forge

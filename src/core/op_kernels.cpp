@@ -499,8 +499,9 @@ void rms_norm_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst,
             if (weight) {
                 cuda::launch_rms_norm_fp16(x_h, w_h, o_h, rows, cols, eps, stream);
             } else {
-                std::vector<__half> ones(cols, __half(1.0f));
-                cuda::launch_rms_norm_fp16(x_h, ones.data(), o_h, rows, cols, eps, stream);
+                // 无权重 RMSNorm 必须走设备端 kernel: 传 host 侧 ones 指针会触发
+                // illegal memory access (device 解引用 host 地址)。
+                cuda::launch_rms_norm_unweighted_fp16(x_h, o_h, rows, cols, eps, stream);
             }
 #endif
         } else {
@@ -532,9 +533,10 @@ void rms_norm_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst,
                                   static_cast<const float*>(weight->data()),
                                   static_cast<float*>(dst->data()), rows, cols, eps, stream);
         } else {
-            std::vector<float> ones(cols, 1.0f);
-            cuda::launch_rms_norm(static_cast<const float*>(x->data()), ones.data(),
-                                  static_cast<float*>(dst->data()), rows, cols, eps, stream);
+            // host 侧 ones 向量不是设备指针, 直接用于 kernel 会非法访存。
+            cuda::launch_rms_norm_unweighted(static_cast<const float*>(x->data()),
+                                             static_cast<float*>(dst->data()), rows, cols, eps,
+                                             stream);
         }
 #endif
     } else {
@@ -1640,12 +1642,15 @@ void split_q_gate_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst
 // projection output); each (row, head) slice of head_dim values is normalized
 // with the shared per-head weight and eps. shape preserved.
 // params: [0] num_heads  [1] head_dim  [2..3] eps (float)
+// A single input means the weightless variant (Muse-Spark applies it to the
+// attention output), using the same unweighted launcher as the imperative path.
 void qk_norm_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst, const int32_t* params,
                         cudaStream_t stream) {
-    if (!params || inputs.size() < 2 || !inputs[0] || !inputs[1] || !dst)
-        throw std::runtime_error("qk_norm_kernel_dst: needs x and per-head weight");
-    if (inputs[0]->dtype() != DataType::FP32 || inputs[1]->dtype() != DataType::FP32 ||
-        dst->dtype() != DataType::FP32)
+    if (!params || inputs.empty() || !inputs[0] || !dst)
+        throw std::runtime_error("qk_norm_kernel_dst: needs x");
+    TensorPtr weight = inputs.size() >= 2 ? inputs[1] : nullptr;
+    if (inputs[0]->dtype() != DataType::FP32 || dst->dtype() != DataType::FP32 ||
+        (weight && weight->dtype() != DataType::FP32))
         throw std::runtime_error("qk_norm_kernel_dst: FP32 only");
     const int num_heads = params[0];
     const int head_dim = params[1];
@@ -1654,13 +1659,19 @@ void qk_norm_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst, con
     const int rows = static_cast<int>(inputs[0]->shape()[0]) * num_heads;
     if (inputs[0]->device() == DeviceType::CUDA) {
 #ifdef USE_CUDA
-        cuda::launch_rms_norm(static_cast<const float*>(inputs[0]->data()),
-                              static_cast<const float*>(inputs[1]->data()),
-                              static_cast<float*>(dst->data()), rows, head_dim, eps, stream);
+        if (weight) {
+            cuda::launch_rms_norm(static_cast<const float*>(inputs[0]->data()),
+                                  static_cast<const float*>(weight->data()),
+                                  static_cast<float*>(dst->data()), rows, head_dim, eps, stream);
+        } else {
+            cuda::launch_rms_norm_unweighted(static_cast<const float*>(inputs[0]->data()),
+                                             static_cast<float*>(dst->data()), rows, head_dim, eps,
+                                             stream);
+        }
 #endif
     } else {
         const float* x = static_cast<const float*>(inputs[0]->data());
-        const float* w = static_cast<const float*>(inputs[1]->data());
+        const float* w = weight ? static_cast<const float*>(weight->data()) : nullptr;
         float* o = static_cast<float*>(dst->data());
         for (int r = 0; r < rows; ++r) {
             const float* xr = x + static_cast<size_t>(r) * head_dim;
@@ -1668,7 +1679,11 @@ void qk_norm_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst, con
             float ss = 0.0f;
             for (int c = 0; c < head_dim; ++c) ss += xr[c] * xr[c];
             const float inv = 1.0f / std::sqrt(ss / head_dim + eps);
-            for (int c = 0; c < head_dim; ++c) orow[c] = xr[c] * inv * w[c];
+            if (w) {
+                for (int c = 0; c < head_dim; ++c) orow[c] = xr[c] * inv * w[c];
+            } else {
+                for (int c = 0; c < head_dim; ++c) orow[c] = xr[c] * inv;
+            }
         }
     }
 }

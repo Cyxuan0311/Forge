@@ -819,7 +819,45 @@ bool Model::load_from_loader(ModelLoader& loader, const std::vector<DeviceType>&
             // gemma4 / mellum attention weights with QK-norm (mellum 张量名与
             // gemma4 完全兼容: attn_q/k/v/output + qk_norm + MoE 三元组, 多余
             // set_if 是 no-op)
-            if (config_.arch_type == "gemma4" || config_.arch_type == "gemma-embedding2" ||
+            if (config_.arch_type == "muse-glimmer") {
+                // Muse-Glimmer: llama-shaped GQA + per-head QK norm + sandwich
+                // post norms + elementwise attention output gate.
+                set_if(base + ".wq", blk + ".attn_q.weight");
+                set_if(base + ".wk", blk + ".attn_k.weight");
+                set_if(base + ".wv", blk + ".attn_v.weight");
+                set_if(base + ".wo", blk + ".attn_output.weight");
+                set_if(base + ".attn_q_norm", blk + ".attn_q_norm.weight");
+                set_if(base + ".attn_k_norm", blk + ".attn_k_norm.weight");
+                set_if(base + ".post_attention_norm", blk + ".post_attention_norm.weight");
+                set_if(base + ".post_ffn_norm", blk + ".post_ffw_norm.weight");
+                set_if(base + ".attn_gate", blk + ".attn_gate.weight");
+            } else if (config_.arch_type == "muse-spark") {
+                // Muse-Spark: llama-shaped GQA + per-head QK-norm + attention
+                // output gate + norm-preserving residual scalings + latent MoE
+                // (one expert, so the router is a no-op).
+                set_if(base + ".wq", blk + ".attn_q.weight");
+                set_if(base + ".wk", blk + ".attn_k.weight");
+                set_if(base + ".wv", blk + ".attn_v.weight");
+                set_if(base + ".wo", blk + ".attn_output.weight");
+                set_norm_if(base + ".attn_q_norm", blk + ".attn_q_norm.weight");
+                set_norm_if(base + ".attn_k_norm", blk + ".attn_k_norm.weight");
+                set_if(base + ".attn_gate", blk + ".attn_gate.weight");
+                set_if(base + ".attn_resid_alpha", blk + ".attn_resid_alpha.weight");
+                set_if(base + ".attn_resid_beta", blk + ".attn_resid_beta.weight");
+                // post-FFN norm is applied as scale-then-weightless-RMSNorm.
+                set_norm_if(base + ".post_ffn_norm", blk + ".post_ffw_norm.weight");
+                set_if(base + ".ffn_resid_alpha", blk + ".ffn_resid_alpha.weight");
+                set_if(base + ".ffn_resid_beta", blk + ".ffn_resid_beta.weight");
+                set_if(base + ".ffn_latent_down", blk + ".ffn_latent_down.weight");
+                set_if(base + ".ffn_latent_up", blk + ".ffn_latent_up.weight");
+                set_if(base + ".ffn_pre_exp_norm", blk + ".ffn_pre_exp_norm.weight");
+                set_if(base + ".ffn_post_exp_norm", blk + ".ffn_post_exp_norm.weight");
+                set_if(base + ".ffn_gate_inp", blk + ".ffn_gate_inp.weight");
+                set_if(base + ".ffn_exp_probs_b", blk + ".exp_probs_b.bias");
+                set_if(base + ".ffn_gate_exps", blk + ".ffn_gate_exps.weight");
+                set_if(base + ".ffn_up_exps", blk + ".ffn_up_exps.weight");
+                set_if(base + ".ffn_down_exps", blk + ".ffn_down_exps.weight");
+            } else if (config_.arch_type == "gemma4" || config_.arch_type == "gemma-embedding2" ||
                 config_.arch_type == "mellum" || config_.arch_type == "maple") {
                 // Gemma4 attention weights with QK-norm
                 set_if(base + ".wq", blk + ".attn_q.weight");

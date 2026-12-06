@@ -301,6 +301,7 @@ add_library(
   src/inference/engines/bailingmoe3_engine.cpp
   src/inference/engines/xing4_engine.cpp
   src/inference/engines/flint_engine.cpp
+  src/inference/engines/muse_spark_engine.cpp
   src/inference/engines/generic_engine.cpp
   src/inference/layers/norm_executor.cpp
   src/inference/layers/rope_executor.cpp
@@ -343,6 +344,7 @@ add_library(
   src/inference/graph/gemma4_graph_builder.cpp
   src/inference/graph/bailingmoe3_graph_builder.cpp
   src/inference/graph/spark25_graph_builder.cpp
+  src/inference/graph/muse_spark_graph_builder.cpp
   src/inference/graph/sensenova_loop_graph_builder.cpp
   src/inference/graph/graph_runtime.cpp
   src/inference/graph/graph_cuda_runner.cpp

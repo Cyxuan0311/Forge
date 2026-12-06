@@ -520,6 +520,14 @@ TensorPtr TransformerEngine::transfer_hidden(const TensorPtr& hidden, DeviceTarg
     return transferred;
 }
 
+// muse-glimmer: normalize_tok_embeddings. Weightless RMSNorm applied to the
+// embedding rows before the first block (no-op for every other architecture).
+static TensorPtr maybe_normalize_token_embeddings(TensorPtr h, const ModelConfig& cfg) {
+    if (!h || !cfg.normalize_token_embeddings)
+        return h;
+    return ops::rms_norm(h, nullptr, cfg.rms_norm_eps);
+}
+
 TensorPtr TransformerEngine::forward_request(const ForwardRequest& req) {
     const auto& cfg = model_.config();
 
@@ -549,6 +557,7 @@ TensorPtr TransformerEngine::forward_request(const ForwardRequest& req) {
         hidden = req.input_embeddings;
         if (hidden->device() != first_dev.type)
             hidden = transfer_hidden(hidden, first_dev);
+        hidden = maybe_normalize_token_embeddings(hidden, cfg);
         return forward_layers(hidden, req);
     }
 
@@ -573,6 +582,7 @@ TensorPtr TransformerEngine::forward_request(const ForwardRequest& req) {
     if (emb_dev != first_dev.type) {
         hidden = transfer_hidden(hidden, first_dev);
     }
+    hidden = maybe_normalize_token_embeddings(hidden, cfg);
 
     return forward_layers(hidden, req);
 }
@@ -685,7 +695,8 @@ int TransformerEngine::batch_graph_kv_read_layer(int layer) const {
 TensorPtr TransformerEngine::batch_graph_embed(const TensorPtr& ids_on_dev, int /*rows*/) {
     // plain lookup(行独立); gemma4 的 per-layer embedding 在其 override 内。
     auto token_emb = model_.weights().get("token_embedding");
-    return ops::embedding(token_emb, ids_on_dev, weights_.token_embedding_fp32);
+    auto h = ops::embedding(token_emb, ids_on_dev, weights_.token_embedding_fp32);
+    return maybe_normalize_token_embeddings(h, model_.config());
 }
 
 TensorPtr TransformerEngine::batch_graph_head(TensorPtr h, const ModelConfig& cfg,
@@ -1000,6 +1011,7 @@ TensorPtr TransformerEngine::forward_batch_fallback(const InferenceBatch& batch)
                 hidden = hidden_cpu;
         }
         // hidden shape: [total_tokens, hidden_dim]
+        hidden = maybe_normalize_token_embeddings(hidden, cfg);
 
         // ==== Step 2: Per-layer forward (split by sequence, forward_layer, concat) ====
         bool layer_sync = false;
@@ -1645,8 +1657,10 @@ void TransformerEngine::init_kv_cache(const ModelConfig& cfg) {
                 std::unordered_map<DataType, CalibCand> picks;
                 // Cap the measured weight so the transient FP16 copy fits under
                 // the VRAM headroom left by the KV cache; the FFN matrices
-                // (dominant prefill cost) fall well inside it.
-                const size_t kMaxFp16Bytes = 512ULL * 1024 * 1024;
+                // (dominant prefill cost) fall well inside it. Matches the
+                // dispatcher's whole-dequant ceiling: heavier weights always
+                // run MMQ, so calibrating them would only waste startup time.
+                const size_t kMaxFp16Bytes = 256ULL * 1024 * 1024;
                 auto consider = [&](const TensorPtr& t) {
                     if (!t || t->device() != DeviceType::CUDA)
                         return;
@@ -1709,6 +1723,13 @@ size_t TransformerEngine::estimate_dequant_scratch_peak_bytes() {
         if (n <= 0 || k <= 0)
             return;
         const size_t bytes = static_cast<size_t>(n) * static_cast<size_t>(k) * sizeof(uint16_t);
+        // Weights above this never take the whole-weight dequant path (see
+        // kMaxWholeDequantBytes in kernel_selector.cpp), so they must not size
+        // the grow-only scratch: the tied vocab embedding alone would reserve
+        // ~780 MB and starve prefill at long context.
+        constexpr size_t kMaxWholeDequantBytes = 256ULL * 1024 * 1024;
+        if (bytes > kMaxWholeDequantBytes)
+            return;
         if (bytes > peak)
             peak = bytes;
         total += bytes;

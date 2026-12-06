@@ -978,7 +978,10 @@ std::vector<std::string> Tokenizer::bpe_pre_tokenize(const std::string& text) co
     // hunyuan-dense (Hy-MT3) shares llama.cpp's DEEPSEEK3/HUNYUAN_DENSE regex
     // family: \p{N}{1,3} + CJK runs + punct/letter rules, i.e. the spark2_5
     // rule set (the two differ only in newline edge cases).
-    if (pre_type_ == "spark2_5" || pre_type_ == "lfm2" || pre_type_ == "hunyuan-dense") {
+    // llama4 (Muse-Glimmer) uses the Llama-3 pre-tokenizer regex verbatim
+    // (contractions/word/digits<=3/punct), so it shares this splitter too.
+    if (pre_type_ == "spark2_5" || pre_type_ == "lfm2" || pre_type_ == "hunyuan-dense" ||
+        pre_type_ == "llama4") {
         return bpe_pre_tokenize_spark25(text);
     }
 

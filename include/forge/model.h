@@ -46,6 +46,9 @@ struct ModelConfig {
 
     float rms_norm_eps = 1e-6f;
     float layer_norm_eps = 1e-12f;
+    // muse-spark 的 weightless 后置 RMSNorm (attention 输出 / post-FFN) 使用
+    // <arch>.post_norm_epsilon, 与 attention 的 rms eps 分开。<=0 时回退 rms_norm_eps。
+    float post_norm_eps = 0.0f;
 
     int max_seq_len = 4096;
 
@@ -85,6 +88,9 @@ struct ModelConfig {
     // Gemma2 softcapping
     float f_attn_logit_softcapping = 0.0f;
     float f_final_logit_softcapping = 0.0f;
+    // Output logit scale (muse-glimmer): logits *= f_output_logit_scale before
+    // the final softcap. 1.0 = disabled (every other architecture).
+    float f_output_logit_scale = 1.0f;
 
     bool use_parallel_residual = false;
 
@@ -93,6 +99,12 @@ struct ModelConfig {
     float rope_q_scale = 0.0f;  // >0 means apply 1/sqrt(head_dim) scaling to Q after RoPE
     bool has_post_attention_norm = false;
     bool has_post_ffn_norm = false;
+    // Elementwise sigmoid gate on the attention output (muse-glimmer):
+    // attn_out *= sigmoid(normed_input @ attn_gate^T), applied before wo.
+    bool has_attn_output_gate = false;
+    // Normalize the token embedding rows (weightless RMSNorm) before layer 0
+    // (muse-glimmer: normalize_tok_embeddings = true).
+    bool normalize_token_embeddings = false;
 
     // Gemma4-specific fields
     int n_embd_per_layer = 0;       // per-layer embedding dimension (0 = disabled)

@@ -28,6 +28,7 @@
 #include "forge/engines/lfm2_engine.h"
 #include "forge/engines/lfm3_engine.h"
 #include "forge/engines/mellum_engine.h"
+#include "forge/engines/muse_spark_engine.h"
 #include "forge/engines/olala_engine.h"
 #include "forge/engines/phimoe_engine.h"
 #include "forge/engines/qwen35_engine.h"
@@ -438,6 +439,40 @@ static ArchCapabilityAutoRegister _cap_maple("maple",
                                              ArchCapability{.use_gqa = true,
                                                             .ffn_activation = ActivationType::SiLU_GELU,
                                                             .use_qk_norm = true});
+
+// ============================================================================
+// Muse-Glimmer (Muse-Glimmer-30B): Llama4-family dense GQA with per-head QK
+// norms, sandwich post norms, elementwise attention output gate, iRoPE-style
+// SWA (3 window + 1 global per 4 layers), output logit scale + final softcap.
+// Everything runs on GenericEngine (the gate + logit scale are gated by the
+// new ModelConfig flags, so no other architecture changes behaviour).
+// ============================================================================
+static EngineAutoRegister _eng_muse_glimmer("muse-glimmer", make_generic);
+static ConfigParserAutoRegister _cfg_muse_glimmer("muse-glimmer", parse_muse_glimmer_config);
+static WeightInitAutoRegister _winit_muse_glimmer("muse-glimmer",
+                                                  init_muse_glimmer_layer_weights);
+static ArchCapabilityAutoRegister _cap_muse_glimmer("muse-glimmer",
+                                                    ArchCapability{.use_gqa = true,
+                                                                   .use_neox_rope = true,
+                                                                   .use_qk_norm = true,
+                                                                   .has_post_attention_norm = true,
+                                                                   .has_post_ffn_norm = true});
+
+// ============================================================================
+// Muse-Spark (MobileLLM-R2): llama-shaped GQA with per-head QK-norm, an
+// attention output gate, norm-preserving residual scalings, weightless post
+// norms and a latent-MoE FFN with a single expert. Dedicated engine because
+// GenericEngine's residual/FFN scheme differs (see muse_spark_engine.cpp).
+// ============================================================================
+static EngineAutoRegister _eng_muse_spark(
+    "muse-spark", [](Model& m, InferenceContext& c) -> std::unique_ptr<InferenceEngine> {
+        return std::make_unique<MuseSparkEngine>(m, c);
+    });
+static ConfigParserAutoRegister _cfg_muse_spark("muse-spark", parse_muse_spark_config);
+static WeightInitAutoRegister _winit_muse_spark("muse-spark", init_muse_spark_layer_weights);
+static ArchCapabilityAutoRegister _cap_muse_spark("muse-spark",
+                                                  ArchCapability{.use_gqa = true,
+                                                                 .use_qk_norm = true});
 
 // ============================================================================
 // Flint: plain GQA + per-head QK-norm + per-head attention sinks + per-layer

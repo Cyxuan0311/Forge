@@ -105,13 +105,20 @@ TensorPtr GenericEngine::forward_request(const ForwardRequest& req) {
         if (hidden->device() != first_dev)
             hidden = transfer_hidden(hidden, first_dev);
     } else {
-        auto ids_on_dev = transfer_hidden(req.input_ids, first_dev);
-
         auto token_emb = model_.weights().get("token_embedding");
+        // The embedding table is not necessarily on the first layer's device:
+        // --no-offload-embedding keeps it on the host during partial offload, and
+        // the CPU branch dereferences the indices directly. Stage them on the
+        // table's device, then move the [nt, H] result to the first layer.
+        DeviceType emb_dev = token_emb ? token_emb->device() : first_dev;
+        auto ids_on_dev = transfer_hidden(req.input_ids, emb_dev);
+
         {
             PERF_SCOPE("forward/embedding");
             hidden = ops::embedding(token_emb, ids_on_dev, weights_.token_embedding_fp32);
         }
+        if (hidden->device() != first_dev)
+            hidden = transfer_hidden(hidden, first_dev);
 
         // Embedding scaling (Gemma/Gemma2/Gemma4: hidden *= sqrt(n_embd)) —
         // token-embedding property, so it must not touch spliced vision rows.
@@ -139,6 +146,12 @@ TensorPtr GenericEngine::forward_request(const ForwardRequest& req) {
         }
     }
 
+    // muse-glimmer: weightless RMSNorm over the embedding rows before the first
+    // block (llama.cpp: build_norm(inpL, nullptr, ...)). This engine overrides
+    // TransformerEngine::forward_request, so the base-class hook never runs here.
+    if (cfg.normalize_token_embeddings && hidden)
+        hidden = ops::rms_norm(hidden, nullptr, cfg.rms_norm_eps);
+
     auto logits = forward_layers(hidden, req);
 
     // Phase 4-C: land deferred decode K/V rows in their pages before anything
@@ -147,7 +160,7 @@ TensorPtr GenericEngine::forward_request(const ForwardRequest& req) {
     if (kv_memory_)
         kv_memory_->storage().flush_pending_writes();
 
-    // Logit scale (optional) then softcapping (Gemma2/Gemma4).
+    // Logit scale (muse-glimmer) then softcapping (Gemma2/Gemma4).
     const float output_scale = output_logit_scale_of(cfg, 0);
     const bool need_scale = output_scale != 1.0f;
     const bool has_cap = cfg.f_final_logit_softcapping > 0.0f;
@@ -187,11 +200,12 @@ TensorPtr GenericEngine::forward_request(const ForwardRequest& req) {
             logits = logits_cpu;
         }
         const int n = static_cast<int>(logits->numel());
-        const float cap = has_cap ? cfg.f_final_logit_softcapping : 1.0f;
         float* data = static_cast<float*>(logits->data());
         for (int i = 0; i < n; ++i) {
             float v = need_scale ? data[i] * output_scale : data[i];
-            data[i] = has_cap ? std::tanh(v / cap) * cap : v;
+            data[i] = has_cap ? std::tanh(v / cfg.f_final_logit_softcapping) *
+                                    cfg.f_final_logit_softcapping
+                              : v;
         }
         if (logits_dev == DeviceType::CUDA) {
             auto logits_back =
@@ -306,11 +320,18 @@ void GenericEngine::apply_batch_logit_postprocess(TensorPtr& logits, const Model
     const float cap = cfg.f_final_logit_softcapping;
     const bool has_softcap = cap > 0.0f;
     const bool has_suppress = !cfg.suppress_tokens.empty();
-    if (!has_softcap && !has_suppress)
+    const float scale = cfg.f_output_logit_scale;
+    const bool has_scale = scale != 1.0f;
+    if (!has_softcap && !has_suppress && !has_scale)
         return;
     const int vocab_size = static_cast<int>(logits->shape().back());
 #ifdef USE_CUDA
     if (logits->device() == DeviceType::CUDA) {
+        if (has_scale)
+            cuda::launch_scale(static_cast<float*>(logits->data()), scale,
+                               static_cast<int>(logits->numel()), 0);
+        if (!has_softcap && !has_suppress)
+            return;
         const int* d_suppress = nullptr;
         int n_suppress = 0;
         if (has_suppress) {
@@ -340,9 +361,11 @@ void GenericEngine::apply_batch_logit_postprocess(TensorPtr& logits, const Model
     logits = ensure_cpu(logits);
     float* data = static_cast<float*>(logits->data());
     const int num_rows = static_cast<int>(logits->numel()) / vocab_size;
-    if (has_softcap) {
-        for (int i = 0; i < num_rows * vocab_size; ++i)
-            data[i] = std::tanh(data[i] / cap) * cap;
+    if (has_softcap || has_scale) {
+        for (int i = 0; i < num_rows * vocab_size; ++i) {
+            float v = has_scale ? data[i] * scale : data[i];
+            data[i] = has_softcap ? std::tanh(v / cap) * cap : v;
+        }
     }
     for (int tok_id : cfg.suppress_tokens) {
         if (tok_id >= 0 && tok_id < vocab_size) {
@@ -481,17 +504,27 @@ TensorPtr GenericEngine::forward_layer(const TensorPtr& hidden,
         // attention.scale*sqrt(head_dim)) 必须与 rope_executor 的命令式分支
         // 一致地应用, 否则批式 decode 的 Q 与单序列路径数值不同。
         const float rope_q_scale = cfg.rope_q_scale > 0.0f ? cfg.rope_q_scale : 1.0f;
-        cuda::launch_rope_gemma4_gqa_rows(
-            static_cast<const float*>(q->data()), static_cast<const float*>(k->data()),
-            static_cast<float*>(q_rope->data()), static_cast<float*>(k_rope->data()), num_heads,
-            num_kv_heads, head_dim, rows, cfg.rope_theta, batch_rope_freq_factors(cfg),
-            rope_q_scale, d_positions, 0);
+        if (cfg.has_rope(layer_idx)) {
+            cuda::launch_rope_gemma4_gqa_rows(
+                static_cast<const float*>(q->data()), static_cast<const float*>(k->data()),
+                static_cast<float*>(q_rope->data()), static_cast<float*>(k_rope->data()), num_heads,
+                num_kv_heads, head_dim, rows, cfg.rope_theta, batch_rope_freq_factors(cfg),
+                rope_q_scale, d_positions, 0);
+        } else {
+            // NoPE layer: skip the rotation entirely.
+            q_rope = q;
+            k_rope = k;
+        }
 #endif  // USE_CUDA
-    } else {
+    } else if (cfg.has_rope(layer_idx)) {
         PERF_SCOPE("layer/rope");
         auto rope_result = rope_executor_.apply(q, k, cfg, rope_pos, seq_len, dev);
         q_rope = rope_result.q_rope;
         k_rope = rope_result.k_rope;
+    } else {
+        // NoPE layer (muse-glimmer global layers): pass q/k through unchanged.
+        q_rope = q;
+        k_rope = k;
     }
 
     // ---- 4a. Deferred QK-Norm (Hunyuan-dense: norm AFTER RoPE) ----
@@ -644,6 +677,38 @@ TensorPtr GenericEngine::forward_layer(const TensorPtr& hidden,
             const auto& kv_cfg = kv_cache_.kv_config();
             if (kv_cfg.type_v != KVCacheDType::FP32 && kv_cfg.type_v != KVCacheDType::F16)
                 attn_out = rot_.undo_v(attn_out);
+        }
+    }
+
+    // ---- 6a. Elementwise attention output gate (muse-glimmer) ----
+    // attn_out *= sigmoid(normed_input @ attn_gate^T), before the output
+    // projection. The gate width is n_heads*head_dim (one value per element).
+    if (cfg.has_attn_output_gate && lw.attn_gate() && attn_out) {
+        PERF_SCOPE("layer/attn_gate");
+        auto gate = fused_gate ? fused_gate : ops::matmul_transB(pre_attn_norm, lw.attn_gate());
+        if (gate) {
+#ifdef USE_CUDA
+            if (attn_out->device() == DeviceType::CUDA && gate->device() == DeviceType::CUDA) {
+                auto gated = std::make_shared<Tensor>(DataType::FP32, attn_out->shape(),
+                                                      DeviceType::CUDA);
+                cuda::launch_sigmoid_mul(
+                    static_cast<const float*>(gate->data()),
+                    static_cast<const float*>(attn_out->data()),
+                    static_cast<float*>(gated->data()),
+                    static_cast<int>(attn_out->numel()), 0);
+                attn_out = gated;
+            } else
+#endif
+            {
+                auto attn_cpu = ensure_cpu(attn_out);
+                auto gate_cpu = ensure_cpu(gate);
+                const int n = static_cast<int>(attn_cpu->numel());
+                const float* g = static_cast<const float*>(gate_cpu->data());
+                float* o = static_cast<float*>(attn_cpu->data());
+                for (int i = 0; i < n; ++i)
+                    o[i] *= 1.0f / (1.0f + std::exp(-g[i]));
+                attn_out = attn_cpu;
+            }
         }
     }
 

@@ -1267,6 +1267,80 @@ ModelConfig parse_mellum_config(ModelLoader& loader, const std::string& arch) {
 }
 
 // ============================================================================
+// Muse-Glimmer (Muse-Glimmer-30B): Llama4-family dense GQA stack.
+//
+// Block layout (per layer):
+//   h  = rms_norm(x, attn_norm)
+//   q  = h @ Wq^T, k = h @ Wk^T, v = h @ Wv^T
+//   q  = per-head RMSNorm(q, attn_q_norm)
+//   k  = per-head RMSNorm(k, attn_k_norm)
+//   q,k = RoPE(theta=500000)
+//   a  = attention(q, k, v)
+//   a *= sigmoid(h @ Wgate^T)            (elementwise output gate)
+//   x += rms_norm(a @ Wo^T, post_attention_norm)
+//   x += rms_norm(ffn(rms_norm(x, ffn_norm)), post_ffw_norm)
+// and logits = tanh(logits*logit_scale / 20) * 20.
+//
+// iRoPE-style SWA: `attention.sliding_window_pattern` is a scalar stride (4),
+// so layers with i%4 != 3 use the 2048-token window and i%4 == 3 are global.
+// GGUF Q/K carry llama.cpp's interleaved layout (llama4-family converter), so
+// the load-time inverse permutation runs (use_neox_rope = true).
+// ============================================================================
+ModelConfig parse_muse_glimmer_config(ModelLoader& loader, const std::string& arch) {
+    auto cfg = parse_common_gguf_config(loader, arch);
+    cfg.use_neox_rope = true;
+    cfg.rope_type = RopeType::NeoX;
+    cfg.ffn_type = FFNType::SiLUGated;
+    cfg.ffn_activation = ActivationType::SiLU_GELU;
+    cfg.use_qk_norm = true;
+    cfg.has_post_attention_norm = true;
+    cfg.has_post_ffn_norm = true;
+    cfg.has_attn_output_gate = true;
+    cfg.normalize_token_embeddings = true;
+    cfg.qk_norm_after_rope = false;
+
+    cfg.f_final_logit_softcapping =
+        static_cast<float>(loader.get_metadata_float(arch + ".final_logit_softcapping", 0.0));
+    cfg.f_output_logit_scale =
+        static_cast<float>(loader.get_metadata_float(arch + ".logit_scale", 1.0));
+
+    // SWA: scalar stride pattern (llama.cpp load_swa_pattern(ml, 4)).
+    cfg.n_swa = static_cast<int>(loader.get_metadata_int(arch + ".attention.sliding_window", 0));
+    auto swa_pattern =
+        loader.get_metadata_int_array(arch + ".attention.sliding_window_pattern", {});
+    cfg.swa_layers.assign(cfg.num_layers, 0);
+    if (!swa_pattern.empty()) {
+        for (size_t i = 0; i < swa_pattern.size() && i < (size_t)cfg.num_layers; ++i)
+            cfg.swa_layers[i] = static_cast<int>(swa_pattern[i]);
+    } else if (cfg.n_swa > 0) {
+        for (int i = 0; i < cfg.num_layers; ++i)
+            cfg.swa_layers[i] = (i % 4 != 3) ? 1 : 0;
+    }
+
+    // iRoPE: RoPE is applied to the local (sliding-window) layers only; the
+    // global layers (one per 4) are NoPE and rely on the positional signal
+    // accumulated by the surrounding local layers.
+    cfg.rope_pattern.assign(cfg.num_layers, 1);
+    for (int i = 0; i < cfg.num_layers; ++i)
+        cfg.rope_pattern[i] = (i % 4 != 3) ? 1 : 0;
+
+    // SWA and full layers share the same head geometry / rope base.
+    cfg.head_dim_swa = cfg.head_dim;
+    cfg.num_heads_swa = cfg.num_heads;
+    cfg.num_kv_heads_swa = cfg.num_kv_heads;
+    cfg.rope_theta_swa = cfg.rope_theta;
+
+    LOG_INFO("muse-glimmer: layers=" + std::to_string(cfg.num_layers) +
+             " hidden=" + std::to_string(cfg.hidden_dim) +
+             " heads=" + std::to_string(cfg.num_heads) + " kv_heads=" +
+             std::to_string(cfg.num_kv_heads) + " head_dim=" + std::to_string(cfg.head_dim) +
+             " n_swa=" + std::to_string(cfg.n_swa) + " logit_scale=" +
+             std::to_string(cfg.f_output_logit_scale) + " softcap=" +
+             std::to_string(cfg.f_final_logit_softcapping));
+    return cfg;
+}
+
+// ============================================================================
 // Maple (DeepGrove Maple Preview): Mellum-shaped MoE with partial rotary
 // ============================================================================
 ModelConfig parse_maple_config(ModelLoader& loader, const std::string& arch) {
@@ -1720,6 +1794,57 @@ ModelConfig parse_olala_config(ModelLoader& loader, const std::string& arch) {
              std::to_string(cfg.n_expert_used) +
              " latent=" + std::to_string(cfg.moe_latent_size) +
              " mimo_R=" + std::to_string(cfg.mamba_mimo_dim));
+    return cfg;
+}
+
+// Muse-Spark (MobileLLM-R2): llama-shaped GQA (32 heads / 8 KV, head_dim 64)
+// with per-head QK-norm, latent-MoE FFN (a single expert, so the router is a
+// no-op), sandwich weightless post norms and norm-preserving residual scalings.
+// The authoritative graph is llama.cpp src/models/muse-spark.cpp.
+ModelConfig parse_muse_spark_config(ModelLoader& loader, const std::string& arch) {
+    auto cfg = parse_common_gguf_config(loader, arch);
+
+    cfg.use_gqa = true;
+    cfg.use_qk_norm = true;
+    cfg.ffn_type = FFNType::SiLUGated;
+    // llama.cpp: llama_model_rope_type(MUSE_SPARK) == LLAMA_ROPE_TYPE_NORM
+    // (consecutive-pair rotation on llama-style permuted Q/K rows), which Forge
+    // reproduces by inverse-permuting those rows at load time (use_neox_rope).
+    cfg.rope_type = RopeType::Standard;
+    cfg.use_neox_rope = true;
+
+    cfg.normalize_token_embeddings = true;
+    cfg.f_output_logit_scale =
+        static_cast<float>(loader.get_metadata_float(arch + ".logit_scale", 1.0));
+    cfg.f_final_logit_softcapping =
+        static_cast<float>(loader.get_metadata_float(arch + ".final_logit_softcapping", 0.0));
+    cfg.post_norm_eps =
+        static_cast<float>(loader.get_metadata_float(arch + ".post_norm_epsilon", 0.0));
+    if (cfg.post_norm_eps <= 0.0f)
+        cfg.post_norm_eps = cfg.rms_norm_eps;
+
+    cfg.n_expert = static_cast<int>(loader.get_metadata_int(arch + ".expert_count", 1));
+    cfg.n_expert_used = static_cast<int>(loader.get_metadata_int(arch + ".expert_used_count", 1));
+    cfg.n_ff_exp =
+        static_cast<int>(loader.get_metadata_int(arch + ".expert_feed_forward_length", 0));
+    cfg.expert_feed_forward_length = cfg.n_ff_exp;
+    if (cfg.n_ff_exp > 0)
+        cfg.intermediate_dim = cfg.n_ff_exp;
+    cfg.moe_latent_size = static_cast<int>(loader.get_metadata_int(arch + ".moe_latent_size", 0));
+    cfg.moe_gating_func =
+        static_cast<int>(loader.get_metadata_int(arch + ".expert_gating_func", 0));
+    cfg.moe_weights_norm = loader.get_metadata_int(arch + ".expert_weights_norm", 0) != 0;
+    cfg.moe_weights_scale =
+        static_cast<float>(loader.get_metadata_float(arch + ".expert_weights_scale", 1.0));
+
+    // attention.sliding_window == context_length and the pattern is all ones:
+    // every layer is effectively full attention, so n_swa stays 0 (base KV cache).
+
+    LOG_INFO("muse-spark: layers=" + std::to_string(cfg.num_layers) +
+             " hidden=" + std::to_string(cfg.hidden_dim) + " heads=" +
+             std::to_string(cfg.num_heads) + "/" + std::to_string(cfg.num_kv_heads) +
+             " head_dim=" + std::to_string(cfg.head_dim) + " latent=" +
+             std::to_string(cfg.moe_latent_size) + " n_ff_exp=" + std::to_string(cfg.n_ff_exp));
     return cfg;
 }
 
