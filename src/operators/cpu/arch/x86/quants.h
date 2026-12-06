@@ -367,28 +367,41 @@ static void gemv_iq3_s_q8k_transB_avx2(const float* a, const uint8_t* w, float* 
     constexpr int IQ3_S_BLOCK_SIZE = 110;
     const int nb = (K + QK_K - 1) / QK_K;
 
+    // Attention output projection is a decode hotspot on hybrid CPU layers.
+    // Keep the original static partition as an A/B reference.
+    static const bool use_dynamic = std::getenv("FORGE_IQ3S_ATTN_STATIC") == nullptr;
+    constexpr int kIq3SAttnChunk = 32;
+
     if (M == 1) {
         cpu::scratch_vec<cpu::block_q8_K> q8_buf(nb);
         cpu::quantize_row_q8_K(a, q8_buf.data(), K);
 
-        cpu::parallel_for_chunks(N, 1, [&](int n0, int n1) {
+        auto body = [&](int n0, int n1) {
             for (int n = n0; n < n1; ++n) {
                 const uint8_t* row = w + (size_t)n * nb * IQ3_S_BLOCK_SIZE;
                 out[n] = dot_iq3_s_q8_K_avx2(row, q8_buf.data(), nb);
             }
-        });
+        };
+        if (use_dynamic)
+            cpu::parallel_for_chunks_dynamic(N, kIq3SAttnChunk, body);
+        else
+            cpu::parallel_for_chunks(N, 1, body);
     } else {
         cpu::scratch_vec<cpu::block_q8_K> q8_all((size_t)M * nb);
         for (int m = 0; m < M; ++m)
             cpu::quantize_row_q8_K(a + m * K, q8_all.data() + (size_t)m * nb, K);
 
-        cpu::parallel_for_chunks(N, 1, [&](int n0, int n1) {
+        auto body = [&](int n0, int n1) {
             for (int n = n0; n < n1; ++n) {
                 const uint8_t* row = w + (size_t)n * nb * IQ3_S_BLOCK_SIZE;
                 for (int m = 0; m < M; ++m)
                     out[m * N + n] = dot_iq3_s_q8_K_avx2(row, q8_all.data() + (size_t)m * nb, nb);
             }
-        });
+        };
+        if (use_dynamic)
+            cpu::parallel_for_chunks_dynamic(N, kIq3SAttnChunk, body);
+        else
+            cpu::parallel_for_chunks(N, 1, body);
     }
 }
 
