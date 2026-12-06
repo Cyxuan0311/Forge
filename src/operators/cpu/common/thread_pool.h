@@ -415,17 +415,51 @@ inline ThreadPool& cpu_thread_pool() {
     return *pool;
 }
 
+// Serial-region guard: while active on a thread, parallel_for_chunks* runs the
+// whole range inline instead of dispatching to the shared pool. Needed when the
+// calling thread is already a pool worker (a nested dispatch would deadlock on
+// itself) and for tiny per-expert GEMMs where a wake/join costs more than the
+// arithmetic.
+inline bool& pool_dispatch_disabled() {
+    static thread_local bool disabled = false;
+    return disabled;
+}
+
+struct SerialRegion {
+    SerialRegion() : prev_(pool_dispatch_disabled()) { pool_dispatch_disabled() = true; }
+    ~SerialRegion() { pool_dispatch_disabled() = prev_; }
+    SerialRegion(const SerialRegion&) = delete;
+    SerialRegion& operator=(const SerialRegion&) = delete;
+
+private:
+    bool prev_;
+};
+
 // Statically partitioned parallel-for over the process-wide pool: each worker
 // gets one contiguous range of rows. `chunk` only sets the alignment of those
 // ranges. This is the drop-in replacement for `schedule(static)`.
 inline void parallel_for_chunks(int n, int chunk,
                                 const std::function<void(int, int)>& body) {
+    if (n <= 0) {
+        return;
+    }
+    if (pool_dispatch_disabled()) {
+        body(0, n);
+        return;
+    }
     cpu_thread_pool().parallel_for(n, chunk, body);
 }
 
 // Variant whose body also receives (worker index, worker count).
 inline void parallel_for_chunks_ex(
     int n, int chunk, const std::function<void(int, int, int, int)>& body) {
+    if (n <= 0) {
+        return;
+    }
+    if (pool_dispatch_disabled()) {
+        body(0, 1, 0, n);
+        return;
+    }
     cpu_thread_pool().parallel_for_ex(n, chunk, body);
 }
 
@@ -434,6 +468,13 @@ inline void parallel_for_chunks_ex(
 // makes it a net loss on uniform, bandwidth-bound kernels.
 inline void parallel_for_chunks_dynamic(
     int n, int chunk, const std::function<void(int, int)>& body) {
+    if (n <= 0) {
+        return;
+    }
+    if (pool_dispatch_disabled()) {
+        body(0, n);
+        return;
+    }
     cpu_thread_pool().parallel_for_dynamic(n, chunk, body);
 }
 

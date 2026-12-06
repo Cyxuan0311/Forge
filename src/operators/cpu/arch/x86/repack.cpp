@@ -194,7 +194,11 @@ const uint8_t* get_repacked_q4_0(const void* orig_data, int64_t K, int64_t N) {
 const uint8_t* get_repacked_q4_K(const void* orig_data, int64_t K, int64_t N) {
     if (N % 8 != 0 || K % 256 != 0) return nullptr;  // must fit 8x8 tile
     constexpr int64_t BE = 256, BS = 144;
-    const uint64_t fp = repack_fingerprint(
+    // MoE decode hits this once per (expert, projection) per token -- ~1300
+    // lookups/token for a top-16 MoE. The 8 KB head+tail hash alone costs
+    // ~15-40 us per call there, so use the 256-byte variant (same trade-off
+    // already taken for TQ1_0 above).
+    const uint64_t fp = repack_fingerprint_small(
         orig_data, static_cast<size_t>(N) * ((K + BE - 1) / BE) * BS);
 
     std::lock_guard<std::mutex> lock(repack_mutex());
@@ -215,7 +219,8 @@ const uint8_t* get_repacked_q4_K(const void* orig_data, int64_t K, int64_t N) {
 const uint8_t* get_repacked_q6_K(const void* orig_data, int64_t K, int64_t N) {
     if (N % 8 != 0 || K % 256 != 0) return nullptr;  // must fit 8x8 tile
     constexpr int64_t BE = 256, BS = 210;
-    const uint64_t fp = repack_fingerprint(
+    // Same per-token lookup cost as Q4_K above.
+    const uint64_t fp = repack_fingerprint_small(
         orig_data, static_cast<size_t>(N) * ((K + BE - 1) / BE) * BS);
 
     std::lock_guard<std::mutex> lock(repack_mutex());

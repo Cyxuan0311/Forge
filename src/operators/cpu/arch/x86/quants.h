@@ -913,7 +913,10 @@ static void gemv_iq4_xs_q8k_transB_avx2(const float* a, const uint8_t* w, float*
         cpu::scratch_vec<cpu::block_q8_K> q8_buf(nb);
         cpu::quantize_row_q8_K(a, q8_buf.data(), K);
 
-        cpu::parallel_for_chunks(N, 1, [&](int n0, int n1) {
+        // 动态划分: P/E 混合核上静态均分会被 E 核拖尾, 让快核多领行.
+        // 32 行/块: 原子争用仍可忽略, 同时保持足够的重平衡粒度.
+        constexpr int kIq4XsChunk = 32;
+        cpu::parallel_for_chunks_dynamic(N, kIq4XsChunk, [&](int n0, int n1) {
             for (int n = n0; n < n1; ++n) {
                 const uint8_t* row = w + (size_t)n * row_bytes;
                 out[n] = dot_iq4_xs_q8_K_avx2(row, q8_buf.data(), nb);
