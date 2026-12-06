@@ -198,6 +198,7 @@ add_library(
   src/core/memory_planner.cpp
   src/core/compute_graph.cpp
   src/debug/logger.cpp
+  src/inference/perf_profiler.cpp
   src/inference/kv_block_swapper.cpp
   src/inference/kv_cache.cpp
   src/inference/kv_l3_backend.cpp
@@ -280,7 +281,6 @@ target_link_libraries(forge_vision PUBLIC forge_core forge_ops forge_model
 # ---- Inference library (static) ----
 add_library(
   forge_infer STATIC
-  src/inference/perf_profiler.cpp
   src/inference/execution_plan.cpp
   src/inference/chat_template.cpp
   src/inference/engines/transformer_engine.cpp
