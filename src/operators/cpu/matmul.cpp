@@ -2031,14 +2031,20 @@ TensorPtr matmul_transB_fused_attn_proj_postnorm_residual_iq3_s(
     gemv_iq3_s_q8k_transB_avx2(a_data, static_cast<const uint8_t*>(weight->data()), o_data, M, K,
                                N);
     const float* nw = norm_weight ? static_cast<const float*>(norm_weight->data()) : nullptr;
-    cpu::parallel_for_chunks(M, 1, [&](int m0, int m1) {
-        for (int m = m0; m < m1; ++m) {
-            float* row = o_data + static_cast<size_t>(m) * N;
-            cpu::rms_norm_row_f32(row, nw, row, N, eps);
-            const float* rrow = r_data + static_cast<size_t>(m) * N;
-            for (int n = 0; n < N; ++n) row[n] += rrow[n];
-        }
-    });
+    if (std::getenv("FORGE_FUSED_NORM_SCALAR") || M != 1) {
+        cpu::parallel_for_chunks(M, 1, [&](int m0, int m1) {
+            for (int m = m0; m < m1; ++m) {
+                float* row = o_data + static_cast<size_t>(m) * N;
+                cpu::rms_norm_row_f32(row, nw, row, N, eps);
+                const float* rrow = r_data + static_cast<size_t>(m) * N;
+                for (int n = 0; n < N; ++n) row[n] += rrow[n];
+            }
+        });
+    } else {
+        float* row = o_data;
+        const float rms = cpu::rms_norm_row_scale_f32(row, N, eps);
+        cpu::rms_norm_row_add_f32(row, nw, r_data, row, N, rms);
+    }
 #else
     out = ops::matmul_transB(input, weight);
     out = ops::rms_norm(out, norm_weight, eps);
@@ -3068,14 +3074,20 @@ TensorPtr matmul_transB_fused_ffn_down_postnorm_residual_iq3_xxs(
                                  o_data, M, K, N);
     const float* nw = norm_weight ? static_cast<const float*>(norm_weight->data()) : nullptr;
     // Sandwich-norm order: rms_norm(raw_down) + residual, not down + residual.
-    cpu::parallel_for_chunks(M, 1, [&](int m0, int m1) {
-        for (int m = m0; m < m1; ++m) {
-            float* row = o_data + static_cast<size_t>(m) * N;
-            cpu::rms_norm_row_f32(row, nw, row, N, eps);
-            const float* rrow = r_data + static_cast<size_t>(m) * N;
-            for (int n = 0; n < N; ++n) row[n] += rrow[n];
-        }
-    });
+    if (std::getenv("FORGE_FUSED_NORM_SCALAR") || M != 1) {
+        cpu::parallel_for_chunks(M, 1, [&](int m0, int m1) {
+            for (int m = m0; m < m1; ++m) {
+                float* row = o_data + static_cast<size_t>(m) * N;
+                cpu::rms_norm_row_f32(row, nw, row, N, eps);
+                const float* rrow = r_data + static_cast<size_t>(m) * N;
+                for (int n = 0; n < N; ++n) row[n] += rrow[n];
+            }
+        });
+    } else {
+        float* row = o_data;
+        const float rms = cpu::rms_norm_row_scale_f32(row, N, eps);
+        cpu::rms_norm_row_add_f32(row, nw, r_data, row, N, rms);
+    }
 #else
     out = ops::matmul_transB(input, weight);
     out = ops::rms_norm(out, norm_weight, eps);
