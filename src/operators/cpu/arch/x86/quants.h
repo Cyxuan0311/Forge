@@ -1007,18 +1007,35 @@ static void gemv_iq2_s_fused_ffn_up_avx2(const float* a, const uint8_t* w_gate,
     scratch_vec<block_q8_K> q8_buf(nb);
     quantize_row_q8_K(a, q8_buf.data(), K);
 
-    auto silu = [](float x) -> float { return x / (1.0f + std::exp(-x)); };
+    // Match the other fused FFN kernels: P/E hybrid cores need dynamic chunks,
+    // and a vectorized SiLU avoids one scalar libm exp per output row. Keep the
+    // old static/scalar path as an A/B reference via env opt-out.
+    static const bool use_dynamic = std::getenv("FORGE_IQ2S_FUSED_STATIC") == nullptr;
+    if (use_dynamic) {
+        constexpr int kIq2SChunk = 32;
+        scratch_vec<float> gate_buf(N), up_buf(N);
+        parallel_for_chunks_dynamic(N, kIq2SChunk, [&](int n0, int n1) {
+            for (int n = n0; n < n1; ++n) {
+                const uint8_t* gate_row = w_gate + (size_t)n * nb * IQ2_S_BLOCK_SIZE;
+                const uint8_t* up_row = w_up + (size_t)n * nb * IQ2_S_BLOCK_SIZE;
+                gate_buf[n] = ops::dot_iq2_s_q8_K_avx2(gate_row, q8_buf.data(), nb);
+                up_buf[n] = ops::dot_iq2_s_q8_K_avx2(up_row, q8_buf.data(), nb);
+            }
+        });
+        cpu::silu_mul_f32_vec(gate_buf.data(), up_buf.data(), out, N);
+    } else {
+        auto silu = [](float x) -> float { return x / (1.0f + std::exp(-x)); };
+        parallel_for_chunks(N, 1, [&](int n0, int n1) {
+            for (int n = n0; n < n1; ++n) {
+                const uint8_t* gate_row = w_gate + (size_t)n * nb * IQ2_S_BLOCK_SIZE;
+                const uint8_t* up_row = w_up + (size_t)n * nb * IQ2_S_BLOCK_SIZE;
 
-    parallel_for_chunks(N, 1, [&](int n0, int n1) {
-        for (int n = n0; n < n1; ++n) {
-            const uint8_t* gate_row = w_gate + (size_t)n * nb * IQ2_S_BLOCK_SIZE;
-            const uint8_t* up_row = w_up + (size_t)n * nb * IQ2_S_BLOCK_SIZE;
-
-            float gate_val = silu(ops::dot_iq2_s_q8_K_avx2(gate_row, q8_buf.data(), nb));
-            float up_val = ops::dot_iq2_s_q8_K_avx2(up_row, q8_buf.data(), nb);
-            out[n] = gate_val * up_val;
-        }
-    });
+                float gate_val = silu(ops::dot_iq2_s_q8_K_avx2(gate_row, q8_buf.data(), nb));
+                float up_val = ops::dot_iq2_s_q8_K_avx2(up_row, q8_buf.data(), nb);
+                out[n] = gate_val * up_val;
+            }
+        });
+    }
 }
 
 // IQ2_XXS attention Q + output-gate projections in one parallel region: the
