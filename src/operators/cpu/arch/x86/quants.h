@@ -571,12 +571,25 @@ static void gemv_iq3_xxs_q8k_transB_avx2(const float* a, const uint8_t* w, float
         cpu::scratch_vec<cpu::block_q8_K> q8_buf(nb);
         cpu::quantize_row_q8_K(a, q8_buf.data(), K);
 
-        cpu::parallel_for_chunks(N, 1, [&](int n0, int n1) {
-            for (int n = n0; n < n1; ++n) {
-                const uint8_t* row = w + (size_t)n * row_bytes;
-                out[n] = dot_iq3_xxs_q8_K_avx2(row, q8_buf.data(), nb);
-            }
-        });
+        // Same P/E hybrid-core rebalancing as the other decode GEMVs. Keep
+        // the original static partition as an A/B reference.
+        static const bool use_dynamic = std::getenv("FORGE_IQ3XXS_DOWN_STATIC") == nullptr;
+        if (use_dynamic) {
+            constexpr int kIq3XxsChunk = 32;
+            cpu::parallel_for_chunks_dynamic(N, kIq3XxsChunk, [&](int n0, int n1) {
+                for (int n = n0; n < n1; ++n) {
+                    const uint8_t* row = w + (size_t)n * row_bytes;
+                    out[n] = dot_iq3_xxs_q8_K_avx2(row, q8_buf.data(), nb);
+                }
+            });
+        } else {
+            cpu::parallel_for_chunks(N, 1, [&](int n0, int n1) {
+                for (int n = n0; n < n1; ++n) {
+                    const uint8_t* row = w + (size_t)n * row_bytes;
+                    out[n] = dot_iq3_xxs_q8_K_avx2(row, q8_buf.data(), nb);
+                }
+            });
+        }
     } else {
         cpu::scratch_vec<cpu::block_q8_K> q8_all((size_t)M * nb);
         for (int m = 0; m < M; ++m)
