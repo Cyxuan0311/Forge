@@ -943,6 +943,11 @@ static void gemv_iq4_xs_q8k_transB_avx2(const float* a, const uint8_t* w, float*
 namespace forge {
 namespace cpu {
 
+// Defined in cpu_gemv.h. Declared here so standalone users of quants.h can
+// compile the mixed IQ4_XS/Q5_K KV kernel without pulling in the heavier GEMV
+// header (which in turn needs vec.h / gemm_microkernel.h).
+static inline float dot_q5_K_q8_K_avx2(const uint8_t* q5_row, const block_q8_K* q8, int nb);
+
 static void gemv_iq4_xs_ffn_down_residual_avx2(const float* a, const uint8_t* w,
                                                const float* residual, float* out, int K, int N) {
     constexpr int QK_K = 256;
