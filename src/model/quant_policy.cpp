@@ -1,8 +1,11 @@
 #include "forge/quant_policy.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
+#include <thread>
+#include <vector>
 
 #include "forge/logger.h"
 #include "forge/tensor.h"
@@ -727,8 +730,14 @@ DataType select_quant_type(const QuantPolicy& policy, const std::string& name) {
         name.find(".ffn_up_exps.")   != std::string::npos ||
         name.find(".ffn_down_exps.")  != std::string::npos)
         return cat(policy.moe_expert_type);
+    // latent-MoE 瓶颈投影（muse-spark: ffn_latent_down / ffn_latent_up）。
+    if (name.find(".ffn_latent_down.") != std::string::npos ||
+        name.find(".ffn_latent_up.")   != std::string::npos)
+        return cat(policy.ffn_latent_type);
     if (name == "output.weight") return cat(policy.output_type);
     if (name.find("token_embd.") != std::string::npos) return cat(policy.emb_type);
+    // attention 输出门（muse-spark: attn_gate，源文件为 Q8_0）。
+    if (name.find(".attn_gate.") != std::string::npos) return cat(policy.attn_gate_type);
     if (name.find(".attn_v.") != std::string::npos) return cat(policy.attn_wv_type);
     if (name.find(".attn_q.") != std::string::npos ||
         name.find(".attn_k.") != std::string::npos) return cat(policy.attn_qk_type);
@@ -739,6 +748,33 @@ DataType select_quant_type(const QuantPolicy& policy, const std::string& name) {
 }
 
 // ---- requant_tensor: dequant → FP32 → re-quant ----
+
+// Row-parallel helper for requantization. Every row is an independent run of
+// 256-element blocks, so splitting on rows produces bit-identical results to
+// the serial loop. Requantizing a whole model serially cost ~1.8 s of startup
+// (e.g. --quant-policy q8_to_q4); this brings it down to a few hundred ms.
+template <typename Fn>
+static void parallel_rows(int64_t n, Fn fn) {
+    if (n <= 0) return;
+    unsigned hw = std::thread::hardware_concurrency();
+    int64_t nth = std::max<int64_t>(1, static_cast<int64_t>(hw ? hw : 1));
+    nth = std::min(nth, n);
+    if (nth <= 1) {
+        fn(int64_t{0}, n);
+        return;
+    }
+    const int64_t chunk = (n + nth - 1) / nth;
+    std::vector<std::thread> workers;
+    workers.reserve(static_cast<size_t>(nth - 1));
+    for (int64_t t = 1; t < nth; ++t) {
+        const int64_t b = std::min(n, t * chunk);
+        const int64_t e = std::min(n, b + chunk);
+        if (b >= e) break;
+        workers.emplace_back([&fn, b, e] { fn(b, e); });
+    }
+    fn(int64_t{0}, std::min(n, chunk));
+    for (auto& w : workers) w.join();
+}
 
 TensorPtr requant_tensor(const TensorPtr& src, DataType target_type) {
     if (!src || src->dtype() == target_type) return src;
@@ -762,8 +798,10 @@ TensorPtr requant_tensor(const TensorPtr& src, DataType target_type) {
         std::memcpy(fp32_data, cpu_src->data(), numel * sizeof(float));
     } else if (cpu_src->dtype() == DataType::FP16) {
         auto* src16 = static_cast<const uint16_t*>(cpu_src->data());
-        for (int64_t i = 0; i < numel; ++i)
-            fp32_data[i] = fp16_to_fp32(src16[i]);
+        parallel_rows(n_rows, [&](int64_t b, int64_t e) {
+            for (int64_t i = b * K; i < e * K; ++i)
+                fp32_data[i] = fp16_to_fp32(src16[i]);
+        });
     } else if (is_quantized_type(cpu_src->dtype())) {
         auto dequant_fn = get_dequant_row_fn(cpu_src->dtype());
         if (!dequant_fn) {
@@ -773,16 +811,38 @@ TensorPtr requant_tensor(const TensorPtr& src, DataType target_type) {
         auto* q_data = static_cast<const uint8_t*>(cpu_src->data());
         // NOTE: dequant_fn writes each row to dst[0..K) (uses `row` only for the
         // *source* offset), so the destination must be advanced per row.
-        for (int64_t r = 0; r < n_rows; ++r)
-            dequant_fn(q_data, fp32_data + r * K, static_cast<int>(K), static_cast<int>(r));
+        parallel_rows(n_rows, [&](int64_t b, int64_t e) {
+            for (int64_t r = b; r < e; ++r)
+                dequant_fn(q_data, fp32_data + r * K, static_cast<int>(K), static_cast<int>(r));
+        });
     } else {
         LOG_WARN("requant_tensor: unsupported source type " + dtype_name(cpu_src->dtype()));
         return src;
     }
 
-    // Step 2: Quantize 到目标类型
+    // Step 2: Quantize 到目标类型（按行并行，与整张量调用等价）
     auto result = std::make_shared<Tensor>(target_type, src->shape(), DeviceType::CPU);
-    if (!quantize_dispatch(fp32_data, static_cast<uint8_t*>(result->data()), numel, target_type)) {
+    auto* out = static_cast<uint8_t*>(result->data());
+    const int64_t block_el = dtype_block_elements(target_type);
+    const int64_t block_sz = dtype_block_size(target_type);
+    const bool per_row = block_el > 0 && block_sz > 0 && K % block_el == 0;
+    if (per_row) {
+        const int64_t row_bytes = (K / block_el) * block_sz;
+        std::atomic<bool> ok{true};
+        parallel_rows(n_rows, [&](int64_t b, int64_t e) {
+            for (int64_t r = b; r < e; ++r) {
+                if (!quantize_dispatch(fp32_data + r * K, out + r * row_bytes,
+                                       K, target_type)) {
+                    ok.store(false, std::memory_order_relaxed);
+                    return;
+                }
+            }
+        });
+        if (!ok.load()) {
+            LOG_WARN("requant_tensor: no quantize for target " + dtype_name(target_type));
+            return src;
+        }
+    } else if (!quantize_dispatch(fp32_data, out, numel, target_type)) {
         LOG_WARN("requant_tensor: no quantize for target " + dtype_name(target_type));
         return src;
     }

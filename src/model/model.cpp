@@ -547,9 +547,17 @@ bool Model::load_from_loader(ModelLoader& loader, const std::vector<DeviceType>&
         auto t = loader.get_tensor(name, dev);
         // Per-tensor mixed precision: requantize by tensor name pattern
         if (t && quant_policy_.enabled() && is_quantized_type(t->dtype())) {
-            DataType preferred = select_quant_type(quant_policy_, name);
-            if (t->dtype() != preferred && is_quantized_type(preferred)) {
-                t = requant_tensor(t, preferred);
+            if (quant_policy_.requant_by_dtype) {
+                // 按源 dtype 整体转换（其余张量原样保留）
+                if (t->dtype() == quant_policy_.from_type &&
+                    is_quantized_type(quant_policy_.to_type)) {
+                    t = requant_tensor(t, quant_policy_.to_type);
+                }
+            } else {
+                DataType preferred = select_quant_type(quant_policy_, name);
+                if (t->dtype() != preferred && is_quantized_type(preferred)) {
+                    t = requant_tensor(t, preferred);
+                }
             }
         }
         return t;

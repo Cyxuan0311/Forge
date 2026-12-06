@@ -387,6 +387,23 @@ static void policy_checks() {
     p3.moe_expert_type = DataType::Q5_K;
     CHECK(select_quant_type(p3, "blk.0.ffn_gate_exps.weight") == DataType::Q5_K, "moe expert slot wins over generic");
     CHECK(select_quant_type(p3, "blk.0.ffn_down.weight") == DataType::Q2_K, "non-expert ffn_down -> Q2_K");
+
+    // q4_all: 未命中的量化张量统一 Q4_K，attn_gate / ffn_latent_* / output 例外走 Q5_K。
+    QuantPolicy p4 = QuantPolicy::q4_all();
+    CHECK(p4.enabled(), "q4_all preset is enabled");
+    CHECK(select_quant_type(p4, "blk.0.attn_q.weight") == DataType::Q4_K, "q4_all: attn_q -> Q4_K");
+    CHECK(select_quant_type(p4, "blk.0.ffn_down.weight") == DataType::Q4_K, "q4_all: ffn_down -> Q4_K");
+    CHECK(select_quant_type(p4, "blk.0.attn_gate.weight") == DataType::Q5_K, "q4_all: attn_gate -> Q5_K");
+    CHECK(select_quant_type(p4, "blk.0.ffn_latent_down.weight") == DataType::Q5_K, "q4_all: ffn_latent_down -> Q5_K");
+    CHECK(select_quant_type(p4, "blk.0.ffn_latent_up.weight") == DataType::Q5_K, "q4_all: ffn_latent_up -> Q5_K");
+    CHECK(select_quant_type(p4, "output.weight") == DataType::Q5_K, "q4_all: output -> Q5_K");
+
+    // q8_to_q4: 按源 dtype 规则，只把 Q8_0 转成 Q4_K（与名称槽位互斥）。
+    QuantPolicy p5 = QuantPolicy::q8_to_q4();
+    CHECK(p5.enabled(), "q8_to_q4 preset is enabled");
+    CHECK(p5.requant_by_dtype, "q8_to_q4 uses the source-dtype rule");
+    CHECK(p5.from_type == DataType::Q8_0 && p5.to_type == DataType::Q4_K,
+          "q8_to_q4: Q8_0 -> Q4_K");
 }
 
 // ---------------------------------------------------------------------------

@@ -84,7 +84,10 @@ static void print_usage(const char* prog) {
            "Load-side mixed precision:\n"
            "       --quant-policy NAME   Requant eligible weights at load time by tensor name:\n"
            "                           q3_k_m (ffn_down->Q2_K, output->Q4_K, rest->Q3_K),\n"
-           "                           q4_k_m, none (default)\n"
+           "                           q4_k_m,\n"
+           "                           q4_all (all quantized -> Q4_K, kernels faster than Q3_K/Q5_K here),\n"
+           "                           q8_to_q4 (all Q8_0 -> Q4_K, others kept),\n"
+           "                           none (default)\n"
            "\n"
             "Speculative Decoding:\n"
             "       --spec                 Enable speculative decoding (n-gram, off by default)\n"
@@ -454,10 +457,14 @@ CliArgs parse_args(int argc, char** argv) {
                 args.quant_policy = forge::QuantPolicy::q3_k_m();
             } else if (name == "q4_k_m") {
                 args.quant_policy = forge::QuantPolicy::q4_k_m();
+            } else if (name == "q4_all") {
+                args.quant_policy = forge::QuantPolicy::q4_all();
+            } else if (name == "q8_to_q4") {
+                args.quant_policy = forge::QuantPolicy::q8_to_q4();
             } else if (name == "none" || name == "default" || name == "off") {
                 args.quant_policy = forge::QuantPolicy{};  // disabled preset
             } else {
-                std::cerr << "Error: --quant-policy must be q3_k_m | q4_k_m | none\n";
+                std::cerr << "Error: --quant-policy must be q3_k_m | q4_k_m | q4_all | q8_to_q4 | none\n";
                 std::exit(1);
             }
         } else if (arg == "--prefetch") {
