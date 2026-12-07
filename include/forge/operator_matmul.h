@@ -159,6 +159,12 @@ TensorPtr matmul_transB_fused_ffn_up_iq3_s(const TensorPtr& input, const TensorP
 TensorPtr matmul_transB_fused_ffn_up_iq2_s(const TensorPtr& input, const TensorPtr& w_gate,
                                            const TensorPtr& w_up);
 
+// IQ2_XS / IQ2_XXS fused FFN gate+up: same contract as IQ4_XS above.
+TensorPtr matmul_transB_fused_ffn_up_iq2_xs(const TensorPtr& input, const TensorPtr& w_gate,
+                                            const TensorPtr& w_up);
+TensorPtr matmul_transB_fused_ffn_up_iq2_xxs(const TensorPtr& input, const TensorPtr& w_gate,
+                                             const TensorPtr& w_up);
+
 // Q5_K fused FFN gate+up: reads input once, quantizes to Q8_K one time,
 // then computes gate and up dot products in parallel, producing SiLU(gate)*up.
 // Both weight tensors must be Q5_K with the same K and N.

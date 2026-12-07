@@ -2444,6 +2444,70 @@ TensorPtr matmul_transB_fused_ffn_up_iq2_s(const TensorPtr& input, const TensorP
     return out;
 }
 
+TensorPtr matmul_transB_fused_ffn_up_iq2_xs(const TensorPtr& input, const TensorPtr& w_gate,
+                                            const TensorPtr& w_up) {
+    if (input->ndim() != 2 || w_gate->ndim() != 2 || w_up->ndim() != 2)
+        throw std::runtime_error("matmul_transB_fused_ffn_up_iq2_xs expects 2D tensors");
+    if (w_gate->dtype() != DataType::IQ2_XS || w_up->dtype() != DataType::IQ2_XS)
+        throw std::runtime_error("matmul_transB_fused_ffn_up_iq2_xs requires IQ2_XS weights");
+    if (input->device() != DeviceType::CPU)
+        throw std::runtime_error("matmul_transB_fused_ffn_up_iq2_xs is CPU-only");
+
+    int M = static_cast<int>(input->shape()[0]);
+    int K = static_cast<int>(input->shape()[1]);
+    int N = static_cast<int>(w_gate->shape()[0]);
+    auto out =
+        std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{M, N}, DeviceType::CPU);
+
+#ifdef USE_AVX2
+    PERF_SCOPE("matmul_transB/fused_ffn_up_iq2_xs");
+    const float* a_data = static_cast<const float*>(input->data());
+    float* o_data = static_cast<float*>(out->data());
+    for (int m = 0; m < M; ++m) {
+        cpu::gemv_iq2_xs_fused_ffn_up_avx2(
+            a_data + m * K, static_cast<const uint8_t*>(w_gate->data()),
+            static_cast<const uint8_t*>(w_up->data()), o_data + m * N, K, N);
+    }
+#else
+    auto gate = ops::matmul_transB(input, w_gate);
+    auto up = ops::matmul_transB(input, w_up);
+    out = ops::silu_multiply(gate, up);
+#endif
+    return out;
+}
+
+TensorPtr matmul_transB_fused_ffn_up_iq2_xxs(const TensorPtr& input, const TensorPtr& w_gate,
+                                             const TensorPtr& w_up) {
+    if (input->ndim() != 2 || w_gate->ndim() != 2 || w_up->ndim() != 2)
+        throw std::runtime_error("matmul_transB_fused_ffn_up_iq2_xxs expects 2D tensors");
+    if (w_gate->dtype() != DataType::IQ2_XXS || w_up->dtype() != DataType::IQ2_XXS)
+        throw std::runtime_error("matmul_transB_fused_ffn_up_iq2_xxs requires IQ2_XXS weights");
+    if (input->device() != DeviceType::CPU)
+        throw std::runtime_error("matmul_transB_fused_ffn_up_iq2_xxs is CPU-only");
+
+    int M = static_cast<int>(input->shape()[0]);
+    int K = static_cast<int>(input->shape()[1]);
+    int N = static_cast<int>(w_gate->shape()[0]);
+    auto out =
+        std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{M, N}, DeviceType::CPU);
+
+#ifdef USE_AVX2
+    PERF_SCOPE("matmul_transB/fused_ffn_up_iq2_xxs");
+    const float* a_data = static_cast<const float*>(input->data());
+    float* o_data = static_cast<float*>(out->data());
+    for (int m = 0; m < M; ++m) {
+        cpu::gemv_iq2_xxs_fused_ffn_up_avx2(
+            a_data + m * K, static_cast<const uint8_t*>(w_gate->data()),
+            static_cast<const uint8_t*>(w_up->data()), o_data + m * N, K, N);
+    }
+#else
+    auto gate = ops::matmul_transB(input, w_gate);
+    auto up = ops::matmul_transB(input, w_up);
+    out = ops::silu_multiply(gate, up);
+#endif
+    return out;
+}
+
 TensorPtr matmul_transB_fused_ffn_up_iq4_xs(const TensorPtr& input, const TensorPtr& w_gate,
                                             const TensorPtr& w_up) {
     if (input->ndim() != 2 || w_gate->ndim() != 2 || w_up->ndim() != 2)

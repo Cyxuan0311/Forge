@@ -278,12 +278,17 @@ static void gemv_iq2_xs_q8k_transB_avx2(const float* a, const uint8_t* w, float*
         cpu::scratch_vec<cpu::block_q8_K> q8_buf(nb);
         cpu::quantize_row_q8_K(a, q8_buf.data(), K);
 
-        cpu::parallel_for_chunks(N, 1, [&](int n0, int n1) {
+        auto body = [&](int n0, int n1) {
             for (int n = n0; n < n1; ++n) {
                 const uint8_t* row = w + (size_t)n * nb * IQ2_XS_BLOCK_SIZE;
                 out[n] = dot_iq2_xs_q8_K_avx2(row, q8_buf.data(), nb);
             }
-        });
+        };
+        static const bool use_dynamic = std::getenv("FORGE_IQ2XS_GEMV_STATIC") == nullptr;
+        if (use_dynamic)
+            cpu::parallel_for_chunks_dynamic(N, 32, body);
+        else
+            cpu::parallel_for_chunks(N, 1, body);
     } else {
         cpu::scratch_vec<cpu::block_q8_K> q8_all((size_t)M * nb);
         for (int m = 0; m < M; ++m)
@@ -1016,8 +1021,24 @@ static void gemv_iq3_s_fused_ffn_up_avx2(const float* a, const uint8_t* w_gate,
     scratch_vec<block_q8_K> q8_buf(nb);
     quantize_row_q8_K(a, q8_buf.data(), K);
 
-    auto silu = [](float x) -> float { return x / (1.0f + std::exp(-x)); };
+    // ops::silu_multiply uses silu_mul_f32_vec; match it bit-for-bit. Keep the
+    // old scalar path available via FORGE_IQ3S_FUSED_SCALAR for A/B.
+    static const bool use_vectorized = std::getenv("FORGE_IQ3S_FUSED_SCALAR") == nullptr;
+    if (use_vectorized) {
+        scratch_vec<float> gate_buf(N), up_buf(N);
+        parallel_for_chunks(N, 1, [&](int n0, int n1) {
+            for (int n = n0; n < n1; ++n) {
+                const uint8_t* gate_row = w_gate + (size_t)n * nb * IQ3_S_BLOCK_SIZE;
+                const uint8_t* up_row = w_up + (size_t)n * nb * IQ3_S_BLOCK_SIZE;
+                gate_buf[n] = ops::dot_iq3_s_q8_K_avx2(gate_row, q8_buf.data(), nb);
+                up_buf[n] = ops::dot_iq3_s_q8_K_avx2(up_row, q8_buf.data(), nb);
+            }
+        });
+        cpu::silu_mul_f32_vec(gate_buf.data(), up_buf.data(), out, N);
+        return;
+    }
 
+    auto silu = [](float x) -> float { return x / (1.0f + std::exp(-x)); };
     parallel_for_chunks(N, 1, [&](int n0, int n1) {
         for (int n = n0; n < n1; ++n) {
             const uint8_t* gate_row = w_gate + (size_t)n * nb * IQ3_S_BLOCK_SIZE;
@@ -1070,6 +1091,74 @@ static void gemv_iq2_s_fused_ffn_up_avx2(const float* a, const uint8_t* w_gate,
             }
         });
     }
+}
+
+// IQ2_XS SiLUGated FFN gate+up. IQ2_XS benefits from dynamic chunks on this
+// machine, so mirror the standalone GEMV policy while keeping one quantization
+// and one parallel region. FORGE_IQ2XS_FUSED_STATIC restores chunk=1.
+static void gemv_iq2_xs_fused_ffn_up_avx2(const float* a, const uint8_t* w_gate,
+                                          const uint8_t* w_up, float* out, int K, int N) {
+    constexpr int QK_K = 256;
+    constexpr int IQ2_XS_BLOCK_SIZE = 74;
+    const int nb = (K + QK_K - 1) / QK_K;
+
+    scratch_vec<block_q8_K> q8_buf(nb);
+    quantize_row_q8_K(a, q8_buf.data(), K);
+
+    static const bool use_dynamic = std::getenv("FORGE_IQ2XS_FUSED_STATIC") == nullptr;
+    if (use_dynamic) {
+        scratch_vec<float> gate_buf(N), up_buf(N);
+        parallel_for_chunks_dynamic(N, 32, [&](int n0, int n1) {
+            for (int n = n0; n < n1; ++n) {
+                const uint8_t* gate_row = w_gate + (size_t)n * nb * IQ2_XS_BLOCK_SIZE;
+                const uint8_t* up_row = w_up + (size_t)n * nb * IQ2_XS_BLOCK_SIZE;
+                gate_buf[n] = ops::dot_iq2_xs_q8_K_avx2(gate_row, q8_buf.data(), nb);
+                up_buf[n] = ops::dot_iq2_xs_q8_K_avx2(up_row, q8_buf.data(), nb);
+            }
+        });
+        cpu::silu_mul_f32_vec(gate_buf.data(), up_buf.data(), out, N);
+    } else {
+        auto silu = [](float x) -> float { return x / (1.0f + std::exp(-x)); };
+        parallel_for_chunks(N, 1, [&](int n0, int n1) {
+            for (int n = n0; n < n1; ++n) {
+                const uint8_t* gate_row = w_gate + (size_t)n * nb * IQ2_XS_BLOCK_SIZE;
+                const uint8_t* up_row = w_up + (size_t)n * nb * IQ2_XS_BLOCK_SIZE;
+                float gate_val = silu(ops::dot_iq2_xs_q8_K_avx2(gate_row, q8_buf.data(), nb));
+                float up_val = ops::dot_iq2_xs_q8_K_avx2(up_row, q8_buf.data(), nb);
+                out[n] = gate_val * up_val;
+            }
+        });
+    }
+}
+
+// IQ2_XXS SiLUGated FFN gate+up. Standalone IQ2_XXS GEMVs regress with dynamic
+// chunks on P/E cores, so keep the static partition here. FORGE_IQ2XXS_FUSED_DYNAMIC
+// is available as an A/B experiment.
+static void gemv_iq2_xxs_fused_ffn_up_avx2(const float* a, const uint8_t* w_gate,
+                                           const uint8_t* w_up, float* out, int K, int N) {
+    constexpr int QK_K = 256;
+    constexpr int IQ2_XXS_BLOCK_SIZE = 66;
+    const int nb = (K + QK_K - 1) / QK_K;
+    const size_t row_bytes = (size_t)nb * IQ2_XXS_BLOCK_SIZE;
+
+    scratch_vec<block_q8_K> q8_buf(nb);
+    quantize_row_q8_K(a, q8_buf.data(), K);
+
+    scratch_vec<float> gate_buf(N), up_buf(N);
+    auto body = [&](int n0, int n1) {
+        for (int n = n0; n < n1; ++n) {
+            const uint8_t* gate_row = w_gate + (size_t)n * row_bytes;
+            const uint8_t* up_row = w_up + (size_t)n * row_bytes;
+            gate_buf[n] = ops::dot_iq2_xxs_q8_K_avx2(gate_row, q8_buf.data(), nb);
+            up_buf[n] = ops::dot_iq2_xxs_q8_K_avx2(up_row, q8_buf.data(), nb);
+        }
+    };
+    static const bool use_dynamic = std::getenv("FORGE_IQ2XXS_FUSED_DYNAMIC") != nullptr;
+    if (use_dynamic)
+        parallel_for_chunks_dynamic(N, 32, body);
+    else
+        parallel_for_chunks(N, 1, body);
+    cpu::silu_mul_f32_vec(gate_buf.data(), up_buf.data(), out, N);
 }
 
 // IQ2_XXS attention Q + output-gate projections in one parallel region: the
