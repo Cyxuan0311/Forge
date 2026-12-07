@@ -44,7 +44,7 @@ void launch_ssm_gated_norm(
     float* delta_out,
     const float* z, const float* norm_w,
     int seq_len, int head_v_dim, int num_v_heads, float eps,
-    cudaStream_t stream = 0);
+    cudaStream_t stream = 0, bool sigmoid_gate = false);
 
 }  // namespace cuda
 }  // namespace forge

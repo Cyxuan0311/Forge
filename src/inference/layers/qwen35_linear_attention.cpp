@@ -341,7 +341,8 @@ TensorPtr Qwen35LinearAttention::apply_cpu(const TensorPtr& normed,
                 out_head[d] *= inv_rms * ssm_norm_w[d];
 
             for (int d = 0; d < head_v_dim; ++d) {
-                float gz = z_head[d] / (1.0f + std::exp(-z_head[d]));
+                const float sig = 1.0f / (1.0f + std::exp(-z_head[d]));
+                const float gz = cfg.gdn_sigmoid_output_gate ? sig : z_head[d] * sig;
                 out_head[d] *= gz;
             }
         });
@@ -477,7 +478,7 @@ TensorPtr Qwen35LinearAttention::apply_cuda(const TensorPtr& normed,
     PERF_SCOPE("ssm/gated_norm");
     forge::cuda::launch_ssm_gated_norm(dn_out_data, static_cast<const float*>(z->data()),
                                        ssm_norm_w, seq_len, head_v_dim, num_v_heads,
-                                       cfg.rms_norm_eps, stream);
+                                       cfg.rms_norm_eps, stream, cfg.gdn_sigmoid_output_gate);
     auto attn_out = ops::matmul_transB(delta_net_out, lw.ssm_out());
     return attn_out;
 }

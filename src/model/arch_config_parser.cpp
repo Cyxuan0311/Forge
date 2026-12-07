@@ -4,6 +4,7 @@
 
 #include "forge/arch_config_parsers.h"
 #include "forge/arch_registry.h"
+#include "forge/gguf_model.h"
 #include "forge/logger.h"
 #include "forge/model_loader.h"
 
@@ -399,6 +400,128 @@ ModelConfig parse_qwen35_config(ModelLoader& loader, const std::string& arch) {
             cfg.rope_dimension_sections[i] = sections[i];
         }
     }
+    return cfg;
+}
+
+// ============================================================================
+// Qwen4-EXP (Qwen4 35B A3B GSQ-RCO): hybrid GDN / full-attention trunk with
+// 4-stream low-rank mHC, softmax top-k MoE, an indexer head and one PLE
+// (n-gram) layer. Closely related to qwen35 (same GDN + gated Q + MRoPE + MTP
+// conventions) plus qwen4exp-specific hc/indexer/ple metadata.
+// ============================================================================
+ModelConfig parse_qwen4exp_config(ModelLoader& loader, const std::string& arch) {
+    auto cfg = parse_common_gguf_config(loader, arch);
+    cfg.tie_embeddings = false;  // separate output.weight
+    cfg.use_ssm = true;
+    cfg.use_qk_norm = true;
+    cfg.gdn_sigmoid_output_gate = true;
+    cfg.ffn_type = FFNType::MoE;
+    cfg.ffn_activation = ActivationType::SiLU_GELU;
+
+    // MTP: the trailing blk.{N} block is a nextn head, not a trunk layer.
+    cfg.n_nextn_layers =
+        static_cast<int>(loader.get_metadata_int(arch + ".nextn_predict_layers", 0));
+    const int n_layer_all = cfg.num_layers;
+    if (cfg.n_nextn_layers > 0 && cfg.num_layers > cfg.n_nextn_layers)
+        cfg.num_layers -= cfg.n_nextn_layers;
+    else
+        cfg.n_nextn_layers = 0;
+
+    // GDN / linear-attention geometry (identical metadata to qwen35).
+    cfg.ssm_group_count = static_cast<int>(loader.get_metadata_int(arch + ".ssm.group_count", 0));
+    cfg.ssm_time_step_rank =
+        static_cast<int>(loader.get_metadata_int(arch + ".ssm.time_step_rank", 0));
+    cfg.ssm_inner_size = static_cast<int>(loader.get_metadata_int(arch + ".ssm.inner_size", 0));
+    cfg.ssm_state_size = static_cast<int>(loader.get_metadata_int(arch + ".ssm.state_size", 0));
+    cfg.ssm_conv_kernel = static_cast<int>(loader.get_metadata_int(arch + ".ssm.conv_kernel", 0));
+    cfg.full_attention_interval =
+        static_cast<int>(loader.get_metadata_int(arch + ".full_attention_interval", 0));
+
+    // Per-layer recurrent flag (1 = GDN, 0 = full attention), covering every
+    // stored block (trunk + MTP).
+    cfg.recurrent_layers = loader.get_metadata_int_array(arch + ".attention.recurrent_layers", {});
+    if (static_cast<int>(cfg.recurrent_layers.size()) < n_layer_all) {
+        cfg.recurrent_layers.assign(n_layer_all, 1);
+        for (int i = 0; i < cfg.num_layers; ++i) {
+            cfg.recurrent_layers[i] =
+                (cfg.full_attention_interval > 0 && (i + 1) % cfg.full_attention_interval == 0) ? 0
+                                                                                               : 1;
+        }
+        for (int i = cfg.num_layers; i < n_layer_all; ++i)
+            cfg.recurrent_layers[i] = 0;
+    }
+
+    // MRoPE (dimension_count = 64, sections [11,11,10,0]).
+    cfg.rope_dimension_count =
+        static_cast<int>(loader.get_metadata_int(arch + ".rope.dimension_count", 0));
+    auto sections = loader.get_metadata_int_array(arch + ".rope.dimension_sections", {});
+    if (!sections.empty() && cfg.rope_dimension_count > 0) {
+        cfg.use_mrope = true;
+        for (size_t i = 0; i < sections.size() && i < 4; ++i)
+            cfg.rope_dimension_sections[i] = sections[i];
+    }
+
+    // MoE: softmax router, top-8 of 256, one SiLU shared expert.
+    cfg.n_expert = static_cast<int>(loader.get_metadata_int(arch + ".expert_count", 0));
+    cfg.n_expert_used = static_cast<int>(loader.get_metadata_int(arch + ".expert_used_count", 0));
+    cfg.n_ff_exp =
+        static_cast<int>(loader.get_metadata_int(arch + ".expert_feed_forward_length", 0));
+    cfg.expert_feed_forward_length = cfg.n_ff_exp;
+    cfg.expert_shared_feed_forward_length = static_cast<int>(
+        loader.get_metadata_int(arch + ".expert_shared_feed_forward_length", 0));
+    if (cfg.expert_shared_feed_forward_length == 0)
+        cfg.expert_shared_feed_forward_length = cfg.n_ff_exp;
+    cfg.expert_shared_count = 1;
+    cfg.moe_gating_func = 1;  // softmax (no expert_gating_func metadata)
+    cfg.leading_dense_block_count = 0;
+    if (cfg.n_ff_exp > 0)
+        cfg.intermediate_dim = cfg.expert_shared_feed_forward_length;
+
+    // Low-rank hyper-connections (4 residual streams).
+    cfg.hc_count = static_cast<int>(loader.get_metadata_int(arch + ".hyper_connection.count", 0));
+    cfg.hc_low_rank =
+        static_cast<int>(loader.get_metadata_int(arch + ".hyper_connection.low_rank", 0));
+
+    // Sparse-attention indexer.
+    cfg.indexer_head_count =
+        static_cast<int>(loader.get_metadata_int(arch + ".attention.indexer.head_count", 0));
+    cfg.indexer_key_length =
+        static_cast<int>(loader.get_metadata_int(arch + ".attention.indexer.key_length", 0));
+    cfg.indexer_top_k =
+        static_cast<int>(loader.get_metadata_int(arch + ".attention.indexer.top_k", 0));
+
+    // Per-layer n-gram embedding (PLE).
+    cfg.ple_embedding_length =
+        static_cast<int>(loader.get_metadata_int(arch + ".embedding_length_per_layer_input", 0));
+    cfg.ple_ngram_size = static_cast<int>(loader.get_metadata_int(arch + ".ple.ngram_size", 0));
+    cfg.ple_heads_per_ngram =
+        static_cast<int>(loader.get_metadata_int(arch + ".ple.heads_per_ngram", 0));
+    cfg.ple_conv_kernel = static_cast<int>(loader.get_metadata_int(arch + ".ple.conv_kernel", 0));
+    cfg.ple_layers = loader.get_metadata_int_array(arch + ".ple.layers", {});
+    cfg.ple_eos_token_id =
+        static_cast<int>(loader.get_metadata_int(arch + ".ple.eos_token_id", -1));
+    cfg.ple_image_token_id =
+        static_cast<int>(loader.get_metadata_int(arch + ".ple.image_token_id", -1));
+    // These are UINT64 arrays in the GGUF (values exceed int32: the multipliers
+    // are ~2e13), so they need the int64 getter.
+    if (auto* gguf = dynamic_cast<GgufModel*>(&loader)) {
+        cfg.ple_head_offsets =
+            gguf->get_metadata_int64_array(arch + ".ple.head_offsets", {});
+        cfg.ple_head_vocab_sizes =
+            gguf->get_metadata_int64_array(arch + ".ple.head_vocab_sizes", {});
+        cfg.ple_layer_multipliers =
+            gguf->get_metadata_int64_array(arch + ".ple.layer_multipliers", {});
+    }
+
+    LOG_INFO("qwen4exp: trunk=" + std::to_string(cfg.num_layers) +
+             " mtp=" + std::to_string(cfg.n_nextn_layers) +
+             " hidden=" + std::to_string(cfg.hidden_dim) +
+             " expert=" + std::to_string(cfg.n_expert) + "x" + std::to_string(cfg.n_ff_exp) +
+             " used=" + std::to_string(cfg.n_expert_used) +
+             " hc=" + std::to_string(cfg.hc_count) + "/" + std::to_string(cfg.hc_low_rank) +
+             " indexer=" + std::to_string(cfg.indexer_head_count) + "x" +
+             std::to_string(cfg.indexer_key_length) + "@" + std::to_string(cfg.indexer_top_k) +
+             " ple_layers=" + std::to_string(cfg.ple_layers.size()));
     return cfg;
 }
 

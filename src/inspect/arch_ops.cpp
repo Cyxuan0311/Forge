@@ -121,6 +121,7 @@ ArchFamily family_for_arch(const std::string& arch) {
         {"deepseek_v3", ArchFamily::Mla},
         {"phimoe", ArchFamily::Moe},    {"gemma4", ArchFamily::Moe},
         {"qwen35", ArchFamily::Hybrid},
+        {"qwen4exp", ArchFamily::Hybrid},
     };
     for (const auto& e : kTable) {
         if (arch == e.arch)

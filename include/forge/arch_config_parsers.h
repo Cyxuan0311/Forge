@@ -20,6 +20,7 @@ ModelConfig parse_deepseek_v2_config(ModelLoader& loader, const std::string& arc
 ModelConfig parse_deepseek2_config(ModelLoader& loader, const std::string& arch);
 ModelConfig parse_deepseek_v3_config(ModelLoader& loader, const std::string& arch);
 ModelConfig parse_qwen35_config(ModelLoader& loader, const std::string& arch);
+ModelConfig parse_qwen4exp_config(ModelLoader& loader, const std::string& arch);
 ModelConfig parse_aion_config(ModelLoader& loader, const std::string& arch);
 ModelConfig parse_sensenova_loop_config(ModelLoader& loader, const std::string& arch);
 ModelConfig parse_lfm2_config(ModelLoader& loader, const std::string& arch);

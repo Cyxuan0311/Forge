@@ -1410,7 +1410,8 @@ void launch_ssm_gated_delta_net(const float* q, const float* k, const float* v, 
                                 cudaStream_t stream = 0);
 
 void launch_ssm_gated_norm(float* delta_out, const float* z, const float* norm_w, int seq_len,
-                           int head_v_dim, int num_v_heads, float eps, cudaStream_t stream = 0);
+                           int head_v_dim, int num_v_heads, float eps, cudaStream_t stream = 0,
+                           bool sigmoid_gate = false);
 
 // Graph-typed variants: dst 注入每节点只有一个计划输出, 多输出内核按 part 拆开,
 // 就地内核提供 out-of-place 版本（读计划输入, 写计划 dst）。

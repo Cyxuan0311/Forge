@@ -135,6 +135,65 @@ void init_deepseek2_layer_weights(LayerWeightInitContext& ctx) {
     }
 }
 
+// qwen4exp: qwen35-style hybrid attention slots plus the 4-stream low-rank mHC
+// mixers, MoE FFN, the sparse-attention indexer and the PLE n-gram tensors.
+void init_qwen4exp_layer_weights(LayerWeightInitContext& ctx) {
+    const auto& store = ctx.store;
+    auto& lw = ctx.lw;
+    std::string base = "layers." + std::to_string(ctx.layer_idx);
+
+    // Full attention (gated Q, per-head QK norm; RoPE handled by Qwen35).
+    load_if_present(store, lw, "attn_q", base + ".attn_q");
+    load_if_present(store, lw, "attn_k", base + ".attn_k");
+    load_if_present(store, lw, "attn_v", base + ".attn_v");
+    load_if_present(store, lw, "attn_output", base + ".attn_output");
+    load_if_present(store, lw, "attn_q_norm", base + ".attn_q_norm");
+    load_if_present(store, lw, "attn_k_norm", base + ".attn_k_norm");
+
+    // GDN recurrent branch (fused qkv+gate / beta+alpha were split by model.cpp).
+    load_if_present(store, lw, "attn_qkv", base + ".attn_qkv");
+    load_if_present(store, lw, "attn_gate", base + ".attn_gate");
+    load_if_present(store, lw, "ssm_conv1d", base + ".ssm_conv1d");
+    load_if_present(store, lw, "ssm_dt", base + ".ssm_dt");
+    load_if_present(store, lw, "ssm_a", base + ".ssm_a");
+    load_if_present(store, lw, "ssm_alpha", base + ".ssm_alpha");
+    load_if_present(store, lw, "ssm_beta", base + ".ssm_beta");
+    load_if_present(store, lw, "ssm_norm", base + ".ssm_norm");
+    load_if_present(store, lw, "ssm_out", base + ".ssm_out");
+
+    // Low-rank hyper-connections (4 residual streams).
+    load_if_present(store, lw, "hc_attn_norm", base + ".hc_attn_norm");
+    load_if_present(store, lw, "hc_attn_up", base + ".hc_attn_up");
+    load_if_present(store, lw, "hc_attn_down_inject", base + ".hc_attn_down_inject");
+    load_if_present(store, lw, "hc_ffn_norm", base + ".hc_ffn_norm");
+    load_if_present(store, lw, "hc_ffn_up", base + ".hc_ffn_up");
+    load_if_present(store, lw, "hc_ffn_down_inject", base + ".hc_ffn_down_inject");
+
+    // MoE FFN (softmax router + one SiLU shared expert).
+    load_if_present(store, lw, "ffn_gate_inp", base + ".ffn_gate_inp");
+    load_if_present(store, lw, "ffn_gate_inp_shexp", base + ".ffn_gate_inp_shexp");
+    load_if_present(store, lw, "ffn_gate_exps", base + ".ffn_gate_exps");
+    load_if_present(store, lw, "ffn_up_exps", base + ".ffn_up_exps");
+    load_if_present(store, lw, "ffn_down_exps", base + ".ffn_down_exps");
+    load_if_present(store, lw, "ffn_gate_shexp", base + ".ffn_gate_shexp");
+    load_if_present(store, lw, "ffn_up_shexp", base + ".ffn_up_shexp");
+    load_if_present(store, lw, "ffn_down_shexp", base + ".ffn_down_shexp");
+
+    // Sparse-attention indexer.
+    load_if_present(store, lw, "indexer_q_proj", base + ".indexer_q_proj");
+    load_if_present(store, lw, "indexer_k_proj", base + ".indexer_k_proj");
+    load_if_present(store, lw, "indexer_q_norm", base + ".indexer_q_norm");
+    load_if_present(store, lw, "indexer_k_norm", base + ".indexer_k_norm");
+
+    // Per-layer n-gram embeddings (PLE), present only on the configured layer(s).
+    load_if_present(store, lw, "ple_conv1d", base + ".ple_conv1d");
+    load_if_present(store, lw, "ple_key", base + ".ple_key");
+    load_if_present(store, lw, "ple_value", base + ".ple_value");
+    load_if_present(store, lw, "ple_norm_conv", base + ".ple_norm_conv");
+    load_if_present(store, lw, "ple_norm_key", base + ".ple_norm_key");
+    load_if_present(store, lw, "ple_norm_query", base + ".ple_norm_query");
+}
+
 void init_qwen35_layer_weights(LayerWeightInitContext& ctx) {
     const auto& store = ctx.store;
     auto& lw = ctx.lw;

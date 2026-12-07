@@ -32,6 +32,7 @@
 #include "forge/engines/olala_engine.h"
 #include "forge/engines/phimoe_engine.h"
 #include "forge/engines/qwen35_engine.h"
+#include "forge/engines/qwen4exp_engine.h"
 #include "forge/engines/sensenova_loop_engine.h"
 #include "forge/engines/spark25_engine.h"
 #include "forge/engines/xing4_engine.h"
@@ -286,6 +287,20 @@ static ConfigParserAutoRegister _cfg_qwen35("qwen35", parse_qwen35_config);
 static WeightInitAutoRegister _winit_qwen35("qwen35", init_qwen35_layer_weights);
 static ArchCapabilityAutoRegister _cap_qwen35("qwen35",
                                               ArchCapability{.use_ssm = true, .use_mrope = true});
+
+// ============================================================================
+// Qwen4-EXP (Qwen4 35B A3B GSQ-RCO): hybrid GDN/full-attention trunk with
+// 4-stream low-rank mHC + softmax MoE + indexer + PLE. Dedicated engine.
+// ============================================================================
+
+static EngineAutoRegister _eng_qwen4exp(
+    "qwen4exp", [](Model& m, InferenceContext& c) -> std::unique_ptr<InferenceEngine> {
+        return std::make_unique<Qwen4ExpEngine>(m, c);
+    });
+static ConfigParserAutoRegister _cfg_qwen4exp("qwen4exp", parse_qwen4exp_config);
+static WeightInitAutoRegister _winit_qwen4exp("qwen4exp", init_qwen4exp_layer_weights);
+static ArchCapabilityAutoRegister _cap_qwen4exp(
+    "qwen4exp", ArchCapability{.use_ssm = true, .use_mrope = true, .use_qk_norm = true});
 
 // Aion: dense GQA + QK-norm + YaRN + SWA, standard GenericEngine path.
 static EngineAutoRegister _eng_aion("aion", make_generic);

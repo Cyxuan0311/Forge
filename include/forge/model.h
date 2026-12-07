@@ -102,6 +102,8 @@ struct ModelConfig {
     // Elementwise sigmoid gate on the attention output (muse-glimmer):
     // attn_out *= sigmoid(normed_input @ attn_gate^T), applied before wo.
     bool has_attn_output_gate = false;
+    // qwen4exp GDN applies sigmoid(z) (not SiLU(z)) to the normed delta output.
+    bool gdn_sigmoid_output_gate = false;
     // Normalize the token embedding rows (weightless RMSNorm) before layer 0
     // (muse-glimmer: normalize_tok_embeddings = true).
     bool normalize_token_embeddings = false;
@@ -238,6 +240,28 @@ struct ModelConfig {
     int hc_sinkhorn_iters = 20;         // hyper_connection.sinkhorn_iterations
     float hc_epsilon = 1e-6f;           // hyper_connection.epsilon (denominators only)
     float hc_magnitude = 2.0f;          // hyper_connection.magnitude (post gate factor)
+    // qwen4exp low-rank hyper-connection (hc_*_{norm,up,down_inject}): the
+    // 4-stream residual is compressed to hc_low_rank before the injection
+    // projections. 0 = no low-rank mHC (xing4_0's full mixing).
+    int hc_low_rank = 0;
+
+    // ---- qwen4exp sparse-attention indexer + per-layer n-gram embeddings ----
+    int indexer_head_count = 0;   // attention.indexer.head_count (4)
+    int indexer_key_length = 0;   // attention.indexer.key_length (128)
+    int indexer_top_k = 0;        // attention.indexer.top_k (2048)
+    int ple_embedding_length = 0; // embedding_length_per_layer_input (128)
+    int ple_ngram_size = 0;       // ple.ngram_size (3)
+    int ple_heads_per_ngram = 0;  // ple.heads_per_ngram (8)
+    int ple_conv_kernel = 0;      // ple.conv_kernel (4)
+    std::vector<int> ple_layers;  // ple.layers (e.g. [1])
+    // Hashed n-gram embedding table (per_layer_token_embd.weight):
+    // head h owns rows [head_offsets[h], head_offsets[h]+head_vocab_sizes[h]).
+    // layer_multipliers[o] mixes the o-th token of an n-gram into the hash.
+    std::vector<int64_t> ple_head_offsets;
+    std::vector<int64_t> ple_head_vocab_sizes;
+    std::vector<int64_t> ple_layer_multipliers;
+    int ple_eos_token_id = -1;    // padding token for truncated n-grams
+    int ple_image_token_id = -1;
     float situ_beta = 4.0f;             // activation.situ_beta (gate tanh scale)
     float situ_linear_beta = 25.0f;     // activation.situ_linear_beta (up tanh scale)
     float latent_rms_norm_eps = -1.0f;  // attention.latent_norm_rms_epsilon; <0 -> use rms_norm_eps

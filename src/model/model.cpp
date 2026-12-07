@@ -12,6 +12,7 @@
 #endif
 
 #include "forge/gguf_model.h"
+#include "forge/fp16_compat.h"
 #include "forge/logger.h"
 #include "forge/ninf_model.h"
 #include "forge/operator_matmul.h"
@@ -69,7 +70,27 @@ static bool split_fused_cols(const TensorPtr& fused, int split,
         }
     }
     if (src->dtype() != DataType::FP32) {
-        src = dequant_norm_to_f32(src);
+        if (src->dtype() == DataType::BF16 || src->dtype() == DataType::FP16) {
+            // qwen4exp stores the fused beta/alpha projection in BF16; widen on
+            // the host so the column split below produces FP32 halves.
+            auto wide = std::make_shared<Tensor>(
+                DataType::FP32, std::vector<int64_t>{out_total, in}, DeviceType::CPU);
+            const uint16_t* h = static_cast<const uint16_t*>(src->data());
+            float* w = static_cast<float*>(wide->data());
+            const int64_t n = out_total * in;
+            if (src->dtype() == DataType::BF16) {
+                for (int64_t i = 0; i < n; ++i) {
+                    uint32_t bits = static_cast<uint32_t>(h[i]) << 16;
+                    std::memcpy(w + i, &bits, sizeof(float));
+                }
+            } else {
+                for (int64_t i = 0; i < n; ++i)
+                    w[i] = fp16_detail::float_from_bits(fp16_detail::half_to_float_bits(h[i]));
+            }
+            src = wide;
+        } else {
+            src = dequant_norm_to_f32(src);
+        }
         if (src->dtype() != DataType::FP32) return false;
     }
     // Output canonical [out_part, in] for matmul_transB (row = output).
@@ -771,9 +792,36 @@ bool Model::load_from_loader(ModelLoader& loader, const std::vector<DeviceType>&
                 weight_store_.set("rope_freqs", rf);
         }
 
+        // qwen4exp: 4-stream low-rank hyper-connection head. The trunk emits
+        // [4*H] streams; this module collapses them back to [H] before the
+        // shared lm_head (see Qwen4ExpEngine::collapse_streams).
+        if (config_.arch_type == "qwen4exp") {
+            auto hcn = load_tensor("output_hc_norm.weight", last_layer_dev);
+            if (hcn) weight_store_.set("output_hc_norm", hcn);
+            auto hcu = load_tensor("output_hc_up.weight", last_layer_dev);
+            if (hcu) weight_store_.set("output_hc_up", hcu);
+            auto hcd = load_tensor("output_hc_down.weight", last_layer_dev);
+            if (hcd) weight_store_.set("output_hc_down", hcd);
+
+            // PLE hashed n-gram table (lives in the second split file). Compact
+            // Q8_0, ~21.8 GB: get_tensor returns a zero-copy view over the mmap,
+            // so this must stay on CPU and is read row-by-row on demand.
+            auto ple_table = load_tensor("per_layer_token_embd.weight", DeviceType::CPU);
+            if (ple_table) {
+                weight_store_.set("ple_table", ple_table);
+                LOG_INFO("qwen4exp: PLE n-gram table loaded (zero-copy mmap), rows=" +
+                         std::to_string(ple_table->shape()[0]) +
+                         " dim=" + std::to_string(ple_table->shape()[1]));
+            } else {
+                LOG_WARN("qwen4exp: per_layer_token_embd.weight missing; PLE will be disabled "
+                         "(is the ngram split shard present?)");
+            }
+        }
+
         // Build GGUF-specific layer mapping based on the arch mapping
         // GGUF uses "blk.{i}" prefix and names like attn_q.weight, ffn_gate.weight
         const bool is_sensenova = (config_.arch_type == "sensenova_loop");
+        const bool is_qwen4exp = (config_.arch_type == "qwen4exp");
         for (int i = 0; i < config_.num_layers; ++i) {
             // SenseNova-Loop: execution layers 28..51 re-enter stored blocks 4..27
             // (shift=24). Map execution index -> stored block index for GGUF reads.
@@ -887,7 +935,8 @@ bool Model::load_from_loader(ModelLoader& loader, const std::vector<DeviceType>&
                 set_if(base + ".per_layer_post_norm", blk + ".post_norm.weight");
                 // Layer output scale
                 set_if(base + ".layer_out_scale", blk + ".layer_output_scale.weight");
-            } else if (config_.arch_type == "qwen35" || config_.arch_type == "sensenova_loop") {
+            } else if (config_.arch_type == "qwen35" || config_.arch_type == "sensenova_loop" ||
+                       is_qwen4exp) {
                 set_if(base + ".attn_q", blk + ".attn_q.weight");
                 set_if(base + ".attn_k", blk + ".attn_k.weight");
                 set_if(base + ".attn_v", blk + ".attn_v.weight");
@@ -917,7 +966,7 @@ bool Model::load_from_loader(ModelLoader& loader, const std::vector<DeviceType>&
                 // Split the fused SSM tensors into the canonical keys Qwen35LinearAttention
                 // consumes: attn_qkv_gate -> attn_qkv + attn_gate,
                 // ssm_beta_alpha -> ssm_beta + ssm_alpha. FP32 views, shared weight store.
-                if (is_sensenova) {
+                if (is_sensenova || is_qwen4exp) {
                     const int d_state = config_.ssm_state_size;
                     const int n_group = config_.ssm_group_count;
                     const int dt_rank = config_.ssm_time_step_rank;
@@ -934,6 +983,37 @@ bool Model::load_from_loader(ModelLoader& loader, const std::vector<DeviceType>&
                         weight_store_.set(base + ".ssm_beta", beta);
                         weight_store_.set(base + ".ssm_alpha", alpha);
                     }
+                }
+                // qwen4exp extras: low-rank mHC mixers, MoE FFN, indexer and the
+                // single PLE layer (blk.1). Absent tensors are no-ops.
+                if (is_qwen4exp) {
+                    set_if(base + ".hc_attn_norm", blk + ".hc_attn_norm.weight");
+                    set_if(base + ".hc_attn_up", blk + ".hc_attn_up.weight");
+                    set_if(base + ".hc_attn_down_inject", blk + ".hc_attn_down_inject.weight");
+                    set_if(base + ".hc_ffn_norm", blk + ".hc_ffn_norm.weight");
+                    set_if(base + ".hc_ffn_up", blk + ".hc_ffn_up.weight");
+                    set_if(base + ".hc_ffn_down_inject", blk + ".hc_ffn_down_inject.weight");
+
+                    set_if(base + ".ffn_gate_inp", blk + ".ffn_gate_inp.weight");
+                    set_if(base + ".ffn_gate_inp_shexp", blk + ".ffn_gate_inp_shexp.weight");
+                    set_if(base + ".ffn_gate_exps", blk + ".ffn_gate_exps.weight");
+                    set_if(base + ".ffn_up_exps", blk + ".ffn_up_exps.weight");
+                    set_if(base + ".ffn_down_exps", blk + ".ffn_down_exps.weight");
+                    set_if(base + ".ffn_gate_shexp", blk + ".ffn_gate_shexp.weight");
+                    set_if(base + ".ffn_up_shexp", blk + ".ffn_up_shexp.weight");
+                    set_if(base + ".ffn_down_shexp", blk + ".ffn_down_shexp.weight");
+
+                    set_if(base + ".indexer_q_proj", blk + ".indexer.q_proj.weight");
+                    set_if(base + ".indexer_k_proj", blk + ".indexer.k_proj.weight");
+                    set_if(base + ".indexer_q_norm", blk + ".indexer.q_norm.weight");
+                    set_if(base + ".indexer_k_norm", blk + ".indexer.k_norm.weight");
+
+                    set_if(base + ".ple_conv1d", blk + ".ple_conv1d.weight");
+                    set_if(base + ".ple_key", blk + ".ple_key.weight");
+                    set_if(base + ".ple_value", blk + ".ple_value.weight");
+                    set_if(base + ".ple_norm_conv", blk + ".ple_norm_conv.weight");
+                    set_if(base + ".ple_norm_key", blk + ".ple_norm_key.weight");
+                    set_if(base + ".ple_norm_query", blk + ".ple_norm_query.weight");
                 }
             } else if (config_.arch_type == "lfm2") {
                 // LFM2: hybrid shortconv operator + GQA attention layers. The
@@ -1420,7 +1500,11 @@ bool Model::load_from_loader(ModelLoader& loader, const std::vector<DeviceType>&
         // decoder weights (standard names) plus nextn.{eh_proj,enorm,hnorm,..}
         // under "mtp.*" keys so an MTP draft module can consume them. The
         // trunk loop above deliberately skipped these layers.
-        if (config_.n_nextn_layers > 0) {
+        //
+        // qwen4exp also ships a nextn block, but its hnorm/hc_head_* operate on
+        // 4-stream hidden states and are not the qwen35 MTP layout. It is left
+        // unloaded (MTP disabled) until the 4-stream draft head is implemented.
+        if (config_.n_nextn_layers > 0 && config_.arch_type != "qwen4exp") {
             const int trunk = config_.num_layers;
             for (int j = 0; j < config_.n_nextn_layers; ++j) {
                 const int b = trunk + j;

@@ -411,7 +411,7 @@ __global__ void ssm_gated_norm_kernel(
     float* __restrict__ delta_out,
     const float* __restrict__ z,
     const float* __restrict__ norm_w,
-    int seq_len, int head_v_dim, int num_v_heads, float eps) {
+    int seq_len, int head_v_dim, int num_v_heads, float eps, bool sigmoid_gate) {
     int head_idx = blockIdx.x;
     int total_heads = seq_len * num_v_heads;
     if (head_idx >= total_heads) return;
@@ -443,7 +443,8 @@ __global__ void ssm_gated_norm_kernel(
     float inv_rms = rsqrtf(red[0] / head_v_dim + eps);
 
     for (int i = threadIdx.x; i < head_v_dim; i += blockDim.x) {
-        float gz = z_head[i] / (1.0f + expf(-z_head[i]));
+        const float sig = 1.0f / (1.0f + expf(-z_head[i]));
+        const float gz = sigmoid_gate ? sig : z_head[i] * sig;
         out_head[i] = out_head[i] * inv_rms * norm_w[i] * gz;
     }
 }
@@ -452,11 +453,11 @@ void launch_ssm_gated_norm(
     float* delta_out,
     const float* z, const float* norm_w,
     int seq_len, int head_v_dim, int num_v_heads, float eps,
-    cudaStream_t stream) {
+    cudaStream_t stream, bool sigmoid_gate) {
     int total_heads = seq_len * num_v_heads;
     int threads = std::min(head_v_dim, 1024);
     ssm_gated_norm_kernel<<<total_heads, threads, threads * sizeof(float), stream>>>(
-        delta_out, z, norm_w, seq_len, head_v_dim, num_v_heads, eps);
+        delta_out, z, norm_w, seq_len, head_v_dim, num_v_heads, eps, sigmoid_gate);
 }
 
 // ============================================================================
