@@ -12,14 +12,6 @@ namespace indextts {
 
 namespace {
 
-// Load a tensor as FP32 [row-major], preserving the raw shape from gguf-py
-// (which is already PyTorch layout [out,in,...]).
-std::vector<float> to_fp32(const TensorPtr& t) {
-    if (!t) return {};
-    const float* p = static_cast<const float*>(t->data());
-    return std::vector<float>(p, p + t->numel());
-}
-
 // Fused BN+ReLU in place, channels-first [C,T].
 void bn_relu_1d(float* x, int C, int T, const std::vector<float>& mean,
                 const std::vector<float>& var, const std::vector<float>* gamma,
@@ -57,15 +49,7 @@ BnParams load_bn(std::unordered_map<std::string, std::vector<float>>& w,
 
 bool IndexTtsCampplus::load(GgufModel& gguf, std::string* err) {
     w_.clear();
-    for (const auto& name : gguf.tensor_names()) {
-        if (name.compare(0, 9, "campplus.") != 0) continue;
-        auto t = gguf.get_tensor(name, DeviceType::CPU);
-        if (!t) {
-            if (err) *err = "campplus: failed to load " + name;
-            return false;
-        }
-        w_[name.substr(9)] = to_fp32(t);
-    }
+    if (!w_.load(gguf, "campplus.", err)) return false;
     if (w_.empty()) {
         if (err) *err = "campplus: no campplus.* tensors";
         return false;
@@ -85,9 +69,7 @@ bool IndexTtsCampplus::embed(const float* feat, int frames, float* out, std::str
     // x layout is [T,80]; conv2d expects [C,H,W] = [80,T,1]? We use [C_in=1,H=80,W=T]
     // by treating fbank as a 2D image: H=80 (freq), W=T (time). Permute to NCHW.
     std::vector<float> img(static_cast<size_t>(C) * T);
-    for (int f = 0; f < C; ++f)
-        for (int t = 0; t < T; ++t)
-            img[static_cast<size_t>(f) * T + t] = feat[static_cast<size_t>(t) * 80 + f];
+    transpose_2d(feat, img.data(), T, C);
 
     int H = C, W = T;
     // conv1: 1->32, k3, s1, p1

@@ -7,15 +7,6 @@ namespace forge {
 namespace tts {
 namespace indextts {
 
-namespace {
-
-double ms_since(const std::chrono::steady_clock::time_point& t0) {
-    return std::chrono::duration<double, std::milli>(
-               std::chrono::steady_clock::now() - t0).count();
-}
-
-}  // namespace
-
 TtsRunConfig IndexTtsEngine::default_config() const {
     TtsRunConfig c;
     c.sampling.temperature = 0.8f;
@@ -56,7 +47,8 @@ bool IndexTtsEngine::load(const TtsPaths& paths, const TtsRunConfig& cfg, std::s
 
     if (!load_all(reference_encoder_.load(gguf_, &backend_, &s2mel_, err), "reference encoder"))
         return false;
-    if (!load_all(gpt_sampler_.load(gguf_, cfg_.model_path, cfg_.tokenizer_path, err), "gpt sampler"))
+    if (!load_all(gpt_sampler_.load(gguf_, cfg_.model_path, cfg_.tokenizer_path, &backend_, err),
+                  "gpt sampler"))
         return false;
     if (!load_all(mel_decoder_.load(gguf_, &backend_, &s2mel_, err), "mel decoder")) return false;
     if (!load_all(vocoder_.load(gguf_, &backend_, err), "vocoder")) return false;

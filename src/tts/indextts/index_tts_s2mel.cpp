@@ -35,16 +35,8 @@ struct GaussianRng {
 
 bool IndexTtsS2mel::load(GgufModel& gguf, std::string* err) {
     w_.clear();
-    for (const auto& name : gguf.tensor_names()) {
-        if (name.find("s2mel.") != 0) continue;
-        auto t = gguf.get_tensor(name, DeviceType::CPU);
-        if (!t) { if (err) *err = "s2mel: failed to load " + name; return false; }
-        w_[name.substr(6)] = load_weight_f32(t);  // strip "s2mel."
-    }
-    if (find_weight(w_, "length_regulator.content_in_proj.weight") == nullptr) {
-        if (err) *err = "s2mel: incomplete tensors";
-        return false;
-    }
+    if (!w_.load(gguf, "s2mel.", err)) return false;
+    if (!w_.require("length_regulator.content_in_proj.weight", err)) return false;
     return true;
 }
 
@@ -52,8 +44,8 @@ bool IndexTtsS2mel::regulate(const float* sem, int T, int target_frames,
                              std::vector<float>& out, std::string* err) {
     constexpr int C = 512;
     const std::string P = "length_regulator.";
-    const auto* cw = find_weight(w_, P + "content_in_proj.weight");
-    const auto* cb = find_weight(w_, P + "content_in_proj.bias");
+    const auto* cw = w_.get(P + "content_in_proj.weight");
+    const auto* cb = w_.get(P + "content_in_proj.bias");
     if (!cw || !cb) { if (err) *err = "s2mel: missing content_in_proj"; return false; }
     // Linear(1024->512): [T,1024] -> [T,512]
     std::vector<float> h(static_cast<size_t>(T) * C);
@@ -72,21 +64,19 @@ bool IndexTtsS2mel::regulate(const float* sem, int T, int target_frames,
     }
     // to channels-first [C, target]
     std::vector<float> c(static_cast<size_t>(C) * target_frames);
-    for (int t = 0; t < target_frames; ++t)
-        for (int ch = 0; ch < C; ++ch)
-            c[static_cast<size_t>(ch) * target_frames + t] = hi[static_cast<size_t>(t) * C + ch];
+    transpose_2d(hi.data(), c.data(), target_frames, C);
 
     for (int i = 0; i < 4; ++i) {
         std::vector<float> y(static_cast<size_t>(C) * target_frames);
         int to = 0;
-        const auto* kw = find_weight(w_, P + "model." + std::to_string(i * 3) + ".weight");
-        const auto* kb = find_weight(w_, P + "model." + std::to_string(i * 3) + ".bias");
+        const auto* kw = w_.get(P + "model." + std::to_string(i * 3) + ".weight");
+        const auto* kb = w_.get(P + "model." + std::to_string(i * 3) + ".bias");
         conv1d(c.data(), C, target_frames, kw->data(), kb->data(), C, 3, 1, 1, 1, 1,
                y.data(), to);
         // GroupNorm(groups=1): normalize over ALL [C,T] elements (one group),
         // not per-frame. gamma/beta are per-channel.
-        const auto* gw = find_weight(w_, P + "model." + std::to_string(i * 3 + 1) + ".weight");
-        const auto* gb = find_weight(w_, P + "model." + std::to_string(i * 3 + 1) + ".bias");
+        const auto* gw = w_.get(P + "model." + std::to_string(i * 3 + 1) + ".weight");
+        const auto* gb = w_.get(P + "model." + std::to_string(i * 3 + 1) + ".bias");
         {
             const size_t n = y.size();
             float mean = 0.0f, var = 0.0f;
@@ -105,8 +95,8 @@ bool IndexTtsS2mel::regulate(const float* sem, int T, int target_frames,
     }
     // final conv1d k1 512->512
     {
-        const auto* kw = find_weight(w_, P + "model.12.weight");
-        const auto* kb = find_weight(w_, P + "model.12.bias");
+        const auto* kw = w_.get(P + "model.12.weight");
+        const auto* kb = w_.get(P + "model.12.bias");
         std::vector<float> y(static_cast<size_t>(C) * target_frames);
         int to = 0;
         conv1d(c.data(), C, target_frames, kw->data(), kb->data(), C, 1, 1, 0, 1, 1,
@@ -114,9 +104,7 @@ bool IndexTtsS2mel::regulate(const float* sem, int T, int target_frames,
         c.swap(y);
     }
     out.resize(static_cast<size_t>(target_frames) * C);
-    for (int t = 0; t < target_frames; ++t)
-        for (int ch = 0; ch < C; ++ch)
-            out[static_cast<size_t>(t) * C + ch] = c[static_cast<size_t>(ch) * target_frames + t];
+    transpose_2d(c.data(), out.data(), C, target_frames);
     return true;
 }
 
@@ -153,11 +141,8 @@ bool IndexTtsS2mel::flow_synthesize(const float* mu, int total_frames,
         const float t = step * dt;
         // DiT forward expects [T,MEL] (mel frames x channels) for x/prompt_x.
         std::vector<float> xr(static_cast<size_t>(T) * MEL), pr(static_cast<size_t>(T) * MEL);
-        for (int f = 0; f < T; ++f)
-            for (int c = 0; c < MEL; ++c) {
-                xr[static_cast<size_t>(f) * MEL + c] = x[static_cast<size_t>(c) * T + f];
-                pr[static_cast<size_t>(f) * MEL + c] = prompt_x[static_cast<size_t>(c) * T + f];
-            }
+        transpose_2d(x.data(), xr.data(), MEL, T);
+        transpose_2d(prompt_x.data(), pr.data(), MEL, T);
         std::vector<float> vel;
         if (!dit_.forward(xr.data(), pr.data(), T, t, style, mu, vel, err)) return false;
         // CFG: velocity = (1+r)*v(cond) - r*v(null cond/style=0). The official

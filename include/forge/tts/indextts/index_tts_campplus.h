@@ -14,6 +14,8 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+
+#include "forge/tts/common/weight_map.h"
 #include <vector>
 
 #include "forge/gguf_model.h"
@@ -33,7 +35,7 @@ public:
 private:
     // [name] -> FP32 array. 2D conv weights kept in PyTorch layout [O,I,kH,kW],
     // BN stats as 1-D arrays.
-    std::unordered_map<std::string, std::vector<float>> w_;
+    WeightMap w_;
 
     const std::vector<float>& get(const std::string& name) const { return w_.at(name); }
     bool has(const std::string& name) const { return w_.count(name) != 0; }

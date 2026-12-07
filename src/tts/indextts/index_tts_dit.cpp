@@ -11,7 +11,7 @@
 #include "forge/tts/common/nn_utils.h"
 #include "forge/tts/common/tensor_view.h"
 #include "forge/tts/common/weight_norm.h"
-#include "forge/tts/indextts/index_tts_gpu_gemm.h"
+#include "forge/tts/common/gpu_gemm.h"
 
 namespace forge {
 namespace tts {
@@ -60,32 +60,20 @@ void rope_rows(float* x, int T, int heads, int hd) {
 bool IndexTtsDiT::load(GgufModel& gguf, std::string* err, GpuGemm* backend) {
     backend_ = backend;
     w_.clear();
-    for (const auto& name : gguf.tensor_names()) {
-        if (name.find("s2mel.cfm.estimator.") != 0) continue;
-        auto t = gguf.get_tensor(name, DeviceType::CPU);
-        if (!t) { if (err) *err = "dit: failed to load " + name; return false; }
-        w_[name.substr(20)] = load_weight_f32(t);  // strip "s2mel.cfm.estimator."
-    }
-    if (find_weight(w_, "transformer.layers.0.attention.wqkv.weight") == nullptr ||
-        find_weight(w_, "t_embedder.mlp.0.weight") == nullptr) {
-        if (err) *err = "dit: incomplete tensors";
+    if (!w_.load(gguf, "s2mel.cfm.estimator.", err)) return false;
+    if (!w_.require("transformer.layers.0.attention.wqkv.weight", err) ||
+        !w_.require("t_embedder.mlp.0.weight", err))
         return false;
-    }
 
     // Fold every weight_norm factor once, then upload all weights to the GPU.
-    auto fold = [&](const std::string& p) {
-        const auto* g = find_weight(w_, p + "weight_g");
-        const auto* v = find_weight(w_, p + "weight_v");
-        if (g && v) fold_weight_norm(*g, *v, wn_w_[p + "__folded"]);
-    };
-    fold("wavenet.cond_layer.conv.conv.");
-    fold("final_layer.linear.");
+    w_.fold("wavenet.cond_layer.conv.conv.", wn_w_, "__folded");
+    w_.fold("final_layer.linear.", wn_w_, "__folded");
     for (int i = 0; i < WN_LAYERS; ++i) {
-        fold("wavenet.in_layers." + std::to_string(i) + ".conv.conv.");
-        fold("wavenet.res_skip_layers." + std::to_string(i) + ".conv.conv.");
+        w_.fold("wavenet.in_layers." + std::to_string(i) + ".conv.conv.", wn_w_, "__folded");
+        w_.fold("wavenet.res_skip_layers." + std::to_string(i) + ".conv.conv.", wn_w_, "__folded");
     }
-    // Stage GEMMs through the injected backend (or none => scalar CPU).
-    if (backend_) backend_->register_all(w_), backend_->register_all(wn_w_);
+    // Stage GEMMs through the injected backend. `IndexTtsDiTGpu::init` registers
+    // both maps; the CPU fallback uploads lazily inside GpuGemm::linear().
 
     // Fully device-resident forward; stays disabled without a ready backend.
     auto dev = std::make_unique<IndexTtsDiTGpu>();
@@ -100,8 +88,8 @@ bool IndexTtsDiT::forward(const float* x, const float* prompt_x, int T,
         out.resize(static_cast<size_t>(T) * MEL);
         if (gpu_->forward(x, prompt_x, T, t, style, cond, out.data())) return true;
     }
-    auto W = [&](const std::string& k) { return find_weight(w_, k); };
-    auto WN = [&](const std::string& k) { return find_weight(wn_w_, k); };
+    auto W = [&](const std::string& k) { return w_.get(k); };
+    auto WN = [&](const std::string& k) { return wn_w_.get(k); };
     GpuGemm* gemm = backend_;
     auto gemm_linear = [&](const float* x, int rows, int in, const float* w, const float* b,
                            int out, float* y) {

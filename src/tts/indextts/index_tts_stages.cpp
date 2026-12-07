@@ -8,12 +8,17 @@
 
 #include "forge/logger.h"
 #include "forge/tts/indextts/index_tts_audio.h"
-#include "forge/tts/indextts/index_tts_backend.h"
+#include "forge/tts/common/compute_backend.h"
 #include "forge/tts/indextts/index_tts_sampler.h"
 
 namespace forge {
 namespace tts {
 namespace indextts {
+
+double ms_since(const std::chrono::steady_clock::time_point& t0) {
+    return std::chrono::duration<double, std::milli>(
+               std::chrono::steady_clock::now() - t0).count();
+}
 
 namespace {
 
@@ -24,11 +29,6 @@ constexpr float kDurationFactor = 1.0f;
 constexpr int kMaxRefSeconds = 15;
 constexpr int kOutputSampleRate = 22050;
 constexpr int kTailFadeMs = 20;
-
-double ms_since(const std::chrono::steady_clock::time_point& t0) {
-    return std::chrono::duration<double, std::milli>(
-               std::chrono::steady_clock::now() - t0).count();
-}
 
 int lang_row_from_code(const std::string& lang) {
     static const char* kLangs[] = {
@@ -167,8 +167,9 @@ bool ReferenceEncoder::encode(const std::string& ref_audio, ReferenceConditionin
 
 // ======================= Stage 2: GptSampler ===============================
 bool GptSampler::load(GgufModel& gguf, const std::string& model_path,
-                      const std::string& tokenizer_path, std::string* err) {
-    if (!gpt_.load(gguf, err)) return false;
+                      const std::string& tokenizer_path, ComputeBackend* backend,
+                      std::string* err) {
+    if (!gpt_.load(gguf, err, backend)) return false;
     if (!emb_.load(gguf, err)) return false;
     std::string tk = !tokenizer_path.empty() ? tokenizer_path : find_tiktoken_next_to(model_path);
     if (!tk.empty()) {

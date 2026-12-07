@@ -11,17 +11,14 @@
 #include "forge/operator_elementwise.h"
 #include "forge/operator_norm.h"
 #include "forge/quant_traits.h"
+#include "forge/tts/common/tensor_view.h"
+
+#include "forge/gguf_model.h"
 
 namespace forge {
 namespace tts {
-namespace indextts {
 
 namespace {
-
-TensorPtr view_f32(float* p, std::vector<int64_t> shape) {
-    return std::make_shared<Tensor>(
-        Tensor::from_buffer(p, DataType::FP32, std::move(shape), DeviceType::CPU, false));
-}
 
 inline float half_to_float_shared(uint16_t h) {
     const uint32_t sign = (h >> 15) & 1;
@@ -87,10 +84,50 @@ void linear_rows(const float* x, int rows, int in, const float* w, const float* 
     }
 }
 
-const std::vector<float>* find_weight(
-    const std::unordered_map<std::string, std::vector<float>>& w, const std::string& key) {
-    auto it = w.find(key);
-    return it == w.end() ? nullptr : &it->second;
+void linear_rows_unrolled(const float* x, int rows, int in, const float* w, const float* b,
+                          int out, float* y) {    for (int r = 0; r < rows; ++r) {
+        const float* xr = x + static_cast<size_t>(r) * in;
+        float* yr = y + static_cast<size_t>(r) * out;
+        for (int o = 0; o < out; ++o) {
+            const float* wr = w + static_cast<size_t>(o) * in;
+            float a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+            float a4 = 0, a5 = 0, a6 = 0, a7 = 0;
+            int i = 0;
+            for (; i + 8 <= in; i += 8) {
+                a0 += xr[i] * wr[i];
+                a1 += xr[i + 1] * wr[i + 1];
+                a2 += xr[i + 2] * wr[i + 2];
+                a3 += xr[i + 3] * wr[i + 3];
+                a4 += xr[i + 4] * wr[i + 4];
+                a5 += xr[i + 5] * wr[i + 5];
+                a6 += xr[i + 6] * wr[i + 6];
+                a7 += xr[i + 7] * wr[i + 7];
+            }
+            for (; i < in; ++i) a0 += xr[i] * wr[i];
+            const float s = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
+            yr[o] = s + (b ? b[o] : 0.0f);
+        }
+    }
+}
+
+bool load_prefix_weights(forge::GgufModel& gguf, const std::string& prefix,
+                         std::unordered_map<std::string, std::vector<float>>& out,
+                         std::string* err) {
+    const size_t before = out.size();
+    for (const auto& name : gguf.tensor_names()) {
+        if (name.compare(0, prefix.size(), prefix) != 0) continue;
+        auto t = gguf.get_tensor(name, DeviceType::CPU);
+        if (!t) {
+            if (err) *err = "failed to load " + name;
+            return false;
+        }
+        out[name.substr(prefix.size())] = load_weight_f32(t);
+    }
+    if (out.size() == before) {
+        if (err) *err = "no tensors with prefix " + prefix;
+        return false;
+    }
+    return true;
 }
 
 void relu_inplace(float* x, size_t n) {
@@ -133,9 +170,9 @@ void batch_norm_2d(float* x, int N, int C, int H, int W, const float* mean,
 void conv1d(const float* x, int C_in, int T_in, const float* w, const float* b,
             int C_out, int K, int stride, int pad, int dilation, int groups,
             float* out, int& T_out) {
-    auto xt = view_f32(const_cast<float*>(x), {C_in, T_in});
-    auto wt = view_f32(const_cast<float*>(w), {C_out, C_in / groups, K});
-    TensorPtr bt = b ? view_f32(const_cast<float*>(b), {C_out}) : nullptr;
+    auto xt = as_f32(x, {C_in, T_in});
+    auto wt = as_f32(w, {C_out, C_in / groups, K});
+    TensorPtr bt = b ? as_f32(b, {C_out}) : nullptr;
     auto yt = ops::conv1d(xt, wt, bt, stride, pad, dilation, groups);
     T_out = static_cast<int>(yt->shape()[1]);
     std::memcpy(out, yt->data(), static_cast<size_t>(C_out) * T_out * sizeof(float));
@@ -144,9 +181,9 @@ void conv1d(const float* x, int C_in, int T_in, const float* w, const float* b,
 void conv1d_transpose(const float* x, int C_in, int T_in, const float* w, const float* b,
                       int C_out, int K, int stride, int pad, int output_pad,
                       int dilation, int groups, float* out, int& T_out) {
-    auto xt = view_f32(const_cast<float*>(x), {C_in, T_in});
-    auto wt = view_f32(const_cast<float*>(w), {C_in, C_out / groups, K});
-    TensorPtr bt = b ? view_f32(const_cast<float*>(b), {C_out}) : nullptr;
+    auto xt = as_f32(x, {C_in, T_in});
+    auto wt = as_f32(w, {C_in, C_out / groups, K});
+    TensorPtr bt = b ? as_f32(b, {C_out}) : nullptr;
     auto yt = ops::conv1d_transpose(xt, wt, bt, stride, pad, output_pad, dilation, groups);
     T_out = static_cast<int>(yt->shape()[1]);
     std::memcpy(out, yt->data(), static_cast<size_t>(C_out) * T_out * sizeof(float));
@@ -252,7 +289,7 @@ void global_avg_pool2d(const float* x, int C, int H, int W, float* out) {
 
 void softmax_rows(const float* x, float* out, int rows, int dim) {
     if (rows <= 0 || dim <= 0) return;
-    auto xt = view_f32(const_cast<float*>(x), {rows, dim});
+    auto xt = as_f32(x, {rows, dim});
     auto yt = ops::softmax(xt, 1.0f);
     std::memcpy(out, yt->data(), static_cast<size_t>(rows) * dim * sizeof(float));
 }
@@ -260,25 +297,57 @@ void softmax_rows(const float* x, float* out, int rows, int dim) {
 void layer_norm_rows(const float* x, float* out, int rows, int dim,
                      const float* gamma, const float* beta, float eps) {
     if (rows <= 0 || dim <= 0) return;
-    auto xt = view_f32(const_cast<float*>(x), {rows, dim});
-    TensorPtr wt = gamma ? view_f32(const_cast<float*>(gamma), {dim}) : nullptr;
-    TensorPtr bt = beta ? view_f32(const_cast<float*>(beta), {dim}) : nullptr;
+    auto xt = as_f32(x, {rows, dim});
+    TensorPtr wt = gamma ? as_f32(gamma, {dim}) : nullptr;
+    TensorPtr bt = beta ? as_f32(beta, {dim}) : nullptr;
     auto yt = ops::layer_norm(xt, wt, bt, eps);
     std::memcpy(out, yt->data(), static_cast<size_t>(rows) * dim * sizeof(float));
 }
 
 void gelu_inplace(float* x, size_t n) {
     if (n == 0) return;
-    auto xt = view_f32(x, {static_cast<int64_t>(n)});
+    auto xt = as_f32(x, {static_cast<int64_t>(n)});
     auto yt = ops::gelu(xt);
     std::memcpy(x, yt->data(), n * sizeof(float));
 }
 
 void silu_inplace(float* x, size_t n) {
     if (n == 0) return;
-    auto xt = view_f32(x, {static_cast<int64_t>(n)});
+    auto xt = as_f32(x, {static_cast<int64_t>(n)});
     auto yt = ops::silu(xt);
     std::memcpy(x, yt->data(), n * sizeof(float));
+}
+
+void layer_norm_rows_ref(const float* x, float* out, int rows, int dim,
+                         const float* gamma, const float* beta, float eps) {
+    if (rows <= 0 || dim <= 0) return;
+    for (int r = 0; r < rows; ++r) {
+        const float* xr = x + static_cast<size_t>(r) * dim;
+        float* yr = out + static_cast<size_t>(r) * dim;
+        double s = 0.0, s2 = 0.0;
+        for (int i = 0; i < dim; ++i) {
+            s += xr[i];
+            s2 += static_cast<double>(xr[i]) * xr[i];
+        }
+        const float mean = static_cast<float>(s / dim);
+        const float var = static_cast<float>(s2 / dim) - mean * mean;
+        const float inv = 1.0f / std::sqrt(var + eps);
+        for (int i = 0; i < dim; ++i) {
+            const float g = gamma ? gamma[i] : 1.0f;
+            const float b = beta ? beta[i] : 0.0f;
+            yr[i] = (xr[i] - mean) * inv * g + b;
+        }
+    }
+}
+
+void gelu_erf_inplace(float* x, size_t n) {
+    for (size_t i = 0; i < n; ++i)
+        x[i] = x[i] * 0.5f * (1.0f + std::erf(x[i] * 0.7071067811865476f));
+}
+
+void silu_mul_inplace(float* gate, const float* up, size_t n) {
+    for (size_t i = 0; i < n; ++i)
+        gate[i] = (gate[i] / (1.0f + std::exp(-gate[i]))) * up[i];
 }
 
 void mish_inplace(float* x, size_t n) {
@@ -287,6 +356,22 @@ void mish_inplace(float* x, size_t n) {
         // softplus(v) = log(1+exp(v)), stable form
         const float sp = v > 20.0f ? v : std::log(1.0f + std::exp(v));
         x[i] = v * std::tanh(sp);
+    }
+}
+
+void transpose_2d(const float* in, float* out, int rows, int cols) {
+    if (!in || !out || rows <= 0 || cols <= 0 || in == out) return;
+    constexpr int kTile = 32;
+    for (int r0 = 0; r0 < rows; r0 += kTile) {
+        const int r1 = std::min(rows, r0 + kTile);
+        for (int c0 = 0; c0 < cols; c0 += kTile) {
+            const int c1 = std::min(cols, c0 + kTile);
+            for (int r = r0; r < r1; ++r) {
+                const float* src = in + static_cast<size_t>(r) * cols + c0;
+                for (int c = c0; c < c1; ++c)
+                    out[static_cast<size_t>(c) * rows + r] = src[c - c0];
+            }
+        }
     }
 }
 
@@ -301,6 +386,5 @@ void glu_1d(const float* x, int C, int T, float* out) {
     }
 }
 
-}  // namespace indextts
 }  // namespace tts
 }  // namespace forge

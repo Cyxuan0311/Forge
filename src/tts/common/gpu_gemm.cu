@@ -1,4 +1,4 @@
-#include "forge/tts/indextts/index_tts_gpu_gemm.h"
+#include "forge/tts/common/gpu_gemm.h"
 
 #include "forge/cuda_kernels.h"
 
@@ -13,7 +13,6 @@
 
 namespace forge {
 namespace tts {
-namespace indextts {
 
 #ifdef USE_CUDA
 
@@ -76,40 +75,62 @@ bool GpuGemm::ready() const {
 #endif
 }
 
-void GpuGemm::register_weight(const std::string& name, const std::vector<float>& host) {
+const float* GpuGemm::ensure_uploaded_locked(const float* host, size_t count) {
 #ifdef USE_CUDA
-    if (!enabled_ || !handle_ || host.empty()) return;
-    const float* key = host.data();
-    const size_t bytes = host.size() * sizeof(float);
-    std::lock_guard<std::mutex> lock(mu_);
-    auto it = weights_.find(key);
+    if (!enabled_ || !handle_ || !host || count == 0) return nullptr;
+    const size_t bytes = count * sizeof(float);
+    auto it = weights_.find(host);
     if (it != weights_.end()) {
         // A previously-freed module's vector was reallocated at this address:
         // refresh the device data instead of keeping stale weights.
         if (it->second.bytes < bytes) {
             cudaFree(it->second.ptr);
             it->second.ptr = nullptr;
-            if (cudaMalloc(&it->second.ptr, bytes) != cudaSuccess) return;
+            if (cudaMalloc(&it->second.ptr, bytes) != cudaSuccess) {
+                it->second.bytes = 0;
+                return nullptr;
+            }
             it->second.bytes = bytes;
         }
-        cudaMemcpy(it->second.ptr, host.data(), bytes, cudaMemcpyHostToDevice);
-        by_name_[name] = key;
-        return;
+        if (cudaMemcpy(it->second.ptr, host, bytes, cudaMemcpyHostToDevice) != cudaSuccess)
+            return nullptr;
+        return static_cast<const float*>(it->second.ptr);
     }
     DevBuf buf;
     buf.bytes = bytes;
-    if (cudaMalloc(&buf.ptr, buf.bytes) != cudaSuccess) {
-        buf.ptr = nullptr;
-        return;
-    }
-    if (cudaMemcpy(buf.ptr, host.data(), buf.bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+    if (cudaMalloc(&buf.ptr, buf.bytes) != cudaSuccess) return nullptr;
+    if (cudaMemcpy(buf.ptr, host, buf.bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
         cudaFree(buf.ptr);
-        return;
+        return nullptr;
     }
-    weights_.emplace(key, buf);
-    by_name_[name] = key;
+    auto res = weights_.emplace(host, buf);
+    return static_cast<const float*>(res.first->second.ptr);
 #else
-    (void)name; (void)host;
+    (void)host;
+    (void)count;
+    return nullptr;
+#endif
+}
+
+void GpuGemm::register_weight(const std::string& name, const std::vector<float>& host) {
+#ifdef USE_CUDA
+    if (host.empty()) return;
+    std::lock_guard<std::mutex> lock(mu_);
+    if (ensure_uploaded_locked(host.data(), host.size())) by_name_[name] = host.data();
+#else
+    (void)name;
+    (void)host;
+#endif
+}
+
+const float* GpuGemm::upload_raw(const float* host, size_t count) {
+#ifdef USE_CUDA
+    std::lock_guard<std::mutex> lock(mu_);
+    return ensure_uploaded_locked(host, count);
+#else
+    (void)host;
+    (void)count;
+    return nullptr;
 #endif
 }
 
@@ -138,7 +159,7 @@ void GpuGemm::linear(const float* x, int rows, int in, const float* W, const flo
                      int out, float* y) {
 #ifdef USE_CUDA
     if (!enabled_ || !handle_) {
-        linear_rows(x, rows, in, W, b, out, y);
+        ::forge::tts::linear_rows(x, rows, in, W, b, out, y);
         return;
     }
     std::lock_guard<std::mutex> lock(mu_);
@@ -150,7 +171,7 @@ void GpuGemm::linear(const float* x, int rows, int in, const float* W, const flo
         if (cudaMalloc(&tmp.ptr, tmp.bytes) != cudaSuccess ||
             cudaMemcpy(tmp.ptr, W, tmp.bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
             if (tmp.ptr) cudaFree(tmp.ptr);
-            linear_rows(x, rows, in, W, b, out, y);
+            ::forge::tts::linear_rows(x, rows, in, W, b, out, y);
             return;
         }
         weights_.emplace(W, tmp);
@@ -205,10 +226,9 @@ void GpuGemm::linear(const float* x, int rows, int in, const float* W, const flo
     cudaMemcpy(pinned_y_.ptr, dy, yb, cudaMemcpyDeviceToHost);
     std::memcpy(y, pinned_y_.ptr, yb);
 #else
-    linear_rows(x, rows, in, W, b, out, y);
+    ::forge::tts::linear_rows(x, rows, in, W, b, out, y);
 #endif
 }
 
-}  // namespace indextts
 }  // namespace tts
 }  // namespace forge

@@ -13,7 +13,7 @@
 #include <string>
 
 #include "forge/gguf_model.h"
-#include "forge/tts/indextts/index_tts_backend.h"
+#include "forge/tts/common/compute_backend.h"
 #include "forge/tts/indextts/index_tts_config.h"
 #include "forge/tts/indextts/index_tts_s2mel.h"
 #include "forge/tts/indextts/index_tts_stages.h"

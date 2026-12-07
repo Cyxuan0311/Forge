@@ -1,5 +1,5 @@
 #include "forge/tts/indextts/index_tts_bigvgan_gpu.h"
-#include "forge/tts/indextts/index_tts_gpu_gemm.h"
+#include "forge/tts/common/gpu_gemm.h"
 
 #include "forge/cuda_kernels.h"
 
@@ -63,30 +63,16 @@ __global__ void k_alias_down(const float* uz, const float* df, float* out, int C
 
 }  // namespace
 
-IndexTtsBigVganGpu::~IndexTtsBigVganGpu() {
-#ifdef USE_CUDA
-    for (auto& kv : bufs_) if (kv.second.p) cudaFree(kv.second.p);
-#endif
-}
-
-float* IndexTtsBigVganGpu::buf(const std::string& name, size_t n) {
-    auto& b = bufs_[name];
-    if (b.n < n) { if (b.p) cudaFree(b.p); cudaMalloc(&b.p, n * sizeof(float)); b.n = n; }
-    return b.p;
-}
+IndexTtsBigVganGpu::~IndexTtsBigVganGpu() = default;
 
 bool IndexTtsBigVganGpu::init(const std::unordered_map<std::string, std::vector<float>>& w,
                               GpuGemm* gemm) {
 #ifdef USE_CUDA
-    gemm_ = gemm;
-    if (!gemm_ || !gemm_->ready()) return false;
-    gemm_->register_all(w);
-    for (const auto& kv : w) wdev_[kv.first] = gemm_->device_weight(kv.first);
-    ok_ = !wdev_.empty();
+    return upload_weights(w, gemm);
 #else
     (void)w; (void)gemm;
+    return false;
 #endif
-    return ok_;
 }
 
 void IndexTtsBigVganGpu::launches(int T, float* dm, float* dout) {

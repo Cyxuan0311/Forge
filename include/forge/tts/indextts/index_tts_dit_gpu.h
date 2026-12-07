@@ -15,6 +15,9 @@
 #include <unordered_map>
 #include <vector>
 
+#include "forge/tts/common/gpu_gemm.h"
+#include "forge/tts/common/gpu_module.h"
+
 #ifdef USE_CUDA
 #    include <cuda_runtime.h>
 #endif
@@ -23,16 +26,13 @@ namespace forge {
 namespace tts {
 namespace indextts {
 
-class GpuGemm;
-
-class IndexTtsDiTGpu {
+class IndexTtsDiTGpu : public GpuModule {
 public:
     // `gemm` is the injected backend (must outlive this object). nullptr means
     // disable the device path.
     bool init(const std::unordered_map<std::string, std::vector<float>>& w,
               const std::unordered_map<std::string, std::vector<float>>& wn,
               GpuGemm* gemm);
-    bool supported() const { return ok_; }
     ~IndexTtsDiTGpu();
 
     // x/prompt_x: [T,80] frames-first, cond: [T,512], style: [192].
@@ -41,16 +41,14 @@ public:
                  const float* style, const float* cond, float* out);
 
 private:
-    bool ok_ = false;
-    GpuGemm* gemm_ = nullptr;
-
 #ifdef USE_CUDA
-    struct Buf { float* p = nullptr; size_t n = 0; };
-    std::unordered_map<std::string, Buf> bufs_;
-    float* buf(const std::string& name, size_t n);
+    // FP16 activation scratch, used as the GEMM A/B operand for tensor cores.
+    struct HBuf { void* p = nullptr; size_t n = 0; };
+    std::unordered_map<std::string, HBuf> hbufs_;
+    void* half_buf(const std::string& name, size_t n);
 
-    // Uploaded weight tensors, looked up by name.
-    std::unordered_map<std::string, const float*> wdev_;
+    // FP16 mirror of `wdev_` for tensor-core GEMMs (same names).
+    std::unordered_map<std::string, void*> whalf_;
 
     // CUDA graph keyed by T (captured after a warmup pass).
     struct Graph {

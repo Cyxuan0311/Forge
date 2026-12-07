@@ -17,7 +17,6 @@ namespace forge {
 namespace tts {
 namespace zonos3 {
 
-using indextts::load_weight_f32;
 
 namespace {
 

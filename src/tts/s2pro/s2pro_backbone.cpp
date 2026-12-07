@@ -14,28 +14,18 @@ namespace forge {
 namespace tts {
 namespace s2pro {
 
-using indextts::load_weight_f32;
 
 namespace {
 
-inline void gemm(const float* x, int rows, int in, const float* w, int out, float* y) {
-    for (int r = 0; r < rows; ++r) {
-        const float* xr = x + (size_t)r * in;
-        float* yr = y + (size_t)r * out;
-        for (int o = 0; o < out; ++o) {
-            const float* wr = w + (size_t)o * in;
-            float s = 0.0f;
-            for (int i = 0; i < in; ++i) s += xr[i] * wr[i];
-            yr[o] = s;
-        }
-    }
-}
 inline float h2f(uint16_t h) {
     return forge::fp16_detail::float_from_bits(forge::fp16_detail::half_to_float_bits(h));
 }
 // gemm with a Mat that may store FP16 weights (h) or FP32 (d).
 inline void gemmM(const float* x, int rows, int in, const S2ProBackbone::Mat& m, float* y) {
-    if (m.h.empty()) { gemm(x, rows, in, m.d.data(), m.out, y); return; }
+    if (m.h.empty()) {
+        linear_rows(x, rows, in, m.d.data(), nullptr, m.out, y);
+        return;
+    }
     for (int r = 0; r < rows; ++r) {
         const float* xr = x + (size_t)r * in;
         float* yr = y + (size_t)r * m.out;
@@ -278,7 +268,7 @@ void S2ProBackbone::slowForward(const int32_t* flat, int n_tokens,
         std::vector<float> g((size_t)n_tokens * ff), u((size_t)n_tokens * ff);
         gemmM(hn.data(), n_tokens, dim_, L.w1, g.data());
         gemmM(hn.data(), n_tokens, dim_, L.w3, u.data());
-        for (size_t i = 0; i < g.size(); ++i) g[i] = (g[i] / (1.0f + std::exp(-g[i]))) * u[i];
+        silu_mul_inplace(g.data(), u.data(), g.size());
         std::vector<float> fo((size_t)n_tokens * dim_);
         gemmM(g.data(), n_tokens, ff, L.w2, fo.data());
         for (size_t i = 0; i < fo.size(); ++i) x[i] += fo[i];
@@ -310,7 +300,8 @@ bool S2ProBackbone::fast_decode(const std::vector<float>& hidden_in, const int32
     float scale = 1.0f / std::sqrt((float)fast_head_dim_);
     std::vector<float> x((size_t)n_tokens * fast_dim_, 0.0f);
     // token 0 = projected hidden
-    if (!fast_project_in_.empty()) gemm(hidden_in.data(), 1, dim_, fast_project_in_.data(), fast_dim_, x.data());
+    if (!fast_project_in_.empty())
+        linear_rows(hidden_in.data(), 1, dim_, fast_project_in_.data(), nullptr, fast_dim_, x.data());
     else std::memcpy(x.data(), hidden_in.data(), dim_ * sizeof(float));
     for (int i = 0; i < n_prefix; ++i) {
         int id = prefix[i];
@@ -369,7 +360,7 @@ bool S2ProBackbone::fast_decode(const std::vector<float>& hidden_in, const int32
         std::vector<float> g((size_t)n_tokens * ff), u((size_t)n_tokens * ff);
         gemmM(hn.data(), n_tokens, fast_dim_, L.w1, g.data());
         gemmM(hn.data(), n_tokens, fast_dim_, L.w3, u.data());
-        for (size_t i = 0; i < g.size(); ++i) g[i] = (g[i] / (1.0f + std::exp(-g[i]))) * u[i];
+        silu_mul_inplace(g.data(), u.data(), g.size());
         std::vector<float> fo((size_t)n_tokens * fast_dim_);
         gemmM(g.data(), n_tokens, ff, L.w2, fo.data());
         for (size_t i = 0; i < fo.size(); ++i) x[i] += fo[i];
@@ -378,7 +369,8 @@ bool S2ProBackbone::fast_decode(const std::vector<float>& hidden_in, const int32
     std::vector<float> last(fast_dim_);
     for (int d = 0; d < fast_dim_; ++d) last[d] = x[(size_t)(n_tokens - 1) * fast_dim_ + d] * fn;
     logits.assign(fast_out_.out, 0.0f);
-    gemm(last.data(), 1, fast_dim_, fast_out_.d.data(), fast_out_.out, logits.data());
+    linear_rows(last.data(), 1, fast_dim_, fast_out_.d.data(), nullptr, fast_out_.out,
+                logits.data());
     return true;
 }
 

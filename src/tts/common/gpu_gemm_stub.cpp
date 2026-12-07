@@ -1,11 +1,10 @@
 // CPU-only stub: GpuGemm is never ready, callers fall back to linear_rows().
-#include "forge/tts/indextts/index_tts_gpu_gemm.h"
+#include "forge/tts/common/gpu_gemm.h"
 
 #include "forge/tts/common/nn_utils.h"
 
 namespace forge {
 namespace tts {
-namespace indextts {
 
 GpuGemm::GpuGemm(bool enabled) : enabled_(enabled) {}
 GpuGemm::~GpuGemm() = default;
@@ -21,11 +20,11 @@ void GpuGemm::register_weight(const std::string&, const std::vector<float>&) {}
 void GpuGemm::register_all(const std::unordered_map<std::string, std::vector<float>>&) {}
 const float* GpuGemm::device_weight(const std::string&) const { return nullptr; }
 const float* GpuGemm::upload(const std::string&, const std::vector<float>&) { return nullptr; }
+const float* GpuGemm::upload_raw(const float*, size_t) { return nullptr; }
 void GpuGemm::linear(const float* x, int rows, int in, const float* W, const float* b,
                      int out, float* y) {
-    linear_rows(x, rows, in, W, b, out, y);
+    ::forge::tts::linear_rows(x, rows, in, W, b, out, y);
 }
 
-}  // namespace indextts
 }  // namespace tts
 }  // namespace forge

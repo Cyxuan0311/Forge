@@ -1,12 +1,11 @@
-#include "forge/tts/indextts/index_tts_backend.h"
+#include "forge/tts/common/compute_backend.h"
 
 namespace forge {
 namespace tts {
-namespace indextts {
 
-ComputeBackend::ComputeBackend(IndexTtsBackend preference)
+ComputeBackend::ComputeBackend(ComputeBackendPreference preference)
     : pref_(preference),
-      gemm_(std::make_unique<GpuGemm>(preference != IndexTtsBackend::CPU)) {}
+      gemm_(std::make_unique<GpuGemm>(preference != ComputeBackendPreference::CPU)) {}
 
 ComputeBackend::~ComputeBackend() = default;
 ComputeBackend::ComputeBackend(ComputeBackend&&) noexcept = default;
@@ -21,11 +20,14 @@ const float* ComputeBackend::device_weight(const std::string& name) const {
 const float* ComputeBackend::upload(const std::string& name, const std::vector<float>& host) {
     return gemm_->upload(name, host);
 }
+const float* ComputeBackend::upload_tensor(const forge::TensorPtr& t) {
+    if (!t) return nullptr;
+    return gemm_->upload_raw(static_cast<const float*>(t->data()), t->numel());
+}
 void ComputeBackend::linear(const float* x, int rows, int in, const float* W, const float* b,
                             int out, float* y) {
     gemm_->linear(x, rows, in, W, b, out, y);
 }
 
-}  // namespace indextts
 }  // namespace tts
 }  // namespace forge

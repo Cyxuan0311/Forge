@@ -13,23 +13,9 @@ namespace forge {
 namespace tts {
 namespace s2pro {
 
-using indextts::load_weight_f32;
 
 namespace {
 
-inline void gemm(const float* x, int rows, int in, const float* w, const float* b,
-                 int out, float* y) {
-    for (int r = 0; r < rows; ++r) {
-        const float* xr = x + (size_t)r * in;
-        float* yr = y + (size_t)r * out;
-        for (int o = 0; o < out; ++o) {
-            const float* wr = w + (size_t)o * in;
-            float s = 0.0f;
-            for (int i = 0; i < in; ++i) s += xr[i] * wr[i];
-            yr[o] = s + (b ? b[o] : 0.0f);
-        }
-    }
-}
 inline void rms_norm(float* x, int dim, int rows, const float* w, float eps) {
     for (int r = 0; r < rows; ++r) {
         float* xr = x + (size_t)r * dim;
@@ -38,20 +24,6 @@ inline void rms_norm(float* x, int dim, int rows, const float* w, float eps) {
         float scale = 1.0f / std::sqrt((float)(ss / dim) + eps);
         for (int i = 0; i < dim; ++i) xr[i] = xr[i] * scale * w[i];
     }
-}
-inline void layer_norm(float* x, int dim, int rows, const float* w, const float* b, float eps) {
-    for (int r = 0; r < rows; ++r) {
-        float* xr = x + (size_t)r * dim;
-        double s = 0.0, s2 = 0.0;
-        for (int i = 0; i < dim; ++i) { s += xr[i]; s2 += (double)xr[i] * xr[i]; }
-        float mean = (float)(s / dim);
-        float var = (float)(s2 / dim) - mean * mean;
-        float inv = 1.0f / std::sqrt(var + eps);
-        for (int i = 0; i < dim; ++i) xr[i] = (xr[i] - mean) * inv * w[i] + b[i];
-    }
-}
-inline void gelu_erf(float* x, int n) {
-    for (int i = 0; i < n; ++i) x[i] = x[i] * 0.5f * (1.0f + std::erf(x[i] * 0.7071067811865476f));
 }
 inline void snake(float* x, int seq, int C, const std::vector<float>& alpha) {
     for (int t = 0; t < seq; ++t)
@@ -263,7 +235,7 @@ void S2ProCodec::conv1dFwd(const float* x, int seq, int C, const Conv& w, int st
                 for (int i = 0; i < ics; ++i)
                     wo[(size_t)o * ics + i] = w.d[((size_t)(gi * ocs + o) * w.ic + i) * K + kk];
             std::vector<float> acc((size_t)outlen * ocs);
-            gemm(xs.data(), outlen, ics, wo.data(), nullptr, ocs, acc.data());
+            linear_rows(xs.data(), outlen, ics, wo.data(), nullptr, ocs, acc.data());
             for (int t = 0; t < outlen; ++t)
                 for (int o = 0; o < ocs; ++o)
                     out[(size_t)t * OC + gi * ocs + o] += acc[(size_t)t * ocs + o];
@@ -284,7 +256,7 @@ void S2ProCodec::convTFwd(const float* x, int seq, int Cin, const Conv& w, int s
             for (int co = 0; co < Cout; ++co)
                 wo[(size_t)co * Cin + ci] = w.d[((size_t)ci * Cout + co) * K + kk];
         std::vector<float> contrib((size_t)seq * Cout);
-        gemm(x, seq, Cin, wo.data(), nullptr, Cout, contrib.data());
+        linear_rows(x, seq, Cin, wo.data(), nullptr, Cout, contrib.data());
         for (int t = 0; t < seq; ++t) {
             int pos = t * stride + kk;
             if (pos >= outlen) continue;
@@ -306,7 +278,7 @@ void S2ProCodec::transformerFwd(const Transformer& t, std::vector<float>& x, int
         std::vector<float> xn = x;
         rms_norm(xn.data(), dim, seq, L.attn_norm.data(), t.eps);
         std::vector<float> qkv((size_t)seq * (qs + 2 * kvs));
-        gemm(xn.data(), seq, dim, L.wqkv.d.data(), nullptr, qs + 2 * kvs, qkv.data());
+        linear_rows(xn.data(), seq, dim, L.wqkv.d.data(), nullptr, qs + 2 * kvs, qkv.data());
         std::vector<float> q((size_t)seq * qs), k((size_t)seq * kvs), v((size_t)seq * kvs);
         for (int s = 0; s < seq; ++s) {
             const float* base = qkv.data() + (size_t)s * (qs + 2 * kvs);
@@ -366,7 +338,7 @@ void S2ProCodec::transformerFwd(const Transformer& t, std::vector<float>& x, int
                 }
             }
         std::vector<float> attn_out((size_t)seq * dim);
-        gemm(attn_cur.data(), seq, qs, L.wo.d.data(), nullptr, dim, attn_out.data());
+        linear_rows(attn_cur.data(), seq, qs, L.wo.d.data(), nullptr, dim, attn_out.data());
         for (size_t i = 0; i < attn_out.size(); ++i) {
             int c = (int)(i % dim);
             x[i] += attn_out[i] * L.attn_gamma[c];
@@ -374,11 +346,11 @@ void S2ProCodec::transformerFwd(const Transformer& t, std::vector<float>& x, int
         std::vector<float> hn = x;
         rms_norm(hn.data(), dim, seq, L.ffn_norm.data(), t.eps);
         std::vector<float> g((size_t)seq * L.w1.out), u((size_t)seq * L.w3.out);
-        gemm(hn.data(), seq, dim, L.w1.d.data(), nullptr, L.w1.out, g.data());
-        gemm(hn.data(), seq, dim, L.w3.d.data(), nullptr, L.w3.out, u.data());
-        for (size_t i = 0; i < g.size(); ++i) g[i] = (g[i] / (1.0f + std::exp(-g[i]))) * u[i];
+        linear_rows(hn.data(), seq, dim, L.w1.d.data(), nullptr, L.w1.out, g.data());
+        linear_rows(hn.data(), seq, dim, L.w3.d.data(), nullptr, L.w3.out, u.data());
+        silu_mul_inplace(g.data(), u.data(), g.size());
         std::vector<float> fo((size_t)seq * dim);
-        gemm(g.data(), seq, L.w1.out, L.w2.d.data(), nullptr, dim, fo.data());
+        linear_rows(g.data(), seq, L.w1.out, L.w2.d.data(), nullptr, dim, fo.data());
         for (size_t i = 0; i < fo.size(); ++i) {
             int c = (int)(i % dim);
             x[i] += fo[i] * L.ffn_gamma[c];
@@ -391,12 +363,12 @@ void S2ProCodec::convNeXtFwd(const ConvNeXt& cn, std::vector<float>& x, int seq,
     std::vector<float> xin = x;  // residual: output = input + scaled pw2
     std::vector<float> y; int ol;
     conv1dFwd(x.data(), seq, C, cn.dw, 1, 1, cn.groups, y, ol);
-    layer_norm(y.data(), C, ol, cn.norm_w.data(), cn.norm_b.data(), 1e-6f);
+    layer_norm_rows_ref(y.data(), y.data(), ol, C, cn.norm_w.data(), cn.norm_b.data(), 1e-6f);
     std::vector<float> p1((size_t)ol * cn.pw1.out);
-    gemm(y.data(), ol, C, cn.pw1.d.data(), cn.pw1.b.empty() ? nullptr : cn.pw1.b.data(), cn.pw1.out, p1.data());
-    gelu_erf(p1.data(), (int)p1.size());
+    linear_rows(y.data(), ol, C, cn.pw1.d.data(), cn.pw1.b.empty() ? nullptr : cn.pw1.b.data(), cn.pw1.out, p1.data());
+    gelu_erf_inplace(p1.data(), p1.size());
     std::vector<float> p2((size_t)ol * cn.pw2.out);
-    gemm(p1.data(), ol, cn.pw1.out, cn.pw2.d.data(), cn.pw2.b.empty() ? nullptr : cn.pw2.b.data(), cn.pw2.out, p2.data());
+    linear_rows(p1.data(), ol, cn.pw1.out, cn.pw2.d.data(), cn.pw2.b.empty() ? nullptr : cn.pw2.b.data(), cn.pw2.out, p2.data());
     x = std::move(xin);
     for (size_t i = 0; i < p2.size(); ++i) {
         int c = (int)(i % C);

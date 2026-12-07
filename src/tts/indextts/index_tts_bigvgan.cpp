@@ -76,28 +76,15 @@ void alias_activation(const std::vector<float>& in, int C, int T,
 bool IndexTtsBigVgan::load(GgufModel& gguf, std::string* err, GpuGemm* backend) {
     backend_ = backend;
     w_.clear();
-    for (const auto& name : gguf.tensor_names()) {
-        if (name.find("bigvgan.") != 0) continue;
-        auto t = gguf.get_tensor(name, DeviceType::CPU);
-        if (!t) { if (err) *err = "bigvgan: failed to load " + name; return false; }
-        w_[name.substr(8)] = load_weight_f32(t);
-    }
-    if (find_weight(w_, "generator.conv_pre.weight_g") == nullptr) {
-        if (err) *err = "bigvgan: incomplete tensors";
-        return false;
-    }
+    if (!w_.load(gguf, "bigvgan.", err)) return false;
+    if (!w_.require("generator.conv_pre.weight_g", err)) return false;
     // Fold every weight_norm(g,v) once: both CPU and GPU paths use these.
-    auto fold = [&](const std::string& p) {
-        const auto* g = find_weight(w_, p + "weight_g");
-        const auto* v = find_weight(w_, p + "weight_v");
-        if (g && v) fold_weight_norm(*g, *v, wn_w_[p + "weight__folded"]);
-    };
-    fold("generator.conv_pre.");
+    w_.fold("generator.conv_pre.", wn_w_);
     for (int ui = 0; ui < N_UP; ++ui) {
         const std::string p = "generator.ups." + std::to_string(ui) + ".0.";
-        fold(p);
+        w_.fold(p, wn_w_);
         // Repack folded [Cout,Cin,K] -> [Cout*K,Cin] for the transposed-conv GEMM.
-        const auto* fv = find_weight(wn_w_, p + "weight__folded");
+        const auto* fv = wn_w_.get(p + "weight__folded");
         if (fv) {
             const int cin = INIT / (1 << ui), cout = INIT / (1 << (ui + 1));
             const int K = UP_KERNELS[ui];
@@ -113,14 +100,14 @@ bool IndexTtsBigVgan::load(GgufModel& gguf, std::string* err, GpuGemm* backend) 
     for (int bi = 0; bi < N_UP * 3; ++bi) {
         const std::string B = "generator.resblocks." + std::to_string(bi) + ".";
         for (int c = 0; c < 3; ++c) {
-            fold(B + "convs1." + std::to_string(c) + ".");
-            fold(B + "convs2." + std::to_string(c) + ".");
+            w_.fold(B + "convs1." + std::to_string(c) + ".", wn_w_);
+            w_.fold(B + "convs2." + std::to_string(c) + ".", wn_w_);
         }
     }
     // conv_post: single output channel, weight_norm per INPUT channel (dim=2).
     {
-        const auto* g = find_weight(w_, "generator.conv_post.weight_g");
-        const auto* v = find_weight(w_, "generator.conv_post.weight_v");
+        const auto* g = w_.get("generator.conv_post.weight_g");
+        const auto* v = w_.get("generator.conv_post.weight_v");
         if (g && v)
             wn_w_["generator.conv_post.weight__folded"] = fold_weight_norm_per_input(*g, *v, 7);
     }
@@ -139,7 +126,7 @@ bool IndexTtsBigVgan::synthesize(const float* mel, int frames, std::vector<float
         if (err) *err = "bigvgan: GPU synthesis failed";
         return false;
     }
-    auto W = [&](const std::string& k) { return find_weight(w_, k); };
+    auto W = [&](const std::string& k) { return w_.get(k); };
     auto combine_wn = [](const std::vector<float>& g, const std::vector<float>& v) {
         return fold_weight_norm(g, v);
     };

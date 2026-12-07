@@ -22,7 +22,7 @@ namespace indextts {
 
 // Where the heavy sub-networks run. Auto picks CUDA when available and falls
 // back to the scalar CPU kernels otherwise; CPU/CUDA force the choice.
-enum class IndexTtsBackend { Auto, CPU, CUDA };
+using IndexTtsBackend = forge::ComputeBackendPreference;
 
 struct IndexTtsConfig {
     // Reference audio for zero-shot cloning. Empty is invalid (unless a codes

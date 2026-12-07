@@ -30,6 +30,8 @@
 
 #include "forge/gguf_model.h"
 #include "forge/tensor.h"
+#include "forge/tts/common/compute_backend.h"
+#include "forge/tts/common/gpu_module.h"
 
 namespace forge {
 namespace tts {
@@ -47,11 +49,15 @@ struct IndexTtsGptConfig {
     int64_t num_mel_codes = 8194;  // mel_head output vocabulary
 };
 
-class IndexTtsGpt {
+class IndexTtsGpt : public GpuModule {
 public:
     // Loads and dequantizes all backbone weights from the GGUF. Heavy (FP32
-    // copies of the Q8_0 tensors); call once per engine lifetime.
-    bool load(GgufModel& gguf, std::string* err = nullptr);
+    // copies of the Q8_0 tensors); call once per engine lifetime. When a
+    // CUDA-ready `backend` is supplied, the weights are also mirrored to the
+    // GPU so decode stays fully device-resident.
+    bool load(GgufModel& gguf, std::string* err = nullptr,
+              ComputeBackend* backend = nullptr);
+    ~IndexTtsGpt();
 
     // Full forward over input embeddings [S, D] (row-major). Resets the KV
     // cache and stores K/V for every layer. Returns the final hidden states
@@ -110,6 +116,31 @@ private:
     int64_t cached_len_ = 0;
 
     bool loaded_ = false;
+
+#ifdef USE_CUDA
+    // ---- Device-resident decode path ----
+    struct BlockGpu {
+        float *ln1_w = nullptr, *ln1_b = nullptr;
+        float *qkv_w = nullptr, *qkv_b = nullptr;
+        float *proj_w = nullptr, *proj_b = nullptr;
+        float *ln2_w = nullptr, *ln2_b = nullptr;
+        float *fc_w = nullptr, *fc_b = nullptr;
+        float *fcproj_w = nullptr, *fcproj_b = nullptr;
+    };
+    bool gpu_ensure_capacity(int64_t need);
+    bool gpu_init_weights();
+    void gpu_free();
+    TensorPtr gpu_run(const float* emb_host, int S, bool write_cache);
+    TensorPtr gpu_project(const TensorPtr& hidden, bool with_head);
+
+    ComputeBackend* backend_ = nullptr;
+    bool gpu_ = false;
+    std::vector<BlockGpu> gblk_;
+    float *g_lnf_w_ = nullptr, *g_lnf_b_ = nullptr;
+    float *g_head_w_ = nullptr, *g_head_b_ = nullptr;
+    std::vector<float*> gk_, gv_;
+    int64_t gcap_ = 0;
+#endif
 };
 
 // ============================================================================

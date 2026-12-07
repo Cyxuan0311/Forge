@@ -24,7 +24,6 @@
 
 namespace forge {
 namespace tts {
-namespace indextts {
 
 class GpuGemm {
 public:
@@ -51,6 +50,10 @@ public:
     // Register an arbitrary host buffer and return its device pointer.
     const float* upload(const std::string& name, const std::vector<float>& host);
 
+    // Register by raw host pointer without a name lookup entry; returns the
+    // shared device copy (used by modules that already hold FP32 tensors).
+    const float* upload_raw(const float* host, size_t count);
+
 #ifdef USE_CUDA
     cublasHandle_t cublas() const { return handle_; }
 #endif
@@ -67,6 +70,10 @@ private:
         size_t bytes = 0;
     };
 
+    // Caller must hold mu_. Copies host data into the per-pointer device slot,
+    // reusing it when possible.
+    const float* ensure_uploaded_locked(const float* host, size_t count);
+
 #ifdef USE_CUDA
     cublasHandle_t handle_ = nullptr;
     std::unordered_map<const float*, DevBuf> weights_;  // host data -> device
@@ -79,6 +86,5 @@ private:
     mutable std::mutex mu_;
 };
 
-}  // namespace indextts
 }  // namespace tts
 }  // namespace forge

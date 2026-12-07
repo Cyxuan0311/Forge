@@ -20,7 +20,6 @@ namespace forge {
 namespace tts {
 namespace s2pro {
 
-using indextts::load_weight_f32;
 
 namespace {
 inline TensorPtr g2(int64_t r, int64_t c) {

@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "forge/gguf_model.h"
+#include "forge/tts/common/weight_map.h"
 
 namespace forge {
 namespace tts {
@@ -74,7 +75,7 @@ public:
 
 private:
     // [GGUF name minus "gpt."] -> FP32, PyTorch layout.
-    std::unordered_map<std::string, std::vector<float>> w_;
+    WeightMap w_;
 
     const float* w(const std::string& name) const { return w_.at(name).data(); }
     const std::vector<float>& v(const std::string& name) const { return w_.at(name); }

@@ -12,9 +12,6 @@ namespace forge {
 namespace tts {
 namespace zonos3 {
 
-using indextts::load_weight_f32;
-using indextts::linear_rows;
-using indextts::softmax_rows;
 using C = ZacCodecConfig;
 
 void ZacCodec::layer_norm(const float* x, float* out, const float* g, const float* b,

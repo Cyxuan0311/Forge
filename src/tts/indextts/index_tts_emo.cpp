@@ -7,7 +7,6 @@
 
 #include "forge/operator_activation.h"
 #include "forge/operator_elementwise.h"
-#include "forge/operator_norm.h"
 #include "forge/tts/common/nn_utils.h"
 #include "forge/tts/common/tensor_view.h"
 
@@ -18,16 +17,6 @@ namespace indextts {
 namespace {
 
 constexpr int kD = IndexTtsEmo::kModelDim;
-
-// LayerNorm over the last dim of a [rows,dim] buffer, normalizing in place via
-// `tmp`. (Small helper so we can reuse one scratch buffer per block.)
-void ln_rows(const float* x, float* y, int rows, int dim, const float* g,
-             const float* b) {
-    auto normalized = ops::layer_norm(as_f32(x, {rows, dim}),
-                                      g ? as_f32(g, {dim}) : nullptr,
-                                      b ? as_f32(b, {dim}) : nullptr, 1e-5f);
-    std::memcpy(y, normalized->data(), static_cast<size_t>(rows) * dim * sizeof(float));
-}
 
 // RelPositionMultiHeadedAttention, no rel_shift (the reference comments it out
 // because it is identity for full-utterance encoder inference).
@@ -100,9 +89,7 @@ void conv_module(const float* x, int T,
     // [T,C] -> [C,T]. The caller has already applied the encoder layer's
     // norm_conv; the module's own `norm` is used only after the depthwise conv.
     std::vector<float> cf(static_cast<size_t>(C) * T);
-    for (int t = 0; t < T; ++t)
-        for (int c = 0; c < C; ++c)
-            cf[static_cast<size_t>(c) * T + t] = x[static_cast<size_t>(t) * C + c];
+    transpose_2d(x, cf.data(), T, C);
 
     std::vector<float> pw1(static_cast<size_t>(2 * C) * T);
     int t_out = 0;
@@ -120,56 +107,19 @@ void conv_module(const float* x, int T,
 
     // [C,T] -> [T,C], LN + SiLU
     std::vector<float> fc(static_cast<size_t>(T) * C);
-    for (int c = 0; c < C; ++c)
-        for (int t = 0; t < T; ++t)
-            fc[static_cast<size_t>(t) * C + c] = dw[static_cast<size_t>(c) * T + t];
+    transpose_2d(dw.data(), fc.data(), C, T);
     std::vector<float> fc2(static_cast<size_t>(T) * C);
-    ln_rows(fc.data(), fc2.data(), T, C, w.at(p + "norm.weight").data(),
-            w.at(p + "norm.bias").data());
+    layer_norm_rows(fc.data(), fc2.data(), T, C, w.at(p + "norm.weight").data(),
+                    w.at(p + "norm.bias").data(), 1e-5f);
     silu_inplace(fc2.data(), fc2.size());
 
     // [T,C] -> [C,T] -> pointwise_conv2 -> [T,C]
-    for (int t = 0; t < T; ++t)
-        for (int c = 0; c < C; ++c)
-            cf[static_cast<size_t>(c) * T + t] = fc2[static_cast<size_t>(t) * C + c];
+    transpose_2d(fc2.data(), cf.data(), T, C);
     std::vector<float> pw2(static_cast<size_t>(C) * T);
     conv1d(cf.data(), C, T, w.at(p + "pointwise_conv2.weight").data(),
            w.at(p + "pointwise_conv2.bias").data(), C, 1, 1, 0, 1, 1,
            pw2.data(), t_out);
-    for (int c = 0; c < C; ++c)
-        for (int t = 0; t < T; ++t)
-            out[static_cast<size_t>(t) * C + c] = pw2[static_cast<size_t>(c) * T + t];
-}
-
-// Partial-sum matmul for the big subsampling projection (K=261632). A plain
-// sequential dot accumulates ~1e-5 relative error over that many terms,
-// therefore mirror MKL's multi-accumulator reduction with 8 lanes and a
-// balanced final tree.
-void linear_rows_wide(const float* x, int rows, int in, const float* w,
-                      const float* b, int out, float* y) {
-    for (int r = 0; r < rows; ++r) {
-        const float* xr = x + static_cast<size_t>(r) * in;
-        float* yr = y + static_cast<size_t>(r) * out;
-        for (int o = 0; o < out; ++o) {
-            const float* wr = w + static_cast<size_t>(o) * in;
-            float a0 = 0, a1 = 0, a2 = 0, a3 = 0;
-            float a4 = 0, a5 = 0, a6 = 0, a7 = 0;
-            int i = 0;
-            for (; i + 8 <= in; i += 8) {
-                a0 += xr[i] * wr[i];
-                a1 += xr[i + 1] * wr[i + 1];
-                a2 += xr[i + 2] * wr[i + 2];
-                a3 += xr[i + 3] * wr[i + 3];
-                a4 += xr[i + 4] * wr[i + 4];
-                a5 += xr[i + 5] * wr[i + 5];
-                a6 += xr[i + 6] * wr[i + 6];
-                a7 += xr[i + 7] * wr[i + 7];
-            }
-            for (; i < in; ++i) a0 += xr[i] * wr[i];
-            const float s = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
-            yr[o] = s + (b ? b[o] : 0.0f);
-        }
-    }
+    transpose_2d(pw2.data(), out, C, T);
 }
 
 // GEGLU feed-forward used by PerceiverResampler.FeedForward.
@@ -195,27 +145,14 @@ void perceiver_ff(const float* x,
 
 bool IndexTtsEmo::load(GgufModel& gguf, std::string* err) {
     w_.clear();
-    static const char* kPrefixes[] = {
+    static const std::vector<std::string> kPrefixes = {
         "gpt.emo_conditioning_encoder.",
         "gpt.emo_perceiver_encoder.",
         "gpt.emovec_layer.",
         "gpt.emo_layer.",
     };
-    for (const auto& name : gguf.tensor_names()) {
-        bool match = false;
-        for (const char* p : kPrefixes) {
-            const std::string prefix(p);
-            if (name.size() > prefix.size() &&
-                name.compare(0, prefix.size(), prefix) == 0) {
-                match = true;
-                break;
-            }
-        }
-        if (!match) continue;
-        auto t = gguf.get_tensor(name);
-        if (!t) continue;
-        w_[name.substr(4)] = load_weight_f32(t);  // strip "gpt."
-    }
+    // Keys are the GGUF tensor names with the leading "gpt." stripped.
+    if (!w_.load_any_of(gguf, kPrefixes, "gpt.", err)) return false;
 
     auto need = [&](const std::string& name, size_t n) {
         auto it = w_.find(name);
@@ -307,7 +244,7 @@ bool IndexTtsEmo::embed(const float* x, int frames, std::vector<float>& out,
                         &conv[(static_cast<size_t>(c) * T + t) * F],
                         sizeof(float) * F);
     std::vector<float> xs(static_cast<size_t>(T) * C);
-    linear_rows_wide(sub.data(), T, flat,
+    linear_rows_unrolled(sub.data(), T, flat,
                      w("emo_conditioning_encoder.embed.out.0.weight"),
                      w("emo_conditioning_encoder.embed.out.0.bias"), C, xs.data());
 
@@ -329,20 +266,20 @@ bool IndexTtsEmo::embed(const float* x, int frames, std::vector<float>& out,
     for (int i = 0; i < kBlocks; ++i) {
         const std::string p = ep + std::to_string(i) + ".";
         // self-attention
-        ln_rows(xs.data(), norm.data(), T, C, w(p + "norm_mha.weight"),
-                w(p + "norm_mha.bias"));
+        layer_norm_rows(xs.data(), norm.data(), T, C, w(p + "norm_mha.weight"),
+                        w(p + "norm_mha.bias"), 1e-5f);
         rel_pos_attention(norm.data(), T, pos.data(), w_, p + "self_attn.", tmp.data());
         if (dbg) dbg->attn[i] = tmp;
         for (size_t j = 0; j < tmp.size(); ++j) xs[j] += tmp[j];
         // convolution module
-        ln_rows(xs.data(), norm.data(), T, C, w(p + "norm_conv.weight"),
-                w(p + "norm_conv.bias"));
+        layer_norm_rows(xs.data(), norm.data(), T, C, w(p + "norm_conv.weight"),
+                        w(p + "norm_conv.bias"), 1e-5f);
         conv_module(norm.data(), T, w_, p + "conv_module.", tmp.data());
         if (dbg) dbg->conv[i] = tmp;
         for (size_t j = 0; j < tmp.size(); ++j) xs[j] += tmp[j];
         // feed-forward
-        ln_rows(xs.data(), norm.data(), T, C, w(p + "norm_ff.weight"),
-                w(p + "norm_ff.bias"));
+        layer_norm_rows(xs.data(), norm.data(), T, C, w(p + "norm_ff.weight"),
+                        w(p + "norm_ff.bias"), 1e-5f);
         {
             std::vector<float> h(static_cast<size_t>(T) * kLinearUnits);
             linear_rows(norm.data(), T, C, w(p + "feed_forward.w_1.weight"),
@@ -353,14 +290,14 @@ bool IndexTtsEmo::embed(const float* x, int frames, std::vector<float>& out,
         }
         for (size_t j = 0; j < tmp.size(); ++j) xs[j] += tmp[j];
         // final layer norm
-        ln_rows(xs.data(), norm.data(), T, C, w(p + "norm_final.weight"),
-                w(p + "norm_final.bias"));
+        layer_norm_rows(xs.data(), norm.data(), T, C, w(p + "norm_final.weight"),
+                        w(p + "norm_final.bias"), 1e-5f);
         xs.swap(norm);
         if (dbg) dbg->layer[i] = xs;
     }
-    ln_rows(xs.data(), norm.data(), T, C,
-            w("emo_conditioning_encoder.after_norm.weight"),
-            w("emo_conditioning_encoder.after_norm.bias"));
+    layer_norm_rows(xs.data(), norm.data(), T, C,
+                    w("emo_conditioning_encoder.after_norm.weight"),
+                    w("emo_conditioning_encoder.after_norm.bias"), 1e-5f);
     xs.swap(norm);
     if (dbg) dbg->after_norm = xs;
 

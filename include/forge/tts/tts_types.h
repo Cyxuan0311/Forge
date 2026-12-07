@@ -20,6 +20,10 @@
 
 namespace forge {
 
+// ---- Compute device preference -------------------------------------------
+// Shared across TTS families so backends/configs do not redefine the enum.
+enum class ComputeBackendPreference { Auto, CPU, CUDA };
+
 // ---- Sampling -------------------------------------------------------------
 struct SamplingConfig {
     float temperature = 1.0f;

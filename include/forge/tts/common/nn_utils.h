@@ -21,14 +21,21 @@
 #include "forge/tensor.h"
 
 namespace forge {
+
+class GgufModel;
+
 namespace tts {
-namespace indextts {
 
 // Elementwise x = max(x, 0), in place.
 void relu_inplace(float* x, size_t n);
 
 // x = x * scale + bias, in place (bias may be null).
 void scale_bias_inplace(float* x, size_t n, float scale, const float* bias);
+
+// Out-of-place 2D transpose: input [rows, cols] -> output [cols, rows].
+// Cache-tiled so the [C,T] <-> [T,C] conversions in the TTS subnetworks do not
+// pay a strided write on every element. in and out must not alias.
+void transpose_2d(const float* in, float* out, int rows, int cols);
 
 // Batch normalization (inference): y = (x - mean) / sqrt(var + eps) * gamma + beta.
 // Channels are the second dimension: x shape [C, T] row-major (channels-first).
@@ -91,6 +98,14 @@ void gelu_inplace(float* x, size_t n);
 // SiLU / swish: x * sigmoid(x), in place.
 void silu_inplace(float* x, size_t n);
 
+// Reference-math variants used by numerically validated CPU models. They keep
+// the exact scalar summation/formula of the original per-model helpers instead
+// of the vectorized ops:: path, so A/B output stays bit-identical.
+void layer_norm_rows_ref(const float* x, float* out, int rows, int dim,
+                         const float* gamma, const float* beta, float eps);
+void gelu_erf_inplace(float* x, size_t n);
+void silu_mul_inplace(float* gate, const float* up, size_t n);
+
 // Mish: x * tanh(softplus(x)), in place.
 void mish_inplace(float* x, size_t n);
 
@@ -101,14 +116,22 @@ void glu_1d(const float* x, int C, int T, float* out);
 // Handles FP32/FP16/BF16/Q8_0 (the dtypes present in the IndexTTS GGUF).
 std::vector<float> load_weight_f32(const forge::TensorPtr& t);
 
+// Loads every GGUF tensor whose name starts with `prefix` into `out`, keyed by
+// the suffix after the prefix. Returns false on the first unreadable tensor or
+// if nothing matched.
+bool load_prefix_weights(forge::GgufModel& gguf, const std::string& prefix,
+                         std::unordered_map<std::string, std::vector<float>>& out,
+                         std::string* err);
+
 // y[r,o] = sum_i x[r,i]*w[o,i] + b[o]; W is [out,in] (PyTorch Linear layout).
 void linear_rows(const float* x, int rows, int in, const float* w, const float* b,
                  int out, float* y);
 
-// Look up a weight in a name->buffer map; returns nullptr if absent.
-const std::vector<float>* find_weight(
-    const std::unordered_map<std::string, std::vector<float>>& w, const std::string& key);
+// Same contract as linear_rows(), with an 8-way unrolled dot product. Kept as a
+// separate entry point so callers that already relied on that summation order
+// share one implementation instead of maintaining a local copy.
+void linear_rows_unrolled(const float* x, int rows, int in, const float* w, const float* b,
+                          int out, float* y);
 
-}  // namespace indextts
 }  // namespace tts
 }  // namespace forge

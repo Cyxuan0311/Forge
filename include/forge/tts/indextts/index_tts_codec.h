@@ -12,6 +12,8 @@
 #include <cstdint>
 #include <string>
 #include <unordered_map>
+
+#include "forge/tts/common/weight_map.h"
 #include <vector>
 
 #include "forge/gguf_model.h"
@@ -30,7 +32,7 @@ public:
 
 private:
     // All weights stored as FP32 in PyTorch layout.
-    std::unordered_map<std::string, std::vector<float>> w_;
+    WeightMap w_;
 };
 
 }  // namespace indextts

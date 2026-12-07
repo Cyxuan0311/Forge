@@ -9,11 +9,13 @@
 // shared resources injected by the engine, not owned by a stage.
 // ============================================================================
 
+#include <chrono>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "forge/gguf_model.h"
+#include "forge/tts/common/compute_backend.h"
 #include "forge/tts/indextts/index_tts_bigvgan.h"
 #include "forge/tts/indextts/index_tts_campplus.h"
 #include "forge/tts/indextts/index_tts_codec.h"
@@ -28,7 +30,8 @@ namespace forge {
 namespace tts {
 namespace indextts {
 
-class ComputeBackend;
+// Milliseconds elapsed since `t0` (shared timing helper for stages and engine).
+double ms_since(const std::chrono::steady_clock::time_point& t0);
 
 // Fixed conditioning extracted once from the reference audio.
 struct ReferenceConditioning {
@@ -68,7 +71,8 @@ private:
 class GptSampler {
 public:
     bool load(GgufModel& gguf, const std::string& model_path,
-              const std::string& tokenizer_path, std::string* err = nullptr);
+              const std::string& tokenizer_path, ComputeBackend* backend = nullptr,
+              std::string* err = nullptr);
     bool sample(const std::string& text, const IndexTtsConfig& cfg,
                 const ReferenceConditioning& ref, SamplerOutput* out,
                 std::string* err = nullptr);

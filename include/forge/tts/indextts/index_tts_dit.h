@@ -5,17 +5,17 @@
 
 #include <memory>
 #include <string>
-#include <unordered_map>
+
+#include "forge/tts/common/weight_map.h"
 #include <vector>
 
 #include "forge/gguf_model.h"
+#include "forge/tts/common/gpu_gemm.h"
 #include "forge/tts/indextts/index_tts_dit_gpu.h"
 
 namespace forge {
 namespace tts {
 namespace indextts {
-
-class GpuGemm;
 
 class IndexTtsDiT {
 public:
@@ -31,10 +31,10 @@ public:
                  std::vector<float>& out, std::string* err = nullptr);
 
 private:
-    std::unordered_map<std::string, std::vector<float>> w_;
+    WeightMap w_;
     // weight_norm factors folded once at load time (previously recomputed on
     // every forward, which also produced fresh host pointers on the GPU path).
-    std::unordered_map<std::string, std::vector<float>> wn_w_;
+    WeightMap wn_w_;
     std::unique_ptr<IndexTtsDiTGpu> gpu_;
     GpuGemm* backend_ = nullptr;  // injected, not owned
 };

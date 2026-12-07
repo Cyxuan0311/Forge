@@ -5,8 +5,18 @@
 #include <limits>
 
 #include "forge/operator_activation.h"
+#include "forge/operator_attention.h"
+#include "forge/operator_elementwise.h"
 #include "forge/operator_matmul.h"
 #include "forge/operator_norm.h"
+#include "forge/tts/common/nn_utils.h"
+
+#ifdef USE_CUDA
+#    include <cuda_runtime.h>
+
+#    include "forge/cuda_kernels.h"
+#    include "forge/tts/common/compute_backend.h"
+#endif
 
 namespace forge {
 namespace tts {
@@ -14,74 +24,29 @@ namespace indextts {
 
 namespace {
 
-inline float half_to_float(uint16_t h) {
-    const uint32_t sign = (h >> 15) & 1;
-    const uint32_t exp = (h >> 10) & 0x1f;
-    const uint32_t mant = h & 0x3ff;
-    float f;
-    if (exp == 0)
-        f = mant == 0 ? 0.0f : std::ldexp(static_cast<float>(mant), -24);
-    else if (exp == 31)
-        f = std::numeric_limits<float>::infinity();
-    else
-        f = std::ldexp(static_cast<float>(mant + 1024), static_cast<int>(exp) - 25);
-    return sign ? -f : f;
-}
-
-// Dequantize a Q8_0 GGUF tensor to FP32 row-major [N, K]. The loader hands out
-// the raw bytes in ggml order: blocks of 32 elements (f16 scale + 32 x int8)
-// along the K dimension, K contiguous per output row.
-std::vector<float> dequant_q8_0(const uint8_t* data, int64_t K, int64_t N) {
-    const int64_t blocks_per_row = K / 32;
-    std::vector<float> out(static_cast<size_t>(K) * N);
-    for (int64_t n = 0; n < N; ++n) {
-        const uint8_t* row = data + n * blocks_per_row * 34;
-        float* dst = &out[static_cast<size_t>(n) * K];
-        for (int64_t b = 0; b < blocks_per_row; ++b) {
-            const uint8_t* blk = row + b * 34;
-            const float scale = half_to_float(
-                static_cast<uint16_t>(blk[0] | (blk[1] << 8)));
-            for (int i = 0; i < 32; ++i)
-                dst[b * 32 + i] =
-                    scale * static_cast<float>(static_cast<int8_t>(blk[2 + i]));
-        }
-    }
-    return out;
-}
-
 TensorPtr make_f32(const std::vector<int64_t>& shape, std::vector<float>&& data) {
     auto t = std::make_shared<Tensor>(DataType::FP32, shape, DeviceType::CPU);
     std::memcpy(t->data(), data.data(), data.size() * sizeof(float));
     return t;
 }
 
-// h_out = h_in + y (both [S, D] row-major FP32)
-void add_inplace(const TensorPtr& h_in, const TensorPtr& y, float* h_out) {
-    const size_t n = h_in->shape()[0] * h_in->shape()[1];
-    const float* a = static_cast<const float*>(h_in->data());
-    const float* b = static_cast<const float*>(y->data());
-    for (size_t i = 0; i < n; ++i) h_out[i] = a[i] + b[i];
-}
-
-// Loads one 2D Q8_0/F32 weight, dequantized to FP32 [out, in] (row-major).
 TensorPtr load_weight_f32(GgufModel& gguf, const std::string& name, int64_t rows,
                           int64_t cols, std::string* err) {
     auto t = gguf.get_tensor(name, DeviceType::CPU);
-    if (!t || t->shape().size() != 2 || t->shape()[0] != rows ||
-        t->shape()[1] != cols) {
+    if (!t || t->shape().size() != 2 || t->shape()[0] != rows || t->shape()[1] != cols) {
         if (err) *err = "missing/shape-mismatch 2D tensor: " + name;
         return nullptr;
     }
     if (t->dtype() == DataType::FP32) return t;
-    if (t->dtype() != DataType::Q8_0) {
+    // Any quantized dtype (Q8_0 etc.) goes through the shared dequantizer.
+    std::vector<float> v = forge::tts::load_weight_f32(t);
+    if (v.empty()) {
         if (err) *err = "unsupported weight dtype for " + name;
         return nullptr;
     }
-    return make_f32(std::vector<int64_t>{rows, cols},
-                    dequant_q8_0(static_cast<const uint8_t*>(t->data()), cols, rows));
+    return make_f32(std::vector<int64_t>{rows, cols}, std::move(v));
 }
 
-// Loads one 1D FP32 vector (bias / layernorm weight), zero-copy.
 TensorPtr load_vector_f32(GgufModel& gguf, const std::string& name, int64_t n,
                           std::string* err) {
     auto t = gguf.get_tensor(name, DeviceType::CPU);
@@ -105,7 +70,7 @@ TensorPtr IndexTtsGpt::load_vector(GgufModel& gguf, const std::string& name,
     return load_vector_f32(gguf, name, n, err);
 }
 
-bool IndexTtsGpt::load(GgufModel& gguf, std::string* err) {
+bool IndexTtsGpt::load(GgufModel& gguf, std::string* err, ComputeBackend* backend) {
     const int64_t D = cfg_.dim;
     const int64_t F = 4 * D;
     blocks_.assign(cfg_.layers, {});
@@ -142,6 +107,15 @@ bool IndexTtsGpt::load(GgufModel& gguf, std::string* err) {
     v_cache_.assign(cfg_.layers, {});
     cached_len_ = 0;
     loaded_ = true;
+#ifdef USE_CUDA
+    if (backend && backend->ready()) {
+        backend_ = backend;
+        gpu_ = gpu_init_weights();
+        ok_ = gpu_;
+    }
+#else
+    (void)backend;
+#endif
     return true;
 }
 
@@ -150,6 +124,209 @@ void IndexTtsGpt::reset_cache() {
     for (auto& v : v_cache_) v.clear();
     cached_len_ = 0;
 }
+
+IndexTtsGpt::~IndexTtsGpt() {
+#ifdef USE_CUDA
+    gpu_free();
+#endif
+}
+
+#ifdef USE_CUDA
+
+namespace {
+// M=1 GEMV per row; prefill rows are few (single sequence), so this keeps the
+// kernel set tiny without needing a second GEMM path.
+void gpu_linear_rows(float* y, const float* x, int rows, int in, const float* w, int out,
+                     const float* b) {
+    for (int r = 0; r < rows; ++r)
+        ::forge::cuda::launch_gemv_transB(x + static_cast<size_t>(r) * in, w,
+                                          y + static_cast<size_t>(r) * out, in, out, 0);
+    if (b) ::forge::cuda::launch_add_bias_rows_inplace(y, b, rows, out, 0);
+}
+}  // namespace
+
+bool IndexTtsGpt::gpu_ensure_capacity(int64_t need) {
+    if (need <= gcap_) return true;
+    int64_t cap = gcap_ > 0 ? gcap_ : 256;
+    while (cap < need) cap *= 2;
+    const size_t rowbytes = static_cast<size_t>(cfg_.dim) * sizeof(float);
+    std::vector<float*> nk(cfg_.layers, nullptr), nv(cfg_.layers, nullptr);
+    bool ok = true;
+    for (int i = 0; i < cfg_.layers && ok; ++i) {
+        ok = cudaMalloc(&nk[i], static_cast<size_t>(cap) * rowbytes) == cudaSuccess &&
+             cudaMalloc(&nv[i], static_cast<size_t>(cap) * rowbytes) == cudaSuccess;
+        if (ok && gcap_ > 0 && cached_len_ > 0 && gk_[i] && gv_[i]) {
+            const size_t nb = static_cast<size_t>(cached_len_) * rowbytes;
+            ok = cudaMemcpy(nk[i], gk_[i], nb, cudaMemcpyDeviceToDevice) == cudaSuccess &&
+                 cudaMemcpy(nv[i], gv_[i], nb, cudaMemcpyDeviceToDevice) == cudaSuccess;
+        }
+    }
+    if (!ok) {
+        for (int i = 0; i < cfg_.layers; ++i) {
+            if (nk[i]) cudaFree(nk[i]);
+            if (nv[i]) cudaFree(nv[i]);
+        }
+        return false;
+    }
+    for (float* p : gk_) if (p) cudaFree(p);
+    for (float* p : gv_) if (p) cudaFree(p);
+    gk_.swap(nk);
+    gv_.swap(nv);
+    gcap_ = cap;
+    return true;
+}
+
+bool IndexTtsGpt::gpu_init_weights() {
+    auto up = [this](const TensorPtr& t, float** dst) -> bool {
+        if (!t || !dst) return false;
+        *dst = const_cast<float*>(backend_->upload_tensor(t));
+        return *dst != nullptr;
+    };
+    gblk_.assign(cfg_.layers, {});
+    for (int i = 0; i < cfg_.layers; ++i) {
+        const Block& b = blocks_[i];
+        BlockGpu& g = gblk_[i];
+        if (!(up(b.ln1_w, &g.ln1_w) && up(b.ln1_b, &g.ln1_b) &&
+              up(b.attn_c_attn_w, &g.qkv_w) && up(b.attn_c_attn_b, &g.qkv_b) &&
+              up(b.attn_c_proj_w, &g.proj_w) && up(b.attn_c_proj_b, &g.proj_b) &&
+              up(b.ln2_w, &g.ln2_w) && up(b.ln2_b, &g.ln2_b) &&
+              up(b.mlp_c_fc_w, &g.fc_w) && up(b.mlp_c_fc_b, &g.fc_b) &&
+              up(b.mlp_c_proj_w, &g.fcproj_w) && up(b.mlp_c_proj_b, &g.fcproj_b))) {
+            gpu_free();
+            return false;
+        }
+    }
+    if (!(up(ln_f_w_, &g_lnf_w_) && up(ln_f_b_, &g_lnf_b_) &&
+          up(mel_head_w_, &g_head_w_) && up(mel_head_b_, &g_head_b_))) {
+        gpu_free();
+        return false;
+    }
+    if (!gpu_ensure_capacity(256)) {
+        gpu_free();
+        return false;
+    }
+    return true;
+}
+
+void IndexTtsGpt::gpu_free() {
+    // Weight device copies are owned by the shared ComputeBackend/GpuGemm
+    // registry; KV cache is module-specific and the generic FP32 scratch is
+    // released by GpuModule.
+    gblk_.clear();
+    g_lnf_w_ = g_lnf_b_ = g_head_w_ = g_head_b_ = nullptr;
+    for (float* p : gk_) if (p) cudaFree(p);
+    for (float* p : gv_) if (p) cudaFree(p);
+    gk_.clear();
+    gv_.clear();
+    gcap_ = 0;
+    release();
+}
+
+TensorPtr IndexTtsGpt::gpu_run(const float* emb_host, int S, bool write_cache) {
+    if (!gpu_ || !emb_host || S <= 0) return nullptr;
+    const int64_t D = cfg_.dim;
+    const int64_t hd = D / cfg_.heads;
+    const int64_t cb = cached_len_;
+    if (!gpu_ensure_capacity(cb + S)) return nullptr;
+
+    float* gh = buf("h", static_cast<size_t>(S) * D);
+    float* ghn = buf("hn", static_cast<size_t>(S) * D);
+    float* gqkv = buf("qkv", static_cast<size_t>(S) * 3 * D);
+    float* gq = buf("q", static_cast<size_t>(S) * D);
+    float* gk = buf("k", static_cast<size_t>(S) * D);
+    float* gv = buf("v", static_cast<size_t>(S) * D);
+    float* gattn = buf("attn", static_cast<size_t>(S) * D);
+    float* gtmp = buf("tmp", static_cast<size_t>(S) * D);
+    float* gfc = buf("fc", static_cast<size_t>(S) * 4 * D);
+    if (!gh || !ghn || !gqkv || !gq || !gk || !gv || !gattn || !gtmp || !gfc) return nullptr;
+    if (cudaMemcpy(gh, emb_host, static_cast<size_t>(S) * D * sizeof(float),
+                   cudaMemcpyHostToDevice) != cudaSuccess)
+        return nullptr;
+
+    const int64_t kv_len = cb + S;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+    for (int li = 0; li < cfg_.layers; ++li) {
+        const BlockGpu& g = gblk_[li];
+        ::forge::cuda::launch_layer_norm(gh, g.ln1_w, g.ln1_b, ghn, S, static_cast<int>(D),
+                                         cfg_.layer_norm_eps, 0);
+        gpu_linear_rows(gqkv, ghn, S, static_cast<int>(D), g.qkv_w, static_cast<int>(3 * D),
+                        g.qkv_b);
+        ::forge::cuda::launch_split_fused_qkv(gqkv, gq, gk, gv, S, static_cast<int>(D), 0);
+        if (write_cache) {
+            cudaMemcpyAsync(gk_[li] + static_cast<size_t>(cb) * D, gk,
+                            static_cast<size_t>(S) * D * sizeof(float),
+                            cudaMemcpyDeviceToDevice, 0);
+            cudaMemcpyAsync(gv_[li] + static_cast<size_t>(cb) * D, gv,
+                            static_cast<size_t>(S) * D * sizeof(float),
+                            cudaMemcpyDeviceToDevice, 0);
+        }
+        if (S == 1) {
+            ::forge::cuda::launch_gqa_decode_attention(gq, gk_[li], gv_[li], gattn,
+                                                       static_cast<int>(kv_len), cfg_.heads,
+                                                       cfg_.heads, static_cast<int>(hd), scale, 0);
+        } else {
+            ::forge::cuda::launch_fused_flash_attention_gqa_prefill_fp32(
+                gq, gk_[li], gv_[li], gattn, S, static_cast<int>(kv_len), cfg_.heads, cfg_.heads,
+                static_cast<int>(hd), nullptr, true, 0);
+        }
+        gpu_linear_rows(gtmp, gattn, S, static_cast<int>(D), g.proj_w, static_cast<int>(D),
+                        g.proj_b);
+        ::forge::cuda::launch_add_inplace(gh, gtmp, static_cast<int>(static_cast<size_t>(S) * D), 0);
+
+        ::forge::cuda::launch_layer_norm(gh, g.ln2_w, g.ln2_b, ghn, S, static_cast<int>(D),
+                                         cfg_.layer_norm_eps, 0);
+        gpu_linear_rows(gfc, ghn, S, static_cast<int>(D), g.fc_w, static_cast<int>(4 * D),
+                        g.fc_b);
+        ::forge::cuda::launch_gelu_tanh(gfc, gfc,
+                                        static_cast<int>(static_cast<size_t>(S) * 4 * D), 0);
+        gpu_linear_rows(gtmp, gfc, S, static_cast<int>(4 * D), g.fcproj_w, static_cast<int>(D),
+                        g.fcproj_b);
+        ::forge::cuda::launch_add_inplace(gh, gtmp, static_cast<int>(static_cast<size_t>(S) * D), 0);
+    }
+    cached_len_ = cb + S;
+
+    auto out = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{S, D},
+                                        DeviceType::CPU);
+    if (cudaMemcpy(out->data(), gh, static_cast<size_t>(S) * D * sizeof(float),
+                   cudaMemcpyDeviceToHost) != cudaSuccess)
+        return nullptr;
+    return out;
+}
+
+TensorPtr IndexTtsGpt::gpu_project(const TensorPtr& hidden, bool with_head) {
+    if (!gpu_ || !hidden) return nullptr;
+    const int64_t S = hidden->shape()[0];
+    const int64_t D = cfg_.dim;
+    float* gh = buf("h", static_cast<size_t>(S) * D);
+    float* ghn = buf("hn", static_cast<size_t>(S) * D);
+    if (!gh || !ghn) return nullptr;
+    if (cudaMemcpy(gh, hidden->data(), static_cast<size_t>(S) * D * sizeof(float),
+                   cudaMemcpyHostToDevice) != cudaSuccess)
+        return nullptr;
+    ::forge::cuda::launch_layer_norm(gh, g_lnf_w_, g_lnf_b_, ghn, S, static_cast<int>(D),
+                                     cfg_.layer_norm_eps, 0);
+    if (!with_head) {
+        auto out = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{S, D},
+                                            DeviceType::CPU);
+        if (cudaMemcpy(out->data(), ghn, static_cast<size_t>(S) * D * sizeof(float),
+                       cudaMemcpyDeviceToHost) != cudaSuccess)
+            return nullptr;
+        return out;
+    }
+    const int64_t V = cfg_.num_mel_codes;
+    float* glog = buf("logits", static_cast<size_t>(S) * V);
+    if (!glog) return nullptr;
+    gpu_linear_rows(glog, ghn, S, static_cast<int>(D), g_head_w_, static_cast<int>(V),
+                    g_head_b_);
+    auto out = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{S, V},
+                                        DeviceType::CPU);
+    if (cudaMemcpy(out->data(), glog, static_cast<size_t>(S) * V * sizeof(float),
+                   cudaMemcpyDeviceToHost) != cudaSuccess)
+        return nullptr;
+    return out;
+}
+
+#endif  // USE_CUDA
 
 TensorPtr IndexTtsGpt::block_forward(const TensorPtr& h, int layer, bool write_cache) {
     const Block& blk = blocks_[layer];
@@ -179,46 +356,20 @@ TensorPtr IndexTtsGpt::block_forward(const TensorPtr& h, int layer, bool write_c
     const float* vc = v_cache_[layer].data();
     const int64_t key_len = cached_before + S;
 
-    // ---- causal attention over the cache (single sequence, FP32) ----
-    std::vector<float> attn_out(static_cast<size_t>(S) * D);
-    std::vector<float> scores(key_len);
-    for (int64_t s = 0; s < S; ++s) {
-        const int64_t q_pos = cached_before + s;
-        const float* q_row = qkvp + s * 3 * D;
-        for (int hci = 0; hci < cfg_.heads; ++hci) {
-            const int64_t off = hci * hd;
-            const float* q_h = q_row + off;
-            // scores: dot(q, k_j) / sqrt(head_dim), keys 0..q_pos
-            float maxv = -std::numeric_limits<float>::infinity();
-            for (int64_t j = 0; j <= q_pos; ++j) {
-                const float* k_j = kc + j * D + off;
-                float dot = 0.0f;
-                for (int64_t d = 0; d < hd; ++d) dot += q_h[d] * k_j[d];
-                dot /= std::sqrt(static_cast<float>(hd));
-                scores[j] = dot;
-                if (dot > maxv) maxv = dot;
-            }
-            float denom = 0.0f;
-            for (int64_t j = 0; j <= q_pos; ++j) {
-                scores[j] = std::exp(scores[j] - maxv);
-                denom += scores[j];
-            }
-            float* out_h = &attn_out[static_cast<size_t>(s) * D + off];
-            for (int64_t d = 0; d < hd; ++d) out_h[d] = 0.0f;
-            for (int64_t j = 0; j <= q_pos; ++j) {
-                const float p = scores[j] / denom;
-                const float* v_j = vc + j * D + off;
-                for (int64_t d = 0; d < hd; ++d) out_h[d] += p * v_j[d];
-            }
-        }
-    }
+    // ---- causal attention over the cache (shared GQA operator) ----
+    std::vector<float> q_copy(static_cast<size_t>(S) * D);
+    for (int64_t s = 0; s < S; ++s)
+        std::memcpy(q_copy.data() + s * D, qkvp + s * 3 * D, D * sizeof(float));
+    auto q_t = make_f32({S, D}, std::move(q_copy));
+    auto k_t = make_f32({key_len, D}, std::vector<float>(kc, kc + key_len * D));
+    auto v_t = make_f32({key_len, D}, std::vector<float>(vc, vc + key_len * D));
+    auto attn_t = ops::scaled_dot_product_attention_2d_gqa(
+        q_t, k_t, v_t, static_cast<int>(S), static_cast<int>(key_len), cfg_.heads,
+        cfg_.heads, static_cast<int>(hd), nullptr, true);
 
     // ---- c_proj + residual ----
-    auto attn_t = make_f32({S, D}, std::move(attn_out));
     auto proj = ops::matmul_transB(attn_t, blk.attn_c_proj_w, blk.attn_c_proj_b);
-    auto h1 = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{S, D},
-                                       DeviceType::CPU);
-    add_inplace(h, proj, static_cast<float*>(h1->data()));
+    auto h1 = ops::add(h, proj);
     const float* h1p = static_cast<const float*>(h1->data());
 
     // ---- ln_2 -> c_fc -> gelu_new -> c_proj + residual ----
@@ -226,15 +377,17 @@ TensorPtr IndexTtsGpt::block_forward(const TensorPtr& h, int layer, bool write_c
     auto fc = ops::gelu_tanh(ops::matmul_transB(hn2, blk.mlp_c_fc_w, blk.mlp_c_fc_b));
     const int64_t F = fc->shape()[1];
     auto proj2 = ops::matmul_transB(fc, blk.mlp_c_proj_w, blk.mlp_c_proj_b);
-    auto h2 = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{S, D},
-                                       DeviceType::CPU);
-    add_inplace(h1, proj2, static_cast<float*>(h2->data()));
-    return h2;
+    return ops::add(h1, proj2);
 }
 
 TensorPtr IndexTtsGpt::forward(const TensorPtr& emb) {
     reset_cache();
     layer_outputs.clear();
+#ifdef USE_CUDA
+    if (gpu_ && !capture_layers && emb)
+        return gpu_run(static_cast<const float*>(emb->data()),
+                       static_cast<int>(emb->shape()[0]), /*write_cache=*/true);
+#endif
     TensorPtr h = emb;
     for (int i = 0; i < cfg_.layers; ++i) {
         h = block_forward(h, i, /*write_cache=*/true);
@@ -244,6 +397,10 @@ TensorPtr IndexTtsGpt::forward(const TensorPtr& emb) {
 }
 
 TensorPtr IndexTtsGpt::forward_step(const TensorPtr& emb) {
+#ifdef USE_CUDA
+    if (gpu_ && !capture_layers && emb)
+        return gpu_run(static_cast<const float*>(emb->data()), 1, /*write_cache=*/true);
+#endif
     TensorPtr h = emb;
     for (int i = 0; i < cfg_.layers; ++i) {
         h = block_forward(h, i, /*write_cache=*/true);
@@ -253,10 +410,16 @@ TensorPtr IndexTtsGpt::forward_step(const TensorPtr& emb) {
 }
 
 TensorPtr IndexTtsGpt::final_norm(const TensorPtr& hidden) {
+#ifdef USE_CUDA
+    if (gpu_) return gpu_project(hidden, /*with_head=*/false);
+#endif
     return ops::layer_norm(hidden, ln_f_w_, ln_f_b_, cfg_.layer_norm_eps);
 }
 
 TensorPtr IndexTtsGpt::logits(const TensorPtr& hidden) {
+#ifdef USE_CUDA
+    if (gpu_) return gpu_project(hidden, /*with_head=*/true);
+#endif
     return ops::matmul_transB(final_norm(hidden), mel_head_w_, mel_head_b_);
 }
 

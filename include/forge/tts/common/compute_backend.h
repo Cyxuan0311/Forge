@@ -1,13 +1,11 @@
 #pragma once
 
 // ============================================================================
-// Injectable compute backend for the IndexTTS 2.5 sub-networks.
+// Injectable compute backend shared by TTS sub-networks.
 //
-// Replaces the previous GpuGemm singleton + scattered FORGE_*_CPU getenv()
-// calls. The engine builds one backend from IndexTtsConfig and injects it into
-// DiT / BigVGAN, so device choice is explicit, per-instance (no cross-instance
-// state) and testable. CPU-only builds compile the stub GpuGemm and `ready()`
-// is always false, so every caller falls back to the scalar path.
+// Owns one GpuGemm context (cuBLAS handle + weight registry) and exposes a
+// device preference. CPU-only builds compile the stub GpuGemm and `ready()` is
+// always false, so every caller falls back to the scalar path.
 // ============================================================================
 
 #include <memory>
@@ -15,8 +13,9 @@
 #include <unordered_map>
 #include <vector>
 
-#include "forge/tts/indextts/index_tts_config.h"
-#include "forge/tts/indextts/index_tts_gpu_gemm.h"
+#include "forge/tensor.h"
+#include "forge/tts/common/gpu_gemm.h"
+#include "forge/tts/tts_types.h"
 
 #ifdef USE_CUDA
 #    include <cublas_v2.h>
@@ -24,11 +23,10 @@
 
 namespace forge {
 namespace tts {
-namespace indextts {
 
 class ComputeBackend {
 public:
-    explicit ComputeBackend(IndexTtsBackend preference = IndexTtsBackend::Auto);
+    explicit ComputeBackend(ComputeBackendPreference preference = ComputeBackendPreference::Auto);
     ~ComputeBackend();
     ComputeBackend(ComputeBackend&&) noexcept;
     ComputeBackend& operator=(ComputeBackend&&) noexcept;
@@ -37,7 +35,7 @@ public:
 
     // True when CUDA was requested, compiled in and initialised.
     bool ready() const { return gemm_ && gemm_->ready(); }
-    IndexTtsBackend preference() const { return pref_; }
+    ComputeBackendPreference preference() const { return pref_; }
 
     // Low-level GEMM handle for injection into submodules (not owned by them).
     GpuGemm* gemm() const { return gemm_.get(); }
@@ -46,6 +44,8 @@ public:
     void register_all(const std::unordered_map<std::string, std::vector<float>>& w);
     const float* device_weight(const std::string& name) const;
     const float* upload(const std::string& name, const std::vector<float>& host);
+    // Share a device copy of an already-FP32 tensor (no extra host buffer).
+    const float* upload_tensor(const forge::TensorPtr& t);
     void linear(const float* x, int rows, int in, const float* W, const float* b,
                 int out, float* y);
 #ifdef USE_CUDA
@@ -53,10 +53,9 @@ public:
 #endif
 
 private:
-    IndexTtsBackend pref_;
+    ComputeBackendPreference pref_;
     std::unique_ptr<GpuGemm> gemm_;
 };
 
-}  // namespace indextts
 }  // namespace tts
 }  // namespace forge

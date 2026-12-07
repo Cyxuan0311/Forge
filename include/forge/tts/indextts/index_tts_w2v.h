@@ -14,6 +14,8 @@
 #include <cstddef>
 #include <string>
 #include <unordered_map>
+
+#include "forge/tts/common/weight_map.h"
 #include <vector>
 
 #include "forge/gguf_model.h"
@@ -37,7 +39,7 @@ public:
                      std::vector<float>& out);
 
 private:
-    std::unordered_map<std::string, std::vector<float>> w_;
+    WeightMap w_;
     std::vector<float> stats_mean_, stats_std_;
 
     // One Conformer layer (in-place on x [T][1024]).

@@ -1,11 +1,12 @@
 #include "forge/tts/indextts/index_tts_dit_gpu.h"
-#include "forge/tts/indextts/index_tts_gpu_gemm.h"
+#include "forge/tts/common/gpu_gemm.h"
 
 #include "forge/cuda_kernels.h"
 
 #ifdef USE_CUDA
 
 #    include <cuda_runtime.h>
+#    include <cuda_fp16.h>
 #    include <cublas_v2.h>
 #    include <cfloat>
 #    include <cmath>
@@ -21,6 +22,11 @@ constexpr int D = 512, H = 8, HD = 64, NL = 13, FF = 1536;
 constexpr int MEL = 80, WN_LAYERS = 8, WN_CH = 512, GCOUT = 2 * WN_CH * WN_LAYERS;
 
 inline int blocks(int n) { return (n + 255) / 256; }
+
+__global__ void k_f32_to_f16(const float* in, __half* out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = __float2half(in[i]);
+}
 
 // ---- elementwise -----------------------------------------------------------
 __global__ void k_timestep(const float* freqs, float t, float* e) {
@@ -138,15 +144,19 @@ __global__ void k_layernorm_mod(const float* wx, const float* shift, const float
 // ---- IndexTtsDiTGpu --------------------------------------------------------
 IndexTtsDiTGpu::~IndexTtsDiTGpu() {
 #ifdef USE_CUDA
-    for (auto& kv : bufs_) if (kv.second.p) cudaFree(kv.second.p);
+    // Named FP32 scratch buffers and the weight registry live in GpuModule and
+    // are released by its destructor; only the FP16 mirrors and CUDA graph are
+    // module-specific.
+    for (auto& kv : hbufs_) if (kv.second.p) cudaFree(kv.second.p);
+    for (auto& kv : whalf_) if (kv.second) cudaFree(kv.second);
     if (graph_.exec) cudaGraphExecDestroy((cudaGraphExec_t)graph_.exec);
     if (graph_.graph) cudaGraphDestroy((cudaGraph_t)graph_.graph);
 #endif
 }
 
-float* IndexTtsDiTGpu::buf(const std::string& name, size_t n) {
-    auto& b = bufs_[name];
-    if (b.n < n) { if (b.p) cudaFree(b.p); cudaMalloc(&b.p, n * sizeof(float)); b.n = n; }
+void* IndexTtsDiTGpu::half_buf(const std::string& name, size_t n) {
+    auto& b = hbufs_[name];
+    if (b.n < n) { if (b.p) cudaFree(b.p); cudaMalloc(&b.p, n * sizeof(__half)); b.n = n; }
     return b.p;
 }
 
@@ -154,12 +164,20 @@ bool IndexTtsDiTGpu::init(const std::unordered_map<std::string, std::vector<floa
                           const std::unordered_map<std::string, std::vector<float>>& wn,
                           GpuGemm* gemm) {
 #ifdef USE_CUDA
-    gemm_ = gemm;
-    if (!gemm_ || !gemm_->ready()) return false;
-    gemm_->register_all(w); gemm_->register_all(wn);
-    for (const auto& kv : w) wdev_[kv.first] = gemm_->device_weight(kv.first);
-    for (const auto& kv : wn) wdev_[kv.first] = gemm_->device_weight(kv.first);
-    ok_ = !wdev_.empty();
+    // Register both weight maps and resolve the name -> device pointer table.
+    if (!upload_weights(w, wn, gemm)) return false;
+
+    // FP16 mirrors for tensor-core GEMM (fp32 accumulate keeps accuracy).
+    auto upload_half = [&](const std::string& name, const std::vector<float>& h) {
+        std::vector<__half> hh(h.size());
+        for (size_t i = 0; i < h.size(); ++i) hh[i] = __float2half(h[i]);
+        void* p = nullptr;
+        if (cudaMalloc(&p, h.size() * sizeof(__half)) != cudaSuccess) return;
+        cudaMemcpy(p, hh.data(), h.size() * sizeof(__half), cudaMemcpyHostToDevice);
+        whalf_[name] = p;
+    };
+    for (const auto& kv : w) upload_half(kv.first, kv.second);
+    for (const auto& kv : wn) upload_half(kv.first, kv.second);
 #else
     (void)w; (void)wn; (void)gemm;
 #endif
@@ -174,11 +192,24 @@ void IndexTtsDiTGpu::launches(int T, float t, float* dx, float* dprompt, float* 
     const float alpha = 1.f, beta = 0.f;
     auto W = [&](const std::string& k) -> const float* { return wdev_.at(k); };
     // G: y[r,o] = x[r,i] @ W[o,i] + b[o]. All device pointers.
+    // Rows >= 8 go through FP16 tensor cores with FP32 accumulate; tiny
+    // (modulation / timestep) projections stay FP32 to avoid convert overhead.
     auto G = [&](const float* x, int rows, int in, const std::string& wn,
                  const std::string& bn, int out, float* y) {
         const float* b = bn.empty() ? nullptr : W(bn);
-        cublasSgemm(ch, CUBLAS_OP_T, CUBLAS_OP_N, out, rows, in, &alpha,
-                    W(wn), in, x, in, &beta, y, out);
+        auto wh = whalf_.find(wn);
+        if (rows >= 8 && wh != whalf_.end()) {
+            const int n = rows * in;
+            __half* xh = static_cast<__half*>(half_buf("_gx", (size_t)n));
+            k_f32_to_f16<<<blocks(n), 256>>>(x, xh, n);
+            cublasGemmEx(ch, CUBLAS_OP_T, CUBLAS_OP_N, out, rows, in, &alpha,
+                         wh->second, CUDA_R_16F, in, xh, CUDA_R_16F, in, &beta,
+                         y, CUDA_R_32F, out, CUBLAS_COMPUTE_32F,
+                         CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        } else {
+            cublasSgemm(ch, CUBLAS_OP_T, CUBLAS_OP_N, out, rows, in, &alpha,
+                        W(wn), in, x, in, &beta, y, out);
+        }
         if (b) ::forge::cuda::launch_add_bias_rows_inplace(y, b, rows, out, 0);
     };
     // CONV: channel-first [Cin,T] -> [Cout,T], via im2col + GEMM.
@@ -187,9 +218,20 @@ void IndexTtsDiTGpu::launches(int T, float t, float* dx, float* dprompt, float* 
         const int dim = Cin * K;
         float* M = buf("_im2col", (size_t)dim * T);
         ::forge::cuda::launch_im2col_conv1d_cf(x, M, T, Cin, K, T, 1, 1, pad, K == 5, 0);
-        // C[T,Cout] col-major == out[Cout,T] row-major
-        cublasSgemm(ch, CUBLAS_OP_N, CUBLAS_OP_N, T, Cout, dim, &alpha,
-                    M, T, W(wn), dim, &beta, out, T);
+        auto wh = whalf_.find(wn);
+        if (wh != whalf_.end()) {
+            const int n = dim * T;
+            __half* Mh = static_cast<__half*>(half_buf("_im2col_h", (size_t)n));
+            k_f32_to_f16<<<blocks(n), 256>>>(M, Mh, n);
+            // C[T,Cout] col-major == out[Cout,T] row-major
+            cublasGemmEx(ch, CUBLAS_OP_N, CUBLAS_OP_N, T, Cout, dim, &alpha,
+                         Mh, CUDA_R_16F, T, wh->second, CUDA_R_16F, dim, &beta,
+                         out, CUDA_R_32F, T, CUBLAS_COMPUTE_32F,
+                         CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        } else {
+            cublasSgemm(ch, CUBLAS_OP_N, CUBLAS_OP_N, T, Cout, dim, &alpha,
+                        M, T, W(wn), dim, &beta, out, T);
+        }
         if (!bn.empty()) ::forge::cuda::launch_add_bias_channels_inplace(out, W(bn), Cout, T, 0);
     };
 

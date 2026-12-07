@@ -432,6 +432,10 @@ add_library(
   src/tts/core/tts_codec.cpp
   src/tts/core/tts_engine.cpp
   src/tts/core/tts_backbone.cpp
+  # common: shared GPU context / compute backend
+  src/tts/common/compute_backend.cpp
+  src/tts/common/weight_map.cpp
+  src/tts/common/gpu_module.cpp
   # qwen3tts family
   src/tts/qwen3tts/qwen3tts_engine.cpp
   # orpheus family (llama + SNAC decoder)
@@ -451,7 +455,6 @@ add_library(
   src/tts/indextts/index_tts_engine.cpp
   src/tts/indextts/index_tts_emo.cpp
   src/tts/indextts/index_tts_config.cpp
-  src/tts/indextts/index_tts_backend.cpp
   src/tts/indextts/index_tts_stages.cpp
   src/tts/indextts/index_tts_tokenizer.cpp
   # ZONOS3-Mini (independent subsystem)
@@ -469,7 +472,7 @@ if(CUDAToolkit_FOUND)
   target_sources(
     forge_tts
     PRIVATE src/tts/common/tts_cuda_kernels.cu
-            src/tts/indextts/index_tts_gpu_gemm.cu
+            src/tts/common/gpu_gemm.cu
             src/tts/indextts/index_tts_dit_gpu.cu
             src/tts/indextts/index_tts_bigvgan_gpu.cu
             src/tts/s2pro/s2pro_gpu_kernels.cu
@@ -483,7 +486,7 @@ else()
   # targets exist here, so do not define USE_CUDA or link CUDA::cudart/cublas.
   target_sources(
     forge_tts
-    PRIVATE src/tts/indextts/index_tts_gpu_gemm_stub.cpp
+    PRIVATE src/tts/common/gpu_gemm_stub.cpp
             src/tts/indextts/index_tts_dit_gpu_stub.cpp
             src/tts/indextts/index_tts_bigvgan_gpu_stub.cpp
             src/tts/s2pro/s2pro_gpu_stub.cpp)

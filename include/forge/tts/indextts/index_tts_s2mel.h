@@ -6,16 +6,17 @@
 #include <cstdint>
 #include <string>
 #include <unordered_map>
+
+#include "forge/tts/common/weight_map.h"
 #include <vector>
 
 #include "forge/gguf_model.h"
+#include "forge/tts/common/gpu_gemm.h"
 #include "forge/tts/indextts/index_tts_dit.h"
 
 namespace forge {
 namespace tts {
 namespace indextts {
-
-class GpuGemm;
 
 class IndexTtsS2mel {
 public:
@@ -48,7 +49,7 @@ public:
     }
 
 private:
-    std::unordered_map<std::string, std::vector<float>> w_;
+    WeightMap w_;
     IndexTtsDiT dit_;
 };
 

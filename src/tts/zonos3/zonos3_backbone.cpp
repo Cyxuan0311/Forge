@@ -13,7 +13,6 @@ namespace forge {
 namespace tts {
 namespace zonos3 {
 
-using indextts::load_weight_f32;
 
 namespace {
 
@@ -28,10 +27,10 @@ void rmsnorm(const float* x, float* out, const float* gamma, int n, float eps,
 
 // y = x @ W^T, W is [out,in] row-major.
 void mat(const float* x, int in, const float* W, int out, float* y) {
-    indextts::linear_rows(x, 1, in, W, nullptr, out, y);
+    linear_rows(x, 1, in, W, nullptr, out, y);
 }
 void matbias(const float* x, int in, const float* W, const float* b, int out, float* y) {
-    indextts::linear_rows(x, 1, in, W, b, out, y);
+    linear_rows(x, 1, in, W, b, out, y);
 }
 
 // ggml's fast vector expf approximation (ggml_v_expf), scalar form.
