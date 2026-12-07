@@ -56,9 +56,19 @@ struct GgufLoadedTensor {
     DataType dtype;
     GgmlDType orig_dtype;
     std::vector<int64_t> shape;
-    int64_t file_offset;
+    int64_t file_offset;  // offset inside shard `shard`
     int64_t data_size;
     bool is_gguf_layout;
+    int shard = 0;  // which split file carries this tensor (0 = primary)
+};
+
+// One mmap'd split file. Multi-part GGUFs (split.count > 1) share one metadata
+// section in the first shard; every shard carries its own tensor table.
+struct GgufShard {
+    int fd = -1;
+    void* data = nullptr;
+    size_t size = 0;
+    std::string path;
 };
 
 class GgufModel : public ModelLoader {
@@ -81,6 +91,9 @@ public:
         const std::string& key, const std::vector<int32_t>& default_val = {}) const override;
     std::vector<float> get_metadata_float_array(
         const std::string& key, const std::vector<float>& default_val = {}) const override;
+    // UINT64/INT64 arrays (e.g. qwen4exp PLE hash parameters).
+    std::vector<int64_t> get_metadata_int64_array(
+        const std::string& key, const std::vector<int64_t>& default_val = {}) const;
 
     bool supports_format(const std::string& path) const override;
     std::string format_name() const override { return "gguf"; }
@@ -112,17 +125,25 @@ public:
 private:
     // Drop the host pages backing [ptr, ptr+len) after a tensor has been copied
     // to the GPU. No-op when FORGE_KEEP_HOST_PAGES is set or no mmap is active.
-    void release_host_pages(const void* ptr, size_t len) const;
+    void release_host_pages(const void* ptr, size_t len, int shard = 0) const;
+
+    // Parse and mmap one additional split file (split.count > 1), appending its
+    // tensor table to the shared index. Metadata is shared from the primary
+    // shard; only the tensor table and data offset are read here.
+    bool load_split_shard(const std::string& path);
 
     int fd_ = -1;
     void* mapped_data_ = nullptr;
     size_t mapped_size_ = 0;
+
+    std::vector<GgufShard> shards_;
 
     std::unordered_map<std::string, std::string> metadata_str_;
     std::unordered_map<std::string, int64_t> metadata_int_;
     std::unordered_map<std::string, double> metadata_float_;
     std::unordered_map<std::string, std::vector<int32_t>> metadata_int_arrays_;
     std::unordered_map<std::string, std::vector<float>> metadata_float_arrays_;
+    std::unordered_map<std::string, std::vector<int64_t>> metadata_int64_arrays_;
 
     std::vector<GgufLoadedTensor> tensors_;
     std::unordered_map<std::string, size_t> name_index_;

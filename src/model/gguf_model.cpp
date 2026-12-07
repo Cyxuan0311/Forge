@@ -134,6 +134,231 @@ GgufModel::~GgufModel() {
     close();
 }
 
+namespace {
+
+// Read a GGUF string (uint64 length + bytes). Returns false on truncation.
+bool gguf_read_string(const uint8_t* data, size_t size, size_t& off, std::string* out) {
+    if (off + 8 > size) return false;
+    uint64_t len;
+    std::memcpy(&len, data + off, 8);
+    off += 8;
+    if (len > size - off) return false;
+    if (out) out->assign(reinterpret_cast<const char*>(data + off), static_cast<size_t>(len));
+    off += static_cast<size_t>(len);
+    return true;
+}
+
+// Skip one metadata value of GGUF type `vtype`.
+bool gguf_skip_value(const uint8_t* data, size_t size, size_t& off, uint32_t vtype) {
+    auto need = [&](size_t n) { return off + n <= size; };
+    switch (vtype) {
+    case 0: case 1: case 7:
+        if (!need(1)) return false;
+        off += 1;
+        return true;
+    case 2: case 3:
+        if (!need(2)) return false;
+        off += 2;
+        return true;
+    case 4: case 5: case 6:
+        if (!need(4)) return false;
+        off += 4;
+        return true;
+    case 8:
+        return gguf_read_string(data, size, off, nullptr);
+    case 9: {
+        if (!need(4 + 8)) return false;
+        uint32_t et;
+        std::memcpy(&et, data + off, 4);
+        off += 4;
+        uint64_t n;
+        std::memcpy(&n, data + off, 8);
+        off += 8;
+        for (uint64_t i = 0; i < n; ++i) {
+            if (!gguf_skip_value(data, size, off, et)) return false;
+        }
+        return true;
+    }
+    case 10: case 11: case 12:
+        if (!need(8)) return false;
+        off += 8;
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Replace the shard number in "...-00002-of-00003.gguf" with `index`.
+std::string gguf_shard_path(const std::string& path, int index) {
+    const size_t ofpos = path.rfind("-of-");
+    if (ofpos == std::string::npos) return path;
+    size_t num_start = ofpos;
+    while (num_start > 0 && path[num_start - 1] >= '0' && path[num_start - 1] <= '9')
+        --num_start;
+    if (num_start == ofpos) return path;
+    const int width = static_cast<int>(ofpos - num_start);
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%0*d", width, index);
+    return path.substr(0, num_start) + buf + path.substr(ofpos);
+}
+
+}  // namespace
+
+// Secondary split files carry no model metadata: parse the header only far
+// enough to reach the tensor table, then append its tensors to the shared
+// index. `shards_` was seeded with the primary file by load().
+bool GgufModel::load_split_shard(const std::string& path) {
+    int fd = forge_open(path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        LOG_WARN("GGUF split: cannot open '" + path + "'");
+        return false;
+    }
+    forge_stat_t sb;
+    if (forge_fstat(fd, &sb) < 0) {
+        forge_close(fd);
+        return false;
+    }
+    const size_t size = static_cast<size_t>(sb.st_size);
+    void* mapped = forge_mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (mapped == FORGE_MAP_FAILED) {
+        forge_close(fd);
+        return false;
+    }
+    const uint8_t* data = static_cast<const uint8_t*>(mapped);
+
+    uint32_t magic;
+    std::memcpy(&magic, data, 4);
+    if (magic != 0x46554747) {
+        forge_munmap(mapped, size);
+        forge_close(fd);
+        return false;
+    }
+    uint32_t version;
+    std::memcpy(&version, data + 4, 4);
+
+    uint64_t tensor_count, metadata_kv_count;
+    size_t offset = 8;
+    if (version >= 3) {
+        std::memcpy(&tensor_count, data + offset, 8);
+        offset += 8;
+        std::memcpy(&metadata_kv_count, data + offset, 8);
+        offset += 8;
+    } else {
+        uint32_t tc, mc;
+        std::memcpy(&tc, data + offset, 4);
+        offset += 4;
+        std::memcpy(&mc, data + offset, 4);
+        offset += 4;
+        tensor_count = tc;
+        metadata_kv_count = mc;
+    }
+
+    // Secondary shards are usually pure tensor carriers (e.g. the qwen4exp
+    // n-gram table), but they may still declare their own GGUF alignment. Read
+    // that key while walking the metadata instead of blindly reusing the
+    // primary shard's value; everything else is skipped.
+    uint64_t alignment = 32;
+    auto it_align = metadata_int_.find("general.alignment");
+    if (it_align != metadata_int_.end()) alignment = static_cast<uint64_t>(it_align->second);
+
+    for (uint64_t i = 0; i < metadata_kv_count; ++i) {
+        std::string key;
+        if (!gguf_read_string(data, size, offset, &key)) {
+            forge_munmap(mapped, size);
+            forge_close(fd);
+            return false;
+        }
+        uint32_t vtype;
+        if (offset + 4 > size) {
+            forge_munmap(mapped, size);
+            forge_close(fd);
+            return false;
+        }
+        std::memcpy(&vtype, data + offset, 4);
+        offset += 4;
+        if (key == "general.alignment") {
+            uint64_t v = 0;
+            if (vtype == 4 || vtype == 5) {
+                uint32_t u;
+                std::memcpy(&u, data + offset, 4);
+                v = u;
+            } else if (vtype == 10 || vtype == 11) {
+                std::memcpy(&v, data + offset, 8);
+            } else {
+                v = 0;
+            }
+            if (v > 0) alignment = v;
+        }
+        if (!gguf_skip_value(data, size, offset, vtype)) {
+            forge_munmap(mapped, size);
+            forge_close(fd);
+            return false;
+        }
+    }
+
+    struct RawTensor {
+        std::string name;
+        std::vector<int64_t> dims;
+        uint32_t dtype;
+        uint64_t offset;
+    };
+    std::vector<RawTensor> raw(tensor_count);
+    for (uint64_t i = 0; i < tensor_count; ++i) {
+        if (!gguf_read_string(data, size, offset, &raw[i].name)) {
+            forge_munmap(mapped, size);
+            forge_close(fd);
+            return false;
+        }
+        uint32_t ndim;
+        std::memcpy(&ndim, data + offset, 4);
+        offset += 4;
+        raw[i].dims.resize(ndim);
+        for (uint32_t d = 0; d < ndim; ++d) {
+            uint64_t dim;
+            std::memcpy(&dim, data + offset, 8);
+            offset += 8;
+            raw[i].dims[d] = static_cast<int64_t>(dim);
+        }
+        std::memcpy(&raw[i].dtype, data + offset, 4);
+        offset += 4;
+        std::memcpy(&raw[i].offset, data + offset, 8);
+        offset += 8;
+    }
+
+    uint64_t data_offset = offset;
+    if (data_offset % alignment != 0)
+        data_offset += alignment - (data_offset % alignment);
+
+    const int shard_index = static_cast<int>(shards_.size());
+    for (uint64_t i = 0; i < tensor_count; ++i) {
+        GgufLoadedTensor lt;
+        lt.name = raw[i].name;
+        lt.orig_dtype = static_cast<GgmlDType>(raw[i].dtype);
+        lt.dtype = ggml_dtype_to_dtype(static_cast<GgmlDType>(raw[i].dtype));
+        lt.shape = raw[i].dims;
+        std::reverse(lt.shape.begin(), lt.shape.end());
+        lt.file_offset = static_cast<int64_t>(data_offset + raw[i].offset);
+        lt.is_gguf_layout = true;
+        lt.shard = shard_index;
+
+        int64_t nelements = 1;
+        for (auto d : lt.shape) nelements *= d;
+        if (is_quantized_type(lt.dtype)) {
+            lt.data_size = static_cast<int64_t>(compute_quantized_bytes(nelements, lt.dtype));
+        } else {
+            lt.data_size = nelements * dtype_size(lt.dtype);
+        }
+
+        name_index_[lt.name] = tensors_.size();
+        tensors_.push_back(std::move(lt));
+    }
+
+    shards_.push_back(GgufShard{fd, mapped, size, path});
+    LOG_INFO("GGUF split shard " + path + ": " + std::to_string(tensor_count) + " tensors");
+    return true;
+}
+
+
 bool GgufModel::supports_format(const std::string& path) const {
     int fd = forge_open(path.c_str(), O_RDONLY);
     if (fd < 0)
@@ -312,6 +537,13 @@ bool GgufModel::load(const std::string& path) {
                     arr[j] = val ? 1 : 0;
                 }
                 metadata_int_arrays_[key] = std::move(arr);
+            } else if (arr_type == 10 || arr_type == 11) {  // UINT64/INT64 array
+                std::vector<int64_t> arr(arr_len);
+                for (uint64_t j = 0; j < arr_len; ++j) {
+                    std::memcpy(&arr[j], data + offset, 8);
+                    offset += 8;
+                }
+                metadata_int64_arrays_[key] = std::move(arr);
             } else if (arr_type == 6 || arr_type == 12) {  // FLOAT32/FLOAT64 array
                 std::vector<float> arr(arr_len);
                 for (uint64_t j = 0; j < arr_len; ++j) {
@@ -453,6 +685,7 @@ bool GgufModel::load(const std::string& path) {
         }
         lt.file_offset = static_cast<int64_t>(data_offset + tensor_infos[i].offset);
         lt.is_gguf_layout = true;
+        lt.shard = 0;
 
         int64_t nelements = 1;
         for (auto d : lt.shape)
@@ -464,6 +697,29 @@ bool GgufModel::load(const std::string& path) {
         }
 
         name_index_[lt.name] = static_cast<size_t>(i);
+    }
+
+    // Seed the shard table with the primary file, then pull in the remaining
+    // split files (split.count > 1). A missing shard is logged and skipped so a
+    // partially-present split (e.g. only shard 1 downloaded) still inspects.
+    shards_.push_back(GgufShard{fd_, mapped_data_, mapped_size_, path});
+    const int64_t split_count = get_metadata_int("split.count", 1);
+    const int64_t split_no = get_metadata_int("split.no", 0);
+    if (split_count > 1) {
+        LOG_INFO("GGUF split: " + std::to_string(split_count) + " shards, primary shard " +
+                 std::to_string(split_no));
+        for (int64_t i = 0; i < split_count; ++i) {
+            if (i == split_no) continue;
+            // split.no is 0-based; split filenames are 1-based (...-00002-of-00003).
+            const std::string shard_path = gguf_shard_path(path, static_cast<int>(i) + 1);
+            if (shard_path == path) continue;
+            if (!load_split_shard(shard_path)) {
+                LOG_WARN("GGUF split: shard " + std::to_string(i) + " unavailable; model is "
+                         "incomplete (expected " +
+                         std::to_string(get_metadata_int("split.tensors.count", 0)) +
+                         " tensors total)");
+            }
+        }
     }
 
     LOG_INFO("GgufModel loaded: " + std::to_string(tensors_.size()) + " tensors from " + path);
@@ -494,14 +750,24 @@ bool GgufModel::load(const std::string& path) {
 }
 
 void GgufModel::close() {
-    if (mapped_data_ && mapped_data_ != FORGE_MAP_FAILED) {
-        forge_munmap(mapped_data_, mapped_size_);
-        mapped_data_ = nullptr;
+    if (!shards_.empty()) {
+        for (auto& sh : shards_) {
+            if (sh.data && sh.data != FORGE_MAP_FAILED)
+                forge_munmap(sh.data, sh.size);
+            if (sh.fd >= 0)
+                forge_close(sh.fd);
+        }
+        shards_.clear();
+    } else {
+        if (mapped_data_ && mapped_data_ != FORGE_MAP_FAILED) {
+            forge_munmap(mapped_data_, mapped_size_);
+        }
+        if (fd_ >= 0) {
+            forge_close(fd_);
+        }
     }
-    if (fd_ >= 0) {
-        forge_close(fd_);
-        fd_ = -1;
-    }
+    mapped_data_ = nullptr;
+    fd_ = -1;
     mapped_size_ = 0;
     tensors_.clear();
     name_index_.clear();
@@ -510,22 +776,25 @@ void GgufModel::close() {
     metadata_float_.clear();
     metadata_int_arrays_.clear();
     metadata_float_arrays_.clear();
+    metadata_int64_arrays_.clear();
 }
 
 bool GgufModel::has_tensor(const std::string& name) const {
     return name_index_.find(name) != name_index_.end();
 }
 
-void GgufModel::release_host_pages(const void* ptr, size_t len) const {
-    if (!mapped_data_ || !ptr || len == 0)
+void GgufModel::release_host_pages(const void* ptr, size_t len, int shard) const {
+    const GgufShard* sh =
+        (shard >= 0 && shard < static_cast<int>(shards_.size())) ? &shards_[shard] : nullptr;
+    if (!sh || !sh->data || !ptr || len == 0)
         return;
     // Escape hatch for debugging / for filesystems where dropping the mapping
     // makes later faults very slow.
     if (std::getenv("FORGE_KEEP_HOST_PAGES") != nullptr)
         return;
 
-    const uintptr_t base = reinterpret_cast<uintptr_t>(mapped_data_);
-    const uintptr_t map_end = base + mapped_size_;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(sh->data);
+    const uintptr_t map_end = base + sh->size;
     constexpr uintptr_t kPage = 4096;
     uintptr_t begin = reinterpret_cast<uintptr_t>(ptr) & ~(kPage - 1);
     uintptr_t end = (reinterpret_cast<uintptr_t>(ptr) + len + kPage - 1) & ~(kPage - 1);
@@ -538,7 +807,7 @@ void GgufModel::release_host_pages(const void* ptr, size_t len) const {
 
     static std::atomic<uint64_t> dropped{0};
     const uint64_t before = dropped.fetch_add(end - begin, std::memory_order_relaxed);
-    forge_release_pages(reinterpret_cast<void*>(begin), end - begin, fd_,
+    forge_release_pages(reinterpret_cast<void*>(begin), end - begin, sh->fd,
                         static_cast<long long>(begin - base));
     if ((before >> 30) != ((before + (end - begin)) >> 30)) {
         LOG_INFO("released host pages of GPU-resident weights: " +
@@ -552,19 +821,21 @@ TensorPtr GgufModel::get_tensor(const std::string& name, DeviceType device) cons
         return nullptr;
 
     const GgufLoadedTensor& lt = tensors_[it->second];
+    const GgufShard& shard =
+        shards_[static_cast<size_t>(lt.shard < 0 ? 0 : lt.shard)];
 
-    const uint8_t* base = static_cast<const uint8_t*>(mapped_data_);
+    const uint8_t* base = static_cast<const uint8_t*>(shard.data);
     const void* src = base + lt.file_offset;
 
     // Bounds check
-    if (lt.file_offset < 0 || static_cast<size_t>(lt.file_offset) >= mapped_size_) {
+    if (lt.file_offset < 0 || static_cast<size_t>(lt.file_offset) >= shard.size) {
         LOG_ERROR("get_tensor: " + name + " invalid file_offset=" + std::to_string(lt.file_offset));
         return nullptr;
     }
-    if (static_cast<size_t>(lt.file_offset) + lt.data_size > mapped_size_) {
+    if (static_cast<size_t>(lt.file_offset) + lt.data_size > shard.size) {
         LOG_ERROR("get_tensor: " + name + " data extends beyond file: offset=" +
                   std::to_string(lt.file_offset) + " + size=" + std::to_string(lt.data_size) +
-                  " > file_size=" + std::to_string(mapped_size_));
+                  " > file_size=" + std::to_string(shard.size));
         return nullptr;
     }
 
@@ -697,7 +968,7 @@ TensorPtr GgufModel::get_tensor(const std::string& name, DeviceType device) cons
             // and is never read on the host again). Release it; on a 16 GB host
             // that is the difference between keeping the CPU-resident layers
             // hot and thrashing the page cache.
-            release_host_pages(src, copy_size);
+            release_host_pages(src, copy_size, lt.shard);
         }
         return tensor;
 #else
@@ -740,6 +1011,12 @@ std::vector<float> GgufModel::get_metadata_float_array(
     return it != metadata_float_arrays_.end() ? it->second : default_val;
 }
 
+std::vector<int64_t> GgufModel::get_metadata_int64_array(
+    const std::string& key, const std::vector<int64_t>& default_val) const {
+    auto it = metadata_int64_arrays_.find(key);
+    return it != metadata_int64_arrays_.end() ? it->second : default_val;
+}
+
 std::vector<std::string> GgufModel::tensor_names() const {
     std::vector<std::string> names;
     names.reserve(tensors_.size());
@@ -757,21 +1034,43 @@ std::vector<int64_t> GgufModel::get_tensor_shape(const std::string& name) const 
 }
 
 bool GgufModel::mlock_mmap() {
-    if (!mapped_data_ || mapped_size_ == 0)
-        return false;
-    int rc = forge_mlock(mapped_data_, mapped_size_);
-    if (rc != 0) {
-        LOG_WARN("mlock failed for mmap region (" + std::to_string(mapped_size_) +
-                 " bytes): may need higher ulimit -l or root");
-        return false;
+    if (shards_.empty()) {
+        if (!mapped_data_ || mapped_size_ == 0)
+            return false;
+        int rc = forge_mlock(mapped_data_, mapped_size_);
+        if (rc != 0) {
+            LOG_WARN("mlock failed for mmap region (" + std::to_string(mapped_size_) +
+                     " bytes): may need higher ulimit -l or root");
+            return false;
+        }
+        LOG_INFO("mlock succeeded: " + std::to_string(mapped_size_) + " bytes pinned");
+        return true;
     }
-    LOG_INFO("mlock succeeded: " + std::to_string(mapped_size_) + " bytes pinned");
-    return true;
+    bool ok = true;
+    size_t pinned = 0;
+    for (const auto& sh : shards_) {
+        if (!sh.data || sh.size == 0) continue;
+        if (forge_mlock(sh.data, sh.size) != 0) {
+            LOG_WARN("mlock failed for '" + sh.path + "' (" + std::to_string(sh.size) +
+                     " bytes): may need higher ulimit -l or root");
+            ok = false;
+        } else {
+            pinned += sh.size;
+        }
+    }
+    if (ok)
+        LOG_INFO("mlock succeeded: " + std::to_string(pinned) + " bytes pinned across " +
+                 std::to_string(shards_.size()) + " shard(s)");
+    return ok;
 }
 
 void GgufModel::prefetch_pages(int nthreads) {
-    if (!mapped_data_ || mapped_size_ == 0 || fd_ < 0)
-        return;
+    if (shards_.empty()) {
+        if (!mapped_data_ || mapped_size_ == 0 || fd_ < 0)
+            return;
+        shards_.push_back(GgufShard{fd_, mapped_data_, mapped_size_, std::string()});
+        // Note: shards_ now aliases the primary mapping; close() will unmap it.
+    }
 
     auto t0 = std::chrono::steady_clock::now();
 
@@ -787,29 +1086,57 @@ void GgufModel::prefetch_pages(int nthreads) {
         nthreads = 1;
 
     constexpr uint64_t PAGE = 4096;
+    uint64_t total_bytes = 0;
 
-    std::atomic<uint64_t> checksum{0};
-    std::vector<std::thread> workers;
-    workers.reserve(static_cast<size_t>(nthreads));
-    for (int t = 0; t < nthreads; ++t) {
-        workers.emplace_back([this, t, nthreads, &checksum]() {
-            const uint64_t total = static_cast<uint64_t>(mapped_size_);
-            const uint64_t begin = (total * static_cast<uint64_t>(t)) / static_cast<uint64_t>(nthreads);
-            const uint64_t end = (total * static_cast<uint64_t>(t + 1)) / static_cast<uint64_t>(nthreads);
-            const volatile uint8_t* vp = static_cast<const volatile uint8_t*>(mapped_data_);
-            uint64_t s = 0;
-            for (uint64_t off = begin; off < end; off += PAGE)
-                s += vp[off];
-            checksum.fetch_add(s, std::memory_order_relaxed);
-        });
+    // A shard that only carries the PLE hashed n-gram table (qwen4exp) is
+    // randomly indexed and can be tens of GB. Prefetching it would evict the
+    // actual model weights from page cache, so leave it cold on storage.
+    auto is_cold_shard = [&](size_t idx) {
+        bool any = false;
+        for (const auto& lt : tensors_) {
+            if (static_cast<size_t>(lt.shard) != idx) continue;
+            any = true;
+            if (lt.name.rfind("per_layer_token_embd", 0) != 0) return false;
+        }
+        return any;
+    };
+
+    for (size_t si = 0; si < shards_.size(); ++si) {
+        const auto& sh = shards_[si];
+        if (!sh.data || sh.size == 0) continue;
+        if (is_cold_shard(si)) {
+            LOG_INFO("GGUF prefetch: skipping cold PLE n-gram shard (" +
+                     std::to_string(sh.size / (1024ULL * 1024ULL * 1024ULL)) + " GB): " +
+                     sh.path);
+            continue;
+        }
+        total_bytes += sh.size;
+
+        std::atomic<uint64_t> checksum{0};
+        std::vector<std::thread> workers;
+        workers.reserve(static_cast<size_t>(nthreads));
+        for (int t = 0; t < nthreads; ++t) {
+            workers.emplace_back([&sh, t, nthreads, &checksum]() {
+                const uint64_t total = static_cast<uint64_t>(sh.size);
+                const uint64_t begin =
+                    (total * static_cast<uint64_t>(t)) / static_cast<uint64_t>(nthreads);
+                const uint64_t end =
+                    (total * static_cast<uint64_t>(t + 1)) / static_cast<uint64_t>(nthreads);
+                const volatile uint8_t* vp = static_cast<const volatile uint8_t*>(sh.data);
+                uint64_t s = 0;
+                for (uint64_t off = begin; off < end; off += PAGE)
+                    s += vp[off];
+                checksum.fetch_add(s, std::memory_order_relaxed);
+            });
+        }
+        for (auto& w : workers)
+            w.join();
+        (void)checksum.load();
     }
-    for (auto& w : workers)
-        w.join();
-    (void)checksum.load();
 
     const double secs =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    LOG_INFO("prefetch: " + std::to_string(mapped_size_ / (1024 * 1024)) + " MB across " +
+    LOG_INFO("prefetch: " + std::to_string(total_bytes / (1024 * 1024)) + " MB across " +
              std::to_string(nthreads) + " threads in " + std::to_string((int)secs) + "s");
 }
 
