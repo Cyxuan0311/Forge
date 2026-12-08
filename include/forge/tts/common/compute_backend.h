@@ -46,8 +46,8 @@ public:
     const float* upload(const std::string& name, const std::vector<float>& host);
     // Share a device copy of an already-FP32 tensor (no extra host buffer).
     const float* upload_tensor(const forge::TensorPtr& t);
-    void linear(const float* x, int rows, int in, const float* W, const float* b,
-                int out, float* y);
+    void linear(const float* x, int rows, int in, const float* W, const float* b, int out,
+                float* y);
 #ifdef USE_CUDA
     cublasHandle_t cublas() const { return gemm_->cublas(); }
 #endif

@@ -17,32 +17,34 @@ bool WeightMap::load_any_of(GgufModel& gguf, const std::vector<std::string>& pre
     for (const auto& name : gguf.tensor_names()) {
         bool match = false;
         for (const auto& prefix : prefixes) {
-            if (name.size() > prefix.size() &&
-                name.compare(0, prefix.size(), prefix) == 0) {
+            if (name.size() > prefix.size() && name.compare(0, prefix.size(), prefix) == 0) {
                 match = true;
                 break;
             }
         }
-        if (!match) continue;
+        if (!match)
+            continue;
         auto t = gguf.get_tensor(name, DeviceType::CPU);
-        if (!t) continue;  // skip unreadable tensors, like the old per-loader loop
-        const bool has_strip = name.size() >= strip.size() &&
-                               name.compare(0, strip.size(), strip) == 0;
+        if (!t)
+            continue;  // skip unreadable tensors, like the old per-loader loop
+        const bool has_strip =
+            name.size() >= strip.size() && name.compare(0, strip.size(), strip) == 0;
         (*this)[has_strip ? name.substr(strip.size()) : name] = load_weight_f32(t);
     }
     if (size() == before) {
-        if (err) *err = "no tensors matched the requested prefixes";
+        if (err)
+            *err = "no tensors matched the requested prefixes";
         return false;
     }
     return true;
 }
 
-bool WeightMap::fold(const std::string& p,
-                     std::unordered_map<std::string, std::vector<float>>& out,
+bool WeightMap::fold(const std::string& p, std::unordered_map<std::string, std::vector<float>>& out,
                      const std::string& suffix) const {
     const auto* g = get(p + "weight_g");
     const auto* v = get(p + "weight_v");
-    if (!g || !v) return false;
+    if (!g || !v)
+        return false;
     forge::tts::fold_weight_norm(*g, *v, out[p + suffix]);
     return true;
 }
@@ -54,7 +56,8 @@ const std::vector<float>* WeightMap::get(const std::string& key) const {
 
 const std::vector<float>* WeightMap::require(const std::string& key, std::string* err) const {
     const auto* v = get(key);
-    if (!v && err) *err = "missing weight: " + key;
+    if (!v && err)
+        *err = "missing weight: " + key;
     return v;
 }
 

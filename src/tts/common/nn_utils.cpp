@@ -6,14 +6,13 @@
 #include <limits>
 #include <utility>
 
+#include "forge/gguf_model.h"
 #include "forge/operator_activation.h"
 #include "forge/operator_conv.h"
 #include "forge/operator_elementwise.h"
 #include "forge/operator_norm.h"
 #include "forge/quant_traits.h"
 #include "forge/tts/common/tensor_view.h"
-
-#include "forge/gguf_model.h"
 
 namespace forge {
 namespace tts {
@@ -25,16 +24,20 @@ inline float half_to_float_shared(uint16_t h) {
     const uint32_t exp = (h >> 10) & 0x1f;
     const uint32_t mant = h & 0x3ff;
     float f;
-    if (exp == 0) f = mant == 0 ? 0.0f : std::ldexp(static_cast<float>(mant), -24);
-    else if (exp == 31) f = std::numeric_limits<float>::infinity();
-    else f = std::ldexp(static_cast<float>(mant + 1024), static_cast<int>(exp) - 25);
+    if (exp == 0)
+        f = mant == 0 ? 0.0f : std::ldexp(static_cast<float>(mant), -24);
+    else if (exp == 31)
+        f = std::numeric_limits<float>::infinity();
+    else
+        f = std::ldexp(static_cast<float>(mant + 1024), static_cast<int>(exp) - 25);
     return sign ? -f : f;
 }
 
 }  // namespace
 
 std::vector<float> load_weight_f32(const TensorPtr& t) {
-    if (!t) return {};
+    if (!t)
+        return {};
     if (t->dtype() == DataType::FP32) {
         const float* p = static_cast<const float*>(t->data());
         return std::vector<float>(p, p + t->numel());
@@ -42,7 +45,8 @@ std::vector<float> load_weight_f32(const TensorPtr& t) {
     if (t->dtype() == DataType::FP16) {
         const uint16_t* p = static_cast<const uint16_t*>(t->data());
         std::vector<float> out(t->numel());
-        for (size_t i = 0; i < out.size(); ++i) out[i] = half_to_float_shared(p[i]);
+        for (size_t i = 0; i < out.size(); ++i)
+            out[i] = half_to_float_shared(p[i]);
         return out;
     }
     if (t->dtype() == DataType::BF16) {
@@ -60,7 +64,8 @@ std::vector<float> load_weight_f32(const TensorPtr& t) {
     // The last tensor dimension is the row width in elements; K-quant
     // super-blocks (256 elements) divide it exactly for MoE expert tensors.
     auto deq = get_dequant_row_fn(t->dtype());
-    if (!deq || t->shape().empty()) return {};
+    if (!deq || t->shape().empty())
+        return {};
     const int64_t in = t->shape()[t->shape().size() - 1];
     const int64_t out_n = t->numel() / in;
     const uint8_t* data = static_cast<const uint8_t*>(t->data());
@@ -70,22 +75,24 @@ std::vector<float> load_weight_f32(const TensorPtr& t) {
     return result;
 }
 
-void linear_rows(const float* x, int rows, int in, const float* w, const float* b,
-                 int out, float* y) {
+void linear_rows(const float* x, int rows, int in, const float* w, const float* b, int out,
+                 float* y) {
     for (int r = 0; r < rows; ++r) {
         const float* xr = x + static_cast<size_t>(r) * in;
         float* yr = y + static_cast<size_t>(r) * out;
         for (int o = 0; o < out; ++o) {
             const float* wr = w + static_cast<size_t>(o) * in;
             float s = 0.0f;
-            for (int i = 0; i < in; ++i) s += xr[i] * wr[i];
+            for (int i = 0; i < in; ++i)
+                s += xr[i] * wr[i];
             yr[o] = s + (b ? b[o] : 0.0f);
         }
     }
 }
 
-void linear_rows_unrolled(const float* x, int rows, int in, const float* w, const float* b,
-                          int out, float* y) {    for (int r = 0; r < rows; ++r) {
+void linear_rows_unrolled(const float* x, int rows, int in, const float* w, const float* b, int out,
+                          float* y) {
+    for (int r = 0; r < rows; ++r) {
         const float* xr = x + static_cast<size_t>(r) * in;
         float* yr = y + static_cast<size_t>(r) * out;
         for (int o = 0; o < out; ++o) {
@@ -103,7 +110,8 @@ void linear_rows_unrolled(const float* x, int rows, int in, const float* w, cons
                 a6 += xr[i + 6] * wr[i + 6];
                 a7 += xr[i + 7] * wr[i + 7];
             }
-            for (; i < in; ++i) a0 += xr[i] * wr[i];
+            for (; i < in; ++i)
+                a0 += xr[i] * wr[i];
             const float s = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
             yr[o] = s + (b ? b[o] : 0.0f);
         }
@@ -115,46 +123,53 @@ bool load_prefix_weights(forge::GgufModel& gguf, const std::string& prefix,
                          std::string* err) {
     const size_t before = out.size();
     for (const auto& name : gguf.tensor_names()) {
-        if (name.compare(0, prefix.size(), prefix) != 0) continue;
+        if (name.compare(0, prefix.size(), prefix) != 0)
+            continue;
         auto t = gguf.get_tensor(name, DeviceType::CPU);
         if (!t) {
-            if (err) *err = "failed to load " + name;
+            if (err)
+                *err = "failed to load " + name;
             return false;
         }
         out[name.substr(prefix.size())] = load_weight_f32(t);
     }
     if (out.size() == before) {
-        if (err) *err = "no tensors with prefix " + prefix;
+        if (err)
+            *err = "no tensors with prefix " + prefix;
         return false;
     }
     return true;
 }
 
 void relu_inplace(float* x, size_t n) {
-    for (size_t i = 0; i < n; ++i) x[i] = std::max(0.0f, x[i]);
+    for (size_t i = 0; i < n; ++i)
+        x[i] = std::max(0.0f, x[i]);
 }
 
 void scale_bias_inplace(float* x, size_t n, float scale, const float* bias) {
     if (bias) {
-        for (size_t i = 0; i < n; ++i) x[i] = x[i] * scale + bias[i];
+        for (size_t i = 0; i < n; ++i)
+            x[i] = x[i] * scale + bias[i];
     } else {
-        for (size_t i = 0; i < n; ++i) x[i] *= scale;
+        for (size_t i = 0; i < n; ++i)
+            x[i] *= scale;
     }
 }
 
-void batch_norm_1d(float* x, int C, int T, const float* mean, const float* var,
-                   const float* gamma, const float* beta, float eps) {
+void batch_norm_1d(float* x, int C, int T, const float* mean, const float* var, const float* gamma,
+                   const float* beta, float eps) {
     for (int c = 0; c < C; ++c) {
         const float inv = 1.0f / std::sqrt(var[c] + eps);
         const float g = gamma ? gamma[c] : 1.0f;
         const float be = beta ? beta[c] : 0.0f;
         float* row = x + static_cast<size_t>(c) * T;
-        for (int t = 0; t < T; ++t) row[t] = (row[t] - mean[c]) * inv * g + be;
+        for (int t = 0; t < T; ++t)
+            row[t] = (row[t] - mean[c]) * inv * g + be;
     }
 }
 
-void batch_norm_2d(float* x, int N, int C, int H, int W, const float* mean,
-                   const float* var, const float* gamma, const float* beta, float eps) {
+void batch_norm_2d(float* x, int N, int C, int H, int W, const float* mean, const float* var,
+                   const float* gamma, const float* beta, float eps) {
     const int HW = H * W;
     for (int n = 0; n < N; ++n) {
         for (int c = 0; c < C; ++c) {
@@ -162,14 +177,14 @@ void batch_norm_2d(float* x, int N, int C, int H, int W, const float* mean,
             const float g = gamma ? gamma[c] : 1.0f;
             const float be = beta ? beta[c] : 0.0f;
             float* plane = x + (static_cast<size_t>(n) * C + c) * HW;
-            for (int i = 0; i < HW; ++i) plane[i] = (plane[i] - mean[c]) * inv * g + be;
+            for (int i = 0; i < HW; ++i)
+                plane[i] = (plane[i] - mean[c]) * inv * g + be;
         }
     }
 }
 
-void conv1d(const float* x, int C_in, int T_in, const float* w, const float* b,
-            int C_out, int K, int stride, int pad, int dilation, int groups,
-            float* out, int& T_out) {
+void conv1d(const float* x, int C_in, int T_in, const float* w, const float* b, int C_out, int K,
+            int stride, int pad, int dilation, int groups, float* out, int& T_out) {
     auto xt = as_f32(x, {C_in, T_in});
     auto wt = as_f32(w, {C_out, C_in / groups, K});
     TensorPtr bt = b ? as_f32(b, {C_out}) : nullptr;
@@ -178,9 +193,9 @@ void conv1d(const float* x, int C_in, int T_in, const float* w, const float* b,
     std::memcpy(out, yt->data(), static_cast<size_t>(C_out) * T_out * sizeof(float));
 }
 
-void conv1d_transpose(const float* x, int C_in, int T_in, const float* w, const float* b,
-                      int C_out, int K, int stride, int pad, int output_pad,
-                      int dilation, int groups, float* out, int& T_out) {
+void conv1d_transpose(const float* x, int C_in, int T_in, const float* w, const float* b, int C_out,
+                      int K, int stride, int pad, int output_pad, int dilation, int groups,
+                      float* out, int& T_out) {
     auto xt = as_f32(x, {C_in, T_in});
     auto wt = as_f32(w, {C_in, C_out / groups, K});
     TensorPtr bt = b ? as_f32(b, {C_out}) : nullptr;
@@ -189,9 +204,9 @@ void conv1d_transpose(const float* x, int C_in, int T_in, const float* w, const 
     std::memcpy(out, yt->data(), static_cast<size_t>(C_out) * T_out * sizeof(float));
 }
 
-void conv2d(const float* x, int C_in, int H, int W, const float* w,
-            const float* b, int C_out, int kh, int kw, int stride_h, int stride_w,
-            int pad_h, int pad_w, float* out, int& H_out, int& W_out) {
+void conv2d(const float* x, int C_in, int H, int W, const float* w, const float* b, int C_out,
+            int kh, int kw, int stride_h, int stride_w, int pad_h, int pad_w, float* out,
+            int& H_out, int& W_out) {
     H_out = (H + 2 * pad_h - kh) / stride_h + 1;
     W_out = (W + 2 * pad_w - kw) / stride_w + 1;
     const int in_plane = H * W;
@@ -208,10 +223,12 @@ void conv2d(const float* x, int C_in, int H, int W, const float* w,
                     float s = 0.0f;
                     for (int ky = 0; ky < kh; ++ky) {
                         const int iy = y * stride_h + ky - pad_h;
-                        if (iy < 0 || iy >= H) continue;
+                        if (iy < 0 || iy >= H)
+                            continue;
                         for (int kx = 0; kx < kw; ++kx) {
                             const int ix = xx * stride_w + kx - pad_w;
-                            if (ix < 0 || ix >= W) continue;
+                            if (ix < 0 || ix >= W)
+                                continue;
                             s += iw[ky * kw + kx] * in[iy * W + ix];
                         }
                     }
@@ -220,20 +237,20 @@ void conv2d(const float* x, int C_in, int H, int W, const float* w,
             }
         }
         if (b) {
-            for (int i = 0; i < out_plane; ++i) o[i] += b[oc];
+            for (int i = 0; i < out_plane; ++i)
+                o[i] += b[oc];
         }
     }
 }
 
-void conv2d_valid(const float* x, int C_in, int H, int W, const float* w,
-                  const float* b, int C_out, int kh, int kw, float* out,
-                  int& H_out, int& W_out) {
+void conv2d_valid(const float* x, int C_in, int H, int W, const float* w, const float* b, int C_out,
+                  int kh, int kw, float* out, int& H_out, int& W_out) {
     conv2d(x, C_in, H, W, w, b, C_out, kh, kw, 1, 1, 0, 0, out, H_out, W_out);
 }
 
-void conv2d_transpose(const float* x, int C_in, int H, int W, const float* w,
-                      const float* b, int C_out, int kh, int kw, int stride, int pad,
-                      int output_pad, float* out, int& H_out, int& W_out) {
+void conv2d_transpose(const float* x, int C_in, int H, int W, const float* w, const float* b,
+                      int C_out, int kh, int kw, int stride, int pad, int output_pad, float* out,
+                      int& H_out, int& W_out) {
     H_out = (H - 1) * stride - 2 * pad + kh + output_pad;
     W_out = (W - 1) * stride - 2 * pad + kw + output_pad;
     const int in_plane = H * W;
@@ -248,13 +265,16 @@ void conv2d_transpose(const float* x, int C_in, int H, int W, const float* w,
             for (int y = 0; y < H; ++y) {
                 for (int xx = 0; xx < W; ++xx) {
                     const float v = in[y * W + xx];
-                    if (v == 0.0f) continue;
+                    if (v == 0.0f)
+                        continue;
                     for (int ky = 0; ky < kh; ++ky) {
                         int oy = y * stride + ky - pad;
-                        if (oy < 0 || oy >= H_out) continue;
+                        if (oy < 0 || oy >= H_out)
+                            continue;
                         for (int kx = 0; kx < kw; ++kx) {
                             int ox = xx * stride + kx - pad;
-                            if (ox < 0 || ox >= W_out) continue;
+                            if (ox < 0 || ox >= W_out)
+                                continue;
                             o[oy * W_out + ox] += v * kwp[ky * kw + kx];
                         }
                     }
@@ -264,7 +284,8 @@ void conv2d_transpose(const float* x, int C_in, int H, int W, const float* w,
     }
     if (b) {
         for (int oc = 0; oc < C_out; ++oc)
-            for (int i = 0; i < out_plane; ++i) out[static_cast<size_t>(oc) * out_plane + i] += b[oc];
+            for (int i = 0; i < out_plane; ++i)
+                out[static_cast<size_t>(oc) * out_plane + i] += b[oc];
     }
 }
 
@@ -272,7 +293,8 @@ void global_avg_pool1d(const float* x, int C, int T, float* out) {
     for (int c = 0; c < C; ++c) {
         const float* row = x + static_cast<size_t>(c) * T;
         float s = 0.0f;
-        for (int t = 0; t < T; ++t) s += row[t];
+        for (int t = 0; t < T; ++t)
+            s += row[t];
         out[c] = T > 0 ? s / T : 0.0f;
     }
 }
@@ -282,21 +304,24 @@ void global_avg_pool2d(const float* x, int C, int H, int W, float* out) {
     for (int c = 0; c < C; ++c) {
         const float* p = x + static_cast<size_t>(c) * HW;
         float s = 0.0f;
-        for (int i = 0; i < HW; ++i) s += p[i];
+        for (int i = 0; i < HW; ++i)
+            s += p[i];
         out[c] = HW > 0 ? s / HW : 0.0f;
     }
 }
 
 void softmax_rows(const float* x, float* out, int rows, int dim) {
-    if (rows <= 0 || dim <= 0) return;
+    if (rows <= 0 || dim <= 0)
+        return;
     auto xt = as_f32(x, {rows, dim});
     auto yt = ops::softmax(xt, 1.0f);
     std::memcpy(out, yt->data(), static_cast<size_t>(rows) * dim * sizeof(float));
 }
 
-void layer_norm_rows(const float* x, float* out, int rows, int dim,
-                     const float* gamma, const float* beta, float eps) {
-    if (rows <= 0 || dim <= 0) return;
+void layer_norm_rows(const float* x, float* out, int rows, int dim, const float* gamma,
+                     const float* beta, float eps) {
+    if (rows <= 0 || dim <= 0)
+        return;
     auto xt = as_f32(x, {rows, dim});
     TensorPtr wt = gamma ? as_f32(gamma, {dim}) : nullptr;
     TensorPtr bt = beta ? as_f32(beta, {dim}) : nullptr;
@@ -305,22 +330,25 @@ void layer_norm_rows(const float* x, float* out, int rows, int dim,
 }
 
 void gelu_inplace(float* x, size_t n) {
-    if (n == 0) return;
+    if (n == 0)
+        return;
     auto xt = as_f32(x, {static_cast<int64_t>(n)});
     auto yt = ops::gelu(xt);
     std::memcpy(x, yt->data(), n * sizeof(float));
 }
 
 void silu_inplace(float* x, size_t n) {
-    if (n == 0) return;
+    if (n == 0)
+        return;
     auto xt = as_f32(x, {static_cast<int64_t>(n)});
     auto yt = ops::silu(xt);
     std::memcpy(x, yt->data(), n * sizeof(float));
 }
 
-void layer_norm_rows_ref(const float* x, float* out, int rows, int dim,
-                         const float* gamma, const float* beta, float eps) {
-    if (rows <= 0 || dim <= 0) return;
+void layer_norm_rows_ref(const float* x, float* out, int rows, int dim, const float* gamma,
+                         const float* beta, float eps) {
+    if (rows <= 0 || dim <= 0)
+        return;
     for (int r = 0; r < rows; ++r) {
         const float* xr = x + static_cast<size_t>(r) * dim;
         float* yr = out + static_cast<size_t>(r) * dim;
@@ -360,7 +388,8 @@ void mish_inplace(float* x, size_t n) {
 }
 
 void transpose_2d(const float* in, float* out, int rows, int cols) {
-    if (!in || !out || rows <= 0 || cols <= 0 || in == out) return;
+    if (!in || !out || rows <= 0 || cols <= 0 || in == out)
+        return;
     constexpr int kTile = 32;
     for (int r0 = 0; r0 < rows; r0 += kTile) {
         const int r1 = std::min(rows, r0 + kTile);

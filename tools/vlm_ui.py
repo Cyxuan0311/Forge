@@ -16,14 +16,13 @@
 import argparse
 import json
 import threading
-import time
 import urllib.error
 import urllib.request
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MAX_BODY_BYTES = 40 * 1024 * 1024  # 单次请求上限（base64 图片）
-UPSTREAM_TIMEOUT = 900.0           # 上游识别超时（秒）
+UPSTREAM_TIMEOUT = 900.0  # 上游识别超时（秒）
 
 DEFAULT_PROMPT = "请描述这张图片的内容，并列出其中的主要物体。"
 
@@ -96,7 +95,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
       <h2>输入</h2>
       <div id="drop">
         <img id="preview" alt="预览">
-        <div class="hint">点击选择，或把图片拖到这里<br><span style="font-size:12px">支持 PNG / JPEG / WEBP</span></div>
+        <div class="hint">点击选择，或把图片拖到这里<br><span
+            style="font-size:12px">支持 PNG / JPEG / WEBP</span></div>
         <input id="file" type="file" accept="image/*" hidden>
       </div>
       <label class="field" for="prompt">提示词</label>
@@ -112,7 +112,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
         </div>
       </div>
       <button id="go" disabled>识别</button>
-      <div class="status"><span id="dot" class="dot"></span><span id="statusText">正在检查服务…</span></div>
+      <div class="status"><span id="dot" class="dot"></span><span
+          id="statusText">正在检查服务…</span></div>
       <div class="bar" id="bar"><i></i></div>
       <div class="err" id="err"></div>
     </div>
@@ -289,10 +290,13 @@ class Handler(BaseHTTPRequestHandler):
                 detail = r.read(200).decode("utf-8", "replace").strip()
             self._json(200, {"ok": True, "detail": detail or self.upstream})
         except Exception as e:  # noqa: BLE001 - 任何连接失败都归为不可用
-            self._json(200, {
-                "ok": False,
-                "detail": f"无法连接 {self.upstream}（{e}）。请先启动 forge-server。",
-            })
+            self._json(
+                200,
+                {
+                    "ok": False,
+                    "detail": f"无法连接 {self.upstream}（{e}）。请先启动 forge-server。",
+                },
+            )
 
     def do_POST(self):
         if self.path != "/api/recognize":
@@ -314,13 +318,15 @@ class Handler(BaseHTTPRequestHandler):
 
             body = {
                 "model": "default",
-                "messages": [{
-                    "role": "user",
-                    "content": [
-                        {"type": "image_url", "image_url": {"url": image}},
-                        {"type": "text", "text": prompt},
-                    ],
-                }],
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "image_url", "image_url": {"url": image}},
+                            {"type": "text", "text": prompt},
+                        ],
+                    }
+                ],
                 "max_tokens": max_tokens,
                 "temperature": temperature,
                 "stream": False,
@@ -337,12 +343,15 @@ class Handler(BaseHTTPRequestHandler):
 
             choice = (payload.get("choices") or [{}])[0]
             text = (choice.get("message") or {}).get("content") or ""
-            self._json(200, {
-                "ok": True,
-                "text": text,
-                "model": payload.get("model", ""),
-                "usage": payload.get("usage", {}),
-            })
+            self._json(
+                200,
+                {
+                    "ok": True,
+                    "text": text,
+                    "model": payload.get("model", ""),
+                    "usage": payload.get("usage", {}),
+                },
+            )
         except urllib.error.HTTPError as e:
             detail = e.read().decode("utf-8", "replace")[:500]
             self._json(502, {"ok": False, "error": f"推理服务返回 {e.code}: {detail}"})

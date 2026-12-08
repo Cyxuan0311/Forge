@@ -47,8 +47,7 @@ public:
     // Lookup helpers: get() is a quiet find; require() additionally writes a
     // diagnostic when the key is absent.
     const std::vector<float>* get(const std::string& key) const;
-    const std::vector<float>* require(const std::string& key,
-                                      std::string* err = nullptr) const;
+    const std::vector<float>* require(const std::string& key, std::string* err = nullptr) const;
 };
 
 }  // namespace tts

@@ -15,11 +15,11 @@
 // structurally complete and numerically stable, but must be validated against
 // the reference before being treated as bit-exact.
 
-#include "forge/engines/qwen35_engine.h"
-
 #include <cstdint>
 #include <unordered_map>
 #include <vector>
+
+#include "forge/engines/qwen35_engine.h"
 
 namespace forge {
 

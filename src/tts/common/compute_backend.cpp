@@ -21,7 +21,8 @@ const float* ComputeBackend::upload(const std::string& name, const std::vector<f
     return gemm_->upload(name, host);
 }
 const float* ComputeBackend::upload_tensor(const forge::TensorPtr& t) {
-    if (!t) return nullptr;
+    if (!t)
+        return nullptr;
     return gemm_->upload_raw(static_cast<const float*>(t->data()), t->numel());
 }
 void ComputeBackend::linear(const float* x, int rows, int in, const float* W, const float* b,

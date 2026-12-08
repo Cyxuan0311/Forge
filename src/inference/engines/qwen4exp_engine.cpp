@@ -9,16 +9,16 @@
 #include <numeric>
 #include <vector>
 
-#include "forge/inference/tensor_device_utils.h"
 #include "forge/fp16_compat.h"
+#include "forge/inference/tensor_device_utils.h"
 #include "forge/logger.h"
-#include "forge/quant_traits.h"
 #include "forge/operator_activation.h"
 #include "forge/operator_elementwise.h"
 #include "forge/operator_matmul.h"
 #include "forge/operator_norm.h"
 #include "forge/operators.h"
 #include "forge/perf_profiler.h"
+#include "forge/quant_traits.h"
 
 namespace forge {
 
@@ -28,10 +28,13 @@ namespace {
 // Built with from_buffer so the downstream matmul sees a plain contiguous view
 // (Tensor::slice metadata pushes some kernels onto a slow path).
 TensorPtr expert_view_2d(const TensorPtr& w3d, int e) {
-    if (!w3d) return nullptr;
+    if (!w3d)
+        return nullptr;
     const auto& shp = w3d->shape();
-    if (shp.size() < 3) return w3d;
-    if (e < 0 || e >= shp[0]) return nullptr;
+    if (shp.size() < 3)
+        return w3d;
+    if (e < 0 || e >= shp[0])
+        return nullptr;
     auto slice = w3d->slice(0, e, e + 1);
     return std::make_shared<Tensor>(Tensor::from_buffer(
         slice.data(), w3d->dtype(), std::vector<int64_t>{shp[1], shp[2]}, w3d->device(),
@@ -42,47 +45,48 @@ TensorPtr expert_view_2d(const TensorPtr& w3d, int e) {
 // when the per-dtype A/B opt-out is set; callers fall back to separate GEMVs.
 TensorPtr fused_expert_gate_up(const TensorPtr& token, const TensorPtr& gate_w,
                                const TensorPtr& up_w) {
-    if (!gate_w || !up_w || gate_w->dtype() != up_w->dtype()) return nullptr;
-    if (token->device() != DeviceType::CPU || token->shape()[0] != 1) return nullptr;
+    if (!gate_w || !up_w || gate_w->dtype() != up_w->dtype())
+        return nullptr;
+    if (token->device() != DeviceType::CPU || token->shape()[0] != 1)
+        return nullptr;
     auto disabled = [](const char* name) { return std::getenv(name) != nullptr; };
     switch (gate_w->dtype()) {
-        case DataType::IQ3_S:
-            if (!disabled("FORGE_NO_IQ3S_MOE_FUSED"))
-                return ops::matmul_transB_fused_ffn_up_iq3_s(token, gate_w, up_w);
-            break;
-        case DataType::IQ2_S:
-            if (!disabled("FORGE_NO_IQ2S_MOE_FUSED"))
-                return ops::matmul_transB_fused_ffn_up_iq2_s(token, gate_w, up_w);
-            break;
-        case DataType::IQ2_XS:
-            if (!disabled("FORGE_NO_IQ2XS_MOE_FUSED"))
-                return ops::matmul_transB_fused_ffn_up_iq2_xs(token, gate_w, up_w);
-            break;
-        case DataType::IQ2_XXS:
-            if (!disabled("FORGE_NO_IQ2XXS_MOE_FUSED"))
-                return ops::matmul_transB_fused_ffn_up_iq2_xxs(token, gate_w, up_w);
-            break;
-        case DataType::IQ4_XS:
-            if (!disabled("FORGE_NO_IQ4XS_MOE_FUSED"))
-                return ops::matmul_transB_fused_ffn_up_iq4_xs(token, gate_w, up_w);
-            break;
-        default:
-            break;
+    case DataType::IQ3_S:
+        if (!disabled("FORGE_NO_IQ3S_MOE_FUSED"))
+            return ops::matmul_transB_fused_ffn_up_iq3_s(token, gate_w, up_w);
+        break;
+    case DataType::IQ2_S:
+        if (!disabled("FORGE_NO_IQ2S_MOE_FUSED"))
+            return ops::matmul_transB_fused_ffn_up_iq2_s(token, gate_w, up_w);
+        break;
+    case DataType::IQ2_XS:
+        if (!disabled("FORGE_NO_IQ2XS_MOE_FUSED"))
+            return ops::matmul_transB_fused_ffn_up_iq2_xs(token, gate_w, up_w);
+        break;
+    case DataType::IQ2_XXS:
+        if (!disabled("FORGE_NO_IQ2XXS_MOE_FUSED"))
+            return ops::matmul_transB_fused_ffn_up_iq2_xxs(token, gate_w, up_w);
+        break;
+    case DataType::IQ4_XS:
+        if (!disabled("FORGE_NO_IQ4XS_MOE_FUSED"))
+            return ops::matmul_transB_fused_ffn_up_iq4_xs(token, gate_w, up_w);
+        break;
+    default:
+        break;
     }
     return nullptr;
 }
 
 }  // namespace
 
-Qwen4ExpEngine::Qwen4ExpEngine(Model& model, InferenceContext& ctx)
-    : Qwen35Engine(model, ctx) {
+Qwen4ExpEngine::Qwen4ExpEngine(Model& model, InferenceContext& ctx) : Qwen35Engine(model, ctx) {
     q4_cfg_ = &model.config();
     std::fprintf(stderr,
                  "[Qwen4Exp] engine init: layers=%d hidden=%d hc=%d low_rank=%d "
                  "experts=%d/%d indexer=%dx%d\n",
-                 q4_cfg_->num_layers, q4_cfg_->hidden_dim, q4_cfg_->hc_count,
-                 q4_cfg_->hc_low_rank, q4_cfg_->n_expert_used, q4_cfg_->n_expert,
-                 q4_cfg_->indexer_head_count, q4_cfg_->indexer_key_length);
+                 q4_cfg_->num_layers, q4_cfg_->hidden_dim, q4_cfg_->hc_count, q4_cfg_->hc_low_rank,
+                 q4_cfg_->n_expert_used, q4_cfg_->n_expert, q4_cfg_->indexer_head_count,
+                 q4_cfg_->indexer_key_length);
 }
 
 void Qwen4ExpEngine::reset() {
@@ -97,8 +101,8 @@ void Qwen4ExpEngine::init_streams(const TensorPtr& hidden) {
     const int S = q4_cfg_->hc_count > 0 ? q4_cfg_->hc_count : 4;
 
     auto h_cpu = ensure_cpu(hidden);
-    auto out = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{seq, S * H},
-                                        DeviceType::CPU);
+    auto out =
+        std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{seq, S * H}, DeviceType::CPU);
     const float* src = static_cast<const float*>(h_cpu->data());
     float* dst = static_cast<float*>(out->data());
     for (int r = 0; r < seq; ++r) {
@@ -111,8 +115,12 @@ void Qwen4ExpEngine::init_streams(const TensorPtr& hidden) {
 }
 
 // Helpers mirroring llama.cpp's qwen4exp hyper-connection graph.
-static inline float hc_sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
-static inline float hc_silu(float x) { return x / (1.0f + std::exp(-x)); }
+static inline float hc_sigmoid(float x) {
+    return 1.0f / (1.0f + std::exp(-x));
+}
+static inline float hc_silu(float x) {
+    return x / (1.0f + std::exp(-x));
+}
 
 // Grouped RMSNorm: reduce over one stream, then scale every stream with a
 // flattened [S,H] gamma. The converter folds the gamma to (1 + w).
@@ -120,18 +128,20 @@ static TensorPtr grouped_hc_norm(const TensorPtr& streams, const TensorPtr& gamm
                                  float eps) {
     auto x = ensure_cpu(streams);
     const int seq = static_cast<int>(x->shape()[0]);
-    auto out = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{seq, S * H},
-                                        DeviceType::CPU);
+    auto out =
+        std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{seq, S * H}, DeviceType::CPU);
     const float* xp = static_cast<const float*>(x->data());
     float* yp = static_cast<float*>(out->data());
     const float* gp = nullptr;
-    if (gamma) gp = static_cast<const float*>(ensure_cpu(gamma)->data());
+    if (gamma)
+        gp = static_cast<const float*>(ensure_cpu(gamma)->data());
 
     for (int r = 0; r < seq; ++r) {
         for (int s = 0; s < S; ++s) {
             const size_t xo = static_cast<size_t>(r) * S * H + static_cast<size_t>(s) * H;
             double ss = 0.0;
-            for (int i = 0; i < H; ++i) ss += static_cast<double>(xp[xo + i]) * xp[xo + i];
+            for (int i = 0; i < H; ++i)
+                ss += static_cast<double>(xp[xo + i]) * xp[xo + i];
             const float scale = 1.0f / std::sqrt(static_cast<float>(ss / H) + eps);
             for (int i = 0; i < H; ++i) {
                 const float g = gp ? gp[static_cast<size_t>(s) * H + i] : 1.0f;
@@ -145,34 +155,36 @@ static TensorPtr grouped_hc_norm(const TensorPtr& streams, const TensorPtr& gamm
 // hc_pre: lo = silu(down(xn)/S); gate = up(lo); inject = down_inject(xn)[S:]/S;
 //         branch = mean_s(xn * sigmoid(gate)).
 bool Qwen4ExpEngine::hc_pre(const TensorPtr& streams, const LayerWeights& lw, const char* tag,
-                            const LayerExecutionContext& lctx, TensorPtr* branch,
-                            TensorPtr* code) {
+                            const LayerExecutionContext& lctx, TensorPtr* branch, TensorPtr* code) {
     const auto& cfg = *q4_cfg_;
     const std::string prefix = std::string("hc_") + tag + "_";
     TensorPtr norm = lw.get(prefix + "norm");
     TensorPtr down = lw.get(prefix + "down_inject");
     TensorPtr up = lw.get(prefix + "up");
-    if (!norm || !down || !up) return false;
+    if (!norm || !down || !up)
+        return false;
 
     const int H = cfg.hidden_dim;
     const int S = cfg.hc_count > 0 ? cfg.hc_count : 4;
     const int seq = static_cast<int>(streams->shape()[0]);
     const int total = static_cast<int>(down->shape()[0]);
     const int low = total > S ? total - S : cfg.hc_low_rank;
-    if (low <= 0 || total != low + S) return false;
+    if (low <= 0 || total != low + S)
+        return false;
 
     auto n = grouped_hc_norm(streams, norm, H, S, cfg.rms_norm_eps);
     auto comp = ops::matmul_transB(n, ensure_cpu(down));
-    if (!comp) return false;
+    if (!comp)
+        return false;
     auto comp_cpu = ensure_cpu(comp);
     const float* cp = static_cast<const float*>(comp_cpu->data());
     const float* np = static_cast<const float*>(n->data());
 
     const float scale = 1.0f / static_cast<float>(S);
-    auto lo_cpu = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{seq, low},
-                                           DeviceType::CPU);
-    auto inject_cpu = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{seq, S},
-                                               DeviceType::CPU);
+    auto lo_cpu =
+        std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{seq, low}, DeviceType::CPU);
+    auto inject_cpu =
+        std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{seq, S}, DeviceType::CPU);
     float* lp = static_cast<float*>(lo_cpu->data());
     float* ip = static_cast<float*>(inject_cpu->data());
     for (int r = 0; r < seq; ++r) {
@@ -184,12 +196,13 @@ bool Qwen4ExpEngine::hc_pre(const TensorPtr& streams, const LayerWeights& lw, co
     }
 
     auto gate = ops::matmul_transB(lo_cpu, ensure_cpu(up));
-    if (!gate) return false;
+    if (!gate)
+        return false;
     auto gate_cpu = ensure_cpu(gate);
     const float* gp = static_cast<const float*>(gate_cpu->data());
 
-    auto branch_cpu = std::make_shared<Tensor>(DataType::FP32,
-                                               std::vector<int64_t>{seq, H}, DeviceType::CPU);
+    auto branch_cpu =
+        std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{seq, H}, DeviceType::CPU);
     float* bp = static_cast<float*>(branch_cpu->data());
     std::fill_n(bp, static_cast<size_t>(seq) * H, 0.0f);
     for (int r = 0; r < seq; ++r) {
@@ -199,7 +212,8 @@ bool Qwen4ExpEngine::hc_pre(const TensorPtr& streams, const LayerWeights& lw, co
             for (int i = 0; i < H; ++i)
                 out_row[i] += np[off + i] * hc_sigmoid(gp[off + i]);
         }
-        for (int i = 0; i < H; ++i) out_row[i] *= scale;
+        for (int i = 0; i < H; ++i)
+            out_row[i] *= scale;
     }
 
     *branch = restore_device(branch_cpu, lctx.device);
@@ -224,15 +238,16 @@ bool Qwen4ExpEngine::hc_post(const TensorPtr& sub_out, const TensorPtr& code,
     const float* sp = static_cast<const float*>(sc->data());
     const float* op = static_cast<const float*>(oc->data());
 
-    auto next = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{seq, S * H},
-                                         DeviceType::CPU);
+    auto next =
+        std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{seq, S * H}, DeviceType::CPU);
     float* np = static_cast<float*>(next->data());
     for (int r = 0; r < seq; ++r) {
         const float* o_row = op + static_cast<size_t>(r) * H;
         for (int s = 0; s < S; ++s) {
             const size_t off = static_cast<size_t>(r) * S * H + static_cast<size_t>(s) * H;
             const float w = 2.0f * hc_sigmoid(ip[static_cast<size_t>(r) * S + s]);
-            for (int i = 0; i < H; ++i) np[off + i] = sp[off + i] + w * o_row[i];
+            for (int i = 0; i < H; ++i)
+                np[off + i] = sp[off + i] + w * o_row[i];
         }
     }
     streams_ = restore_device(next, dev);
@@ -249,8 +264,8 @@ TensorPtr Qwen4ExpEngine::collapse_streams(const TensorPtr& streams, DeviceTarge
     auto down = model_.weights().get("output_hc_down");
     auto up = model_.weights().get("output_hc_up");
 
-    auto out = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{seq, H},
-                                        DeviceType::CPU);
+    auto out =
+        std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{seq, H}, DeviceType::CPU);
     float* op = static_cast<float*>(out->data());
     const float scale = 1.0f / static_cast<float>(S);
 
@@ -260,25 +275,28 @@ TensorPtr Qwen4ExpEngine::collapse_streams(const TensorPtr& streams, DeviceTarge
         for (int r = 0; r < seq; ++r)
             for (int s = 0; s < S; ++s) {
                 const size_t off = static_cast<size_t>(r) * S * H + static_cast<size_t>(s) * H;
-                for (int i = 0; i < H; ++i) op[r * H + i] += sp[off + i] * scale;
+                for (int i = 0; i < H; ++i)
+                    op[r * H + i] += sp[off + i] * scale;
             }
         return restore_device(out, dev);
     }
 
     auto n = grouped_hc_norm(streams, norm, H, S, cfg.rms_norm_eps);
     auto z = ops::matmul_transB(n, ensure_cpu(down));
-    if (!z) return restore_device(out, dev);
+    if (!z)
+        return restore_device(out, dev);
     auto z_cpu = ensure_cpu(z);
     const int low = static_cast<int>(z_cpu->shape()[1]);
     const float* zp = static_cast<const float*>(z_cpu->data());
-    auto lo = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{seq, low},
-                                       DeviceType::CPU);
+    auto lo =
+        std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{seq, low}, DeviceType::CPU);
     float* lp = static_cast<float*>(lo->data());
     for (size_t i = 0; i < static_cast<size_t>(seq) * low; ++i)
         lp[i] = hc_silu(zp[i] * scale);
 
     auto gate = ops::matmul_transB(lo, ensure_cpu(up));
-    if (!gate) return restore_device(out, dev);
+    if (!gate)
+        return restore_device(out, dev);
     auto gate_cpu = ensure_cpu(gate);
     const float* np = static_cast<const float*>(n->data());
     const float* gp = static_cast<const float*>(gate_cpu->data());
@@ -298,7 +316,8 @@ TensorPtr Qwen4ExpEngine::apply_moe(const TensorPtr& x, const LayerWeights& lw,
     auto gate_exps = lw.ffn_gate_exps();
     auto up_exps = lw.ffn_up_exps();
     auto down_exps = lw.ffn_down_exps();
-    if (!gate_inp || !gate_exps || !up_exps || !down_exps) return nullptr;
+    if (!gate_inp || !gate_exps || !up_exps || !down_exps)
+        return nullptr;
 
     const int H = cfg.hidden_dim;
     const int seq = static_cast<int>(x->shape()[0]);
@@ -307,7 +326,8 @@ TensorPtr Qwen4ExpEngine::apply_moe(const TensorPtr& x, const LayerWeights& lw,
     const DeviceType dev = x->device();
 
     auto logits = ops::matmul_transB(x, gate_inp);  // [seq, n_expert]
-    if (!logits) return nullptr;
+    if (!logits)
+        return nullptr;
     auto logits_cpu = ensure_cpu(logits);
     const float* lp = static_cast<const float*>(logits_cpu->data());
 
@@ -326,13 +346,15 @@ TensorPtr Qwen4ExpEngine::apply_moe(const TensorPtr& x, const LayerWeights& lw,
             sum_exp += probs[e];
         }
         const float inv = sum_exp > 0.0f ? 1.0f / sum_exp : 0.0f;
-        for (int e = 0; e < n_expert; ++e) probs[e] *= inv;
+        for (int e = 0; e < n_expert; ++e)
+            probs[e] *= inv;
 
         std::iota(indices.begin(), indices.end(), 0);
         std::partial_sort(indices.begin(), indices.begin() + k, indices.end(),
                           [&](int a, int b) { return probs[a] > probs[b]; });
         float topk_sum = 0.0f;
-        for (int j = 0; j < k; ++j) topk_sum += probs[indices[j]];
+        for (int j = 0; j < k; ++j)
+            topk_sum += probs[indices[j]];
         const float norm = topk_sum > 0.0f ? 1.0f / topk_sum : 0.0f;
 
         std::vector<int> active(indices.begin(), indices.begin() + k);
@@ -353,14 +375,17 @@ TensorPtr Qwen4ExpEngine::apply_moe(const TensorPtr& x, const LayerWeights& lw,
             if (!gu) {
                 auto g = ops::matmul_transB(token, gate_w);
                 auto u = ops::matmul_transB(token, up_w);
-                if (!g || !u) continue;
+                if (!g || !u)
+                    continue;
                 gu = ops::silu_multiply(g, u);
             }
             auto y = ops::matmul_transB(gu, expert_view_2d(down_exps, e));
-            if (!y) continue;
+            if (!y)
+                continue;
             auto y_cpu = ensure_cpu(y);
             const float* yp = static_cast<const float*>(y_cpu->data());
-            for (int i = 0; i < H; ++i) out_row[i] += w * yp[i];
+            for (int i = 0; i < H; ++i)
+                out_row[i] += w * yp[i];
         }
     }
 
@@ -390,14 +415,15 @@ TensorPtr Qwen4ExpEngine::apply_moe(const TensorPtr& x, const LayerWeights& lw,
                     }
                     float* out_row = acc.data() + static_cast<size_t>(s) * H;
                     const float* sh_row = shp + static_cast<size_t>(s) * H;
-                    for (int i = 0; i < H; ++i) out_row[i] += scale * sh_row[i];
+                    for (int i = 0; i < H; ++i)
+                        out_row[i] += scale * sh_row[i];
                 }
             }
         }
     }
 
-    auto out = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{seq, H},
-                                        DeviceType::CPU);
+    auto out =
+        std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{seq, H}, DeviceType::CPU);
     std::memcpy(out->data(), acc.data(), acc.size() * sizeof(float));
     return restore_device(out, dev);
 }
@@ -423,13 +449,15 @@ TensorPtr Qwen4ExpEngine::apply_moe(const TensorPtr& x, const LayerWeights& lw,
 //   streams[s] += v * gate_s
 // Marked approximate: swap the gate algebra here once a reference lands.
 TensorPtr Qwen4ExpEngine::to_fp32_cpu(const TensorPtr& t) {
-    if (!t) return nullptr;
+    if (!t)
+        return nullptr;
     if (t->device() != DeviceType::CPU) {
         auto cpu = std::make_shared<Tensor>(t->dtype(), t->shape(), DeviceType::CPU);
         cpu->copy_from(*t);
         return to_fp32_cpu(cpu);
     }
-    if (t->dtype() == DataType::FP32) return t;
+    if (t->dtype() == DataType::FP32)
+        return t;
 
     const int64_t numel = t->numel();
     auto out = std::make_shared<Tensor>(DataType::FP32, t->shape(), DeviceType::CPU);
@@ -448,7 +476,8 @@ TensorPtr Qwen4ExpEngine::to_fp32_cpu(const TensorPtr& t) {
         return out;
     }
     auto dequant_fn = get_dequant_row_fn(t->dtype());
-    if (!dequant_fn) return nullptr;
+    if (!dequant_fn)
+        return nullptr;
     const int64_t rows = t->ndim() >= 2 ? t->shape()[0] : 1;
     const int64_t row_len = rows > 0 ? numel / rows : numel;
     const uint8_t* q = static_cast<const uint8_t*>(t->data());
@@ -458,8 +487,10 @@ TensorPtr Qwen4ExpEngine::to_fp32_cpu(const TensorPtr& t) {
 }
 
 bool Qwen4ExpEngine::ple_weights_ready(const LayerWeights& lw) {
-    if (ple_ready_) return true;
-    if (ple_disabled_) return false;
+    if (ple_ready_)
+        return true;
+    if (ple_disabled_)
+        return false;
 
     const auto& cfg = *q4_cfg_;
     if (cfg.ple_layers.empty() || cfg.ple_head_offsets.empty() ||
@@ -478,8 +509,9 @@ bool Qwen4ExpEngine::ple_weights_ready(const LayerWeights& lw) {
     auto nquery = lw.get("ple_norm_query");
     if (!ple_table_ || !key || !value || !conv || !nconv || !nkey || !nquery) {
         ple_disabled_ = true;
-        LOG_WARN("qwen4exp PLE: weights missing (is the ngram split shard present?); "
-                 "PLE disabled");
+        LOG_WARN(
+            "qwen4exp PLE: weights missing (is the ngram split shard present?); "
+            "PLE disabled");
         return false;
     }
     if (ple_table_->ndim() != 2) {
@@ -496,8 +528,7 @@ bool Qwen4ExpEngine::ple_weights_ready(const LayerWeights& lw) {
     if (needed_rows > ple_table_->shape()[0]) {
         ple_disabled_ = true;
         LOG_WARN("qwen4exp PLE: table has " + std::to_string(ple_table_->shape()[0]) +
-                 " rows but hash metadata needs " + std::to_string(needed_rows) +
-                 "; PLE disabled");
+                 " rows but hash metadata needs " + std::to_string(needed_rows) + "; PLE disabled");
         return false;
     }
 
@@ -517,76 +548,81 @@ bool Qwen4ExpEngine::ple_weights_ready(const LayerWeights& lw) {
     ple_pad_id_ = cfg.ple_eos_token_id >= 0 ? cfg.ple_eos_token_id : 0;
     ple_ready_ = true;
     LOG_INFO("qwen4exp PLE enabled: table=[" + std::to_string(ple_table_->shape()[0]) + "," +
-             std::to_string(ple_dim_) + "] " + dtype_name(ple_table_->dtype()) +
-             " heads=" + std::to_string(ple_heads_) + " layers=" +
-             std::to_string(cfg.ple_layers.size()));
+             std::to_string(ple_dim_) + "] " + dtype_name(ple_table_->dtype()) + " heads=" +
+             std::to_string(ple_heads_) + " layers=" + std::to_string(cfg.ple_layers.size()));
     return true;
 }
 
 void Qwen4ExpEngine::record_tokens(const LayerExecutionContext& lctx) {
     const auto& req = lctx.request;
-    if (req.batch != nullptr || !req.input_ids) return;
+    if (req.batch != nullptr || !req.input_ids)
+        return;
     auto ids = ensure_cpu(req.input_ids);
-    if (!ids || ids->numel() <= 0) return;
+    if (!ids || ids->numel() <= 0)
+        return;
 
     const int64_t start = req.start_pos;
     auto& hist = token_hist_[req.seq_id];
-    if (start == 0) hist.clear();
-    if (static_cast<int64_t>(hist.size()) > start) hist.resize(static_cast<size_t>(start));
+    if (start == 0)
+        hist.clear();
+    if (static_cast<int64_t>(hist.size()) > start)
+        hist.resize(static_cast<size_t>(start));
     if (static_cast<int64_t>(hist.size()) < start)
         hist.resize(static_cast<size_t>(start), ple_pad_id_);
 
     const int64_t n = std::min<int64_t>(req.n_tokens, ids->numel());
     if (ids->dtype() == DataType::INT32) {
         const int32_t* p = static_cast<const int32_t*>(ids->data());
-        for (int64_t i = 0; i < n; ++i) hist.push_back(p[i]);
+        for (int64_t i = 0; i < n; ++i)
+            hist.push_back(p[i]);
     } else if (ids->dtype() == DataType::FP32) {
         const float* p = static_cast<const float*>(ids->data());
-        for (int64_t i = 0; i < n; ++i) hist.push_back(static_cast<int32_t>(p[i]));
+        for (int64_t i = 0; i < n; ++i)
+            hist.push_back(static_cast<int32_t>(p[i]));
     }
 }
 
-bool Qwen4ExpEngine::build_ngram_feature(const ForwardRequest& req,
-                                         std::vector<float>* feat) {
+bool Qwen4ExpEngine::build_ngram_feature(const ForwardRequest& req, std::vector<float>* feat) {
     auto it = token_hist_.find(req.seq_id);
-    if (it == token_hist_.end()) return false;
+    if (it == token_hist_.end())
+        return false;
     const auto& hist = it->second;
     const int64_t start = req.start_pos;
     const int64_t n = req.n_tokens;
-    if (start < 0 || start + n > static_cast<int64_t>(hist.size())) return false;
+    if (start < 0 || start + n > static_cast<int64_t>(hist.size()))
+        return false;
 
     const auto dequant_fn = get_dequant_row_fn(ple_table_->dtype());
-    if (!dequant_fn) return false;
+    if (!dequant_fn)
+        return false;
     const uint8_t* table = static_cast<const uint8_t*>(ple_table_->data());
     const int64_t row_bytes = compute_quantized_bytes(ple_dim_, ple_table_->dtype());
-    if (row_bytes <= 0) return false;
+    if (row_bytes <= 0)
+        return false;
 
     const auto& cfg = *q4_cfg_;
     const int half = ple_heads_ / 2;  // first half bigram, second half trigram
-    const uint64_t m0 = static_cast<uint64_t>(cfg.ple_layer_multipliers.size() > 0
-                                                  ? cfg.ple_layer_multipliers[0]
-                                                  : 1);
-    const uint64_t m1 = static_cast<uint64_t>(cfg.ple_layer_multipliers.size() > 1
-                                                  ? cfg.ple_layer_multipliers[1]
-                                                  : 1);
-    const uint64_t m2 = static_cast<uint64_t>(cfg.ple_layer_multipliers.size() > 2
-                                                  ? cfg.ple_layer_multipliers[2]
-                                                  : 1);
+    const uint64_t m0 = static_cast<uint64_t>(
+        cfg.ple_layer_multipliers.size() > 0 ? cfg.ple_layer_multipliers[0] : 1);
+    const uint64_t m1 = static_cast<uint64_t>(
+        cfg.ple_layer_multipliers.size() > 1 ? cfg.ple_layer_multipliers[1] : 1);
+    const uint64_t m2 = static_cast<uint64_t>(
+        cfg.ple_layer_multipliers.size() > 2 ? cfg.ple_layer_multipliers[2] : 1);
 
     feat->assign(static_cast<size_t>(n) * ple_heads_ * ple_dim_, 0.0f);
     for (int64_t t = 0; t < n; ++t) {
         const int64_t pos = start + t;
         const uint64_t id = static_cast<uint64_t>(hist[pos]);
-        const uint64_t prev1 =
-            static_cast<uint64_t>(pos >= 1 ? hist[pos - 1] : ple_pad_id_);
-        const uint64_t prev2 =
-            static_cast<uint64_t>(pos >= 2 ? hist[pos - 2] : ple_pad_id_);
+        const uint64_t prev1 = static_cast<uint64_t>(pos >= 1 ? hist[pos - 1] : ple_pad_id_);
+        const uint64_t prev2 = static_cast<uint64_t>(pos >= 2 ? hist[pos - 2] : ple_pad_id_);
         for (int h = 0; h < ple_heads_; ++h) {
             uint64_t hash = id * m0;
             hash ^= prev1 * m1;
-            if (h >= half) hash ^= prev2 * m2;
+            if (h >= half)
+                hash ^= prev2 * m2;
             const uint64_t vocab = static_cast<uint64_t>(cfg.ple_head_vocab_sizes[h]);
-            if (vocab == 0) continue;
+            if (vocab == 0)
+                continue;
             const uint64_t bucket = hash % vocab;
             const int64_t row = cfg.ple_head_offsets[h] + static_cast<int64_t>(bucket);
             float* dst = feat->data() + (t * ple_heads_ + h) * ple_dim_;
@@ -600,33 +636,38 @@ bool Qwen4ExpEngine::apply_ple(const LayerExecutionContext& lctx) {
     // A/B escape hatch: FORGE_NO_PLE=1 disables the inferred PLE injection so
     // the trunk can be validated independently.
     static const bool disabled_by_env = std::getenv("FORGE_NO_PLE") != nullptr;
-    if (disabled_by_env) return false;
+    if (disabled_by_env)
+        return false;
     const auto& cfg = *q4_cfg_;
-    if (!ple_weights_ready(lctx.weights)) return false;
+    if (!ple_weights_ready(lctx.weights))
+        return false;
 
     record_tokens(lctx);
     std::vector<float> feature;
-    if (!build_ngram_feature(lctx.request, &feature)) return false;
+    if (!build_ngram_feature(lctx.request, &feature))
+        return false;
 
     const int seq = lctx.seq_len();
     const int H = cfg.hidden_dim;
     const int S = cfg.hc_count > 0 ? cfg.hc_count : 4;
     const int D = ple_heads_ * ple_dim_;
     if (D != H) {
-        LOG_WARN("qwen4exp PLE: feature width " + std::to_string(D) +
-                 " != hidden " + std::to_string(H) + "; skipping PLE");
+        LOG_WARN("qwen4exp PLE: feature width " + std::to_string(D) + " != hidden " +
+                 std::to_string(H) + "; skipping PLE");
         return false;
     }
 
-    auto feat = std::make_shared<Tensor>(DataType::FP32,
-                                         std::vector<int64_t>{seq, D}, DeviceType::CPU);
+    auto feat =
+        std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{seq, D}, DeviceType::CPU);
     std::memcpy(feat->data(), feature.data(), feature.size() * sizeof(float));
 
-    auto key = ops::matmul_transB(feat, ple_key_);    // [seq, S*H]
+    auto key = ops::matmul_transB(feat, ple_key_);      // [seq, S*H]
     auto value = ops::matmul_transB(feat, ple_value_);  // [seq, H]
-    if (!key || !value) return false;
+    if (!key || !value)
+        return false;
     auto streams_cpu = ensure_cpu(streams_);
-    if (!streams_cpu || streams_cpu->shape()[0] != seq) return false;
+    if (!streams_cpu || streams_cpu->shape()[0] != seq)
+        return false;
 
     const int C = S * H;
     // Both PLE norms are grouped over one hc stream (not the whole [S,H] row).
@@ -637,19 +678,21 @@ bool Qwen4ExpEngine::apply_ple(const LayerExecutionContext& lctx) {
     const float* vp = static_cast<const float*>(value->data());
     const float inv_sqrt_h = 1.0f / std::sqrt(static_cast<float>(H));
 
-    auto gated = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{seq, C},
-                                          DeviceType::CPU);
+    auto gated =
+        std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{seq, C}, DeviceType::CPU);
     float* gated_p = static_cast<float*>(gated->data());
     for (int t = 0; t < seq; ++t)
         for (int s = 0; s < S; ++s) {
             const size_t off = static_cast<size_t>(t) * C + static_cast<size_t>(s) * H;
             double dot = 0.0;
-            for (int i = 0; i < H; ++i) dot += static_cast<double>(qp[off + i]) * kp[off + i];
+            for (int i = 0; i < H; ++i)
+                dot += static_cast<double>(qp[off + i]) * kp[off + i];
             const float sgn_dot = static_cast<float>(dot) * inv_sqrt_h;
             const float mag = std::sqrt(std::max(std::fabs(sgn_dot), 1e-6f));
             const float gate = 1.0f / (1.0f + std::exp(-(sgn_dot >= 0.0f ? mag : -mag)));
             const float* v_row = vp + static_cast<size_t>(t) * H;
-            for (int i = 0; i < H; ++i) gated_p[off + i] = v_row[i] * gate;
+            for (int i = 0; i < H; ++i)
+                gated_p[off + i] = v_row[i] * gate;
         }
 
     // Depthwise causal conv, dilated by ngram_size: out[t,c] = sum_j w[c,j]*x[t-(K-1-j)*d,c].
@@ -660,8 +703,8 @@ bool Qwen4ExpEngine::apply_ple(const LayerExecutionContext& lctx) {
         return false;
     }
     auto norm_gated = grouped_hc_norm(gated, ple_norm_conv_, H, S, cfg.rms_norm_eps);
-    auto conv_out = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{seq, C},
-                                             DeviceType::CPU);
+    auto conv_out =
+        std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{seq, C}, DeviceType::CPU);
     const float* np = static_cast<const float*>(norm_gated->data());
     const float* w = static_cast<const float*>(ple_conv1d_->data());
     float* y = static_cast<float*>(conv_out->data());
@@ -670,8 +713,8 @@ bool Qwen4ExpEngine::apply_ple(const LayerExecutionContext& lctx) {
             float acc = 0.0f;
             for (int j = 0; j < K; ++j) {
                 const int src = t - (K - 1 - j) * dil;
-                if (src >= 0) acc += w[static_cast<size_t>(c) * K + j] *
-                                     np[static_cast<size_t>(src) * C + c];
+                if (src >= 0)
+                    acc += w[static_cast<size_t>(c) * K + j] * np[static_cast<size_t>(src) * C + c];
             }
             y[static_cast<size_t>(t) * C + c] = hc_silu(acc);
         }
@@ -706,10 +749,12 @@ TensorPtr Qwen4ExpEngine::forward_layer(const TensorPtr& hidden,
             attn_out = full_attention_.attend(hidden, lctx);
         else
             attn_out = linear_attention_.apply(hidden, lctx);
-        if (!attn_out) return hidden;
+        if (!attn_out)
+            return hidden;
         auto h = ops::add(hidden, attn_out);
         auto ffn_out = apply_moe(h, lw, lctx);
-        if (!ffn_out) return h;
+        if (!ffn_out)
+            return h;
         return ops::add(h, ffn_out);
     }
 
@@ -738,12 +783,15 @@ TensorPtr Qwen4ExpEngine::forward_layer(const TensorPtr& hidden,
     } else {
         attn_out = linear_attention_.apply(branch, lctx);
     }
-    if (!attn_out) return hidden;
+    if (!attn_out)
+        return hidden;
     hc_post(attn_out, code, lw, "attn", lctx.device);
 
-    if (!hc_pre(streams_, lw, "ffn", lctx, &branch, &code)) return hidden;
+    if (!hc_pre(streams_, lw, "ffn", lctx, &branch, &code))
+        return hidden;
     TensorPtr ffn_out = apply_moe(branch, lw, lctx);
-    if (ffn_out) hc_post(ffn_out, code, lw, "ffn", lctx.device);
+    if (ffn_out)
+        hc_post(ffn_out, code, lw, "ffn", lctx.device);
 
     if (i == cfg.num_layers - 1) {
         TensorPtr out = collapse_streams(streams_, lctx.device);

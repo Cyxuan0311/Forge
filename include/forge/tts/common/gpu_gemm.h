@@ -61,8 +61,8 @@ public:
     // y[r,o] = sum_i x[r,i] * W[o,i] + b[o]  (host FP32, PyTorch Linear layout).
     // W must have been registered; b may be null. Falls back to the CPU
     // implementation when CUDA is unavailable.
-    void linear(const float* x, int rows, int in, const float* W, const float* b,
-                int out, float* y);
+    void linear(const float* x, int rows, int in, const float* W, const float* b, int out,
+                float* y);
 
 private:
     struct DevBuf {
