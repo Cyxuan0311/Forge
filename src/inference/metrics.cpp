@@ -13,8 +13,11 @@
 #ifdef _WIN32
 #    define NOMINMAX
 #    define WIN32_LEAN_AND_MEAN
-#    include <psapi.h>
+// clang-format off
+// windows.h must precede psapi.h (psapi.h uses BOOL/DWORD/WINAPI).
 #    include <windows.h>
+#    include <psapi.h>
+// clang-format on
 #else
 #    include <sys/resource.h>
 #    include <unistd.h>
