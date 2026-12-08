@@ -10,6 +10,7 @@
 #include "forge/logger.h"
 #include "forge/operator_elementwise.h"
 #include "forge/operator_matmul.h"
+#include "forge/operator_norm.h"
 #include "forge/perf_profiler.h"
 #include "simd.h"
 
