@@ -199,7 +199,8 @@ forge_link_native(forge-fused-kv-test)
 add_test(NAME fused-kv COMMAND forge-fused-kv-test)
 
 # IQ3_S fused attention output + postnorm + residual parity.
-add_executable(forge-fused-attn-postnorm-test test_fused_attn_postnorm_iq3_s.cpp)
+add_executable(forge-fused-attn-postnorm-test
+               test_fused_attn_postnorm_iq3_s.cpp)
 forge_link_native(forge-fused-attn-postnorm-test)
 add_test(NAME fused-attn-postnorm COMMAND forge-fused-attn-postnorm-test)
 
