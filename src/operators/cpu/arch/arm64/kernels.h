@@ -45,7 +45,9 @@ namespace forge {
 namespace cpu {
 
 // Common cpu info stub (ARM64 has no AVX-512)
-inline bool cached_has_avx512_vnni() { return false; }
+inline bool cached_has_avx512_vnni() {
+    return false;
+}
 
 }  // namespace cpu
 }  // namespace forge
