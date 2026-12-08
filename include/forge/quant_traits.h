@@ -1,12 +1,14 @@
 #pragma once
 
+// Self-contained: types.h defines DataType and includes this header at its
+// end. The include guards make the cycle safe when this header is included
+// directly first.
+#include "forge/types.h"
+
 // Type traits system for Forge's DataType enum.
 // Two-layer design (inspired by llama.cpp's ggml_type_traits):
 //   1. QuantTraits<DT> — compile-time template for CUDA kernels
 //   2. DataTypeTraits[] — runtime table indexed by DataType, eliminates switch statements
-//
-// This header is included by forge/types.h after the DataType enum is defined.
-// Do NOT include this header directly unless types.h has already been included.
 
 #include <cstdint>
 #include <string>
