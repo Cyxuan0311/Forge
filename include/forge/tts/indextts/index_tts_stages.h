@@ -35,13 +35,13 @@ double ms_since(const std::chrono::steady_clock::time_point& t0);
 
 // Fixed conditioning extracted once from the reference audio.
 struct ReferenceConditioning {
-    std::vector<float> spk_cond;      // [spk_frames, 1024]
+    std::vector<float> spk_cond;  // [spk_frames, 1024]
     int spk_frames = 0;
-    std::vector<float> emo_vec;       // [1280]
-    std::vector<float> style;         // [192]
-    std::vector<float> ref_mel;       // [ref_mel_frames, 80]
+    std::vector<float> emo_vec;  // [1280]
+    std::vector<float> style;    // [192]
+    std::vector<float> ref_mel;  // [ref_mel_frames, 80]
     int ref_mel_frames = 0;
-    std::vector<float> prompt_cond;   // [ref_mel_frames, 512]
+    std::vector<float> prompt_cond;  // [ref_mel_frames, 512]
 };
 
 // Output of the autoregressive GPT stage.
@@ -70,12 +70,10 @@ private:
 // Stage 2: text + conditioning -> mel codes (autoregressive GPT).
 class GptSampler {
 public:
-    bool load(GgufModel& gguf, const std::string& model_path,
-              const std::string& tokenizer_path, ComputeBackend* backend = nullptr,
-              std::string* err = nullptr);
+    bool load(GgufModel& gguf, const std::string& model_path, const std::string& tokenizer_path,
+              ComputeBackend* backend = nullptr, std::string* err = nullptr);
     bool sample(const std::string& text, const IndexTtsConfig& cfg,
-                const ReferenceConditioning& ref, SamplerOutput* out,
-                std::string* err = nullptr);
+                const ReferenceConditioning& ref, SamplerOutput* out, std::string* err = nullptr);
 
 private:
     IndexTtsGpt gpt_;
@@ -89,8 +87,7 @@ public:
     bool load(GgufModel& gguf, ComputeBackend* backend, IndexTtsS2mel* s2mel,
               std::string* err = nullptr);
     bool decode(const SamplerOutput& codes, const ReferenceConditioning& ref,
-                const IndexTtsConfig& cfg, std::vector<float>* mel,
-                std::string* err = nullptr);
+                const IndexTtsConfig& cfg, std::vector<float>* mel, std::string* err = nullptr);
 
 private:
     IndexTtsCodec codec_;

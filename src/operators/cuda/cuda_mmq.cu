@@ -33,10 +33,8 @@ namespace cuda {
 // For D2S6 layout: fp16 d pair + fp16 partial sums (Q2_K only, unchanged).
 
 template <mmq_q8_1_ds_layout ds_layout>
-static __global__ void quantize_q8_1_mmq_kernel(
-    const float* __restrict__ x, void* __restrict__ vy,
-    int K, int M, int K_padded)
-{
+static __global__ void quantize_q8_1_mmq_kernel(const float* __restrict__ x, void* __restrict__ vy,
+                                                int K, int M, int K_padded) {
     // Each thread processes 4 consecutive values. Threads beyond K_padded (the
     // tail block when K_padded % 256 == 128) participate in the group reduce
     // with zero values but never write — an early return here would leave the
@@ -50,7 +48,7 @@ static __global__ void quantize_q8_1_mmq_kernel(
     block_q8_1_mmq* y = (block_q8_1_mmq*)vy;
 
     const int64_t k_block = i0 / MMQ_QK8_1_MMQ;  // Which MMQ block
-    const int64_t iqs     = i0 % MMQ_QK8_1_MMQ;  // Offset within MMQ block
+    const int64_t iqs = i0 % MMQ_QK8_1_MMQ;      // Offset within MMQ block
 
     // Load 4 floats
     float4 xi = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -184,10 +182,8 @@ static __global__ void quantize_q8_1_mmq_kernel(
 // Q8_1_mmq quantization launch wrapper
 // ============================================================================
 
-static void launch_quantize_q8_1_mmq(
-    const float* x, void* vy, int K, int M, mmq_q8_1_ds_layout ds_layout,
-    cudaStream_t stream)
-{
+static void launch_quantize_q8_1_mmq(const float* x, void* vy, int K, int M,
+                                     mmq_q8_1_ds_layout ds_layout, cudaStream_t stream) {
     // Pad K to multiple of MMQ_QK8_1_MMQ (128)
     int K_padded = (K + MMQ_QK8_1_MMQ - 1) / MMQ_QK8_1_MMQ * MMQ_QK8_1_MMQ;
 
@@ -217,11 +213,10 @@ static void launch_quantize_q8_1_mmq(
 // ---- Q3_K × Q8_1_mmq (D4 layout) ----
 // Q3_K: 2-bit packed values, 4 values per int32
 // Q8_1_mmq D4: 4 float scales
-static __device__ __forceinline__ float vec_dot_q3_K_q8_1_mmq(
-    const int* __restrict__ v, const int* __restrict__ u,
-    const int8_t* __restrict__ scales,
-    const float& d3, const float& d8)
-{
+static __device__ __forceinline__ float vec_dot_q3_K_q8_1_mmq(const int* __restrict__ v,
+                                                              const int* __restrict__ u,
+                                                              const int8_t* __restrict__ scales,
+                                                              const float& d3, const float& d8) {
     int sumi = 0;
 
 #pragma unroll
@@ -241,10 +236,8 @@ static __device__ __forceinline__ float vec_dot_q3_K_q8_1_mmq(
 // Q4_K: 4-bit values, extracted via shift+mask
 // Q8_1_mmq DS4: 4 float2 (d, s) pairs
 static __device__ __forceinline__ float vec_dot_q4_K_q8_1_mmq(
-    const int* __restrict__ v, const int* __restrict__ u,
-    const uint8_t* __restrict__ sc, const uint8_t* __restrict__ m,
-    const half2& dm4, const float2* __restrict__ ds8)
-{
+    const int* __restrict__ v, const int* __restrict__ u, const uint8_t* __restrict__ sc,
+    const uint8_t* __restrict__ m, const half2& dm4, const float2* __restrict__ ds8) {
     float sumf_d = 0.0f;
     float sumf_m = 0.0f;
 
@@ -268,10 +261,8 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1_mmq(
 // Q5_K: 5-bit values stored as separate high/low nibbles
 // Q8_1_mmq DS4: 4 float2 (d, s) pairs
 static __device__ __forceinline__ float vec_dot_q5_K_q8_1_mmq(
-    const int* __restrict__ v, const int* __restrict__ u,
-    const uint8_t* __restrict__ sc, const uint8_t* __restrict__ m,
-    const half2& dm5, const float2* __restrict__ ds8)
-{
+    const int* __restrict__ v, const int* __restrict__ u, const uint8_t* __restrict__ sc,
+    const uint8_t* __restrict__ m, const half2& dm5, const float2* __restrict__ ds8) {
     float sumf_d = 0.0f;
     float sumf_m = 0.0f;
 
@@ -294,10 +285,10 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_mmq(
 // ---- Q4_0 × Q8_1_mmq (DS4 layout) ----
 // Q4_0: raw packed 4-bit values (NOT split into lo/hi — vec_dot extracts inline)
 // Q8_1_mmq DS4: 4 float2 (d, s) pairs
-static __device__ __forceinline__ float vec_dot_q4_0_q8_1_mmq(
-    const int* __restrict__ v, const int* __restrict__ u,
-    const float& d4, const float2* __restrict__ ds8)
-{
+static __device__ __forceinline__ float vec_dot_q4_0_q8_1_mmq(const int* __restrict__ v,
+                                                              const int* __restrict__ u,
+                                                              const float& d4,
+                                                              const float2* __restrict__ ds8) {
     int sumi = 0;
 #pragma unroll
     for (int i = 0; i < VDR_Q4_0_Q8_1_MMQ; ++i) {
@@ -315,10 +306,10 @@ static __device__ __forceinline__ float vec_dot_q4_0_q8_1_mmq(
 // Q8_1_mmq DS4: 4 float2 (d, s) pairs. Unlike Q4_0 there is no value bias, so
 // the dot is a straight 8-way dp4a and ds.y (the activation sum) is unused —
 // the same arithmetic as the decode-path vec_dot_q8_0_q8_1.
-static __device__ __forceinline__ float vec_dot_q8_0_q8_1_mmq(
-    const int* __restrict__ v, const int* __restrict__ u,
-    const float& d, const float2* __restrict__ ds8)
-{
+static __device__ __forceinline__ float vec_dot_q8_0_q8_1_mmq(const int* __restrict__ v,
+                                                              const int* __restrict__ u,
+                                                              const float& d,
+                                                              const float2* __restrict__ ds8) {
     int sumi = 0;
 #pragma unroll
     for (int i = 0; i < MMQ_QI8_0; ++i) {
@@ -331,10 +322,11 @@ static __device__ __forceinline__ float vec_dot_q8_0_q8_1_mmq(
 // ---- Q6_K × Q8_1_mmq (D4 layout) ----
 // Q6_K: unpacked 6-bit values (via __vsubss4), int8 scales, float d
 // Q8_1_mmq D4: 4 float scales
-static __device__ __forceinline__ float vec_dot_q6_K_q8_1_mmq(
-    const int* __restrict__ v, const int* __restrict__ u,
-    const int8_t* __restrict__ sc, const float& d6, const float* __restrict__ d8)
-{
+static __device__ __forceinline__ float vec_dot_q6_K_q8_1_mmq(const int* __restrict__ v,
+                                                              const int* __restrict__ u,
+                                                              const int8_t* __restrict__ sc,
+                                                              const float& d6,
+                                                              const float* __restrict__ d8) {
     float sumf_d = 0.0f;
     const int sc_packed = get_int_b4(sc, 0);
     const int8_t* sc_reg = (const int8_t*)&sc_packed;
@@ -355,10 +347,11 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1_mmq(
 // ---- Q2_K × Q8_1_mmq (D2S6 layout) ----
 // Q2_K: 2-bit packed values, half2 pre-multiplied d*scale pairs
 // Q8_1_mmq D2S6: 2 half d + 6 half partial sums
-static __device__ __forceinline__ float vec_dot_q2_K_q8_1_impl_mmq(
-    const int* __restrict__ v, const int* __restrict__ u,
-    const half2* __restrict__ dm2, const float& d8, const half2* __restrict__ s8)
-{
+static __device__ __forceinline__ float vec_dot_q2_K_q8_1_impl_mmq(const int* __restrict__ v,
+                                                                   const int* __restrict__ u,
+                                                                   const half2* __restrict__ dm2,
+                                                                   const float& d8,
+                                                                   const half2* __restrict__ s8) {
     (void)s8;  // exact integer path: the min term uses sum(u) computed here
                // rather than llama.cpp's pre-quant float partial sums (D2S6),
                // which our quantizer does not need to reproduce.
@@ -410,14 +403,13 @@ static __device__ __forceinline__ int unpack_scales_q45_K(const int* scales, int
 //   x_df: I floats — dequant scales (d * scale - 32)
 //   x_sc: I*(MMQ_TILE_NE_K/8) + I/8 ints — sign masks
 template <int I, int nwarps>
-static __device__ __forceinline__ void load_tiles_q3_K(
-    const uint8_t* __restrict__ q_weight, int* __restrict__ x_tile,
-    int n_start, int kbx0, int K, int N, int num_blocks_row)
-{
+static __device__ __forceinline__ void load_tiles_q3_K(const uint8_t* __restrict__ q_weight,
+                                                       int* __restrict__ x_tile, int n_start,
+                                                       int kbx0, int K, int N, int num_blocks_row) {
     constexpr auto txs = mmq_txs_q3_k<I>();
-    int*   x_qs = x_tile;
+    int* x_qs = x_tile;
     float* x_df = (float*)(x_qs + txs.qs);
-    int*   x_sc = (int*)(x_df + txs.dm);
+    int* x_sc = (int*)(x_df + txs.dm);
 
     constexpr int warp_size = 32;
     const int lane = threadIdx.x;
@@ -437,9 +429,11 @@ static __device__ __forceinline__ void load_tiles_q3_K(
 #pragma unroll
     for (int i0 = 0; i0 < I; i0 += nrows * nwarps) {
         int i = i0 + (nrows == 1 ? threadIdx.y : threadIdx.y * nrows + lane / threads_per_row);
-        if (i >= I) break;
+        if (i >= I)
+            break;
         int n = n_start + i;
-        if (n >= N) i = min(i, N - n_start - 1);  // clamp for bounds
+        if (n >= N)
+            i = min(i, N - n_start - 1);  // clamp for bounds
 
         const uint8_t* w_row = q_weight + (size_t)n * num_blocks_row * 110;
         const uint8_t* block_ptr = w_row + kbx0 * 110;
@@ -469,7 +463,8 @@ static __device__ __forceinline__ void load_tiles_q3_K(
 #pragma unroll
         for (int i0 = 0; i0 < I; i0 += nwarps) {
             const int i = (i0 + threadIdx.y) % I;
-            if (lane != lane0) continue;
+            if (lane != lane0)
+                continue;
             const int n = n_start + min(i, N - n_start - 1);
 
             const uint8_t* w_row = q_weight + (size_t)n * num_blocks_row * 110;
@@ -520,28 +515,29 @@ static __device__ __forceinline__ void load_tiles_q3_K(
 //   x_dm: I half2 — scale/min pairs
 //   x_sc: I*(MMQ_TILE_NE_K/8) + I/8 ints — unpacked scales
 template <int I, int nwarps>
-static __device__ __forceinline__ void load_tiles_q4_K(
-    const uint8_t* __restrict__ q_weight, int* __restrict__ x_tile,
-    int n_start, int kbx0, int K, int N, int num_blocks_row)
-{
+static __device__ __forceinline__ void load_tiles_q4_K(const uint8_t* __restrict__ q_weight,
+                                                       int* __restrict__ x_tile, int n_start,
+                                                       int kbx0, int K, int N, int num_blocks_row) {
     constexpr auto txs = mmq_txs_q4_k<I>();
-    int*   x_qs = x_tile;
+    int* x_qs = x_tile;
     half2* x_dm = (half2*)(x_qs + txs.qs);
-    int*   x_sc = (int*)(x_dm + txs.dm);
+    int* x_sc = (int*)(x_dm + txs.dm);
 
     constexpr int warp_size = 32;
     const int lane = threadIdx.x;
 
     // Load quantized values (4-bit packed)
     constexpr int threads_per_row = MMQ_ITER_K / (4 * GEMV_QR4_K);  // 256/(4*2) = 32
-    constexpr int nrows = warp_size / threads_per_row;  // 32/32 = 1
+    constexpr int nrows = warp_size / threads_per_row;              // 32/32 = 1
 
 #pragma unroll
     for (int i0 = 0; i0 < I; i0 += nrows * nwarps) {
         int i = i0 + (nrows == 1 ? threadIdx.y : threadIdx.y * nrows + lane / threads_per_row);
-        if (i >= I) break;
+        if (i >= I)
+            break;
         int n = n_start + i;
-        if (n >= N) i = min(i, N - n_start - 1);
+        if (n >= N)
+            i = min(i, N - n_start - 1);
 
         const uint8_t* w_row = q_weight + (size_t)n * num_blocks_row * 144;
         const uint8_t* block_ptr = w_row + kbx0 * 144;
@@ -596,14 +592,13 @@ static __device__ __forceinline__ void load_tiles_q4_K(
 //   x_dm: I half2 — scale/min pairs
 //   x_sc: I*(MMQ_TILE_NE_K/8) + I/8 ints — unpacked scales
 template <int I, int nwarps>
-static __device__ __forceinline__ void load_tiles_q5_K(
-    const uint8_t* __restrict__ q_weight, int* __restrict__ x_tile,
-    int n_start, int kbx0, int K, int N, int num_blocks_row)
-{
+static __device__ __forceinline__ void load_tiles_q5_K(const uint8_t* __restrict__ q_weight,
+                                                       int* __restrict__ x_tile, int n_start,
+                                                       int kbx0, int K, int N, int num_blocks_row) {
     constexpr auto txs = mmq_txs_q5_k<I>();
-    int*   x_qs = x_tile;
+    int* x_qs = x_tile;
     half2* x_dm = (half2*)(x_qs + txs.qs);
-    int*   x_sc = (int*)(x_dm + txs.dm);
+    int* x_sc = (int*)(x_dm + txs.dm);
 
     constexpr int warp_size = 32;
     const int lane = threadIdx.x;
@@ -615,9 +610,11 @@ static __device__ __forceinline__ void load_tiles_q5_K(
 #pragma unroll
     for (int i0 = 0; i0 < I; i0 += nrows * nwarps) {
         int i = i0 + (nrows == 1 ? threadIdx.y : threadIdx.y * nrows + lane / threads_per_row);
-        if (i >= I) break;
+        if (i >= I)
+            break;
         int n = n_start + i;
-        if (n >= N) i = min(i, N - n_start - 1);
+        if (n >= N)
+            i = min(i, N - n_start - 1);
 
         const uint8_t* w_row = q_weight + (size_t)n * num_blocks_row * 176;
         const uint8_t* block_ptr = w_row + kbx0 * 176;
@@ -684,12 +681,11 @@ static __device__ __forceinline__ void load_tiles_q5_K(
 //   x_qs: I*(MMQ_TILE_NE_K + 1) ints — raw packed 4-bit values
 //   x_df: I*(MMQ_TILE_NE_K/MMQ_QI4_0) + I/MMQ_QI4_0 floats — one scale per Q4_0 block
 template <int I, int nwarps>
-static __device__ __forceinline__ void load_tiles_q4_0(
-    const uint8_t* __restrict__ q_weight, int* __restrict__ x_tile,
-    int n_start, int kbx0, int K, int N, int num_blocks_row)
-{
+static __device__ __forceinline__ void load_tiles_q4_0(const uint8_t* __restrict__ q_weight,
+                                                       int* __restrict__ x_tile, int n_start,
+                                                       int kbx0, int K, int N, int num_blocks_row) {
     constexpr auto txs = mmq_txs_q4_0<I>();
-    int*   x_qs = x_tile;
+    int* x_qs = x_tile;
     float* x_df = (float*)(x_qs + txs.qs);
 
     constexpr int warp_size = 32;
@@ -703,29 +699,31 @@ static __device__ __forceinline__ void load_tiles_q4_0(
     // Layout produced:
     //   x_qs[i*33 + txi]          : raw packed nibbles, txi = kbx*4 + kqsx
     //   x_df[i*8 + i/4 + kbxd]    : one fp32 d per block (padded dm region)
-    constexpr int threads_per_row = MMQ_ITER_K / (4 * MMQ_QR4_0);   // 32
-    constexpr int nrows = warp_size / threads_per_row;              // 1
+    constexpr int threads_per_row = MMQ_ITER_K / (4 * MMQ_QR4_0);  // 32
+    constexpr int nrows = warp_size / threads_per_row;             // 1
 
 #pragma unroll
     for (int i0 = 0; i0 < I; i0 += nrows * nwarps) {
         int i = i0 + (nrows == 1 ? threadIdx.y : threadIdx.y * nrows + lane / threads_per_row);
-        if (i >= I) break;
+        if (i >= I)
+            break;
         int n = n_start + i;
-        if (n >= N) i = min(i, N - n_start - 1);
+        if (n >= N)
+            i = min(i, N - n_start - 1);
 
         const uint8_t* w_row = q_weight + (size_t)n * num_blocks_row * 18;
 
         const int txi = lane % threads_per_row;
-        const int kbx = txi / MMQ_QI4_0;    // block within the window (0..7)
-        const int kqsx = txi % MMQ_QI4_0;   // int within the block's qs[16]
+        const int kbx = txi / MMQ_QI4_0;   // block within the window (0..7)
+        const int kqsx = txi % MMQ_QI4_0;  // int within the block's qs[16]
 
         const uint8_t* blk = w_row + (size_t)(kbx0 * 8 + kbx) * 18 + 2;
         x_qs[i * (MMQ_TILE_NE_K + 1) + txi] = get_int_b2(blk, kqsx);
     }
 
     // One float scale per q4_0 block
-    constexpr int blocks_per_tile_x_row = MMQ_TILE_NE_K / MMQ_QI4_0;   // 8
-    constexpr int rows_per_warp = warp_size / blocks_per_tile_x_row;   // 4
+    constexpr int blocks_per_tile_x_row = MMQ_TILE_NE_K / MMQ_QI4_0;  // 8
+    constexpr int rows_per_warp = warp_size / blocks_per_tile_x_row;  // 4
 #pragma unroll
     for (int i0 = 0; i0 < I; i0 += nwarps * rows_per_warp) {
         int i = (i0 + threadIdx.y * rows_per_warp + lane / blocks_per_tile_x_row) % I;
@@ -752,12 +750,11 @@ static __device__ __forceinline__ void load_tiles_q4_0(
 //   x_qs[i*65 + txi]          : raw int8 packed 4-per-int, txi = 8*kbx + kqsx
 //   x_df[i*8 + i/8 + kbxd]    : one fp32 d per block (padded dm region)
 template <int I, int nwarps>
-static __device__ __forceinline__ void load_tiles_q8_0(
-    const uint8_t* __restrict__ q_weight, int* __restrict__ x_tile,
-    int n_start, int kbx0, int K, int N, int num_blocks_row)
-{
+static __device__ __forceinline__ void load_tiles_q8_0(const uint8_t* __restrict__ q_weight,
+                                                       int* __restrict__ x_tile, int n_start,
+                                                       int kbx0, int K, int N, int num_blocks_row) {
     constexpr auto txs = mmq_txs_q8_0<I>();
-    int*   x_qs = x_tile;
+    int* x_qs = x_tile;
     float* x_df = (float*)(x_qs + txs.qs);
 
     constexpr int warp_size = 32;
@@ -765,23 +762,25 @@ static __device__ __forceinline__ void load_tiles_q8_0(
 
     // 8 ints per 32-elem block -> 64 ints per 256-elem window row; with 32
     // lanes per row each lane stores two consecutive ints.
-    constexpr int qs_per_block = MMQ_QI8_0;                     // 8
-    constexpr int qs_per_row = 8 * MMQ_QI8_0;                   // 64
-    constexpr int qs_per_row_stride = qs_per_row + 1;           // padded 65
+    constexpr int qs_per_block = MMQ_QI8_0;            // 8
+    constexpr int qs_per_row = 8 * MMQ_QI8_0;          // 64
+    constexpr int qs_per_row_stride = qs_per_row + 1;  // padded 65
 #pragma unroll
     for (int i0 = 0; i0 < I; i0 += nwarps) {
         int i = i0 + threadIdx.y;
-        if (i >= I) break;
+        if (i >= I)
+            break;
         int n = n_start + i;
-        if (n >= N) i = min(i, N - n_start - 1);
+        if (n >= N)
+            i = min(i, N - n_start - 1);
 
         const uint8_t* w_row = q_weight + (size_t)n * num_blocks_row * 34;
 
 #pragma unroll
         for (int t = 0; t < qs_per_row / warp_size; ++t) {
             const int txi = lane + t * warp_size;
-            const int kbx  = txi / qs_per_block;   // block within the window (0..7)
-            const int kqsx = txi % qs_per_block;   // int within the block's qs[32]
+            const int kbx = txi / qs_per_block;   // block within the window (0..7)
+            const int kqsx = txi % qs_per_block;  // int within the block's qs[32]
 
             const uint8_t* blk = w_row + (size_t)(kbx0 * 8 + kbx) * 34 + 2;
             x_qs[i * qs_per_row_stride + txi] = get_int_b2(blk, kqsx);
@@ -790,7 +789,7 @@ static __device__ __forceinline__ void load_tiles_q8_0(
 
     // One float scale per Q8_0 block (8 per window row, one per 32 values)
     constexpr int blocks_per_tile_x_row = 8;
-    constexpr int rows_per_warp = warp_size / blocks_per_tile_x_row;   // 4
+    constexpr int rows_per_warp = warp_size / blocks_per_tile_x_row;  // 4
 #pragma unroll
     for (int i0 = 0; i0 < I; i0 += nwarps * rows_per_warp) {
         int i = (i0 + threadIdx.y * rows_per_warp + lane / blocks_per_tile_x_row) % I;
@@ -814,14 +813,13 @@ static __device__ __forceinline__ void load_tiles_q8_0(
 //   x_df: I*MMQ_TILE_NE_K/QI6_K floats — one float d per Q6_K block
 //   x_sc: I*(MMQ_TILE_NE_K/8) + I/8 ints — scale bytes
 template <int I, int nwarps>
-static __device__ __forceinline__ void load_tiles_q6_K(
-    const uint8_t* __restrict__ q_weight, int* __restrict__ x_tile,
-    int n_start, int kbx0, int K, int N, int num_blocks_row)
-{
+static __device__ __forceinline__ void load_tiles_q6_K(const uint8_t* __restrict__ q_weight,
+                                                       int* __restrict__ x_tile, int n_start,
+                                                       int kbx0, int K, int N, int num_blocks_row) {
     constexpr auto txs = mmq_txs_q6_k<I>();
-    int*   x_qs = x_tile;
+    int* x_qs = x_tile;
     float* x_df = (float*)(x_qs + txs.qs);
-    int*   x_sc = (int*)(x_df + txs.dm);
+    int* x_sc = (int*)(x_df + txs.dm);
 
     constexpr int warp_size = 32;
     const int lane = threadIdx.x;
@@ -832,9 +830,11 @@ static __device__ __forceinline__ void load_tiles_q6_K(
 #pragma unroll
     for (int i0 = 0; i0 < I; i0 += nrows * nwarps) {
         int i = i0 + (nrows == 1 ? threadIdx.y : threadIdx.y * nrows + lane / threads_per_row);
-        if (i >= I) break;
+        if (i >= I)
+            break;
         int n = n_start + i;
-        if (n >= N) i = min(i, N - n_start - 1);
+        if (n >= N)
+            i = min(i, N - n_start - 1);
 
         const uint8_t* w_row = q_weight + (size_t)n * num_blocks_row * 210;
         const uint8_t* block_ptr = w_row + kbx0 * 210;
@@ -844,7 +844,8 @@ static __device__ __forceinline__ void load_tiles_q6_K(
         const int ql = get_int_b2(block_ptr, txi);
         const int ql0 = (ql >> 0) & 0x0F0F0F0F;
         const int ql1 = (ql >> 4) & 0x0F0F0F0F;
-        const int qh = get_int_b2(block_ptr + 128, (GEMV_QI6_K / 4) * (txi / (GEMV_QI6_K / 2)) + txi % (GEMV_QI6_K / 4));
+        const int qh = get_int_b2(
+            block_ptr + 128, (GEMV_QI6_K / 4) * (txi / (GEMV_QI6_K / 2)) + txi % (GEMV_QI6_K / 4));
         const int qh0 = ((qh >> ((txi & 0x08) >> 2)) << 4) & 0x30303030;
         const int qh1 = (qh >> ((txi & 0x08) >> 2)) & 0x30303030;
         const int kq0 = 2 * txi - txi % (GEMV_QI6_K / 2) + 0;
@@ -864,7 +865,8 @@ static __device__ __forceinline__ void load_tiles_q6_K(
 
         uint16_t d_bits;
         memcpy(&d_bits, block_ptr + 208, 2);
-        x_df[i * (MMQ_TILE_NE_K / GEMV_QI6_K)] = __half2float(reinterpret_cast<const __half&>(d_bits));
+        x_df[i * (MMQ_TILE_NE_K / GEMV_QI6_K)] =
+            __half2float(reinterpret_cast<const __half&>(d_bits));
     }
 
     // Load scales (16 bytes at offset 192)
@@ -887,12 +889,11 @@ static __device__ __forceinline__ void load_tiles_q6_K(
 //   x_qs: I*(2*MMQ_TILE_NE_K + 1) ints — 2-bit packed values
 //   x_dm: I*(MMQ_TILE_NE_K + 1) half2 — pre-multiplied d*scale and dmin*(sc>>4)
 template <int I, int nwarps>
-static __device__ __forceinline__ void load_tiles_q2_K(
-    const uint8_t* __restrict__ q_weight, int* __restrict__ x_tile,
-    int n_start, int kbx0, int K, int N, int num_blocks_row)
-{
+static __device__ __forceinline__ void load_tiles_q2_K(const uint8_t* __restrict__ q_weight,
+                                                       int* __restrict__ x_tile, int n_start,
+                                                       int kbx0, int K, int N, int num_blocks_row) {
     constexpr auto txs = mmq_txs_q2_k<I>();
-    int*   x_qs = x_tile;
+    int* x_qs = x_tile;
     half2* x_dm = (half2*)(x_qs + txs.qs);
 
     constexpr int warp_size = 32;
@@ -905,9 +906,11 @@ static __device__ __forceinline__ void load_tiles_q2_K(
 #pragma unroll
     for (int i0 = 0; i0 < I; i0 += nrows * nwarps) {
         int i = i0 + (nrows == 1 ? threadIdx.y : threadIdx.y * nrows + lane / threads_per_row);
-        if (i >= I) break;
+        if (i >= I)
+            break;
         int n = n_start + i;
-        if (n >= N) i = min(i, N - n_start - 1);
+        if (n >= N)
+            i = min(i, N - n_start - 1);
 
         const uint8_t* w_row = q_weight + (size_t)n * num_blocks_row * 84;
         const uint8_t* block_ptr = w_row + kbx0 * 84;
@@ -927,9 +930,8 @@ static __device__ __forceinline__ void load_tiles_q2_K(
         const int sc_m = block_ptr[kqsx];  // scales at offset 0
         const float2 bxi_dmf =
             __half22float2(*reinterpret_cast<const half2*>(block_ptr + 80));  // d,dmin @80
-        const half2 x_dm_ik = make_half2(
-            __float2half(bxi_dmf.x * (sc_m & 0x0F)),
-            __float2half(bxi_dmf.y * (sc_m >> 4)));
+        const half2 x_dm_ik = make_half2(__float2half(bxi_dmf.x * (sc_m & 0x0F)),
+                                         __float2half(bxi_dmf.y * (sc_m >> 4)));
         x_dm[i * (MMQ_TILE_NE_K + 1) + kqsx] = x_dm_ik;
     }
 }
@@ -951,11 +953,10 @@ static __device__ __forceinline__ void load_tiles_q2_K(
 
 template <DataType DT, int I, int J>
 __global__ void mul_mat_q_kernel(
-    const uint8_t* __restrict__ q_weight,   // [N, K] quantized weight
-    const int*     __restrict__ q_act_mmq,  // [M, K/128] block_q8_1_mmq as int*
-    float*         __restrict__ out,         // [M, N] output
-    int M, int K, int N, int num_blocks_row, int K_padded)
-{
+    const uint8_t* __restrict__ q_weight,  // [N, K] quantized weight
+    const int* __restrict__ q_act_mmq,     // [M, K/128] block_q8_1_mmq as int*
+    float* __restrict__ out,               // [M, N] output
+    int M, int K, int N, int num_blocks_row, int K_padded) {
     constexpr int warp_size = 32;
     constexpr int nwarps = MMQ_NWARPS;
 
@@ -966,16 +967,17 @@ __global__ void mul_mat_q_kernel(
     const int n_start = n_tile * I;
     const int m_start = m_tile * J;
 
-    if (n_start >= N || m_start >= M) return;
+    if (n_start >= N || m_start >= M)
+        return;
 
     // Compute shared memory sizes
-    constexpr auto txs = (DT == DataType::Q3_K)  ? mmq_txs_q3_k<I>() :
-                         (DT == DataType::Q4_K)  ? mmq_txs_q4_k<I>() :
-                         (DT == DataType::Q5_K)  ? mmq_txs_q5_k<I>() :
-                         (DT == DataType::Q4_0)  ? mmq_txs_q4_0<I>() :
-                         (DT == DataType::Q8_0)  ? mmq_txs_q8_0<I>() :
-                         (DT == DataType::Q6_K)  ? mmq_txs_q6_k<I>() :
-                                                    mmq_txs_q2_k<I>();
+    constexpr auto txs = (DT == DataType::Q3_K)   ? mmq_txs_q3_k<I>()
+                         : (DT == DataType::Q4_K) ? mmq_txs_q4_k<I>()
+                         : (DT == DataType::Q5_K) ? mmq_txs_q5_k<I>()
+                         : (DT == DataType::Q4_0) ? mmq_txs_q4_0<I>()
+                         : (DT == DataType::Q8_0) ? mmq_txs_q8_0<I>()
+                         : (DT == DataType::Q6_K) ? mmq_txs_q6_k<I>()
+                                                  : mmq_txs_q2_k<I>();
     constexpr int tile_x_ints = txs.qs + txs.dm + txs.sc;
 
     // Shared memory
@@ -988,8 +990,9 @@ __global__ void mul_mat_q_kernel(
     const int warp = threadIdx.y;
 
     // Number of K-blocks (each MMQ_ITER_K = 256 K-elements)
-    constexpr int BE = (DT == DataType::Q3_K) ? 256 :
-                       (DT == DataType::Q4_K) ? 256 : 256;  // All K-types use 256
+    constexpr int BE = (DT == DataType::Q3_K)   ? 256
+                       : (DT == DataType::Q4_K) ? 256
+                                                : 256;  // All K-types use 256
     const int num_k_blocks = (K + BE - 1) / BE;
 
     // Accumulator: each warp accumulates for J/nwarps activation rows
@@ -1044,9 +1047,8 @@ __global__ void mul_mat_q_kernel(
                     // and 2*kb+1 in the reload below. The old `kb` indexing
                     // advanced the activation stream at half the weight rate,
                     // so everything past the first super-block was garbage.
-                    const int* by0 = q_act_mmq +
-                        (int64_t)m * num_mmq_blocks_per_row * sz +
-                        (int64_t)(2 * kb) * sz;
+                    const int* by0 = q_act_mmq + (int64_t)m * num_mmq_blocks_per_row * sz +
+                                     (int64_t)(2 * kb) * sz;
                     tile_y[l] = by0[k];
                 } else {
                     tile_y[l] = 0;
@@ -1060,13 +1062,13 @@ __global__ void mul_mat_q_kernel(
         // For Q3_K (D4 layout):
         if (DT == DataType::Q3_K) {
             constexpr auto txs_q3k = mmq_txs_q3_k<I>();
-            const int*   x_qs = tile_x;
+            const int* x_qs = tile_x;
             const float* x_df = (const float*)(x_qs + txs_q3k.qs);
-            const int*   x_sc = (const int*)(x_df + txs_q3k.dm);
+            const int* x_sc = (const int*)(x_df + txs_q3k.dm);
 
             // tile_y access: y_df = first 4 floats, y_qs = next 32 ints
             const float* y_df = (const float*)tile_y;
-            const int*   y_qs = (const int*)(y_df + 8);
+            const int* y_qs = (const int*)(y_df + 8);
 
             // Process VDR sub-tiles within the 32 K-elements
             for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += GEMV_QR3_K * VDR_Q3_K_Q8_1_MMQ) {
@@ -1075,23 +1077,23 @@ __global__ void mul_mat_q_kernel(
 #pragma unroll
                 for (int j0 = 0; j0 < J; j0 += nwarps) {
                     int j = j0 + warp;
-                    if (m_start + j >= M) continue;
+                    if (m_start + j >= M)
+                        continue;
 
 #pragma unroll
                     for (int i0 = 0; i0 < I; i0 += warp_size) {
                         int i = i0 + lane;
-                        if (n_start + i >= N) continue;
+                        if (n_start + i >= N)
+                            continue;
 
-                        const int8_t* scales_p = (const int8_t*)(x_sc + i * (MMQ_TILE_NE_K / 8) + i / 8) + k0 / 4;
-            const int8_t* scales = scales_p;
+                        const int8_t* scales_p =
+                            (const int8_t*)(x_sc + i * (MMQ_TILE_NE_K / 8) + i / 8) + k0 / 4;
+                        const int8_t* scales = scales_p;
 
                         sum[(j0 / nwarps) * (I / warp_size) + i0 / warp_size] +=
-                            vec_dot_q3_K_q8_1_mmq(
-                                &x_qs[i * (2 * MMQ_TILE_NE_K + 1) + k0],
-                                &y_qs[j * MMQ_TILE_Y_K + k01],
-                                scales,
-                                x_df[i],
-                                y_df[j * MMQ_TILE_Y_K + k01 / GEMV_QI8_1]);
+                            vec_dot_q3_K_q8_1_mmq(&x_qs[i * (2 * MMQ_TILE_NE_K + 1) + k0],
+                                                  &y_qs[j * MMQ_TILE_Y_K + k01], scales, x_df[i],
+                                                  y_df[j * MMQ_TILE_Y_K + k01 / GEMV_QI8_1]);
                     }
                 }
             }
@@ -1099,12 +1101,12 @@ __global__ void mul_mat_q_kernel(
         // For Q4_K (DS4 layout):
         else if (DT == DataType::Q4_K) {
             constexpr auto txs_q4k = mmq_txs_q4_k<I>();
-            const int*   x_qs = tile_x;
+            const int* x_qs = tile_x;
             const half2* x_dm = (const half2*)(x_qs + txs_q4k.qs);
-            const int*   x_sc = (const int*)(x_dm + txs_q4k.dm);
+            const int* x_sc = (const int*)(x_dm + txs_q4k.dm);
 
             const float2* y_ds = (const float2*)tile_y;
-            const int*   y_qs = (const int*)(y_ds + 4);
+            const int* y_qs = (const int*)(y_ds + 4);
 
             for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += GEMV_QR4_K * VDR_Q4_K_Q8_1_MMQ) {
                 int k0 = k01;
@@ -1112,22 +1114,24 @@ __global__ void mul_mat_q_kernel(
 #pragma unroll
                 for (int j0 = 0; j0 < J; j0 += nwarps) {
                     int j = j0 + warp;
-                    if (m_start + j >= M) continue;
+                    if (m_start + j >= M)
+                        continue;
 
 #pragma unroll
                     for (int i0 = 0; i0 < I; i0 += warp_size) {
                         int i = i0 + lane;
-                        if (n_start + i >= N) continue;
+                        if (n_start + i >= N)
+                            continue;
 
-                        const uint8_t* sc = (const uint8_t*)(&x_sc[i * (MMQ_TILE_NE_K / 8) + i / 8 + k0 / 32]) + 2 * (k01 / 16);
+                        const uint8_t* sc =
+                            (const uint8_t*)(&x_sc[i * (MMQ_TILE_NE_K / 8) + i / 8 + k0 / 32]) +
+                            2 * (k01 / 16);
 
                         sum[(j0 / nwarps) * (I / warp_size) + i0 / warp_size] +=
-                            vec_dot_q4_K_q8_1_mmq(
-                                &x_qs[i * (MMQ_TILE_NE_K + 1) + k0 / 2],
-                                &y_qs[j * MMQ_TILE_Y_K + k01],
-                                sc, sc + 8,
-                                x_dm[i],
-                                &y_ds[j * (MMQ_TILE_Y_K / 2) + k01 / GEMV_QI8_1]);
+                            vec_dot_q4_K_q8_1_mmq(&x_qs[i * (MMQ_TILE_NE_K + 1) + k0 / 2],
+                                                  &y_qs[j * MMQ_TILE_Y_K + k01], sc, sc + 8,
+                                                  x_dm[i],
+                                                  &y_ds[j * (MMQ_TILE_Y_K / 2) + k01 / GEMV_QI8_1]);
                     }
                 }
             }
@@ -1135,12 +1139,12 @@ __global__ void mul_mat_q_kernel(
         // For Q5_K (DS4 layout):
         else if (DT == DataType::Q5_K) {
             constexpr auto txs_q5k = mmq_txs_q5_k<I>();
-            const int*   x_qs = tile_x;
+            const int* x_qs = tile_x;
             const half2* x_dm = (const half2*)(x_qs + txs_q5k.qs);
-            const int*   x_sc = (const int*)(x_dm + txs_q5k.dm);
+            const int* x_sc = (const int*)(x_dm + txs_q5k.dm);
 
             const float2* y_ds = (const float2*)tile_y;
-            const int*   y_qs = (const int*)(y_ds + 4);
+            const int* y_qs = (const int*)(y_ds + 4);
 
             for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += GEMV_QR5_K * VDR_Q5_K_Q8_1_MMQ) {
                 int k0 = k01;
@@ -1148,22 +1152,24 @@ __global__ void mul_mat_q_kernel(
 #pragma unroll
                 for (int j0 = 0; j0 < J; j0 += nwarps) {
                     int j = j0 + warp;
-                    if (m_start + j >= M) continue;
+                    if (m_start + j >= M)
+                        continue;
 
 #pragma unroll
                     for (int i0 = 0; i0 < I; i0 += warp_size) {
                         int i = i0 + lane;
-                        if (n_start + i >= N) continue;
+                        if (n_start + i >= N)
+                            continue;
 
-                        const uint8_t* sc = ((const uint8_t*)(&x_sc[i * (MMQ_TILE_NE_K / 8) + i / 8 + k0 / 32])) + 2 * (k01 / 16);
+                        const uint8_t* sc =
+                            ((const uint8_t*)(&x_sc[i * (MMQ_TILE_NE_K / 8) + i / 8 + k0 / 32])) +
+                            2 * (k01 / 16);
 
                         sum[(j0 / nwarps) * (I / warp_size) + i0 / warp_size] +=
-                            vec_dot_q5_K_q8_1_mmq(
-                                &x_qs[i * (2 * MMQ_TILE_NE_K + 1) + k0],
-                                &y_qs[j * MMQ_TILE_Y_K + k01],
-                                sc, sc + 8,
-                                x_dm[i],
-                                &y_ds[j * (MMQ_TILE_Y_K / 2) + k01 / GEMV_QI8_1]);
+                            vec_dot_q5_K_q8_1_mmq(&x_qs[i * (2 * MMQ_TILE_NE_K + 1) + k0],
+                                                  &y_qs[j * MMQ_TILE_Y_K + k01], sc, sc + 8,
+                                                  x_dm[i],
+                                                  &y_ds[j * (MMQ_TILE_Y_K / 2) + k01 / GEMV_QI8_1]);
                     }
                 }
             }
@@ -1171,11 +1177,11 @@ __global__ void mul_mat_q_kernel(
         // For Q4_0 (DS4 layout):
         else if (DT == DataType::Q4_0) {
             constexpr auto txs_q40 = mmq_txs_q4_0<I>();
-            const int*   x_qs = tile_x;
+            const int* x_qs = tile_x;
             const float* x_df = (const float*)(x_qs + txs_q40.qs);
 
             const float2* y_ds = (const float2*)tile_y;
-            const int*   y_qs = (const int*)(y_ds + 4);
+            const int* y_qs = (const int*)(y_ds + 4);
 
             for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += MMQ_QR4_0 * VDR_Q4_0_Q8_1_MMQ) {
                 // q4_0 packs e_l | e_{l+16}<<4 per byte, so the 32-element
@@ -1188,12 +1194,14 @@ __global__ void mul_mat_q_kernel(
 #pragma unroll
                 for (int j0 = 0; j0 < J; j0 += nwarps) {
                     int j = j0 + warp;
-                    if (m_start + j >= M) continue;
+                    if (m_start + j >= M)
+                        continue;
 
 #pragma unroll
                     for (int i0 = 0; i0 < I; i0 += warp_size) {
                         int i = i0 + lane;
-                        if (n_start + i >= N) continue;
+                        if (n_start + i >= N)
+                            continue;
 
                         int u[2 * VDR_Q4_0_Q8_1_MMQ];
 #pragma unroll
@@ -1204,8 +1212,7 @@ __global__ void mul_mat_q_kernel(
 
                         sum[(j0 / nwarps) * (I / warp_size) + i0 / warp_size] +=
                             vec_dot_q4_0_q8_1_mmq(
-                                &x_qs[i * (MMQ_TILE_NE_K + 1) + k0 / MMQ_QR4_0],
-                                u,
+                                &x_qs[i * (MMQ_TILE_NE_K + 1) + k0 / MMQ_QR4_0], u,
                                 x_df[i * (MMQ_TILE_NE_K / MMQ_QI4_0) + i / MMQ_QI4_0 +
                                      k0 / (MMQ_QR4_0 * MMQ_QI4_0)],
                                 &y_ds[j * (MMQ_TILE_Y_K / 2) + k01 / GEMV_QI8_1]);
@@ -1218,23 +1225,25 @@ __global__ void mul_mat_q_kernel(
         // bias/sum term (decode-identical arithmetic).
         else if (DT == DataType::Q8_0) {
             constexpr auto txs_q80 = mmq_txs_q8_0<I>();
-            const int*   x_qs = tile_x;
+            const int* x_qs = tile_x;
             const float* x_df = (const float*)(x_qs + txs_q80.qs);
 
             const float2* y_ds = (const float2*)tile_y;
-            const int*   y_qs = (const int*)(y_ds + 4);
+            const int* y_qs = (const int*)(y_ds + 4);
 
             for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += MMQ_QI8_0) {
                 const int k0 = k01;  // window int offset = 8 * window block
 #pragma unroll
                 for (int j0 = 0; j0 < J; j0 += nwarps) {
                     int j = j0 + warp;
-                    if (m_start + j >= M) continue;
+                    if (m_start + j >= M)
+                        continue;
 
 #pragma unroll
                     for (int i0 = 0; i0 < I; i0 += warp_size) {
                         int i = i0 + lane;
-                        if (n_start + i >= N) continue;
+                        if (n_start + i >= N)
+                            continue;
 
                         int u[MMQ_QI8_0];
 #pragma unroll
@@ -1243,11 +1252,9 @@ __global__ void mul_mat_q_kernel(
                         }
 
                         sum[(j0 / nwarps) * (I / warp_size) + i0 / warp_size] +=
-                            vec_dot_q8_0_q8_1_mmq(
-                                &x_qs[i * (2 * MMQ_TILE_NE_K + 1) + k0],
-                                u,
-                                x_df[i * 8 + i / MMQ_QI8_0 + k0 / MMQ_QI8_0],
-                                &y_ds[j * (MMQ_TILE_Y_K / 2) + k01 / GEMV_QI8_1]);
+                            vec_dot_q8_0_q8_1_mmq(&x_qs[i * (2 * MMQ_TILE_NE_K + 1) + k0], u,
+                                                  x_df[i * 8 + i / MMQ_QI8_0 + k0 / MMQ_QI8_0],
+                                                  &y_ds[j * (MMQ_TILE_Y_K / 2) + k01 / GEMV_QI8_1]);
                     }
                 }
             }
@@ -1255,33 +1262,34 @@ __global__ void mul_mat_q_kernel(
         // For Q6_K (D4 layout):
         else if (DT == DataType::Q6_K) {
             constexpr auto txs_q6k = mmq_txs_q6_k<I>();
-            const int*   x_qs = tile_x;
+            const int* x_qs = tile_x;
             const float* x_df = (const float*)(x_qs + txs_q6k.qs);
-            const int*   x_sc = (const int*)(x_df + txs_q6k.dm);
+            const int* x_sc = (const int*)(x_df + txs_q6k.dm);
 
             const float* y_df = (const float*)tile_y;
-            const int*   y_qs = (const int*)(y_df + 8);
+            const int* y_qs = (const int*)(y_df + 8);
 
             for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += GEMV_QR6_K * VDR_Q6_K_Q8_1_MMQ) {
 #pragma unroll
                 for (int j0 = 0; j0 < J; j0 += nwarps) {
                     int j = j0 + warp;
-                    if (m_start + j >= M) continue;
+                    if (m_start + j >= M)
+                        continue;
 
 #pragma unroll
                     for (int i0 = 0; i0 < I; i0 += warp_size) {
                         int i = i0 + lane;
-                        if (n_start + i >= N) continue;
+                        if (n_start + i >= N)
+                            continue;
 
-                        const int8_t* sc = (const int8_t*)(x_sc + i * (MMQ_TILE_NE_K / 8) + i / 8 + k01 / 16);
+                        const int8_t* sc =
+                            (const int8_t*)(x_sc + i * (MMQ_TILE_NE_K / 8) + i / 8 + k01 / 16);
 
                         sum[(j0 / nwarps) * (I / warp_size) + i0 / warp_size] +=
-                            vec_dot_q6_K_q8_1_mmq(
-                                &x_qs[i * (2 * MMQ_TILE_NE_K + 1) + k01],
-                                &y_qs[j * MMQ_TILE_Y_K + k01],
-                                sc,
-                                x_df[i * (MMQ_TILE_NE_K / GEMV_QI6_K)],
-                                &y_df[j * MMQ_TILE_Y_K + k01 / GEMV_QI8_1]);
+                            vec_dot_q6_K_q8_1_mmq(&x_qs[i * (2 * MMQ_TILE_NE_K + 1) + k01],
+                                                  &y_qs[j * MMQ_TILE_Y_K + k01], sc,
+                                                  x_df[i * (MMQ_TILE_NE_K / GEMV_QI6_K)],
+                                                  &y_df[j * MMQ_TILE_Y_K + k01 / GEMV_QI8_1]);
                     }
                 }
             }
@@ -1289,59 +1297,66 @@ __global__ void mul_mat_q_kernel(
         // For Q2_K (D2S6 layout):
         else {  // Q2_K
             constexpr auto txs_q2k = mmq_txs_q2_k<I>();
-            const int*   x_qs = tile_x;
+            const int* x_qs = tile_x;
             const half2* x_dm = (const half2*)(x_qs + txs_q2k.qs);
 
             // tile_y: D2S6 layout
-            const half*  y_d2s6 = (const half*)tile_y;
-            const int*   y_qs = (const int*)(y_d2s6 + 16);
+            const half* y_d2s6 = (const half*)tile_y;
+            const int* y_qs = (const int*)(y_d2s6 + 16);
 
             // First loop: k01 = 0..MMQ_TILE_NE_K/2-1, step QR2_K*VDR, ns=2
             for (int k01 = 0; k01 < MMQ_TILE_NE_K / 2; k01 += GEMV_QR2_K * VDR_Q2_K_Q8_1_MMQ) {
 #pragma unroll
                 for (int j0 = 0; j0 < J; j0 += nwarps) {
                     int j = j0 + warp;
-                    if (m_start + j >= M) continue;
+                    if (m_start + j >= M)
+                        continue;
 
 #pragma unroll
                     for (int i0 = 0; i0 < I; i0 += warp_size) {
                         int i = i0 + lane;
-                        if (n_start + i >= N) continue;
+                        if (n_start + i >= N)
+                            continue;
 
-                        const float d8 = __half2float(y_d2s6[j * MMQ_TILE_Y_K * 2]);  // y_df.x = d for first half
-                        const half2* s8 = (const half2*)(y_d2s6 + j * MMQ_TILE_Y_K * 2 + (1 + k01 / GEMV_QI8_1) * 2);
+                        const float d8 = __half2float(
+                            y_d2s6[j * MMQ_TILE_Y_K * 2]);  // y_df.x = d for first half
+                        const half2* s8 = (const half2*)(y_d2s6 + j * MMQ_TILE_Y_K * 2 +
+                                                         (1 + k01 / GEMV_QI8_1) * 2);
 
                         sum[(j0 / nwarps) * (I / warp_size) + i0 / warp_size] +=
-                            vec_dot_q2_K_q8_1_impl_mmq(
-                                &x_qs[i * (2 * MMQ_TILE_NE_K + 1) + k01],
-                                &y_qs[j * MMQ_TILE_Y_K + k01],
-                                &x_dm[i * (MMQ_TILE_NE_K + 1) + k01 / 4],
-                                d8, s8);
+                            vec_dot_q2_K_q8_1_impl_mmq(&x_qs[i * (2 * MMQ_TILE_NE_K + 1) + k01],
+                                                       &y_qs[j * MMQ_TILE_Y_K + k01],
+                                                       &x_dm[i * (MMQ_TILE_NE_K + 1) + k01 / 4], d8,
+                                                       s8);
                     }
                 }
             }
 
             // Second loop: k01 = MMQ_TILE_NE_K/2..MMQ_TILE_NE_K-1, step QR2_K*VDR, ns=1
-            for (int k01 = MMQ_TILE_NE_K / 2; k01 < MMQ_TILE_NE_K; k01 += GEMV_QR2_K * VDR_Q2_K_Q8_1_MMQ) {
+            for (int k01 = MMQ_TILE_NE_K / 2; k01 < MMQ_TILE_NE_K;
+                 k01 += GEMV_QR2_K * VDR_Q2_K_Q8_1_MMQ) {
 #pragma unroll
                 for (int j0 = 0; j0 < J; j0 += nwarps) {
                     int j = j0 + warp;
-                    if (m_start + j >= M) continue;
+                    if (m_start + j >= M)
+                        continue;
 
 #pragma unroll
                     for (int i0 = 0; i0 < I; i0 += warp_size) {
                         int i = i0 + lane;
-                        if (n_start + i >= N) continue;
+                        if (n_start + i >= N)
+                            continue;
 
-                        const float d8 = __half2float(y_d2s6[j * MMQ_TILE_Y_K * 2 + 1]);  // y_df.y = d for second half
-                        const half2* s8 = (const half2*)(y_d2s6 + j * MMQ_TILE_Y_K * 2 + (1 + k01 / GEMV_QI8_1) * 2);
+                        const float d8 = __half2float(
+                            y_d2s6[j * MMQ_TILE_Y_K * 2 + 1]);  // y_df.y = d for second half
+                        const half2* s8 = (const half2*)(y_d2s6 + j * MMQ_TILE_Y_K * 2 +
+                                                         (1 + k01 / GEMV_QI8_1) * 2);
 
                         sum[(j0 / nwarps) * (I / warp_size) + i0 / warp_size] +=
-                            vec_dot_q2_K_q8_1_impl_mmq(
-                                &x_qs[i * (2 * MMQ_TILE_NE_K + 1) + k01],
-                                &y_qs[j * MMQ_TILE_Y_K + k01],
-                                &x_dm[i * (MMQ_TILE_NE_K + 1) + k01 / 4],
-                                d8, s8);
+                            vec_dot_q2_K_q8_1_impl_mmq(&x_qs[i * (2 * MMQ_TILE_NE_K + 1) + k01],
+                                                       &y_qs[j * MMQ_TILE_Y_K + k01],
+                                                       &x_dm[i * (MMQ_TILE_NE_K + 1) + k01 / 4], d8,
+                                                       s8);
                     }
                 }
             }
@@ -1360,9 +1375,8 @@ __global__ void mul_mat_q_kernel(
                 int k = l % MMQ_TILE_Y_K;
                 int m = m_start + j;
                 if (m < M) {
-                    const int* by0 = q_act_mmq +
-                        (int64_t)m * num_mmq_blocks_per_row * sz +
-                        (int64_t)(2 * kb + 1) * sz;  // second 128-value chunk
+                    const int* by0 = q_act_mmq + (int64_t)m * num_mmq_blocks_per_row * sz +
+                                     (int64_t)(2 * kb + 1) * sz;  // second 128-value chunk
                     tile_y[l] = by0[k];
                 } else {
                     tile_y[l] = 0;
@@ -1375,11 +1389,11 @@ __global__ void mul_mat_q_kernel(
         // Process second sub-block (k0 + MMQ_TILE_NE_K)
         if (DT == DataType::Q3_K) {
             constexpr auto txs_q3k = mmq_txs_q3_k<I>();
-            const int*   x_qs = tile_x;
+            const int* x_qs = tile_x;
             const float* x_df = (const float*)(x_qs + txs_q3k.qs);
-            const int*   x_sc = (const int*)(x_df + txs_q3k.dm);
+            const int* x_sc = (const int*)(x_df + txs_q3k.dm);
             const float* y_df = (const float*)tile_y;
-            const int*   y_qs = (const int*)(y_df + 8);
+            const int* y_qs = (const int*)(y_df + 8);
 
             for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += GEMV_QR3_K * VDR_Q3_K_Q8_1_MMQ) {
                 int k0 = MMQ_TILE_NE_K + k01;
@@ -1387,32 +1401,32 @@ __global__ void mul_mat_q_kernel(
 #pragma unroll
                 for (int j0 = 0; j0 < J; j0 += nwarps) {
                     int j = j0 + warp;
-                    if (m_start + j >= M) continue;
+                    if (m_start + j >= M)
+                        continue;
 
 #pragma unroll
                     for (int i0 = 0; i0 < I; i0 += warp_size) {
                         int i = i0 + lane;
-                        if (n_start + i >= N) continue;
+                        if (n_start + i >= N)
+                            continue;
 
-                        const int8_t* scales = (const int8_t*)(x_sc + i * (MMQ_TILE_NE_K / 8) + i / 8) + k0 / 4;
+                        const int8_t* scales =
+                            (const int8_t*)(x_sc + i * (MMQ_TILE_NE_K / 8) + i / 8) + k0 / 4;
 
                         sum[(j0 / nwarps) * (I / warp_size) + i0 / warp_size] +=
-                            vec_dot_q3_K_q8_1_mmq(
-                                &x_qs[i * (2 * MMQ_TILE_NE_K + 1) + k0],
-                                &y_qs[j * MMQ_TILE_Y_K + k01],
-                                scales,
-                                x_df[i],
-                                y_df[j * MMQ_TILE_Y_K + k01 / GEMV_QI8_1]);
+                            vec_dot_q3_K_q8_1_mmq(&x_qs[i * (2 * MMQ_TILE_NE_K + 1) + k0],
+                                                  &y_qs[j * MMQ_TILE_Y_K + k01], scales, x_df[i],
+                                                  y_df[j * MMQ_TILE_Y_K + k01 / GEMV_QI8_1]);
                     }
                 }
             }
         } else if (DT == DataType::Q4_K) {
             constexpr auto txs_q4k = mmq_txs_q4_k<I>();
-            const int*   x_qs = tile_x;
+            const int* x_qs = tile_x;
             const half2* x_dm = (const half2*)(x_qs + txs_q4k.qs);
-            const int*   x_sc = (const int*)(x_dm + txs_q4k.dm);
+            const int* x_sc = (const int*)(x_dm + txs_q4k.dm);
             const float2* y_ds = (const float2*)tile_y;
-            const int*   y_qs = (const int*)(y_ds + 4);
+            const int* y_qs = (const int*)(y_ds + 4);
 
             for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += GEMV_QR4_K * VDR_Q4_K_Q8_1_MMQ) {
                 int k0 = MMQ_TILE_NE_K + k01;
@@ -1420,32 +1434,34 @@ __global__ void mul_mat_q_kernel(
 #pragma unroll
                 for (int j0 = 0; j0 < J; j0 += nwarps) {
                     int j = j0 + warp;
-                    if (m_start + j >= M) continue;
+                    if (m_start + j >= M)
+                        continue;
 
 #pragma unroll
                     for (int i0 = 0; i0 < I; i0 += warp_size) {
                         int i = i0 + lane;
-                        if (n_start + i >= N) continue;
+                        if (n_start + i >= N)
+                            continue;
 
-                        const uint8_t* sc = (const uint8_t*)(&x_sc[i * (MMQ_TILE_NE_K / 8) + i / 8 + k0 / 32]) + 2 * (k01 / 16);
+                        const uint8_t* sc =
+                            (const uint8_t*)(&x_sc[i * (MMQ_TILE_NE_K / 8) + i / 8 + k0 / 32]) +
+                            2 * (k01 / 16);
 
                         sum[(j0 / nwarps) * (I / warp_size) + i0 / warp_size] +=
-                            vec_dot_q4_K_q8_1_mmq(
-                                &x_qs[i * (MMQ_TILE_NE_K + 1) + k0 / 2],
-                                &y_qs[j * MMQ_TILE_Y_K + k01],
-                                sc, sc + 8,
-                                x_dm[i],
-                                &y_ds[j * (MMQ_TILE_Y_K / 2) + k01 / GEMV_QI8_1]);
+                            vec_dot_q4_K_q8_1_mmq(&x_qs[i * (MMQ_TILE_NE_K + 1) + k0 / 2],
+                                                  &y_qs[j * MMQ_TILE_Y_K + k01], sc, sc + 8,
+                                                  x_dm[i],
+                                                  &y_ds[j * (MMQ_TILE_Y_K / 2) + k01 / GEMV_QI8_1]);
                     }
                 }
             }
         } else if (DT == DataType::Q5_K) {
             constexpr auto txs_q5k = mmq_txs_q5_k<I>();
-            const int*   x_qs = tile_x;
+            const int* x_qs = tile_x;
             const half2* x_dm = (const half2*)(x_qs + txs_q5k.qs);
-            const int*   x_sc = (const int*)(x_dm + txs_q5k.dm);
+            const int* x_sc = (const int*)(x_dm + txs_q5k.dm);
             const float2* y_ds = (const float2*)tile_y;
-            const int*   y_qs = (const int*)(y_ds + 4);
+            const int* y_qs = (const int*)(y_ds + 4);
 
             for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += GEMV_QR5_K * VDR_Q5_K_Q8_1_MMQ) {
                 int k0 = MMQ_TILE_NE_K + k01;
@@ -1453,32 +1469,34 @@ __global__ void mul_mat_q_kernel(
 #pragma unroll
                 for (int j0 = 0; j0 < J; j0 += nwarps) {
                     int j = j0 + warp;
-                    if (m_start + j >= M) continue;
+                    if (m_start + j >= M)
+                        continue;
 
 #pragma unroll
                     for (int i0 = 0; i0 < I; i0 += warp_size) {
                         int i = i0 + lane;
-                        if (n_start + i >= N) continue;
+                        if (n_start + i >= N)
+                            continue;
 
-                        const uint8_t* sc = ((const uint8_t*)(&x_sc[i * (MMQ_TILE_NE_K / 8) + i / 8 + k0 / 32])) + 2 * (k01 / 16);
+                        const uint8_t* sc =
+                            ((const uint8_t*)(&x_sc[i * (MMQ_TILE_NE_K / 8) + i / 8 + k0 / 32])) +
+                            2 * (k01 / 16);
 
                         sum[(j0 / nwarps) * (I / warp_size) + i0 / warp_size] +=
-                            vec_dot_q5_K_q8_1_mmq(
-                                &x_qs[i * (2 * MMQ_TILE_NE_K + 1) + k0],
-                                &y_qs[j * MMQ_TILE_Y_K + k01],
-                                sc, sc + 8,
-                                x_dm[i],
-                                &y_ds[j * (MMQ_TILE_Y_K / 2) + k01 / GEMV_QI8_1]);
+                            vec_dot_q5_K_q8_1_mmq(&x_qs[i * (2 * MMQ_TILE_NE_K + 1) + k0],
+                                                  &y_qs[j * MMQ_TILE_Y_K + k01], sc, sc + 8,
+                                                  x_dm[i],
+                                                  &y_ds[j * (MMQ_TILE_Y_K / 2) + k01 / GEMV_QI8_1]);
                     }
                 }
             }
         } else if (DT == DataType::Q4_0) {
             constexpr auto txs_q40 = mmq_txs_q4_0<I>();
-            const int*   x_qs = tile_x;
+            const int* x_qs = tile_x;
             const float* x_df = (const float*)(x_qs + txs_q40.qs);
 
             const float2* y_ds = (const float2*)tile_y;
-            const int*   y_qs = (const int*)(y_ds + 4);
+            const int* y_qs = (const int*)(y_ds + 4);
 
             for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += MMQ_QR4_0 * VDR_Q4_0_Q8_1_MMQ) {
                 const int kyqs =
@@ -1487,12 +1505,14 @@ __global__ void mul_mat_q_kernel(
 #pragma unroll
                 for (int j0 = 0; j0 < J; j0 += nwarps) {
                     int j = j0 + warp;
-                    if (m_start + j >= M) continue;
+                    if (m_start + j >= M)
+                        continue;
 
 #pragma unroll
                     for (int i0 = 0; i0 < I; i0 += warp_size) {
                         int i = i0 + lane;
-                        if (n_start + i >= N) continue;
+                        if (n_start + i >= N)
+                            continue;
 
                         int u[2 * VDR_Q4_0_Q8_1_MMQ];
 #pragma unroll
@@ -1503,8 +1523,7 @@ __global__ void mul_mat_q_kernel(
 
                         sum[(j0 / nwarps) * (I / warp_size) + i0 / warp_size] +=
                             vec_dot_q4_0_q8_1_mmq(
-                                &x_qs[i * (MMQ_TILE_NE_K + 1) + k0 / MMQ_QR4_0],
-                                u,
+                                &x_qs[i * (MMQ_TILE_NE_K + 1) + k0 / MMQ_QR4_0], u,
                                 x_df[i * (MMQ_TILE_NE_K / MMQ_QI4_0) + i / MMQ_QI4_0 +
                                      k0 / (MMQ_QR4_0 * MMQ_QI4_0)],
                                 &y_ds[j * (MMQ_TILE_Y_K / 2) + k01 / GEMV_QI8_1]);
@@ -1515,23 +1534,25 @@ __global__ void mul_mat_q_kernel(
             // Second half of the 256-element window: weight ints start at
             // MMQ_TILE_NE_K (= 128 elements = 32 ints), same dot as above.
             constexpr auto txs_q80 = mmq_txs_q8_0<I>();
-            const int*   x_qs = tile_x;
+            const int* x_qs = tile_x;
             const float* x_df = (const float*)(x_qs + txs_q80.qs);
 
             const float2* y_ds = (const float2*)tile_y;
-            const int*   y_qs = (const int*)(y_ds + 4);
+            const int* y_qs = (const int*)(y_ds + 4);
 
             for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += MMQ_QI8_0) {
                 const int k0 = MMQ_TILE_NE_K + k01;
 #pragma unroll
                 for (int j0 = 0; j0 < J; j0 += nwarps) {
                     int j = j0 + warp;
-                    if (m_start + j >= M) continue;
+                    if (m_start + j >= M)
+                        continue;
 
 #pragma unroll
                     for (int i0 = 0; i0 < I; i0 += warp_size) {
                         int i = i0 + lane;
-                        if (n_start + i >= N) continue;
+                        if (n_start + i >= N)
+                            continue;
 
                         int u[MMQ_QI8_0];
 #pragma unroll
@@ -1540,103 +1561,107 @@ __global__ void mul_mat_q_kernel(
                         }
 
                         sum[(j0 / nwarps) * (I / warp_size) + i0 / warp_size] +=
-                            vec_dot_q8_0_q8_1_mmq(
-                                &x_qs[i * (2 * MMQ_TILE_NE_K + 1) + k0],
-                                u,
-                                x_df[i * 8 + i / MMQ_QI8_0 + k0 / MMQ_QI8_0],
-                                &y_ds[j * (MMQ_TILE_Y_K / 2) + k01 / GEMV_QI8_1]);
+                            vec_dot_q8_0_q8_1_mmq(&x_qs[i * (2 * MMQ_TILE_NE_K + 1) + k0], u,
+                                                  x_df[i * 8 + i / MMQ_QI8_0 + k0 / MMQ_QI8_0],
+                                                  &y_ds[j * (MMQ_TILE_Y_K / 2) + k01 / GEMV_QI8_1]);
                     }
                 }
             }
         } else if (DT == DataType::Q6_K) {
             constexpr auto txs_q6k = mmq_txs_q6_k<I>();
-            const int*   x_qs = tile_x;
+            const int* x_qs = tile_x;
             const float* x_df = (const float*)(x_qs + txs_q6k.qs);
-            const int*   x_sc = (const int*)(x_df + txs_q6k.dm);
+            const int* x_sc = (const int*)(x_df + txs_q6k.dm);
 
             const float* y_df = (const float*)tile_y;
-            const int*   y_qs = (const int*)(y_df + 8);
+            const int* y_qs = (const int*)(y_df + 8);
 
             for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += GEMV_QR6_K * VDR_Q6_K_Q8_1_MMQ) {
                 const int k0 = MMQ_TILE_NE_K + k01;
 #pragma unroll
                 for (int j0 = 0; j0 < J; j0 += nwarps) {
                     int j = j0 + warp;
-                    if (m_start + j >= M) continue;
+                    if (m_start + j >= M)
+                        continue;
 
 #pragma unroll
                     for (int i0 = 0; i0 < I; i0 += warp_size) {
                         int i = i0 + lane;
-                        if (n_start + i >= N) continue;
+                        if (n_start + i >= N)
+                            continue;
 
-                        const int8_t* sc = (const int8_t*)(x_sc + i * (MMQ_TILE_NE_K / 8) + i / 8 + k0 / 16);
+                        const int8_t* sc =
+                            (const int8_t*)(x_sc + i * (MMQ_TILE_NE_K / 8) + i / 8 + k0 / 16);
 
                         sum[(j0 / nwarps) * (I / warp_size) + i0 / warp_size] +=
-                            vec_dot_q6_K_q8_1_mmq(
-                                &x_qs[i * (2 * MMQ_TILE_NE_K + 1) + k0],
-                                &y_qs[j * MMQ_TILE_Y_K + k01],
-                                sc,
-                                x_df[i * (MMQ_TILE_NE_K / GEMV_QI6_K)],
-                                &y_df[j * MMQ_TILE_Y_K + k01 / GEMV_QI8_1]);
+                            vec_dot_q6_K_q8_1_mmq(&x_qs[i * (2 * MMQ_TILE_NE_K + 1) + k0],
+                                                  &y_qs[j * MMQ_TILE_Y_K + k01], sc,
+                                                  x_df[i * (MMQ_TILE_NE_K / GEMV_QI6_K)],
+                                                  &y_df[j * MMQ_TILE_Y_K + k01 / GEMV_QI8_1]);
                     }
                 }
             }
         } else {  // Q2_K
             constexpr auto txs_q2k = mmq_txs_q2_k<I>();
-            const int*   x_qs = tile_x;
+            const int* x_qs = tile_x;
             const half2* x_dm = (const half2*)(x_qs + txs_q2k.qs);
 
-            const half*  y_d2s6 = (const half*)tile_y;
-            const int*   y_qs = (const int*)(y_d2s6 + 16);
+            const half* y_d2s6 = (const half*)tile_y;
+            const int* y_qs = (const int*)(y_d2s6 + 16);
 
             // Second sub-block: k01 = 0..MMQ_TILE_NE_K/2-1, step QR2_K*VDR, ns=2
             for (int k01 = 0; k01 < MMQ_TILE_NE_K / 2; k01 += GEMV_QR2_K * VDR_Q2_K_Q8_1_MMQ) {
 #pragma unroll
                 for (int j0 = 0; j0 < J; j0 += nwarps) {
                     int j = j0 + warp;
-                    if (m_start + j >= M) continue;
+                    if (m_start + j >= M)
+                        continue;
 
 #pragma unroll
                     for (int i0 = 0; i0 < I; i0 += warp_size) {
                         int i = i0 + lane;
-                        if (n_start + i >= N) continue;
+                        if (n_start + i >= N)
+                            continue;
 
                         const float d8 = __half2float(y_d2s6[j * MMQ_TILE_Y_K * 2]);
-                        const half2* s8 = (const half2*)(y_d2s6 + j * MMQ_TILE_Y_K * 2 + (1 + k01 / GEMV_QI8_1) * 2);
+                        const half2* s8 = (const half2*)(y_d2s6 + j * MMQ_TILE_Y_K * 2 +
+                                                         (1 + k01 / GEMV_QI8_1) * 2);
                         const int k0 = MMQ_TILE_NE_K + k01;
 
                         sum[(j0 / nwarps) * (I / warp_size) + i0 / warp_size] +=
-                            vec_dot_q2_K_q8_1_impl_mmq(
-                                &x_qs[i * (2 * MMQ_TILE_NE_K + 1) + k0],
-                                &y_qs[j * MMQ_TILE_Y_K + k01],
-                                &x_dm[i * (MMQ_TILE_NE_K + 1) + k0 / 4],
-                                d8, s8);
+                            vec_dot_q2_K_q8_1_impl_mmq(&x_qs[i * (2 * MMQ_TILE_NE_K + 1) + k0],
+                                                       &y_qs[j * MMQ_TILE_Y_K + k01],
+                                                       &x_dm[i * (MMQ_TILE_NE_K + 1) + k0 / 4], d8,
+                                                       s8);
                     }
                 }
             }
 
             // Second sub-block: k01 = MMQ_TILE_NE_K/2..MMQ_TILE_NE_K-1, step QR2_K*VDR, ns=1
-            for (int k01 = MMQ_TILE_NE_K / 2; k01 < MMQ_TILE_NE_K; k01 += GEMV_QR2_K * VDR_Q2_K_Q8_1_MMQ) {
+            for (int k01 = MMQ_TILE_NE_K / 2; k01 < MMQ_TILE_NE_K;
+                 k01 += GEMV_QR2_K * VDR_Q2_K_Q8_1_MMQ) {
 #pragma unroll
                 for (int j0 = 0; j0 < J; j0 += nwarps) {
                     int j = j0 + warp;
-                    if (m_start + j >= M) continue;
+                    if (m_start + j >= M)
+                        continue;
 
 #pragma unroll
                     for (int i0 = 0; i0 < I; i0 += warp_size) {
                         int i = i0 + lane;
-                        if (n_start + i >= N) continue;
+                        if (n_start + i >= N)
+                            continue;
 
                         const float d8 = __half2float(y_d2s6[j * MMQ_TILE_Y_K * 2 + 1]);
-                        const half2* s8 = (const half2*)(y_d2s6 + j * MMQ_TILE_Y_K * 2 + (1 + k01 / GEMV_QI8_1) * 2);
+                        const half2* s8 = (const half2*)(y_d2s6 + j * MMQ_TILE_Y_K * 2 +
+                                                         (1 + k01 / GEMV_QI8_1) * 2);
                         const int k0 = MMQ_TILE_NE_K + k01;
 
                         sum[(j0 / nwarps) * (I / warp_size) + i0 / warp_size] +=
-                            vec_dot_q2_K_q8_1_impl_mmq(
-                                &x_qs[i * (2 * MMQ_TILE_NE_K + 1) + k0],
-                                &y_qs[j * MMQ_TILE_Y_K + k01],
-                                &x_dm[i * (MMQ_TILE_NE_K + 1) + k0 / 4],
-                                d8, s8);
+                            vec_dot_q2_K_q8_1_impl_mmq(&x_qs[i * (2 * MMQ_TILE_NE_K + 1) + k0],
+                                                       &y_qs[j * MMQ_TILE_Y_K + k01],
+                                                       &x_dm[i * (MMQ_TILE_NE_K + 1) + k0 / 4], d8,
+                                                       s8);
                     }
                 }
             }
@@ -1651,13 +1676,15 @@ __global__ void mul_mat_q_kernel(
     for (int j0 = 0; j0 < J; j0 += nwarps) {
         int j = j0 + warp;
         int m = m_start + j;
-        if (m >= M) continue;
+        if (m >= M)
+            continue;
 
 #pragma unroll
         for (int i0 = 0; i0 < I; i0 += warp_size) {
             int i = i0 + lane;
             int n = n_start + i;
-            if (n >= N) continue;
+            if (n >= N)
+                continue;
 
             out[m * N + n] = sum[(j0 / nwarps) * (I / warp_size) + i0 / warp_size];
         }
@@ -1674,8 +1701,8 @@ static CudaScratchPool& mmq_scratch() {
     return pool;
 }
 
-void launch_mmq_q3_k(const float* x, const void* q_weight, float* out,
-                      int M, int K, int N, cudaStream_t stream) {
+void launch_mmq_q3_k(const float* x, const void* q_weight, float* out, int M, int K, int N,
+                     cudaStream_t stream) {
     constexpr int I = MMQ_I_Q3K;
     constexpr int J = MMQ_J_Q3K;
 
@@ -1701,15 +1728,13 @@ void launch_mmq_q3_k(const float* x, const void* q_weight, float* out,
     dim3 grid(n_tiles, m_tiles);
     dim3 block(32, MMQ_NWARPS);
 
-    mul_mat_q_kernel<DataType::Q3_K, I, J>
-        <<<grid, block, smem_bytes, stream>>>(
-            static_cast<const uint8_t*>(q_weight),
-            static_cast<const int*>(q8_buf),
-            out, M, K, N, num_blocks_row, K_padded);
+    mul_mat_q_kernel<DataType::Q3_K, I, J><<<grid, block, smem_bytes, stream>>>(
+        static_cast<const uint8_t*>(q_weight), static_cast<const int*>(q8_buf), out, M, K, N,
+        num_blocks_row, K_padded);
 }
 
-void launch_mmq_q4_k(const float* x, const void* q_weight, float* out,
-                      int M, int K, int N, cudaStream_t stream) {
+void launch_mmq_q4_k(const float* x, const void* q_weight, float* out, int M, int K, int N,
+                     cudaStream_t stream) {
     constexpr int I = MMQ_I_Q4K;
     constexpr int J = MMQ_J_Q4K;
 
@@ -1733,15 +1758,13 @@ void launch_mmq_q4_k(const float* x, const void* q_weight, float* out,
     dim3 grid(n_tiles, m_tiles);
     dim3 block(32, MMQ_NWARPS);
 
-    mul_mat_q_kernel<DataType::Q4_K, I, J>
-        <<<grid, block, smem_bytes, stream>>>(
-            static_cast<const uint8_t*>(q_weight),
-            static_cast<const int*>(q8_buf),
-            out, M, K, N, num_blocks_row, K_padded);
+    mul_mat_q_kernel<DataType::Q4_K, I, J><<<grid, block, smem_bytes, stream>>>(
+        static_cast<const uint8_t*>(q_weight), static_cast<const int*>(q8_buf), out, M, K, N,
+        num_blocks_row, K_padded);
 }
 
-void launch_mmq_q5_k(const float* x, const void* q_weight, float* out,
-                      int M, int K, int N, cudaStream_t stream) {
+void launch_mmq_q5_k(const float* x, const void* q_weight, float* out, int M, int K, int N,
+                     cudaStream_t stream) {
     constexpr int I = MMQ_I_Q5K;
     constexpr int J = MMQ_J_Q5K;
 
@@ -1765,15 +1788,13 @@ void launch_mmq_q5_k(const float* x, const void* q_weight, float* out,
     dim3 grid(n_tiles, m_tiles);
     dim3 block(32, MMQ_NWARPS);
 
-    mul_mat_q_kernel<DataType::Q5_K, I, J>
-        <<<grid, block, smem_bytes, stream>>>(
-            static_cast<const uint8_t*>(q_weight),
-            static_cast<const int*>(q8_buf),
-            out, M, K, N, num_blocks_row, K_padded);
+    mul_mat_q_kernel<DataType::Q5_K, I, J><<<grid, block, smem_bytes, stream>>>(
+        static_cast<const uint8_t*>(q_weight), static_cast<const int*>(q8_buf), out, M, K, N,
+        num_blocks_row, K_padded);
 }
 
-void launch_mmq_q4_0(const float* x, const void* q_weight, float* out,
-                      int M, int K, int N, cudaStream_t stream) {
+void launch_mmq_q4_0(const float* x, const void* q_weight, float* out, int M, int K, int N,
+                     cudaStream_t stream) {
     constexpr int I = MMQ_I_Q4_0;
     constexpr int J = MMQ_J_Q4_0;
 
@@ -1800,15 +1821,13 @@ void launch_mmq_q4_0(const float* x, const void* q_weight, float* out,
     dim3 grid(n_tiles, m_tiles);
     dim3 block(32, MMQ_NWARPS);
 
-    mul_mat_q_kernel<DataType::Q4_0, I, J>
-        <<<grid, block, smem_bytes, stream>>>(
-            static_cast<const uint8_t*>(q_weight),
-            static_cast<const int*>(q8_buf),
-            out, M, K, N, num_blocks_row, K_padded);
+    mul_mat_q_kernel<DataType::Q4_0, I, J><<<grid, block, smem_bytes, stream>>>(
+        static_cast<const uint8_t*>(q_weight), static_cast<const int*>(q8_buf), out, M, K, N,
+        num_blocks_row, K_padded);
 }
 
-void launch_mmq_q8_0(const float* x, const void* q_weight, float* out,
-                      int M, int K, int N, cudaStream_t stream) {
+void launch_mmq_q8_0(const float* x, const void* q_weight, float* out, int M, int K, int N,
+                     cudaStream_t stream) {
     constexpr int I = MMQ_I_Q8_0;
     constexpr int J = MMQ_J_Q8_0;
 
@@ -1835,15 +1854,13 @@ void launch_mmq_q8_0(const float* x, const void* q_weight, float* out,
     dim3 grid(n_tiles, m_tiles);
     dim3 block(32, MMQ_NWARPS);
 
-    mul_mat_q_kernel<DataType::Q8_0, I, J>
-        <<<grid, block, smem_bytes, stream>>>(
-            static_cast<const uint8_t*>(q_weight),
-            static_cast<const int*>(q8_buf),
-            out, M, K, N, num_blocks_row, K_padded);
+    mul_mat_q_kernel<DataType::Q8_0, I, J><<<grid, block, smem_bytes, stream>>>(
+        static_cast<const uint8_t*>(q_weight), static_cast<const int*>(q8_buf), out, M, K, N,
+        num_blocks_row, K_padded);
 }
 
-void launch_mmq_q6_k(const float* x, const void* q_weight, float* out,
-                      int M, int K, int N, cudaStream_t stream) {
+void launch_mmq_q6_k(const float* x, const void* q_weight, float* out, int M, int K, int N,
+                     cudaStream_t stream) {
     constexpr int I = MMQ_I_Q6_K;
     constexpr int J = MMQ_J_Q6_K;
 
@@ -1867,15 +1884,13 @@ void launch_mmq_q6_k(const float* x, const void* q_weight, float* out,
     dim3 grid(n_tiles, m_tiles);
     dim3 block(32, MMQ_NWARPS);
 
-    mul_mat_q_kernel<DataType::Q6_K, I, J>
-        <<<grid, block, smem_bytes, stream>>>(
-            static_cast<const uint8_t*>(q_weight),
-            static_cast<const int*>(q8_buf),
-            out, M, K, N, num_blocks_row, K_padded);
+    mul_mat_q_kernel<DataType::Q6_K, I, J><<<grid, block, smem_bytes, stream>>>(
+        static_cast<const uint8_t*>(q_weight), static_cast<const int*>(q8_buf), out, M, K, N,
+        num_blocks_row, K_padded);
 }
 
-void launch_mmq_q2_k(const float* x, const void* q_weight, float* out,
-                      int M, int K, int N, cudaStream_t stream) {
+void launch_mmq_q2_k(const float* x, const void* q_weight, float* out, int M, int K, int N,
+                     cudaStream_t stream) {
     constexpr int I = MMQ_I_Q2_K;
     constexpr int J = MMQ_J_Q2_K;
 
@@ -1899,11 +1914,9 @@ void launch_mmq_q2_k(const float* x, const void* q_weight, float* out,
     dim3 grid(n_tiles, m_tiles);
     dim3 block(32, MMQ_NWARPS);
 
-    mul_mat_q_kernel<DataType::Q2_K, I, J>
-        <<<grid, block, smem_bytes, stream>>>(
-            static_cast<const uint8_t*>(q_weight),
-            static_cast<const int*>(q8_buf),
-            out, M, K, N, num_blocks_row, K_padded);
+    mul_mat_q_kernel<DataType::Q2_K, I, J><<<grid, block, smem_bytes, stream>>>(
+        static_cast<const uint8_t*>(q_weight), static_cast<const int*>(q8_buf), out, M, K, N,
+        num_blocks_row, K_padded);
 }
 
 // ============================================================================

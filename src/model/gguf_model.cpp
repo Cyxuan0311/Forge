@@ -25,40 +25,74 @@ namespace forge {
 
 static const char* ggml_dtype_name(GgmlDType dt) {
     switch (dt) {
-    case GgmlDType::F32:     return "F32";
-    case GgmlDType::F16:     return "F16";
-    case GgmlDType::Q4_0:    return "Q4_0";
-    case GgmlDType::Q4_1:    return "Q4_1";
-    case GgmlDType::Q5_0:    return "Q5_0";
-    case GgmlDType::Q5_1:    return "Q5_1";
-    case GgmlDType::Q8_0:    return "Q8_0";
-    case GgmlDType::Q8_1:    return "Q8_1";
-    case GgmlDType::Q2_K:    return "Q2_K";
-    case GgmlDType::Q3_K:    return "Q3_K";
-    case GgmlDType::Q4_K:    return "Q4_K";
-    case GgmlDType::Q5_K:    return "Q5_K";
-    case GgmlDType::Q6_K:    return "Q6_K";
-    case GgmlDType::Q8_K:    return "Q8_K";
-    case GgmlDType::IQ2_XXS: return "IQ2_XXS";
-    case GgmlDType::IQ2_XS:  return "IQ2_XS";
-    case GgmlDType::IQ3_XXS: return "IQ3_XXS";
-    case GgmlDType::IQ1_S:   return "IQ1_S";
-    case GgmlDType::IQ4_NL:  return "IQ4_NL";
-    case GgmlDType::IQ3_S:   return "IQ3_S";
-    case GgmlDType::IQ2_S:   return "IQ2_S";
-    case GgmlDType::IQ4_XS:  return "IQ4_XS";
-    case GgmlDType::IQ1_M:   return "IQ1_M";
-    case GgmlDType::BF16:    return "BF16";
-    case GgmlDType::TQ1_0:   return "TQ1_0";
-    case GgmlDType::NVFP4:   return "NVFP4";
-    case GgmlDType::Q2_0:    return "Q2_0";
-    case GgmlDType::PTQ1_0:  return "PTQ1_0";
-    case GgmlDType::I8:      return "I8";
-    case GgmlDType::I16:     return "I16";
-    case GgmlDType::I32:     return "I32";
-    case GgmlDType::I64:     return "I64";
-    case GgmlDType::F64:     return "F64";
-    default:                  return "UNKNOWN";
+    case GgmlDType::F32:
+        return "F32";
+    case GgmlDType::F16:
+        return "F16";
+    case GgmlDType::Q4_0:
+        return "Q4_0";
+    case GgmlDType::Q4_1:
+        return "Q4_1";
+    case GgmlDType::Q5_0:
+        return "Q5_0";
+    case GgmlDType::Q5_1:
+        return "Q5_1";
+    case GgmlDType::Q8_0:
+        return "Q8_0";
+    case GgmlDType::Q8_1:
+        return "Q8_1";
+    case GgmlDType::Q2_K:
+        return "Q2_K";
+    case GgmlDType::Q3_K:
+        return "Q3_K";
+    case GgmlDType::Q4_K:
+        return "Q4_K";
+    case GgmlDType::Q5_K:
+        return "Q5_K";
+    case GgmlDType::Q6_K:
+        return "Q6_K";
+    case GgmlDType::Q8_K:
+        return "Q8_K";
+    case GgmlDType::IQ2_XXS:
+        return "IQ2_XXS";
+    case GgmlDType::IQ2_XS:
+        return "IQ2_XS";
+    case GgmlDType::IQ3_XXS:
+        return "IQ3_XXS";
+    case GgmlDType::IQ1_S:
+        return "IQ1_S";
+    case GgmlDType::IQ4_NL:
+        return "IQ4_NL";
+    case GgmlDType::IQ3_S:
+        return "IQ3_S";
+    case GgmlDType::IQ2_S:
+        return "IQ2_S";
+    case GgmlDType::IQ4_XS:
+        return "IQ4_XS";
+    case GgmlDType::IQ1_M:
+        return "IQ1_M";
+    case GgmlDType::BF16:
+        return "BF16";
+    case GgmlDType::TQ1_0:
+        return "TQ1_0";
+    case GgmlDType::NVFP4:
+        return "NVFP4";
+    case GgmlDType::Q2_0:
+        return "Q2_0";
+    case GgmlDType::PTQ1_0:
+        return "PTQ1_0";
+    case GgmlDType::I8:
+        return "I8";
+    case GgmlDType::I16:
+        return "I16";
+    case GgmlDType::I32:
+        return "I32";
+    case GgmlDType::I64:
+        return "I64";
+    case GgmlDType::F64:
+        return "F64";
+    default:
+        return "UNKNOWN";
     }
 }
 
@@ -122,11 +156,12 @@ static DataType ggml_dtype_to_dtype(GgmlDType dt) {
     case GgmlDType::Q2_0:
         return DataType::Q2_0;
     default:
-        throw std::runtime_error(
-            std::string("Unsupported GGUF tensor type '") + ggml_dtype_name(dt) +
-            "' (GgmlDType=" + std::to_string(static_cast<uint32_t>(dt)) +
-            "). Forge does not yet support this quantization format. "
-            "Please use a model with a supported format (Q4_0, Q4_1, Q4_K, Q5_K, Q6_K, Q3_K, Q8_0, IQ2_S, F16, BF16, etc.)");
+        throw std::runtime_error(std::string("Unsupported GGUF tensor type '") +
+                                 ggml_dtype_name(dt) +
+                                 "' (GgmlDType=" + std::to_string(static_cast<uint32_t>(dt)) +
+                                 "). Forge does not yet support this quantization format. "
+                                 "Please use a model with a supported format (Q4_0, Q4_1, Q4_K, "
+                                 "Q5_K, Q6_K, Q3_K, Q8_0, IQ2_S, F16, BF16, etc.)");
     }
 }
 
@@ -138,12 +173,15 @@ namespace {
 
 // Read a GGUF string (uint64 length + bytes). Returns false on truncation.
 bool gguf_read_string(const uint8_t* data, size_t size, size_t& off, std::string* out) {
-    if (off + 8 > size) return false;
+    if (off + 8 > size)
+        return false;
     uint64_t len;
     std::memcpy(&len, data + off, 8);
     off += 8;
-    if (len > size - off) return false;
-    if (out) out->assign(reinterpret_cast<const char*>(data + off), static_cast<size_t>(len));
+    if (len > size - off)
+        return false;
+    if (out)
+        out->assign(reinterpret_cast<const char*>(data + off), static_cast<size_t>(len));
     off += static_cast<size_t>(len);
     return true;
 }
@@ -152,22 +190,31 @@ bool gguf_read_string(const uint8_t* data, size_t size, size_t& off, std::string
 bool gguf_skip_value(const uint8_t* data, size_t size, size_t& off, uint32_t vtype) {
     auto need = [&](size_t n) { return off + n <= size; };
     switch (vtype) {
-    case 0: case 1: case 7:
-        if (!need(1)) return false;
+    case 0:
+    case 1:
+    case 7:
+        if (!need(1))
+            return false;
         off += 1;
         return true;
-    case 2: case 3:
-        if (!need(2)) return false;
+    case 2:
+    case 3:
+        if (!need(2))
+            return false;
         off += 2;
         return true;
-    case 4: case 5: case 6:
-        if (!need(4)) return false;
+    case 4:
+    case 5:
+    case 6:
+        if (!need(4))
+            return false;
         off += 4;
         return true;
     case 8:
         return gguf_read_string(data, size, off, nullptr);
     case 9: {
-        if (!need(4 + 8)) return false;
+        if (!need(4 + 8))
+            return false;
         uint32_t et;
         std::memcpy(&et, data + off, 4);
         off += 4;
@@ -175,12 +222,16 @@ bool gguf_skip_value(const uint8_t* data, size_t size, size_t& off, uint32_t vty
         std::memcpy(&n, data + off, 8);
         off += 8;
         for (uint64_t i = 0; i < n; ++i) {
-            if (!gguf_skip_value(data, size, off, et)) return false;
+            if (!gguf_skip_value(data, size, off, et))
+                return false;
         }
         return true;
     }
-    case 10: case 11: case 12:
-        if (!need(8)) return false;
+    case 10:
+    case 11:
+    case 12:
+        if (!need(8))
+            return false;
         off += 8;
         return true;
     default:
@@ -191,11 +242,13 @@ bool gguf_skip_value(const uint8_t* data, size_t size, size_t& off, uint32_t vty
 // Replace the shard number in "...-00002-of-00003.gguf" with `index`.
 std::string gguf_shard_path(const std::string& path, int index) {
     const size_t ofpos = path.rfind("-of-");
-    if (ofpos == std::string::npos) return path;
+    if (ofpos == std::string::npos)
+        return path;
     size_t num_start = ofpos;
     while (num_start > 0 && path[num_start - 1] >= '0' && path[num_start - 1] <= '9')
         --num_start;
-    if (num_start == ofpos) return path;
+    if (num_start == ofpos)
+        return path;
     const int width = static_cast<int>(ofpos - num_start);
     char buf[32];
     std::snprintf(buf, sizeof(buf), "%0*d", width, index);
@@ -259,7 +312,8 @@ bool GgufModel::load_split_shard(const std::string& path) {
     // primary shard's value; everything else is skipped.
     uint64_t alignment = 32;
     auto it_align = metadata_int_.find("general.alignment");
-    if (it_align != metadata_int_.end()) alignment = static_cast<uint64_t>(it_align->second);
+    if (it_align != metadata_int_.end())
+        alignment = static_cast<uint64_t>(it_align->second);
 
     for (uint64_t i = 0; i < metadata_kv_count; ++i) {
         std::string key;
@@ -287,7 +341,8 @@ bool GgufModel::load_split_shard(const std::string& path) {
             } else {
                 v = 0;
             }
-            if (v > 0) alignment = v;
+            if (v > 0)
+                alignment = v;
         }
         if (!gguf_skip_value(data, size, offset, vtype)) {
             forge_munmap(mapped, size);
@@ -342,7 +397,8 @@ bool GgufModel::load_split_shard(const std::string& path) {
         lt.shard = shard_index;
 
         int64_t nelements = 1;
-        for (auto d : lt.shape) nelements *= d;
+        for (auto d : lt.shape)
+            nelements *= d;
         if (is_quantized_type(lt.dtype)) {
             lt.data_size = static_cast<int64_t>(compute_quantized_bytes(nelements, lt.dtype));
         } else {
@@ -357,7 +413,6 @@ bool GgufModel::load_split_shard(const std::string& path) {
     LOG_INFO("GGUF split shard " + path + ": " + std::to_string(tensor_count) + " tensors");
     return true;
 }
-
 
 bool GgufModel::supports_format(const std::string& path) const {
     int fd = forge_open(path.c_str(), O_RDONLY);
@@ -709,12 +764,15 @@ bool GgufModel::load(const std::string& path) {
         LOG_INFO("GGUF split: " + std::to_string(split_count) + " shards, primary shard " +
                  std::to_string(split_no));
         for (int64_t i = 0; i < split_count; ++i) {
-            if (i == split_no) continue;
+            if (i == split_no)
+                continue;
             // split.no is 0-based; split filenames are 1-based (...-00002-of-00003).
             const std::string shard_path = gguf_shard_path(path, static_cast<int>(i) + 1);
-            if (shard_path == path) continue;
+            if (shard_path == path)
+                continue;
             if (!load_split_shard(shard_path)) {
-                LOG_WARN("GGUF split: shard " + std::to_string(i) + " unavailable; model is "
+                LOG_WARN("GGUF split: shard " + std::to_string(i) +
+                         " unavailable; model is "
                          "incomplete (expected " +
                          std::to_string(get_metadata_int("split.tensors.count", 0)) +
                          " tensors total)");
@@ -740,9 +798,8 @@ bool GgufModel::load(const std::string& path) {
             !sv->second.empty() && !sw->second.empty()) {
             ops::set_ptq1_0_hadamard(sv->second.data(), static_cast<int>(sv->second.size()),
                                      sw->second.data(), static_cast<int>(sw->second.size()));
-            LOG_INFO("PTQ1_0 Hadamard signs registered: " +
-                     std::to_string(sv->second.size()) + " values / " +
-                     std::to_string(sw->second.size()) + " widths");
+            LOG_INFO("PTQ1_0 Hadamard signs registered: " + std::to_string(sv->second.size()) +
+                     " values / " + std::to_string(sw->second.size()) + " widths");
         }
     }
 
@@ -821,8 +878,7 @@ TensorPtr GgufModel::get_tensor(const std::string& name, DeviceType device) cons
         return nullptr;
 
     const GgufLoadedTensor& lt = tensors_[it->second];
-    const GgufShard& shard =
-        shards_[static_cast<size_t>(lt.shard < 0 ? 0 : lt.shard)];
+    const GgufShard& shard = shards_[static_cast<size_t>(lt.shard < 0 ? 0 : lt.shard)];
 
     const uint8_t* base = static_cast<const uint8_t*>(shard.data);
     const void* src = base + lt.file_offset;
@@ -921,7 +977,8 @@ TensorPtr GgufModel::get_tensor(const std::string& name, DeviceType device) cons
         ((device == DeviceType::CPU && !keep_2byte) ||
          (std::getenv("FORGE_BF16_EXPAND") && std::getenv("FORGE_BF16_EXPAND")[0] == '1'))) {
         int64_t numel = 1;
-        for (auto d : lt.shape) numel *= d;
+        for (auto d : lt.shape)
+            numel *= d;
         auto tensor = std::make_shared<Tensor>(DataType::FP32, lt.shape, DeviceType::CPU);
         const uint16_t* bf16_data = static_cast<const uint16_t*>(src);
         float* fp32_data = static_cast<float*>(tensor->data());
@@ -939,7 +996,8 @@ TensorPtr GgufModel::get_tensor(const std::string& name, DeviceType device) cons
     // the native form (embedding/matmul have FP16-aware kernels).
     if (lt.dtype == DataType::FP16 && device == DeviceType::CPU && !keep_2byte) {
         int64_t numel = 1;
-        for (auto d : lt.shape) numel *= d;
+        for (auto d : lt.shape)
+            numel *= d;
         auto tensor = std::make_shared<Tensor>(DataType::FP32, lt.shape, DeviceType::CPU);
         const uint16_t* f16_data = static_cast<const uint16_t*>(src);
         float* fp32_data = static_cast<float*>(tensor->data());
@@ -1049,7 +1107,8 @@ bool GgufModel::mlock_mmap() {
     bool ok = true;
     size_t pinned = 0;
     for (const auto& sh : shards_) {
-        if (!sh.data || sh.size == 0) continue;
+        if (!sh.data || sh.size == 0)
+            continue;
         if (forge_mlock(sh.data, sh.size) != 0) {
             LOG_WARN("mlock failed for '" + sh.path + "' (" + std::to_string(sh.size) +
                      " bytes): may need higher ulimit -l or root");
@@ -1094,20 +1153,22 @@ void GgufModel::prefetch_pages(int nthreads) {
     auto is_cold_shard = [&](size_t idx) {
         bool any = false;
         for (const auto& lt : tensors_) {
-            if (static_cast<size_t>(lt.shard) != idx) continue;
+            if (static_cast<size_t>(lt.shard) != idx)
+                continue;
             any = true;
-            if (lt.name.rfind("per_layer_token_embd", 0) != 0) return false;
+            if (lt.name.rfind("per_layer_token_embd", 0) != 0)
+                return false;
         }
         return any;
     };
 
     for (size_t si = 0; si < shards_.size(); ++si) {
         const auto& sh = shards_[si];
-        if (!sh.data || sh.size == 0) continue;
+        if (!sh.data || sh.size == 0)
+            continue;
         if (is_cold_shard(si)) {
             LOG_INFO("GGUF prefetch: skipping cold PLE n-gram shard (" +
-                     std::to_string(sh.size / (1024ULL * 1024ULL * 1024ULL)) + " GB): " +
-                     sh.path);
+                     std::to_string(sh.size / (1024ULL * 1024ULL * 1024ULL)) + " GB): " + sh.path);
             continue;
         }
         total_bytes += sh.size;

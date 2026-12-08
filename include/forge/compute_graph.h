@@ -173,7 +173,7 @@ private:
     // Dispatch the given (already-filtered) node-index order. Contains the hot
     // per-node loop shared by execute() and execute_range().
     TensorPtr execute_nodes(const std::vector<int>& order, cudaStream_t stream,
-                           std::vector<int>& ref_count);
+                            std::vector<int>& ref_count);
 
     std::vector<TensorPtr> inputs_;
     std::vector<GraphNode> nodes_;

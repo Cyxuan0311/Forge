@@ -12,13 +12,13 @@
 //       -o /tmp/test_iq23s
 //   /tmp/test_iq23s
 
+#include <immintrin.h>
+
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <cmath>
 #include <vector>
-
-#include <immintrin.h>
 
 // Provide forge::cpu::block_q8_K first (quants.h references it), then
 // forward-declare the Q2_K/Q3_K kernels that quants.h's unused GEMV helpers
@@ -29,8 +29,8 @@ namespace cpu {
 __m256 q3_k_sb_dot_avx2(const uint8_t* q3_sb, const block_q8_K* q8);
 float dot_q2_K_q8_K_avx2(const uint8_t* q2_row, const block_q8_K* q8, int nb,
                          const uint8_t* scales_row);
-}
-}
+}  // namespace cpu
+}  // namespace forge
 
 // Real headers: provide fp16_to_float_scalar, hsum_avx2, and the forge::ops
 // grid/LUT table externs.
@@ -41,7 +41,7 @@ namespace forge {
 namespace ops {
 #include "test_iq23s_old.inc"
 }
-}
+}  // namespace forge
 
 // Scalar references (namespace-wrapped to avoid static-name collisions).
 namespace ref_iq234 {
@@ -62,7 +62,7 @@ static bool approx(float got, float want) {
 }
 
 int main() {
-    const int nb = 4;   // 1024 elements per dot
+    const int nb = 4;  // 1024 elements per dot
     std::vector<uint8_t> row2s((size_t)nb * 82);
     std::vector<uint8_t> row3s((size_t)nb * 110);
     std::vector<cpu::block_q8_K> q8(nb);

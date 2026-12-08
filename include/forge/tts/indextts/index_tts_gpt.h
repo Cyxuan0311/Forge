@@ -55,8 +55,7 @@ public:
     // copies of the Q8_0 tensors); call once per engine lifetime. When a
     // CUDA-ready `backend` is supplied, the weights are also mirrored to the
     // GPU so decode stays fully device-resident.
-    bool load(GgufModel& gguf, std::string* err = nullptr,
-              ComputeBackend* backend = nullptr);
+    bool load(GgufModel& gguf, std::string* err = nullptr, ComputeBackend* backend = nullptr);
     ~IndexTtsGpt();
 
     // Full forward over input embeddings [S, D] (row-major). Resets the KV
@@ -94,15 +93,14 @@ private:
         TensorPtr attn_c_attn_w, attn_c_attn_b;  // [3D, D]
         TensorPtr attn_c_proj_w, attn_c_proj_b;  // [D, D]
         TensorPtr ln2_w, ln2_b;
-        TensorPtr mlp_c_fc_w, mlp_c_fc_b;        // [4D, D]
-        TensorPtr mlp_c_proj_w, mlp_c_proj_b;    // [D, 4D]
+        TensorPtr mlp_c_fc_w, mlp_c_fc_b;      // [4D, D]
+        TensorPtr mlp_c_proj_w, mlp_c_proj_b;  // [D, 4D]
     };
 
     // Loads one 2D Q8_0/F32 weight, dequantized to FP32 [out, in].
-    TensorPtr load_weight(GgufModel& gguf, const std::string& name, int64_t rows,
-                          int64_t cols, std::string* err);
-    TensorPtr load_vector(GgufModel& gguf, const std::string& name, int64_t n,
+    TensorPtr load_weight(GgufModel& gguf, const std::string& name, int64_t rows, int64_t cols,
                           std::string* err);
+    TensorPtr load_vector(GgufModel& gguf, const std::string& name, int64_t n, std::string* err);
 
     TensorPtr block_forward(const TensorPtr& h, int layer, bool write_cache);
 
@@ -164,17 +162,17 @@ public:
     // spk_192: campplus speaker embedding [192]; emo_vec: optional [1280]
     // (null = zeros). Returns row-major [3 + Lt + 1, D] FP32.
     TensorPtr build_prefill(const float* spk_192, const float* emo_vec,
-                            const std::vector<int64_t>& text_tokens,
-                            int64_t lang_row, const IndexTtsGptConfig& cfg) const;
+                            const std::vector<int64_t>& text_tokens, int64_t lang_row,
+                            const IndexTtsGptConfig& cfg) const;
 
     TensorPtr decode_emb(int64_t mel_token, int64_t mel_pos) const;
 
 private:
-    TensorPtr load_table(GgufModel& gguf, const std::string& name, int64_t rows,
-                         int64_t cols, std::string* err);
+    TensorPtr load_table(GgufModel& gguf, const std::string& name, int64_t rows, int64_t cols,
+                         std::string* err);
 
-    TensorPtr spk_w_, spk_b_;                    // [1280, 192]
-    TensorPtr text_emb_, text_pos_, lang_emb_;   // [vocab, D] tables
+    TensorPtr spk_w_, spk_b_;                   // [1280, 192]
+    TensorPtr text_emb_, text_pos_, lang_emb_;  // [vocab, D] tables
     TensorPtr mel_emb_, mel_pos_;
 };
 

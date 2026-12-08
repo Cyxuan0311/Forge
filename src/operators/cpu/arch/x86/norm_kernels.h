@@ -47,8 +47,8 @@ static inline float rms_norm_row_scale_f32(const float* x_row, int cols, float e
 
 // Fused scale + optional weight + residual add. This is the second pass used
 // by fused down/postnorm wrappers: one read of x/w/r and one write of o.
-static inline void rms_norm_row_add_f32(const float* x_row, const float* w_row,
-                                        const float* r_row, float* o_row, int cols, float rms) {
+static inline void rms_norm_row_add_f32(const float* x_row, const float* w_row, const float* r_row,
+                                        float* o_row, int cols, float rms) {
     __m256 rms_v = _mm256_set1_ps(rms);
     int c = 0;
     if (w_row) {
@@ -59,7 +59,8 @@ static inline void rms_norm_row_add_f32(const float* x_row, const float* w_row,
             __m256 ov = _mm256_add_ps(_mm256_mul_ps(_mm256_mul_ps(xv, rms_v), wv), rv);
             _mm256_storeu_ps(o_row + c, ov);
         }
-        for (; c < cols; ++c) o_row[c] = x_row[c] * rms * w_row[c] + r_row[c];
+        for (; c < cols; ++c)
+            o_row[c] = x_row[c] * rms * w_row[c] + r_row[c];
     } else {
         for (; c + 8 <= cols; c += 8) {
             __m256 xv = _mm256_loadu_ps(x_row + c);
@@ -67,12 +68,13 @@ static inline void rms_norm_row_add_f32(const float* x_row, const float* w_row,
             __m256 ov = _mm256_add_ps(_mm256_mul_ps(xv, rms_v), rv);
             _mm256_storeu_ps(o_row + c, ov);
         }
-        for (; c < cols; ++c) o_row[c] = x_row[c] * rms + r_row[c];
+        for (; c < cols; ++c)
+            o_row[c] = x_row[c] * rms + r_row[c];
     }
 }
 
-static inline void rms_norm_row_f32(const float* x_row, const float* w_row, float* o_row,
-                                    int cols, float eps) {
+static inline void rms_norm_row_f32(const float* x_row, const float* w_row, float* o_row, int cols,
+                                    float eps) {
     float rms = rms_norm_row_scale_f32(x_row, cols, eps);
     __m256 rms_v = _mm256_set1_ps(rms);
     int c = 0;
@@ -82,13 +84,15 @@ static inline void rms_norm_row_f32(const float* x_row, const float* w_row, floa
             __m256 wv = _mm256_loadu_ps(w_row + c);
             _mm256_storeu_ps(o_row + c, _mm256_mul_ps(_mm256_mul_ps(xv, rms_v), wv));
         }
-        for (; c < cols; ++c) o_row[c] = x_row[c] * rms * w_row[c];
+        for (; c < cols; ++c)
+            o_row[c] = x_row[c] * rms * w_row[c];
     } else {
         for (; c + 8 <= cols; c += 8) {
             __m256 xv = _mm256_loadu_ps(x_row + c);
             _mm256_storeu_ps(o_row + c, _mm256_mul_ps(xv, rms_v));
         }
-        for (; c < cols; ++c) o_row[c] = x_row[c] * rms;
+        for (; c < cols; ++c)
+            o_row[c] = x_row[c] * rms;
     }
 }
 #endif  // USE_AVX2

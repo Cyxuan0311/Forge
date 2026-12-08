@@ -11,7 +11,9 @@ namespace forge {
 
 // 图内节点引用使用负数编码, 与 GraphNode::input_indices 约定一致。
 namespace {
-inline int ref(int node_idx) { return -(node_idx + 1); }
+inline int ref(int node_idx) {
+    return -(node_idx + 1);
+}
 
 int32_t* bake_eps(int32_t* p, float eps) {
     std::memcpy(p, &eps, sizeof(float));
@@ -48,9 +50,9 @@ int MuseSparkGraphBuilder::build_layer(const GraphBuildContext& bctx) {
                                {ref(attn_normed), graph.add_input(lw.wk())}, nullptr, dev);
     int v_idx = graph.add_node(L + "v_proj", OpType::MUL_MAT_TRANSB,
                                {ref(attn_normed), graph.add_input(lw.wv())}, nullptr, dev);
-    int gate_idx = graph.add_node(L + "attn_gate_proj", OpType::MUL_MAT_TRANSB,
-                                  {ref(attn_normed), graph.add_input(lw.attn_gate())}, nullptr,
-                                  dev);
+    int gate_idx =
+        graph.add_node(L + "attn_gate_proj", OpType::MUL_MAT_TRANSB,
+                       {ref(attn_normed), graph.add_input(lw.attn_gate())}, nullptr, dev);
 
     // ---- 2. Per-head QK-norm (weighted, before RoPE) ----
     int32_t qk_q[OP_PARAMS_MAX_SIZE / sizeof(int32_t)] = {};
@@ -86,8 +88,8 @@ int MuseSparkGraphBuilder::build_layer(const GraphBuildContext& bctx) {
     attn_o_norm_p[0] = num_heads;
     attn_o_norm_p[1] = head_dim;
     bake_eps(attn_o_norm_p + 2, cfg.rms_norm_eps);
-    int attn_normed_o = graph.add_node(L + "attn_o_norm", OpType::QK_NORM, {ref(attn_out_idx)},
-                                       attn_o_norm_p, dev);
+    int attn_normed_o =
+        graph.add_node(L + "attn_o_norm", OpType::QK_NORM, {ref(attn_out_idx)}, attn_o_norm_p, dev);
 
     // ---- 5. Elementwise attention output gate (full hidden vector) ----
     int gated_idx = graph.add_node(L + "attn_gate", OpType::SIGMOID_MUL,
@@ -96,41 +98,41 @@ int MuseSparkGraphBuilder::build_layer(const GraphBuildContext& bctx) {
                                        {ref(gated_idx), graph.add_input(lw.wo())}, nullptr, dev);
 
     // ---- 6. Weightless post-attention norm ----
-    int attn_post_idx = graph.add_node(L + "post_attn_norm", OpType::RMS_NORM,
-                                       {ref(attn_proj_idx)}, post_eps_p, dev);
+    int attn_post_idx = graph.add_node(L + "post_attn_norm", OpType::RMS_NORM, {ref(attn_proj_idx)},
+                                       post_eps_p, dev);
 
     // ---- 7. ffn_inp = hidden*alpha + attn*beta ----
-    int ha_idx = graph.add_node(L + "attn_resid_a", OpType::MUL,
-                                {hidden_idx, graph.add_input(lw.get("attn_resid_alpha"))}, nullptr,
-                                dev);
+    int ha_idx =
+        graph.add_node(L + "attn_resid_a", OpType::MUL,
+                       {hidden_idx, graph.add_input(lw.get("attn_resid_alpha"))}, nullptr, dev);
     int pb_idx = graph.add_node(L + "attn_resid_b", OpType::MUL,
                                 {ref(attn_post_idx), graph.add_input(lw.get("attn_resid_beta"))},
                                 nullptr, dev);
-    int ffn_inp_idx = graph.add_node(L + "attn_residual", OpType::ADD, {ref(ha_idx), ref(pb_idx)},
-                                     nullptr, dev);
+    int ffn_inp_idx =
+        graph.add_node(L + "attn_residual", OpType::ADD, {ref(ha_idx), ref(pb_idx)}, nullptr, dev);
 
     // ---- 8. Latent MoE FFN (single expert: router is a no-op) ----
-    int ffn_normed = graph.add_node(L + "ffn_norm", OpType::RMS_NORM,
-                                    {ref(ffn_inp_idx), graph.add_input(lw.ffn_norm())}, rms_eps,
-                                    dev);
-    int latent_idx = graph.add_node(L + "latent_down", OpType::MUL_MAT_TRANSB,
-                                    {ref(ffn_normed), graph.add_input(lw.get("ffn_latent_down"))},
-                                    nullptr, dev);
+    int ffn_normed =
+        graph.add_node(L + "ffn_norm", OpType::RMS_NORM,
+                       {ref(ffn_inp_idx), graph.add_input(lw.ffn_norm())}, rms_eps, dev);
+    int latent_idx =
+        graph.add_node(L + "latent_down", OpType::MUL_MAT_TRANSB,
+                       {ref(ffn_normed), graph.add_input(lw.get("ffn_latent_down"))}, nullptr, dev);
     int latent_norm_idx = graph.add_node(
         L + "pre_exp_norm", OpType::RMS_NORM,
         {ref(latent_idx), graph.add_input(lw.get("ffn_pre_exp_norm"))}, rms_eps, dev);
 
-    int exp_gate_idx = graph.add_node(L + "ffn_gate", OpType::MUL_MAT_TRANSB,
-                                      {ref(latent_norm_idx), graph.add_input(lw.get("ffn_gate_exps"))},
-                                      nullptr, dev);
+    int exp_gate_idx = graph.add_node(
+        L + "ffn_gate", OpType::MUL_MAT_TRANSB,
+        {ref(latent_norm_idx), graph.add_input(lw.get("ffn_gate_exps"))}, nullptr, dev);
     int exp_up_idx = graph.add_node(L + "ffn_up", OpType::MUL_MAT_TRANSB,
                                     {ref(latent_norm_idx), graph.add_input(lw.get("ffn_up_exps"))},
                                     nullptr, dev);
-    int act_idx = graph.add_node(L + "ffn_act", OpType::SILU_MUL, {ref(exp_gate_idx), ref(exp_up_idx)},
-                                 nullptr, dev);
-    int exp_down_idx = graph.add_node(L + "ffn_down", OpType::MUL_MAT_TRANSB,
-                                      {ref(act_idx), graph.add_input(lw.get("ffn_down_exps"))},
-                                      nullptr, dev);
+    int act_idx = graph.add_node(L + "ffn_act", OpType::SILU_MUL,
+                                 {ref(exp_gate_idx), ref(exp_up_idx)}, nullptr, dev);
+    int exp_down_idx =
+        graph.add_node(L + "ffn_down", OpType::MUL_MAT_TRANSB,
+                       {ref(act_idx), graph.add_input(lw.get("ffn_down_exps"))}, nullptr, dev);
 
     // post_exp_norm: scale then weightless RMSNorm.
     int down_scaled_idx = graph.add_node(
@@ -139,14 +141,14 @@ int MuseSparkGraphBuilder::build_layer(const GraphBuildContext& bctx) {
     int down_norm_idx = graph.add_node(L + "post_exp_norm", OpType::RMS_NORM,
                                        {ref(down_scaled_idx)}, post_eps_p, dev);
 
-    int latent_up_idx = graph.add_node(L + "latent_up", OpType::MUL_MAT_TRANSB,
-                                       {ref(down_norm_idx), graph.add_input(lw.get("ffn_latent_up"))},
-                                       nullptr, dev);
+    int latent_up_idx = graph.add_node(
+        L + "latent_up", OpType::MUL_MAT_TRANSB,
+        {ref(down_norm_idx), graph.add_input(lw.get("ffn_latent_up"))}, nullptr, dev);
 
     // ---- 9. Post-FFN norm: scale then weightless RMSNorm ----
-    int ffn_scaled_idx = graph.add_node(L + "post_ffn_scale", OpType::MUL,
-                                        {ref(latent_up_idx), graph.add_input(lw.get("post_ffn_norm"))},
-                                        nullptr, dev);
+    int ffn_scaled_idx = graph.add_node(
+        L + "post_ffn_scale", OpType::MUL,
+        {ref(latent_up_idx), graph.add_input(lw.get("post_ffn_norm"))}, nullptr, dev);
     int ffn_normed_out = graph.add_node(L + "post_ffn_norm", OpType::RMS_NORM,
                                         {ref(ffn_scaled_idx)}, post_eps_p, dev);
 

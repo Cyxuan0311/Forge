@@ -14,9 +14,11 @@ namespace indextts {
 
 bool IndexTtsW2v::load(GgufModel& gguf, std::string* err) {
     w_.clear();
-    if (!w_.load(gguf, "w2v.", err)) return false;
+    if (!w_.load(gguf, "w2v.", err))
+        return false;
     if (w_.size() < 700) {
-        if (err) *err = "w2v: incomplete tensors (" + std::to_string(w_.size()) + ")";
+        if (err)
+            *err = "w2v: incomplete tensors (" + std::to_string(w_.size()) + ")";
         return false;
     }
     stats_mean_ = w_["stats_mean"];
@@ -43,7 +45,8 @@ void IndexTtsW2v::layer_fn(float* x, int T, int li, const int* mask) {
         const auto* w2 = w_.get(P + "ffn1.output_dense.weight");
         const auto* b2 = w_.get(P + "ffn1.output_dense.bias");
         linear_rows(h1.data(), T, FF, w2->data(), b2->data(), D, h2.data());
-        for (size_t i = 0; i < h2.size(); ++i) x[i] = x[i] + 0.5f * h2[i];
+        for (size_t i = 0; i < h2.size(); ++i)
+            x[i] = x[i] + 0.5f * h2[i];
     }
 
     // 2. Self-attention with relative_key positional bias.
@@ -73,14 +76,18 @@ void IndexTtsW2v::layer_fn(float* x, int T, int li, const int* mask) {
                 for (int j = 0; j < T; ++j) {
                     const float* kj = &k[static_cast<size_t>(j) * D + h * HD];
                     float s = 0.0f;
-                    for (int d = 0; d < HD; ++d) s += qi[d] * kj[d];
+                    for (int d = 0; d < HD; ++d)
+                        s += qi[d] * kj[d];
                     // relative key bias: distance = clamp(j-i, -64, 8), idx = dist+64
                     int dist = j - i;
-                    if (dist < -64) dist = -64;
-                    if (dist > 8) dist = 8;
+                    if (dist < -64)
+                        dist = -64;
+                    if (dist > 8)
+                        dist = 8;
                     const float* re = &(*de)[static_cast<size_t>(dist + 64) * HD];
                     float rs = 0.0f;
-                    for (int d = 0; d < HD; ++d) rs += qi[d] * re[d];
+                    for (int d = 0; d < HD; ++d)
+                        rs += qi[d] * re[d];
                     sh[j] = (s + rs) / std::sqrt(static_cast<float>(HD));
                 }
             }
@@ -89,9 +96,11 @@ void IndexTtsW2v::layer_fn(float* x, int T, int li, const int* mask) {
         if (mask) {
             for (int h = 0; h < H; ++h) {
                 for (int i = 0; i < T; ++i) {
-                    float* row = &scores[static_cast<size_t>(h) * T * T + static_cast<size_t>(i) * T];
+                    float* row =
+                        &scores[static_cast<size_t>(h) * T * T + static_cast<size_t>(i) * T];
                     for (int j = 0; j < T; ++j)
-                        if (mask[j] == 0) row[j] = -1e9f;
+                        if (mask[j] == 0)
+                            row[j] = -1e9f;
                 }
             }
         }
@@ -105,7 +114,8 @@ void IndexTtsW2v::layer_fn(float* x, int T, int li, const int* mask) {
                 for (int j = 0; j < T; ++j) {
                     const float p = sh[static_cast<size_t>(i) * T + j];
                     const float* vj = &v[static_cast<size_t>(j) * D + h * HD];
-                    for (int d = 0; d < HD; ++d) ci[d] += p * vj[d];
+                    for (int d = 0; d < HD; ++d)
+                        ci[d] += p * vj[d];
                 }
             }
         }
@@ -113,7 +123,8 @@ void IndexTtsW2v::layer_fn(float* x, int T, int li, const int* mask) {
         const auto* wo = w_.get(P + "self_attn.linear_out.weight");
         const auto* bo = w_.get(P + "self_attn.linear_out.bias");
         linear_rows(ctx.data(), T, D, wo->data(), bo->data(), D, attn_out.data());
-        for (size_t i = 0; i < attn_out.size(); ++i) x[i] += attn_out[i];
+        for (size_t i = 0; i < attn_out.size(); ++i)
+            x[i] += attn_out[i];
     }
 
     // 3. Conv module
@@ -145,8 +156,8 @@ void IndexTtsW2v::layer_fn(float* x, int T, int li, const int* mask) {
             const auto* wd = w_.get(P + "conv_module.depthwise_conv.weight");  // [1024,1,31]
             const auto* bd = w_.get(P + "conv_module.depthwise_conv.bias");
             int to;
-            conv1d(pad.data(), D, T + 30, wd->data(), bd ? bd->data() : nullptr, D, 31, 1, 0, 1,
-                   D, dw.data(), to);  // output length T
+            conv1d(pad.data(), D, T + 30, wd->data(), bd ? bd->data() : nullptr, D, 31, 1, 0, 1, D,
+                   dw.data(), to);  // output length T
         }
         // depthwise LN: expects [T,D]
         std::vector<float> dwt(static_cast<size_t>(T) * D);
@@ -171,7 +182,8 @@ void IndexTtsW2v::layer_fn(float* x, int T, int li, const int* mask) {
         // conv1d returns [D,T]; transpose to [T,D] for residual add.
         std::vector<float> p2td(static_cast<size_t>(T) * D);
         transpose_2d(p2t.data(), p2td.data(), D, T);
-        for (size_t i = 0; i < p2td.size(); ++i) x[i] += p2td[i];
+        for (size_t i = 0; i < p2td.size(); ++i)
+            x[i] += p2td[i];
     }
 
     // 4. FFN2: LN -> dense -> SiLU -> dense; *0.5 + residual
@@ -188,7 +200,8 @@ void IndexTtsW2v::layer_fn(float* x, int T, int li, const int* mask) {
         const auto* w2 = w_.get(P + "ffn2.output_dense.weight");
         const auto* b2 = w_.get(P + "ffn2.output_dense.bias");
         linear_rows(h1.data(), T, FF, w2->data(), b2->data(), D, h2.data());
-        for (size_t i = 0; i < h2.size(); ++i) x[i] = x[i] + 0.5f * h2[i];
+        for (size_t i = 0; i < h2.size(); ++i)
+            x[i] = x[i] + 0.5f * h2[i];
     }
     // final layer norm
     {
@@ -218,7 +231,8 @@ bool IndexTtsW2v::encode(const float* features, const int* mask, int frames,
     std::vector<float> hidden17;
     for (int li = 0; li < 24; ++li) {
         layer_fn(x.data(), frames, li, mask);
-        if (li == 16) hidden17 = x;
+        if (li == 16)
+            hidden17 = x;
     }
     // Normalize with stats: (h - mean) / std.
     out.assign(hidden17.size(), 0.0f);
@@ -243,7 +257,8 @@ bool IndexTtsW2v::debug_layer(const float* features, int frames, int layer,
         linear_rows(ln.data(), frames, 160, wp->data(), bp->data(), D, x.data());
     }
     if (layer > 0) {
-        for (int li = 0; li < layer; ++li) layer_fn(x.data(), frames, li, nullptr);
+        for (int li = 0; li < layer; ++li)
+            layer_fn(x.data(), frames, li, nullptr);
     }
     out = x;
     return true;

@@ -5,7 +5,7 @@
 // Uses 16-wide vectorised copy via vec_xl / vec_xst.
 
 #ifdef USE_VSX
-#include <altivec.h>
+#    include <altivec.h>
 #endif
 
 namespace forge {
@@ -13,9 +13,8 @@ namespace cpu {
 
 #ifdef USE_VSX
 
-static inline void expand_kv_heads_f32(const float* kv_data, float* out_data,
-                                       int seq_len, int num_heads, int num_kv_heads,
-                                       int head_dim) {
+static inline void expand_kv_heads_f32(const float* kv_data, float* out_data, int seq_len,
+                                       int num_heads, int num_kv_heads, int head_dim) {
     int kv_groups = num_heads / num_kv_heads;
     int kv_stride = num_kv_heads * head_dim;
     int out_stride = num_heads * head_dim;
@@ -49,7 +48,7 @@ static inline void expand_kv_heads_f32(const float* kv_data, float* out_data,
     }
 }
 
-#endif // USE_VSX
+#endif  // USE_VSX
 
 }  // namespace cpu
 }  // namespace forge

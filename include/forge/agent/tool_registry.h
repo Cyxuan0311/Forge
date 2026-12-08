@@ -17,10 +17,9 @@
 
 #include <functional>
 #include <memory>
+#include <nlohmann/json.hpp>
 #include <string>
 #include <vector>
-
-#include <nlohmann/json.hpp>
 
 namespace forge {
 
@@ -77,14 +76,14 @@ nlohmann::json tool_catalogue();
 /// that fail the schema check, or a throwing executor. `result.error` carries
 /// a short reason suitable for the model to see.
 ToolResult execute_tool(const std::string& name, const nlohmann::json& args,
-                         const ToolContext& ctx);
+                        const ToolContext& ctx);
 
 /// Schema check for `args` against `schema_json`. Returns false and fills
 /// `err` on the first problem. Deliberately narrow: it understands the subset
 /// a tool catalogue actually uses (type/properties/required/enum/items) rather
 /// than being a general JSON Schema validator.
 bool validate_arguments(const std::string& schema_json, const nlohmann::json& args,
-                         std::string* err);
+                        std::string* err);
 
 /// Clamp `text` to `max_bytes` on a UTF-8 boundary, appending a truncation
 /// marker. Tool output goes straight into the prompt, so it must be bounded.

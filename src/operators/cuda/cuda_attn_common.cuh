@@ -7,10 +7,10 @@
 
 #pragma once
 
-#include <cmath>
-
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+
+#include <cmath>
 
 namespace forge {
 namespace cuda {
@@ -45,16 +45,15 @@ __device__ __forceinline__ float warp_reduce_sum(float val) {
 // On entry, only warp_id==0 threads participate. Other warps return immediately.
 
 template <int HEAD_DIM, int NUM_WARPS>
-__device__ __forceinline__ void cross_warp_merge_and_write(
-    const float* __restrict__ s_warp_max,
-    const float* __restrict__ s_warp_sum,
-    const float* __restrict__ s_warp_acc,
-    float* __restrict__ O,
-    int h,  // head index for output writing
-    int lane) {
-
+__device__ __forceinline__ void cross_warp_merge_and_write(const float* __restrict__ s_warp_max,
+                                                           const float* __restrict__ s_warp_sum,
+                                                           const float* __restrict__ s_warp_acc,
+                                                           float* __restrict__ O,
+                                                           int h,  // head index for output writing
+                                                           int lane) {
     // Only warp 0 does the final merge
-    if (threadIdx.x >> 5 != 0) return;
+    if (threadIdx.x >> 5 != 0)
+        return;
 
     // Find global max across warps
     float global_max = -1e30f;
@@ -66,7 +65,8 @@ __device__ __forceinline__ void cross_warp_merge_and_write(
     float global_sum = 0.0f;
     float global_acc[HEAD_DIM];
 #pragma unroll
-    for (int d = 0; d < HEAD_DIM; ++d) global_acc[d] = 0.0f;
+    for (int d = 0; d < HEAD_DIM; ++d)
+        global_acc[d] = 0.0f;
 
     for (int w = 0; w < NUM_WARPS; ++w) {
         float corr = expf(s_warp_max[w] - global_max);
@@ -88,16 +88,15 @@ __device__ __forceinline__ void cross_warp_merge_and_write(
 // only the final store converts (__float2half). The FP32 overload above is
 // untouched — overload resolution picks this one for __half* O.
 template <int HEAD_DIM, int NUM_WARPS>
-__device__ __forceinline__ void cross_warp_merge_and_write(
-    const float* __restrict__ s_warp_max,
-    const float* __restrict__ s_warp_sum,
-    const float* __restrict__ s_warp_acc,
-    __half* __restrict__ O,
-    int h,  // head index for output writing
-    int lane) {
-
+__device__ __forceinline__ void cross_warp_merge_and_write(const float* __restrict__ s_warp_max,
+                                                           const float* __restrict__ s_warp_sum,
+                                                           const float* __restrict__ s_warp_acc,
+                                                           __half* __restrict__ O,
+                                                           int h,  // head index for output writing
+                                                           int lane) {
     // Only warp 0 does the final merge
-    if (threadIdx.x >> 5 != 0) return;
+    if (threadIdx.x >> 5 != 0)
+        return;
 
     // Find global max across warps
     float global_max = -1e30f;
@@ -109,7 +108,8 @@ __device__ __forceinline__ void cross_warp_merge_and_write(
     float global_sum = 0.0f;
     float global_acc[HEAD_DIM];
 #pragma unroll
-    for (int d = 0; d < HEAD_DIM; ++d) global_acc[d] = 0.0f;
+    for (int d = 0; d < HEAD_DIM; ++d)
+        global_acc[d] = 0.0f;
 
     for (int w = 0; w < NUM_WARPS; ++w) {
         float corr = expf(s_warp_max[w] - global_max);
@@ -131,16 +131,15 @@ __device__ __forceinline__ void cross_warp_merge_and_write(
 // only the final store converts (__float2bfloat16). Overload resolution picks
 // this one for __nv_bfloat16* O.
 template <int HEAD_DIM, int NUM_WARPS>
-__device__ __forceinline__ void cross_warp_merge_and_write(
-    const float* __restrict__ s_warp_max,
-    const float* __restrict__ s_warp_sum,
-    const float* __restrict__ s_warp_acc,
-    __nv_bfloat16* __restrict__ O,
-    int h,  // head index for output writing
-    int lane) {
-
+__device__ __forceinline__ void cross_warp_merge_and_write(const float* __restrict__ s_warp_max,
+                                                           const float* __restrict__ s_warp_sum,
+                                                           const float* __restrict__ s_warp_acc,
+                                                           __nv_bfloat16* __restrict__ O,
+                                                           int h,  // head index for output writing
+                                                           int lane) {
     // Only warp 0 does the final merge
-    if (threadIdx.x >> 5 != 0) return;
+    if (threadIdx.x >> 5 != 0)
+        return;
 
     // Find global max across warps
     float global_max = -1e30f;
@@ -152,7 +151,8 @@ __device__ __forceinline__ void cross_warp_merge_and_write(
     float global_sum = 0.0f;
     float global_acc[HEAD_DIM];
 #pragma unroll
-    for (int d = 0; d < HEAD_DIM; ++d) global_acc[d] = 0.0f;
+    for (int d = 0; d < HEAD_DIM; ++d)
+        global_acc[d] = 0.0f;
 
     for (int w = 0; w < NUM_WARPS; ++w) {
         float corr = expf(s_warp_max[w] - global_max);

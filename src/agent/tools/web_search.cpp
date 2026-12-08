@@ -16,8 +16,6 @@
  * it being baked into the binary or logged server-side.
  */
 
-#include "forge/agent/tool_registry.h"
-
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
@@ -28,13 +26,15 @@
 #include <string>
 #include <vector>
 
+#include "forge/agent/tool_registry.h"
+
 #if !defined(_WIN32)
-#include <fcntl.h>
-#include <poll.h>
-#include <signal.h>
-#include <sys/types.h>
-#include <sys/wait.h>
-#include <unistd.h>
+#    include <fcntl.h>
+#    include <poll.h>
+#    include <signal.h>
+#    include <sys/types.h>
+#    include <sys/wait.h>
+#    include <unistd.h>
 #endif
 
 namespace forge {
@@ -61,7 +61,9 @@ std::string lower(std::string s) {
 bool run_curl(const std::vector<std::string>& args, const std::string& url, int timeout_sec,
               std::string* out, std::string* err) {
 #if defined(_WIN32)
-    (void)args; (void)url; (void)timeout_sec;
+    (void)args;
+    (void)url;
+    (void)timeout_sec;
     *err = "web_search is only supported on POSIX platforms";
     return false;
 #else
@@ -118,8 +120,8 @@ bool run_curl(const std::vector<std::string>& args, const std::string& url, int 
             else
                 unsetenv(v);
         }
-        for (const char* v : {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "FTP_PROXY",
-                              "NO_PROXY", "no_proxy"})
+        for (const char* v :
+             {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "FTP_PROXY", "NO_PROXY", "no_proxy"})
             unsetenv(v);
 
         // Route the request explicitly rather than letting curl guess from the
@@ -235,19 +237,29 @@ std::string json_escape(const std::string& s) {
     o.reserve(s.size() + 16);
     for (unsigned char c : s) {
         switch (c) {
-            case '"': o += "\\\""; break;
-            case '\\': o += "\\\\"; break;
-            case '\n': o += "\\n"; break;
-            case '\r': o += "\\r"; break;
-            case '\t': o += "\\t"; break;
-            default:
-                if (c < 0x20) {
-                    char buf[8];
-                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
-                    o += buf;
-                } else {
-                    o += static_cast<char>(c);
-                }
+        case '"':
+            o += "\\\"";
+            break;
+        case '\\':
+            o += "\\\\";
+            break;
+        case '\n':
+            o += "\\n";
+            break;
+        case '\r':
+            o += "\\r";
+            break;
+        case '\t':
+            o += "\\t";
+            break;
+        default:
+            if (c < 0x20) {
+                char buf[8];
+                std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                o += buf;
+            } else {
+                o += static_cast<char>(c);
+            }
         }
     }
     return o;
@@ -520,8 +532,8 @@ void register_web_search_tool() {
 
     const std::string configured = search_provider();
     def->available = !configured.empty() || !search_api_key().empty() ||
-                      !env_or_empty("FORGE_SEARCH_PROVIDER").empty() ||
-                      !env_or_empty("FORGE_SEARCH_BASE_URL").empty();
+                     !env_or_empty("FORGE_SEARCH_PROVIDER").empty() ||
+                     !env_or_empty("FORGE_SEARCH_BASE_URL").empty();
     if (!def->available) {
         def->unavailable_reason =
             "no search provider configured; set FORGE_SEARCH_API_KEY (tavily/serper/brave) "
@@ -568,8 +580,11 @@ void register_web_search_tool() {
         // ---- build argv (no shell, so the query cannot inject anything) ----
         std::string url;
         std::vector<std::string> curl_args = {
-            "-sS", "--compressed", "--fail-with-body",
-            "--max-time", std::to_string(ctx.timeout_sec > 0 ? ctx.timeout_sec : kDefaultTimeoutSec),
+            "-sS",
+            "--compressed",
+            "--fail-with-body",
+            "--max-time",
+            std::to_string(ctx.timeout_sec > 0 ? ctx.timeout_sec : kDefaultTimeoutSec),
         };
 
         if (prov->name == "tavily") {
@@ -611,8 +626,8 @@ void register_web_search_tool() {
         curl_args.push_back(url);
 
         std::string body, err;
-        if (!run_curl(curl_args, url, ctx.timeout_sec > 0 ? ctx.timeout_sec : kDefaultTimeoutSec, &body,
-                      &err)) {
+        if (!run_curl(curl_args, url, ctx.timeout_sec > 0 ? ctx.timeout_sec : kDefaultTimeoutSec,
+                      &body, &err)) {
             r.error = err;
             r.content = "Error: the web search request failed (" + err +
                         "). Do not invent results; tell the user the search was unavailable.";

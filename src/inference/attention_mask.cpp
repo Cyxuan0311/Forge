@@ -11,13 +11,9 @@ namespace forge {
 
 static constexpr float MASK_NEG_INF = -1e30f;
 
-TensorPtr AttentionMaskBuilder::build_kq_mask(const InferenceBatch& ubatch,
-                                               const KVCache& kv_cache,
-                                               int layer,
-                                               int num_heads,
-                                               int head_dim,
-                                               bool causal,
-                                               DeviceType dev) {
+TensorPtr AttentionMaskBuilder::build_kq_mask(const InferenceBatch& ubatch, const KVCache& kv_cache,
+                                              int layer, int num_heads, int head_dim, bool causal,
+                                              DeviceType dev) {
     int total_q = ubatch.n_tokens();
     int kv_len = kv_cache.filled(layer);
 
@@ -30,9 +26,8 @@ TensorPtr AttentionMaskBuilder::build_kq_mask(const InferenceBatch& ubatch,
 
     auto offsets = ubatch.token_offsets();
 
-    auto mask = std::make_shared<Tensor>(DataType::FP32,
-                                          std::vector<int64_t>{total_q, kv_len},
-                                          DeviceType::CPU);
+    auto mask = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{total_q, kv_len},
+                                         DeviceType::CPU);
     float* mask_data = static_cast<float*>(mask->data());
 
     // Initialize all to -inf (mask out everything)
@@ -82,9 +77,8 @@ TensorPtr AttentionMaskBuilder::build_kq_mask(const InferenceBatch& ubatch,
 }
 
 TensorPtr AttentionMaskBuilder::build_decode_mask(const InferenceBatch& ubatch,
-                                                   const KVCache& kv_cache,
-                                                   int layer,
-                                                   DeviceType dev) {
+                                                  const KVCache& kv_cache, int layer,
+                                                  DeviceType dev) {
     int n_seqs = ubatch.size();
     int kv_len = kv_cache.filled(layer);
 
@@ -97,9 +91,8 @@ TensorPtr AttentionMaskBuilder::build_decode_mask(const InferenceBatch& ubatch,
 
     // Each sequence contributes 1 query token.
     // Mask shape: [n_seqs, kv_len]
-    auto mask = std::make_shared<Tensor>(DataType::FP32,
-                                          std::vector<int64_t>{n_seqs, kv_len},
-                                          DeviceType::CPU);
+    auto mask = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{n_seqs, kv_len},
+                                         DeviceType::CPU);
     float* mask_data = static_cast<float*>(mask->data());
 
     // Initialize all to -inf

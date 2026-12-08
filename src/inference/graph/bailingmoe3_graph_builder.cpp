@@ -59,9 +59,9 @@ void bm3_stage_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst,
         throw std::runtime_error("BM3 stage: null engine or dst");
     const int64_t start_pos = rt ? rt->start_pos : 0;
     const int seq_id = rt ? rt->seq_id : 0;
-    engine->graph_stage(params[kBm3Kind], inputs, dst, params[kBm3LayerIdx],
-                        params[kBm3SeqLen], start_pos, seq_id,
-                        static_cast<DeviceType>(params[kBm3Dev]), stream, pos_dev);
+    engine->graph_stage(params[kBm3Kind], inputs, dst, params[kBm3LayerIdx], params[kBm3SeqLen],
+                        start_pos, seq_id, static_cast<DeviceType>(params[kBm3Dev]), stream,
+                        pos_dev);
 }
 
 }  // namespace
@@ -70,12 +70,9 @@ void register_bm3_graph_kernels() {
     static std::once_flag once;
     std::call_once(once, [] {
         auto& d = OpDispatch::instance();
-        d.register_kernel_dst(OpType::BM3_MLA_ATTN, DeviceType::CUDA,
-                              bm3_stage_kernel_dst);
-        d.register_kernel_dst(OpType::BM3_GDN_CONV, DeviceType::CUDA,
-                              bm3_stage_kernel_dst);
-        d.register_kernel_dst(OpType::BM3_MOE, DeviceType::CUDA,
-                              bm3_stage_kernel_dst);
+        d.register_kernel_dst(OpType::BM3_MLA_ATTN, DeviceType::CUDA, bm3_stage_kernel_dst);
+        d.register_kernel_dst(OpType::BM3_GDN_CONV, DeviceType::CUDA, bm3_stage_kernel_dst);
+        d.register_kernel_dst(OpType::BM3_MOE, DeviceType::CUDA, bm3_stage_kernel_dst);
     });
 }
 
@@ -84,14 +81,15 @@ void register_bm3_graph_kernels() {
 // ---------------------------------------------------------------------------
 namespace {
 
-inline int ref(int node_idx) { return -(node_idx + 1); }
+inline int ref(int node_idx) {
+    return -(node_idx + 1);
+}
 
 // LayerExecutionContext holds `const ForwardRequest&`, so the request must be
 // owned by a stack frame that outlives the closure body. Never return a context
 // built from a helper-local request (dangling reference -> garbage start_pos).
 inline LayerExecutionContext make_lctx(const ModelConfig& cfg, const LayerWeights& lw,
-                                       const ForwardRequest& req, int layer_idx,
-                                       DeviceType dev) {
+                                       const ForwardRequest& req, int layer_idx, DeviceType dev) {
     return LayerExecutionContext{cfg, lw, req, layer_idx, DeviceTarget{dev}};
 }
 
@@ -127,8 +125,8 @@ int add_closure_layer(const GraphBuildContext& bctx) {
     const DeviceType dev = bctx.device;
     return bctx.graph.add_node(
         "bailingmoe3_layer", "bailingmoe3_layer", {bctx.hidden_idx},
-        [engine, runtime, cfg, lw, layer_idx, seq_len, dev](
-            const std::vector<TensorPtr>& inputs) -> TensorPtr {
+        [engine, runtime, cfg, lw, layer_idx, seq_len,
+         dev](const std::vector<TensorPtr>& inputs) -> TensorPtr {
             ForwardRequest req = make_lctx_req(runtime, seq_len);
             LayerExecutionContext lctx = make_lctx(cfg, lw, req, layer_idx, dev);
             return engine->graph_forward_layer(inputs[0], lctx);
@@ -168,9 +166,8 @@ int Bailingmoe3GraphBuilder::build_layer(const GraphBuildContext& bctx) {
     const int seq_len = bctx.seq_len;
     const DeviceType dev = bctx.device;
 
-    const bool is_recurrent =
-        (layer_idx < static_cast<int>(cfg.head_count_kv.size())) &&
-        cfg.head_count_kv[layer_idx] == 0;
+    const bool is_recurrent = (layer_idx < static_cast<int>(cfg.head_count_kv.size())) &&
+                              cfg.head_count_kv[layer_idx] == 0;
     const bool is_dense = layer_idx < cfg.leading_dense_block_count;
     const int needed = (is_recurrent ? 2 : 1) | (is_dense ? 8 : 4);
     const bool typed = dev == DeviceType::CUDA && bctx.engine && bctx.runtime &&
@@ -205,8 +202,7 @@ int Bailingmoe3GraphBuilder::build_layer(const GraphBuildContext& bctx) {
 
     auto add_w = [&](const TensorPtr& w) { return graph.add_input(w); };
     auto mm = [&](const char* name, int src, const TensorPtr& w) {
-        return graph.add_node(name, OpType::MUL_MAT_TRANSB, {ref(src), add_w(w)},
-                              nullptr, dev);
+        return graph.add_node(name, OpType::MUL_MAT_TRANSB, {ref(src), add_w(w)}, nullptr, dev);
     };
     auto rms = [&](const char* name, int src, const TensorPtr& w) {
         return graph.add_node(name, OpType::RMS_NORM, {ref(src), add_w(w)}, rms_p, dev);
@@ -217,8 +213,8 @@ int Bailingmoe3GraphBuilder::build_layer(const GraphBuildContext& bctx) {
     auto silu_mul = [&](const char* name, int gate, int up) {
         return graph.add_node(name, OpType::SILU_MUL, {ref(gate), ref(up)}, nullptr, dev);
     };
-    auto stage = [&](OpType op, const char* name, int kind,
-                     const std::vector<int>& inputs, int cols) {
+    auto stage = [&](OpType op, const char* name, int kind, const std::vector<int>& inputs,
+                     int cols) {
         int32_t p[OP_PARAMS_MAX_SIZE / sizeof(int32_t)];
         pack_stage(p, bctx, kind, seq_len, cols);
         return graph.add_node(name, op, inputs, p, dev);
@@ -239,8 +235,7 @@ int Bailingmoe3GraphBuilder::build_layer(const GraphBuildContext& bctx) {
 
         const int v_dim = cfg.mla_value_dim > 0 ? cfg.mla_value_dim : 128;
         const int attn_out = stage(OpType::BM3_MLA_ATTN, "mla_attn", 0,
-                                   {ref(q_flat), ref(c_cur), ref(gate)},
-                                   cfg.num_heads * v_dim);
+                                   {ref(q_flat), ref(c_cur), ref(gate)}, cfg.num_heads * v_dim);
         attn_proj = mm("attn_wo", attn_out, lw.wo());
     } else {
         // ---- GDN / KDA: six projections as typed nodes ----
@@ -251,12 +246,11 @@ int Bailingmoe3GraphBuilder::build_layer(const GraphBuildContext& bctx) {
         const int beta = mm("gdn_beta", normed, lw.ssm_beta());
         const int out_gate = mm("gdn_out_gate", normed, lw.ssm_g_a());
 
-        const int d_inner = static_cast<Bailingmoe3Engine*>(bctx.engine)
-                                ->bailingmoe3_recurrent()->dims().d_inner();
-        const int gdn_out = stage(OpType::BM3_GDN_CONV, "gdn_conv", 1,
-                                  {ref(q0), ref(k0), ref(v0), ref(decay), ref(beta),
-                                   ref(out_gate)},
-                                  d_inner);
+        const int d_inner =
+            static_cast<Bailingmoe3Engine*>(bctx.engine)->bailingmoe3_recurrent()->dims().d_inner();
+        const int gdn_out =
+            stage(OpType::BM3_GDN_CONV, "gdn_conv", 1,
+                  {ref(q0), ref(k0), ref(v0), ref(decay), ref(beta), ref(out_gate)}, d_inner);
         attn_proj = mm("attn_wo", gdn_out, lw.wo());
     }
 
@@ -288,8 +282,8 @@ int Bailingmoe3GraphBuilder::build_layer(const GraphBuildContext& bctx) {
 }
 
 int Bailingmoe3GraphBuilder::build_output(ComputeGraph& graph, int hidden_idx,
-                                         const ModelWeights& weights, const ModelConfig& cfg,
-                                         DeviceType dev) {
+                                          const ModelWeights& weights, const ModelConfig& cfg,
+                                          DeviceType dev) {
     int normed_idx = hidden_idx;
     if (weights.output_norm) {
         int out_norm_w_idx = graph.add_input(weights.output_norm);
@@ -306,8 +300,8 @@ int Bailingmoe3GraphBuilder::build_output(ComputeGraph& graph, int hidden_idx,
     }
     if (output_weight) {
         int out_w_idx = graph.add_input(output_weight);
-        return graph.add_node("output_proj", OpType::MUL_MAT_TRANSB,
-                              {ref(normed_idx), out_w_idx}, nullptr, dev);
+        return graph.add_node("output_proj", OpType::MUL_MAT_TRANSB, {ref(normed_idx), out_w_idx},
+                              nullptr, dev);
     }
     return normed_idx;
 }

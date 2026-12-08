@@ -4,7 +4,7 @@
 // rms = 1/sqrt(sum(x^2)/cols + eps).
 
 #ifdef USE_NEON
-#include <arm_neon.h>
+#    include <arm_neon.h>
 #endif
 #include <cmath>
 
@@ -13,8 +13,8 @@ namespace cpu {
 
 #ifdef USE_NEON
 
-static inline void rms_norm_row_f32(const float* x_row, const float* w_row, float* o_row,
-                                    int cols, float eps) {
+static inline void rms_norm_row_f32(const float* x_row, const float* w_row, float* o_row, int cols,
+                                    float eps) {
     // Compute sum of squares using NEON
     float32x4_t sum_sq0 = vdupq_n_f32(0.0f);
     float32x4_t sum_sq1 = vdupq_n_f32(0.0f);
@@ -64,9 +64,9 @@ static inline void rms_norm_row_f32(const float* x_row, const float* w_row, floa
             float32x4_t w2 = vld1q_f32(w_row + c2 + 8);
             float32x4_t w3 = vld1q_f32(w_row + c2 + 12);
             float32x4_t s = vdupq_n_f32(rms);
-            vst1q_f32(o_row + c2,      vmulq_f32(vmulq_f32(x0, s), w0));
-            vst1q_f32(o_row + c2 + 4,  vmulq_f32(vmulq_f32(x1, s), w1));
-            vst1q_f32(o_row + c2 + 8,  vmulq_f32(vmulq_f32(x2, s), w2));
+            vst1q_f32(o_row + c2, vmulq_f32(vmulq_f32(x0, s), w0));
+            vst1q_f32(o_row + c2 + 4, vmulq_f32(vmulq_f32(x1, s), w1));
+            vst1q_f32(o_row + c2 + 8, vmulq_f32(vmulq_f32(x2, s), w2));
             vst1q_f32(o_row + c2 + 12, vmulq_f32(vmulq_f32(x3, s), w3));
         }
         for (; c2 + 3 < cols; c2 += 4) {
@@ -86,9 +86,9 @@ static inline void rms_norm_row_f32(const float* x_row, const float* w_row, floa
             float32x4_t x1 = vld1q_f32(x_row + c2 + 4);
             float32x4_t x2 = vld1q_f32(x_row + c2 + 8);
             float32x4_t x3 = vld1q_f32(x_row + c2 + 12);
-            vst1q_f32(o_row + c2,      vmulq_f32(x0, s));
-            vst1q_f32(o_row + c2 + 4,  vmulq_f32(x1, s));
-            vst1q_f32(o_row + c2 + 8,  vmulq_f32(x2, s));
+            vst1q_f32(o_row + c2, vmulq_f32(x0, s));
+            vst1q_f32(o_row + c2 + 4, vmulq_f32(x1, s));
+            vst1q_f32(o_row + c2 + 8, vmulq_f32(x2, s));
             vst1q_f32(o_row + c2 + 12, vmulq_f32(x3, s));
         }
         for (; c2 + 3 < cols; c2 += 4) {
@@ -101,7 +101,7 @@ static inline void rms_norm_row_f32(const float* x_row, const float* w_row, floa
     }
 }
 
-#endif // USE_NEON
+#endif  // USE_NEON
 
 }  // namespace cpu
 }  // namespace forge

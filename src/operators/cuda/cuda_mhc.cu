@@ -20,8 +20,8 @@ namespace cuda {
 
 // One warp per token (grid == seq). Only lanes 0..7 participate in the logit
 // phase; lane 0 finishes the gates/Sinkhorn and writes the packed row.
-__global__ void mhc_route_kernel(const float* a, const float* b, const float* w,
-                                 const float* bias, float* packed, int d) {
+__global__ void mhc_route_kernel(const float* a, const float* b, const float* w, const float* bias,
+                                 float* packed, int d) {
     const int t = blockIdx.x;
     const float* va = a + static_cast<int64_t>(t) * d;
     const float* vb = b + static_cast<int64_t>(t) * d;
@@ -52,8 +52,8 @@ __global__ void mhc_route_kernel(const float* a, const float* b, const float* w,
     __syncthreads();
 
     if (threadIdx.x == 0) {
-        const float pre0  = 1.0f / (1.0f + expf(-s_lg[0]));
-        const float pre1  = 1.0f / (1.0f + expf(-s_lg[1]));
+        const float pre0 = 1.0f / (1.0f + expf(-s_lg[0]));
+        const float pre1 = 1.0f / (1.0f + expf(-s_lg[1]));
         const float post0 = 2.0f / (1.0f + expf(-s_lg[2]));
         const float post1 = 2.0f / (1.0f + expf(-s_lg[3]));
 
@@ -98,30 +98,32 @@ __global__ void mhc_merge_kernel(const float* a, const float* b, const float* x,
 
     const float post0 = vp[d + 0];
     const float post1 = vp[d + 1];
-    const float m00   = vp[d + 2];
-    const float m01   = vp[d + 3];
-    const float m10   = vp[d + 4];
-    const float m11   = vp[d + 5];
+    const float m00 = vp[d + 2];
+    const float m01 = vp[d + 3];
+    const float m10 = vp[d + 4];
+    const float m11 = vp[d + 5];
 
     for (int i = threadIdx.x; i < d; i += blockDim.x) {
         const float vav = va[i];
         const float vbv = vb[i];
         const float vxv = vx[i];
-        vo[i]     = m00 * vav + m01 * vbv + post0 * vxv;
+        vo[i] = m00 * vav + m01 * vbv + post0 * vxv;
         vo[d + i] = m10 * vav + m11 * vbv + post1 * vxv;
     }
 }
 
 void mhc_route_launch(const float* a, const float* b, const float* w, const float* bias,
                       float* packed, int seq, int d, cudaStream_t stream) {
-    if (seq <= 0 || d <= 0) return;
+    if (seq <= 0 || d <= 0)
+        return;
     stream = forge::cuda::route(stream);
     mhc_route_kernel<<<seq, 32, 0, stream>>>(a, b, w, bias, packed, d);
 }
 
 void mhc_merge_launch(const float* a, const float* b, const float* x, const float* packed,
                       float* merged, int seq, int d, cudaStream_t stream) {
-    if (seq <= 0 || d <= 0) return;
+    if (seq <= 0 || d <= 0)
+        return;
     stream = forge::cuda::route(stream);
     mhc_merge_kernel<<<seq, 256, 0, stream>>>(a, b, x, packed, merged, d);
 }

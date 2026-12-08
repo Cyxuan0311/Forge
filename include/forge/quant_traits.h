@@ -14,151 +14,175 @@
 namespace forge {
 
 // ---- Compile-time traits (for CUDA templates) ----
-template <DataType DT> struct QuantTraits;
+template <DataType DT>
+struct QuantTraits;
 
-template <> struct QuantTraits<DataType::NVFP4> {
+template <>
+struct QuantTraits<DataType::NVFP4> {
     static constexpr int block_elements = 64;
-    static constexpr int block_size    = 36;
-    static constexpr const char* name  = "nvfp4";
+    static constexpr int block_size = 36;
+    static constexpr const char* name = "nvfp4";
 };
 
-template <> struct QuantTraits<DataType::Q2_0> {
+template <>
+struct QuantTraits<DataType::Q2_0> {
     static constexpr int block_elements = 64;
-    static constexpr int block_size    = 18;
-    static constexpr const char* name  = "q2_0";
+    static constexpr int block_size = 18;
+    static constexpr const char* name = "q2_0";
 };
 
-template <> struct QuantTraits<DataType::Q4_0> {
+template <>
+struct QuantTraits<DataType::Q4_0> {
     static constexpr int block_elements = 32;
-    static constexpr int block_size    = 18;
-    static constexpr const char* name  = "q4_0";
+    static constexpr int block_size = 18;
+    static constexpr const char* name = "q4_0";
 };
 
-template <> struct QuantTraits<DataType::Q4_1> {
+template <>
+struct QuantTraits<DataType::Q4_1> {
     static constexpr int block_elements = 32;
-    static constexpr int block_size    = 20;
-    static constexpr const char* name  = "q4_1";
+    static constexpr int block_size = 20;
+    static constexpr const char* name = "q4_1";
 };
 
-template <> struct QuantTraits<DataType::Q8_0> {
+template <>
+struct QuantTraits<DataType::Q8_0> {
     static constexpr int block_elements = 32;
-    static constexpr int block_size    = 34;
-    static constexpr const char* name  = "q8_0";
+    static constexpr int block_size = 34;
+    static constexpr const char* name = "q8_0";
 };
 
-template <> struct QuantTraits<DataType::Q5_0> {
+template <>
+struct QuantTraits<DataType::Q5_0> {
     static constexpr int block_elements = 32;
-    static constexpr int block_size    = 22;
-    static constexpr const char* name  = "q5_0";
+    static constexpr int block_size = 22;
+    static constexpr const char* name = "q5_0";
 };
 
-template <> struct QuantTraits<DataType::Q5_1> {
+template <>
+struct QuantTraits<DataType::Q5_1> {
     static constexpr int block_elements = 32;
-    static constexpr int block_size    = 24;
-    static constexpr const char* name  = "q5_1";
+    static constexpr int block_size = 24;
+    static constexpr const char* name = "q5_1";
 };
 
-template <> struct QuantTraits<DataType::Q2_K> {
+template <>
+struct QuantTraits<DataType::Q2_K> {
     static constexpr int block_elements = 256;
-    static constexpr int block_size    = 84;
-    static constexpr const char* name  = "q2_k";
+    static constexpr int block_size = 84;
+    static constexpr const char* name = "q2_k";
 };
 
-template <> struct QuantTraits<DataType::Q3_K> {
+template <>
+struct QuantTraits<DataType::Q3_K> {
     static constexpr int block_elements = 256;
-    static constexpr int block_size    = 110;
-    static constexpr const char* name  = "q3_k";
+    static constexpr int block_size = 110;
+    static constexpr const char* name = "q3_k";
 };
 
-template <> struct QuantTraits<DataType::Q4_K> {
+template <>
+struct QuantTraits<DataType::Q4_K> {
     static constexpr int block_elements = 256;
-    static constexpr int block_size    = 144;
-    static constexpr const char* name  = "q4_k";
+    static constexpr int block_size = 144;
+    static constexpr const char* name = "q4_k";
 };
 
-template <> struct QuantTraits<DataType::Q5_K> {
+template <>
+struct QuantTraits<DataType::Q5_K> {
     static constexpr int block_elements = 256;
-    static constexpr int block_size    = 176;
-    static constexpr const char* name  = "q5_k";
+    static constexpr int block_size = 176;
+    static constexpr const char* name = "q5_k";
 };
 
-template <> struct QuantTraits<DataType::Q6_K> {
+template <>
+struct QuantTraits<DataType::Q6_K> {
     static constexpr int block_elements = 256;
-    static constexpr int block_size    = 210;
-    static constexpr const char* name  = "q6_k";
+    static constexpr int block_size = 210;
+    static constexpr const char* name = "q6_k";
 };
 
-template <> struct QuantTraits<DataType::IQ2_S> {
+template <>
+struct QuantTraits<DataType::IQ2_S> {
     static constexpr int block_elements = 256;
-    static constexpr int block_size    = 82;
-    static constexpr const char* name  = "iq2_s";
+    static constexpr int block_size = 82;
+    static constexpr const char* name = "iq2_s";
 };
 
-template <> struct QuantTraits<DataType::IQ2_XXS> {
+template <>
+struct QuantTraits<DataType::IQ2_XXS> {
     static constexpr int block_elements = 256;
-    static constexpr int block_size    = 66;
-    static constexpr const char* name  = "iq2_xxs";
+    static constexpr int block_size = 66;
+    static constexpr const char* name = "iq2_xxs";
 };
 
-template <> struct QuantTraits<DataType::IQ4_NL> {
+template <>
+struct QuantTraits<DataType::IQ4_NL> {
     static constexpr int block_elements = 32;
-    static constexpr int block_size    = 18;
-    static constexpr const char* name  = "iq4_nl";
+    static constexpr int block_size = 18;
+    static constexpr const char* name = "iq4_nl";
 };
 
-template <> struct QuantTraits<DataType::IQ2_XS> {
+template <>
+struct QuantTraits<DataType::IQ2_XS> {
     static constexpr int block_elements = 256;
-    static constexpr int block_size    = 74;
-    static constexpr const char* name  = "iq2_xs";
+    static constexpr int block_size = 74;
+    static constexpr const char* name = "iq2_xs";
 };
 
-template <> struct QuantTraits<DataType::IQ3_S> {
+template <>
+struct QuantTraits<DataType::IQ3_S> {
     static constexpr int block_elements = 256;
-    static constexpr int block_size    = 110;
-    static constexpr const char* name  = "iq3_s";
+    static constexpr int block_size = 110;
+    static constexpr const char* name = "iq3_s";
 };
 
-template <> struct QuantTraits<DataType::IQ4_XS> {
+template <>
+struct QuantTraits<DataType::IQ4_XS> {
     static constexpr int block_elements = 256;
-    static constexpr int block_size    = 136;
-    static constexpr const char* name  = "iq4_xs";
+    static constexpr int block_size = 136;
+    static constexpr const char* name = "iq4_xs";
 };
 
-template <> struct QuantTraits<DataType::IQ1_S> {
+template <>
+struct QuantTraits<DataType::IQ1_S> {
     static constexpr int block_elements = 256;
-    static constexpr int block_size    = 50;  // sizeof(block_iq1_s) = 2 + 32 + 16
-    static constexpr const char* name  = "iq1_s";
+    static constexpr int block_size = 50;  // sizeof(block_iq1_s) = 2 + 32 + 16
+    static constexpr const char* name = "iq1_s";
 };
 
-template <> struct QuantTraits<DataType::IQ3_XXS> {
+template <>
+struct QuantTraits<DataType::IQ3_XXS> {
     static constexpr int block_elements = 256;
-    static constexpr int block_size    = 98;  // sizeof(block_iq3_xxs) = 2 + 96
-    static constexpr const char* name  = "iq3_xxs";
+    static constexpr int block_size = 98;  // sizeof(block_iq3_xxs) = 2 + 96
+    static constexpr const char* name = "iq3_xxs";
 };
 
-template <> struct QuantTraits<DataType::IQ1_M> {
+template <>
+struct QuantTraits<DataType::IQ1_M> {
     static constexpr int block_elements = 256;
-    static constexpr int block_size    = 56;  // sizeof(block_iq1_m) = 32 + 16 + 8
-    static constexpr const char* name  = "iq1_m";
+    static constexpr int block_size = 56;  // sizeof(block_iq1_m) = 32 + 16 + 8
+    static constexpr const char* name = "iq1_m";
 };
 
-template <> struct QuantTraits<DataType::PTQ1_0> {
+template <>
+struct QuantTraits<DataType::PTQ1_0> {
     static constexpr int block_elements = 128;
-    static constexpr int block_size    = 28;
-    static constexpr const char* name  = "ptq1_0";
+    static constexpr int block_size = 28;
+    static constexpr const char* name = "ptq1_0";
 };
 
-template <> struct QuantTraits<DataType::TQ1_0> {
+template <>
+struct QuantTraits<DataType::TQ1_0> {
     static constexpr int block_elements = 256;
-    static constexpr int block_size    = 54;
-    static constexpr const char* name  = "tq1_0";
+    static constexpr int block_size = 54;
+    static constexpr const char* name = "tq1_0";
 };
 
 namespace ops {
 // Registered by the GGUF loader from the prism.hadamard.* metadata. The sign
 // vectors are needed to undo the rotation folded into PTQ1_0 weights.
-void set_ptq1_0_hadamard(const int32_t* sign_values, int n_values,
-                         const int32_t* sign_widths, int n_widths);
+void set_ptq1_0_hadamard(const int32_t* sign_values, int n_values, const int32_t* sign_widths,
+                         int n_widths);
 // Returns the K-length sign vector for width K, or nullptr when absent.
 const int32_t* ptq1_0_hadamard_signs(int K);
 // Full sign array and the offset of width K's segment (for one-shot CUDA upload).

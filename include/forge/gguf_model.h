@@ -23,24 +23,24 @@ enum class GgmlDType : uint32_t {
     Q6_K = 14,
     Q8_K = 15,
     IQ2_XXS = 16,
-    IQ2_XS  = 17,
+    IQ2_XS = 17,
     IQ3_XXS = 18,
-    IQ1_S   = 19,
-    IQ4_NL  = 20,
-    IQ3_S   = 21,
-    IQ2_S   = 22,
-    IQ4_XS  = 23,
-    I8      = 24,
-    I16     = 25,
-    I32     = 26,
-    I64     = 27,
-    F64     = 28,
-    IQ1_M   = 29,
-    BF16    = 30,
-    TQ1_0   = 34,   // GGML TQ1_0 (ternary, 28 bytes / 128 trits)
-    NVFP4   = 40,   // GGML NVFP4 (4-bit, 64 elements/block)
-    Q2_0    = 42,   // GGML Q2_0 (2-bit, 64 elements/block)
-    PTQ1_0  = 143,  // Prism private GGUF dialect (ternary, Hadamard-folded)
+    IQ1_S = 19,
+    IQ4_NL = 20,
+    IQ3_S = 21,
+    IQ2_S = 22,
+    IQ4_XS = 23,
+    I8 = 24,
+    I16 = 25,
+    I32 = 26,
+    I64 = 27,
+    F64 = 28,
+    IQ1_M = 29,
+    BF16 = 30,
+    TQ1_0 = 34,    // GGML TQ1_0 (ternary, 28 bytes / 128 trits)
+    NVFP4 = 40,    // GGML NVFP4 (4-bit, 64 elements/block)
+    Q2_0 = 42,     // GGML Q2_0 (2-bit, 64 elements/block)
+    PTQ1_0 = 143,  // Prism private GGUF dialect (ternary, Hadamard-folded)
 };
 
 struct GgufTensorInfo {

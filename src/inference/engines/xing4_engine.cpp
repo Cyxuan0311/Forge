@@ -29,7 +29,7 @@
 #include "forge/cuda_kernels.h"
 
 #ifdef USE_CUDA
-#include <cuda_runtime.h>
+#    include <cuda_runtime.h>
 #endif
 
 namespace forge {
@@ -118,10 +118,10 @@ TensorPtr Xing4_0Engine::forward_request(const ForwardRequest& req) {
             return nullptr;
         }
         DeviceType emb_dev = token_emb->device();
-        auto ids = transfer_hidden(req.input_ids,
-                                   (emb_dev != first_dev.type && emb_dev == DeviceType::CPU)
-                                       ? DeviceTarget::cpu()
-                                       : first_dev);
+        auto ids =
+            transfer_hidden(req.input_ids, (emb_dev != first_dev.type && emb_dev == DeviceType::CPU)
+                                               ? DeviceTarget::cpu()
+                                               : first_dev);
         hidden = ops::embedding(token_emb, ids, weights_.token_embedding_fp32);
         if (!hidden)
             return nullptr;
@@ -132,7 +132,8 @@ TensorPtr Xing4_0Engine::forward_request(const ForwardRequest& req) {
     // mHC: replicate the embedding across the 4 residual streams [nt, 4*H].
     if (use_mhc_) {
         hidden = mhc_.expand(hidden, first_dev.type);
-        if (!hidden) return nullptr;
+        if (!hidden)
+            return nullptr;
     }
 
     for (int layer = 0; layer < n_layers_; ++layer) {
@@ -153,7 +154,8 @@ TensorPtr Xing4_0Engine::forward_request(const ForwardRequest& req) {
     DeviceTarget last_dev = layer_device_target(n_layers_ - 1);
     if (use_mhc_) {
         hidden = mhc_.mean(hidden, last_dev.type);
-        if (!hidden) return nullptr;
+        if (!hidden)
+            return nullptr;
     }
 
     auto output_norm = weights_.output_norm;
@@ -175,8 +177,8 @@ TensorPtr Xing4_0Engine::forward_request(const ForwardRequest& req) {
         // Specialized decode output_proj kernel (M == 1), matching the base.
         int K = static_cast<int>(output_weight->shape()[1]);
         int N = static_cast<int>(output_weight->shape()[0]);
-        logits = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, N},
-                                          DeviceType::CUDA);
+        logits =
+            std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, N}, DeviceType::CUDA);
         auto dtype = output_weight->dtype();
         if (dtype == DataType::Q4_0) {
             cuda::launch_output_proj_q4_0(static_cast<const float*>(hidden->data()),
@@ -240,10 +242,9 @@ TensorPtr Xing4_0Engine::forward_batch(const InferenceBatch& batch) {
         const float* src = static_cast<const float*>(logits->data());
 
         if (batch.all_logits) {
-            auto part = std::make_shared<Tensor>(DataType::FP32,
-                                                 std::vector<int64_t>{r, v}, DeviceType::CPU);
-            std::memcpy(part->data(), src,
-                        static_cast<size_t>(r) * v * sizeof(float));
+            auto part = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{r, v},
+                                                 DeviceType::CPU);
+            std::memcpy(part->data(), src, static_cast<size_t>(r) * v * sizeof(float));
             if (!all_logits) {
                 all_logits = part;
             } else {
@@ -268,8 +269,7 @@ TensorPtr Xing4_0Engine::forward_batch(const InferenceBatch& batch) {
         return nullptr;
 
     auto result = std::make_shared<Tensor>(
-        DataType::FP32, std::vector<int64_t>{n_seq, static_cast<int64_t>(vocab)},
-        DeviceType::CPU);
+        DataType::FP32, std::vector<int64_t>{n_seq, static_cast<int64_t>(vocab)}, DeviceType::CPU);
     float* dst = static_cast<float*>(result->data());
     std::memset(dst, 0, static_cast<size_t>(n_seq) * vocab * sizeof(float));
     for (int i = 0; i < n_seq; ++i)
@@ -284,8 +284,7 @@ TensorPtr Xing4_0Engine::forward_batch(const InferenceBatch& batch) {
 //                norm -> FFN -> mhc.post
 // ============================================================================
 
-TensorPtr Xing4_0Engine::forward_layer(const TensorPtr& hidden,
-                                       const LayerExecutionContext& lctx) {
+TensorPtr Xing4_0Engine::forward_layer(const TensorPtr& hidden, const LayerExecutionContext& lctx) {
     const DeviceType dev = lctx.device.type;
     const auto& lw = lctx.weights;
 
@@ -293,13 +292,15 @@ TensorPtr Xing4_0Engine::forward_layer(const TensorPtr& hidden,
         // deepseek2: plain residual (no hyper-connections).
         TensorPtr normed = ops::rms_norm(hidden, lw.attn_norm(), lctx.config.rms_norm_eps);
         TensorPtr attn_out = apply_mla(normed, lctx);
-        if (!attn_out) return nullptr;
+        if (!attn_out)
+            return nullptr;
         TensorPtr h1 = ops::add(hidden, attn_out);
         normed = ops::rms_norm(h1, lw.ffn_norm(), lctx.config.rms_norm_eps);
         TensorPtr ffn_out = (lctx.layer_idx < lctx.config.leading_dense_block_count)
                                 ? apply_dense_ffn(normed, lctx)
                                 : apply_moe_ffn(normed, lctx);
-        if (!ffn_out) return nullptr;
+        if (!ffn_out)
+            return nullptr;
         return ops::add(h1, ffn_out);
     }
 
@@ -309,7 +310,7 @@ TensorPtr Xing4_0Engine::forward_layer(const TensorPtr& hidden,
     // ---- attention block ----
     TensorPtr post_a, comb_a;
     TensorPtr x_in = mhc_.pre(x4, lw.get("hc_attn_fn"), lw.get("hc_attn_scale"),
-                            lw.get("hc_attn_base"), post_a, comb_a, dev, lctx.layer_idx);
+                              lw.get("hc_attn_base"), post_a, comb_a, dev, lctx.layer_idx);
     if (!x_in)
         return nullptr;
     TensorPtr normed = ops::rms_norm(x_in, lw.attn_norm(), lctx.config.rms_norm_eps);
@@ -322,8 +323,8 @@ TensorPtr Xing4_0Engine::forward_layer(const TensorPtr& hidden,
 
     // ---- ffn block ----
     TensorPtr post_f, comb_f;
-    x_in = mhc_.pre(x4, lw.get("hc_ffn_fn"), lw.get("hc_ffn_scale"), lw.get("hc_ffn_base"),
-                  post_f, comb_f, dev, lctx.layer_idx);
+    x_in = mhc_.pre(x4, lw.get("hc_ffn_fn"), lw.get("hc_ffn_scale"), lw.get("hc_ffn_base"), post_f,
+                    comb_f, dev, lctx.layer_idx);
     if (!x_in)
         return nullptr;
     normed = ops::rms_norm(x_in, lw.ffn_norm(), lctx.config.rms_norm_eps);
@@ -351,14 +352,15 @@ static TensorPtr dequant_lead2(const TensorPtr& t) {
 
 // Concatenate two 2-D tensors along dim-0 (device-aware).
 static TensorPtr append_rows(const TensorPtr& prev, const TensorPtr& cur) {
-    if (!prev) return cur;
-    if (!cur) return prev;
+    if (!prev)
+        return cur;
+    if (!cur)
+        return prev;
     const int64_t p = prev->shape()[0];
     const int64_t c = cur->shape()[0];
     const int64_t rest = prev->numel() / p;
-    auto out = std::make_shared<Tensor>(prev->dtype(),
-                                        std::vector<int64_t>{p + c, rest},
-                                        prev->device());
+    auto out =
+        std::make_shared<Tensor>(prev->dtype(), std::vector<int64_t>{p + c, rest}, prev->device());
     const size_t pbytes = static_cast<size_t>(p) * rest * sizeof(float);
     const size_t cbytes = static_cast<size_t>(c) * rest * sizeof(float);
     if (prev->device() == DeviceType::CUDA) {
@@ -386,8 +388,8 @@ TensorPtr Xing4_0Engine::apply_mla(const TensorPtr& normed, const LayerExecution
     const int layer_idx = lctx.layer_idx;
 
     const bool has_full_q = (!lw.wq_a() && lw.wq());
-    if ((!has_full_q && (!lw.wq_a() || !lw.wq_b() || !lw.attn_q_a_norm())) ||
-        !lw.kv_a_proj() || !lw.kv_a_norm() || !lw.attn_k_b() || !lw.attn_v_b() || !lw.wo()) {
+    if ((!has_full_q && (!lw.wq_a() || !lw.wq_b() || !lw.attn_q_a_norm())) || !lw.kv_a_proj() ||
+        !lw.kv_a_norm() || !lw.attn_k_b() || !lw.attn_v_b() || !lw.wo()) {
         LOG_ERROR("Xing4_0Engine: MLA layer " + std::to_string(layer_idx) +
                   " missing required weights");
         return nullptr;
@@ -420,8 +422,7 @@ TensorPtr Xing4_0Engine::apply_mla(const TensorPtr& normed, const LayerExecution
         const float fs = cfg.rope_yarn_freq_scale;
         const float ln_inv = std::log(1.0f / fs);
         const float attn_factor_org = cfg.rope_yarn_attn_factor * (1.0f + 0.1f * ln_inv);
-        const float mscale =
-            attn_factor_org * (1.0f + 0.1f * cfg.rope_yarn_log_mul * ln_inv);
+        const float mscale = attn_factor_org * (1.0f + 0.1f * cfg.rope_yarn_log_mul * ln_inv);
         scale = mscale * mscale / std::sqrt(static_cast<float>(qk_head_dim));
     }
 
@@ -431,7 +432,8 @@ TensorPtr Xing4_0Engine::apply_mla(const TensorPtr& normed, const LayerExecution
         q_flat = ops::matmul_transB(normed, lw.wq());
     } else {
         TensorPtr q_low = ops::matmul_transB(normed, lw.wq_a());
-        if (!q_low) return nullptr;
+        if (!q_low)
+            return nullptr;
         TensorPtr q_low_norm = ops::rms_norm(q_low, lw.attn_q_a_norm(), cfg.rms_norm_eps);
         auto& wq_cache = cache_[layer_idx];
         if (!wq_cache.wq_b_flat)
@@ -450,16 +452,15 @@ TensorPtr Xing4_0Engine::apply_mla(const TensorPtr& normed, const LayerExecution
 
     // New rows: split nope/rope, RMSNorm, rotate key, contract value. Fixed
     // once written at the absolute position -> incremental append below.
-    auto c_nope_new = std::make_shared<Tensor>(DataType::FP32,
-                                               std::vector<int64_t>{cur_n, kv_lora}, dev);
-    auto c_rope_new = std::make_shared<Tensor>(DataType::FP32,
-                                               std::vector<int64_t>{cur_n, rope_dim}, dev);
+    auto c_nope_new =
+        std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{cur_n, kv_lora}, dev);
+    auto c_rope_new =
+        std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{cur_n, rope_dim}, dev);
     if (on_cuda) {
 #ifdef USE_CUDA
         cuda::mla_split_latent(static_cast<const float*>(c_cur->data()),
                                static_cast<float*>(c_nope_new->data()),
-                               static_cast<float*>(c_rope_new->data()), cur_n, kv_lora,
-                               rope_dim);
+                               static_cast<float*>(c_rope_new->data()), cur_n, kv_lora, rope_dim);
 #endif
     } else {
         const float* lat = static_cast<const float*>(c_cur->data());
@@ -501,33 +502,31 @@ TensorPtr Xing4_0Engine::apply_mla(const TensorPtr& normed, const LayerExecution
     const TensorPtr& kb = on_cuda ? c.kb_fp32_dev : c.kb_fp32;
 
     // k_pe_rot: rotate new c_rope rows to their absolute positions.
-    auto k_pe_rot_new = std::make_shared<Tensor>(DataType::FP32,
-                                                 std::vector<int64_t>{cur_n, rope_dim}, dev);
+    auto k_pe_rot_new =
+        std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{cur_n, rope_dim}, dev);
     if (on_cuda) {
 #ifdef USE_CUDA
         const float* ys = yarn_s_dev_ptr();
-        cuda::mla_rope_launch(c_rope_new, k_pe_rot_new, rope_pos, cur_n, rope_dim, theta,
-                              ys, yarn_mscale_);
+        cuda::mla_rope_launch(c_rope_new, k_pe_rot_new, rope_pos, cur_n, rope_dim, theta, ys,
+                              yarn_mscale_);
 #endif
     } else {
         const float* cr = static_cast<const float*>(c_rope_new->data());
         float* kr = static_cast<float*>(k_pe_rot_new->data());
         for (int r = 0; r < cur_n; ++r) {
             float* dst = kr + static_cast<int64_t>(r) * rope_dim;
-            std::memcpy(dst, cr + static_cast<int64_t>(r) * rope_dim,
-                        rope_dim * sizeof(float));
+            std::memcpy(dst, cr + static_cast<int64_t>(r) * rope_dim, rope_dim * sizeof(float));
             ops::apply_rope_yarn(dst, rope_dim, rope_pos + r, theta, yarn);
         }
     }
 
     // v_all: v[j][h*v_dim+d] = attn_v_b[h*v_dim+d] · c_nope_norm[j], new rows only.
     auto v_all_new = std::make_shared<Tensor>(
-        DataType::FP32, std::vector<int64_t>{cur_n, static_cast<int64_t>(n_heads) * v_dim},
-        dev);
+        DataType::FP32, std::vector<int64_t>{cur_n, static_cast<int64_t>(n_heads) * v_dim}, dev);
     if (on_cuda) {
 #ifdef USE_CUDA
-        cuda::mla_value_contract_launch(vb, c_nope_norm_new, v_all_new, cur_n, n_heads,
-                                        kv_lora, v_dim);
+        cuda::mla_value_contract_launch(vb, c_nope_norm_new, v_all_new, cur_n, n_heads, kv_lora,
+                                        v_dim);
 #endif
     } else {
         const float* cnp = static_cast<const float*>(c_nope_norm_new->data());
@@ -543,7 +542,8 @@ TensorPtr Xing4_0Engine::apply_mla(const TensorPtr& normed, const LayerExecution
                     for (int d = 0; d < v_dim; ++d) {
                         const float* vbk = vbh + static_cast<int64_t>(d) * kv_lora;
                         float acc = 0.0f;
-                        for (int k = 0; k < kv_lora; ++k) acc += vbk[k] * cj[k];
+                        for (int k = 0; k < kv_lora; ++k)
+                            acc += vbk[k] * cj[k];
                         vjh[d] = acc;
                     }
                 }
@@ -559,7 +559,8 @@ TensorPtr Xing4_0Engine::apply_mla(const TensorPtr& normed, const LayerExecution
                     for (int d = 0; d < v_dim; ++d) {
                         const float* vbk = vbh + static_cast<int64_t>(d) * kv_lora;
                         float acc = 0.0f;
-                        for (int k = 0; k < kv_lora; ++k) acc += vbk[k] * cj[k];
+                        for (int k = 0; k < kv_lora; ++k)
+                            acc += vbk[k] * cj[k];
                         vjh[d] = acc;
                     }
                 }
@@ -594,16 +595,15 @@ TensorPtr Xing4_0Engine::apply_mla(const TensorPtr& normed, const LayerExecution
     if (on_cuda) {
 #ifdef USE_CUDA
         const float* ys = yarn_s_dev_ptr();
-        cuda::mla_attention_launch(q_flat, c_nope_norm_full, k_pe_rot_full, kb, v_all_full,
-                                   nullptr, start_pos, seq_len, total, n_heads, kv_lora,
-                                   qk_nope_dim, rope_dim, v_dim, theta, scale, out, ys,
-                                   yarn_mscale_);
+        cuda::mla_attention_launch(q_flat, c_nope_norm_full, k_pe_rot_full, kb, v_all_full, nullptr,
+                                   start_pos, seq_len, total, n_heads, kv_lora, qk_nope_dim,
+                                   rope_dim, v_dim, theta, scale, out, ys, yarn_mscale_);
 #endif
     } else {
-        out = ops::bailingmoe3_mla_attention(
-            q_flat, c_nope_norm_full, k_pe_rot_full, kb, v_all_full, nullptr, start_pos,
-            seq_len, total, n_heads, kv_lora, qk_nope_dim, rope_dim, v_dim, theta, scale,
-            cfg.rope_yarn_enabled ? &yarn : nullptr);
+        out = ops::bailingmoe3_mla_attention(q_flat, c_nope_norm_full, k_pe_rot_full, kb,
+                                             v_all_full, nullptr, start_pos, seq_len, total,
+                                             n_heads, kv_lora, qk_nope_dim, rope_dim, v_dim, theta,
+                                             scale, cfg.rope_yarn_enabled ? &yarn : nullptr);
     }
     if (!out)
         return nullptr;
@@ -628,8 +628,7 @@ TensorPtr Xing4_0Engine::apply_dense_ffn(const TensorPtr& normed,
     return ops::matmul_transB(gated, lw.w2());
 }
 
-TensorPtr Xing4_0Engine::apply_moe_ffn(const TensorPtr& normed,
-                                       const LayerExecutionContext& lctx) {
+TensorPtr Xing4_0Engine::apply_moe_ffn(const TensorPtr& normed, const LayerExecutionContext& lctx) {
     const auto& cfg = lctx.config;
     const auto& lw = lctx.weights;
     const DeviceType dev = lctx.device.type;
@@ -667,10 +666,10 @@ TensorPtr Xing4_0Engine::apply_moe_ffn(const TensorPtr& normed,
 
     const int n_ids = seq_len * n_expert_used;
     if (!moe_idx_h_ || moe_idx_h_->numel() < n_ids) {
-        moe_idx_h_ = std::make_shared<Tensor>(DataType::INT32,
-                                              std::vector<int64_t>{n_ids}, DeviceType::CPU);
-        moe_w_h_ = std::make_shared<Tensor>(DataType::FP32,
-                                            std::vector<int64_t>{n_ids}, DeviceType::CPU);
+        moe_idx_h_ =
+            std::make_shared<Tensor>(DataType::INT32, std::vector<int64_t>{n_ids}, DeviceType::CPU);
+        moe_w_h_ =
+            std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{n_ids}, DeviceType::CPU);
     }
 
     auto gate3d = lw.ffn_gate_exps();
@@ -680,10 +679,9 @@ TensorPtr Xing4_0Engine::apply_moe_ffn(const TensorPtr& normed,
     // Grouped path: three expert stacks same dtype, a verified IQ type, all on
     // CUDA. IQ3_XXS gold-standard verified (bailingmoe3).
     const bool grouped =
-        on_cuda && gate3d && up3d && down3d &&
-        gate3d->device() == DeviceType::CUDA && up3d->device() == DeviceType::CUDA &&
-        down3d->device() == DeviceType::CUDA && up3d->dtype() == moe_dt &&
-        down3d->dtype() == moe_dt &&
+        on_cuda && gate3d && up3d && down3d && gate3d->device() == DeviceType::CUDA &&
+        up3d->device() == DeviceType::CUDA && down3d->device() == DeviceType::CUDA &&
+        up3d->dtype() == moe_dt && down3d->dtype() == moe_dt &&
         (moe_dt == DataType::IQ3_XXS || moe_dt == DataType::IQ1_M);
 
     if (grouped) {
@@ -692,21 +690,18 @@ TensorPtr Xing4_0Engine::apply_moe_ffn(const TensorPtr& normed,
         if (lw.ffn_exp_probs_b())
             bias_dev = static_cast<const float*>(lw.ffn_exp_probs_b()->data());
         if (!moe_.idx_d || moe_.idx_d->numel() < n_ids) {
-            moe_.idx_d = std::make_shared<Tensor>(DataType::INT32,
-                                                  std::vector<int64_t>{n_ids},
+            moe_.idx_d = std::make_shared<Tensor>(DataType::INT32, std::vector<int64_t>{n_ids},
                                                   DeviceType::CUDA);
-            moe_.w_d = std::make_shared<Tensor>(DataType::FP32,
-                                                std::vector<int64_t>{n_ids},
+            moe_.w_d = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{n_ids},
                                                 DeviceType::CUDA);
         }
         {
             PERF_SCOPE("moe/router");
             cuda::launch_moe_router_sigmoid(
                 static_cast<const float*>(router_logits->data()), bias_dev,
-                static_cast<int*>(moe_.idx_d->data()),
-                static_cast<float*>(moe_.w_d->data()),
-                n_expert, n_expert_used, n_group, n_group_used,
-                cfg.moe_weights_norm ? 1 : 0, cfg.moe_weights_scale, seq_len, 0);
+                static_cast<int*>(moe_.idx_d->data()), static_cast<float*>(moe_.w_d->data()),
+                n_expert, n_expert_used, n_group, n_group_used, cfg.moe_weights_norm ? 1 : 0,
+                cfg.moe_weights_scale, seq_len, 0);
         }
 
         const int n_ff = static_cast<int>(gate3d->shape()[1]);
@@ -727,8 +722,8 @@ TensorPtr Xing4_0Engine::apply_moe_ffn(const TensorPtr& normed,
         {
             PERF_SCOPE("moe/gateup");
             cuda::launch_moe_expert_iq_gateup_dt(
-                moe_dt, static_cast<const float*>(normed->data()), gate3d->data(),
-                up3d->data(), static_cast<float*>(moe_.gate_out->data()),
+                moe_dt, static_cast<const float*>(normed->data()), gate3d->data(), up3d->data(),
+                static_cast<float*>(moe_.gate_out->data()),
                 static_cast<float*>(moe_.up_out->data()),
                 static_cast<const int*>(moe_.idx_d->data()), hidden_dim, n_ff, n_expert,
                 n_expert_used, seq_len, 0);
@@ -800,11 +795,11 @@ TensorPtr Xing4_0Engine::apply_moe_ffn(const TensorPtr& normed,
         std::vector<int> idx(n_expert);
         for (int e = 0; e < n_expert; ++e)
             idx[e] = e;
-        std::partial_sort(idx.begin(), idx.begin() + n_expert_used, idx.end(),
-                          [&](int a, int b) {
-                              if (sel[a] != sel[b]) return sel[a] > sel[b];
-                              return a < b;
-                          });
+        std::partial_sort(idx.begin(), idx.begin() + n_expert_used, idx.end(), [&](int a, int b) {
+            if (sel[a] != sel[b])
+                return sel[a] > sel[b];
+            return a < b;
+        });
         float topk_sum = 0.0f;
         for (int k = 0; k < n_expert_used; ++k)
             topk_sum += probs[idx[k]];
@@ -825,8 +820,8 @@ TensorPtr Xing4_0Engine::apply_moe_ffn(const TensorPtr& normed,
         }
     }
 
-    auto expert_out = std::make_shared<Tensor>(
-        DataType::FP32, std::vector<int64_t>{seq_len, hidden_dim}, dev);
+    auto expert_out =
+        std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{seq_len, hidden_dim}, dev);
     float* eo = static_cast<float*>(expert_out->data());
     if (on_cuda) {
 #ifdef USE_CUDA
@@ -850,8 +845,8 @@ TensorPtr Xing4_0Engine::apply_moe_ffn(const TensorPtr& normed,
             if (!gw || !uw || !dw)
                 continue;
 
-            TensorPtr th = std::make_shared<Tensor>(
-                DataType::FP32, std::vector<int64_t>{1, hidden_dim}, dev);
+            TensorPtr th =
+                std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, hidden_dim}, dev);
             const char* row_src = static_cast<const char*>(normed->data()) +
                                   static_cast<int64_t>(s) * hidden_dim * sizeof(float);
             if (on_cuda) {
@@ -868,8 +863,8 @@ TensorPtr Xing4_0Engine::apply_moe_ffn(const TensorPtr& normed,
             TensorPtr er = ops::matmul_transB(gated, dw);
             if (on_cuda) {
 #ifdef USE_CUDA
-                cuda::moe_accumulate_launch(orow, static_cast<const float*>(er->data()),
-                                            w, hidden_dim);
+                cuda::moe_accumulate_launch(orow, static_cast<const float*>(er->data()), w,
+                                            hidden_dim);
 #endif
             } else {
                 const float* erd = static_cast<const float*>(er->data());

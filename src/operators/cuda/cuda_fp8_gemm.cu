@@ -25,8 +25,8 @@
 
 #include <cstdio>
 
-#include "forge/fp8_gemm.h"
 #include "forge/cuda_stream_route.h"  // CUDA Graph capture stream routing
+#include "forge/fp8_gemm.h"
 
 #if FORGE_FP8_GEMM_IMPL
 #    include "cutlass/cutlass.h"

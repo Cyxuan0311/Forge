@@ -1,14 +1,13 @@
 #include "forge/generator.h"
 
 #include <algorithm>
-#include <limits>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
-
 #include <vector>
 
 #include "forge/engine.h"
@@ -64,8 +63,8 @@ Generator::Generator(InferenceContext& ctx, const SamplerConfig& sampler_cfg)
 #endif
 
     if (ctx_.params().speculative_config.enabled) {
-        spec_executor_ = std::make_unique<SpeculativeExecutor>(
-            ctx_, sampler_, ctx_.params().speculative_config);
+        spec_executor_ =
+            std::make_unique<SpeculativeExecutor>(ctx_, sampler_, ctx_.params().speculative_config);
     }
 }
 
@@ -88,8 +87,7 @@ const SpeculativeStats* Generator::spec_stats() const {
 }
 
 GenerationResult Generator::generate(const std::vector<int32_t>& prompt_tokens,
-                                     const GenerationConfig& config,
-                                     const TokenCallback& callback,
+                                     const GenerationConfig& config, const TokenCallback& callback,
                                      const TensorPtr& prefill_embeddings) {
     GenerationResult result;
     result.num_prompt_tokens = static_cast<int>(prompt_tokens.size());
@@ -139,23 +137,23 @@ GenerationResult Generator::generate(const std::vector<int32_t>& prompt_tokens,
     if (!has_emb) {
         if (auto* kv_mem = engine->kv_memory()) {
             if (auto* ws = kv_mem->working_set()) {
-            tiered = true;
-            // Per-request generation reserve: the window reserves decode headroom
-            // for exactly this request's max_new_tokens (clamped inside the plan).
-            ws_plan = ws->on_prompt(prompt_tokens, config.max_new_tokens);
-            if (ws_plan.window_overflow) {
-                throw std::runtime_error(
-                    "Generator: KVMem window overflow -- the prompt does not fit the "
-                    "working-set budget; raise --kvmem-budget or lower --ctx-size");
+                tiered = true;
+                // Per-request generation reserve: the window reserves decode headroom
+                // for exactly this request's max_new_tokens (clamped inside the plan).
+                ws_plan = ws->on_prompt(prompt_tokens, config.max_new_tokens);
+                if (ws_plan.window_overflow) {
+                    throw std::runtime_error(
+                        "Generator: KVMem window overflow -- the prompt does not fit the "
+                        "working-set budget; raise --kvmem-budget or lower --ctx-size");
+                }
+                // Only the non-resident tail needs a forward; the resident prefix is
+                // already in window slots [0, kept_window_len).
+                prompt_len = static_cast<int>(ws_plan.new_to_compute.size());
+                // Decode and the tail prefill both write slots >= sink_slots, so both
+                // need the tail's logical shift. A sink prefill (below) uses 0.
+                rope_pos_offset = ws_plan.tail_rope_offset;
             }
-            // Only the non-resident tail needs a forward; the resident prefix is
-            // already in window slots [0, kept_window_len).
-            prompt_len = static_cast<int>(ws_plan.new_to_compute.size());
-            // Decode and the tail prefill both write slots >= sink_slots, so both
-            // need the tail's logical shift. A sink prefill (below) uses 0.
-            rope_pos_offset = ws_plan.tail_rope_offset;
         }
-    }
     }
 
     // ---- Session prefix reuse ----
@@ -181,8 +179,8 @@ GenerationResult Generator::generate(const std::vector<int32_t>& prompt_tokens,
     // new_to_compute vector (length = kept_window_len + new_window_len tail),
     // not prompt_tokens[prefix_len:] which would drop kept_window_len tokens of
     // the assistant's turn and desync the output.
-    const int fwd_len = tiered ? static_cast<int>(ws_plan.new_to_compute.size())
-                               : prompt_len - prefix_len;
+    const int fwd_len =
+        tiered ? static_cast<int>(ws_plan.new_to_compute.size()) : prompt_len - prefix_len;
 
     // The KV write cursor is monotonic, so a previous request can leave rows
     // beyond prefix_len. Prefill masks them out (causal: j > q_pos), but decode
@@ -215,8 +213,7 @@ GenerationResult Generator::generate(const std::vector<int32_t>& prompt_tokens,
         // can only shrink, so dropping below new_window_len would hide the recalled
         // KV from attention (restore becomes a no-op again).
         const int64_t target_len = static_cast<int64_t>(ws_plan.new_window_len);
-        if (cur > target_len &&
-            !kv_mem->storage().seq_set_logical_len(0, target_len)) {
+        if (cur > target_len && !kv_mem->storage().seq_set_logical_len(0, target_len)) {
             LOG_WARN("KVMem: could not shrink seq 0 logical length to " +
                      std::to_string(target_len) +
                      " -- stale KV rows from the previous turn stay visible to "
@@ -254,16 +251,14 @@ GenerationResult Generator::generate(const std::vector<int32_t>& prompt_tokens,
         if (tiered && ws_plan.sink_forward > 0) {
             const int sink_len = static_cast<int>(ws_plan.sink_forward);
             const int64_t sink_from = static_cast<int64_t>(ws_plan.sink_reuse);
-            auto sink_ids = std::make_shared<Tensor>(DataType::INT32,
-                                                     std::vector<int64_t>{sink_len},
-                                                     DeviceType::CPU);
-            std::memcpy(sink_ids->data(),
-                        prompt_tokens.data() + sink_from,
+            auto sink_ids = std::make_shared<Tensor>(
+                DataType::INT32, std::vector<int64_t>{sink_len}, DeviceType::CPU);
+            std::memcpy(sink_ids->data(), prompt_tokens.data() + sink_from,
                         static_cast<size_t>(sink_len) * sizeof(int32_t));
             if (dev == DeviceType::CUDA)
                 sink_ids->to_device(DeviceType::CUDA);
-            auto sink_req = ForwardRequest::from_ids(
-                sink_ids, static_cast<int64_t>(ws_plan.sink_reuse));
+            auto sink_req =
+                ForwardRequest::from_ids(sink_ids, static_cast<int64_t>(ws_plan.sink_reuse));
             // RoPE must use the *logical* position here, which for a
             // sink slot is exactly the slot index, so the offset is 0. The tail
             // forward below uses ws_plan.tail_rope_offset instead.
@@ -282,18 +277,16 @@ GenerationResult Generator::generate(const std::vector<int32_t>& prompt_tokens,
             auto emb = prefill_embeddings;
             if (dev == DeviceType::CUDA)
                 emb->to_device(DeviceType::CUDA);
-            auto prefill_req =
-                ForwardRequest::from_embedding(emb, fwd_len, fwd_start_slot, 0);
+            auto prefill_req = ForwardRequest::from_embedding(emb, fwd_len, fwd_start_slot, 0);
             prefill_req.rope_pos_offset = rope_pos_offset;
             logits = engine->forward_request(prefill_req);
         } else {
-            auto input_ids = std::make_shared<Tensor>(DataType::INT32,
-                                                      std::vector<int64_t>{fwd_len},
-                                                      DeviceType::CPU);
+            auto input_ids = std::make_shared<Tensor>(
+                DataType::INT32, std::vector<int64_t>{fwd_len}, DeviceType::CPU);
             // Tiered: forward ws_plan.new_to_compute (the non-resident tail), not
             // prompt_tokens[prefix_len:].
-            const int32_t* fwd_src = tiered ? ws_plan.new_to_compute.data()
-                                            : prompt_tokens.data() + prefix_len;
+            const int32_t* fwd_src =
+                tiered ? ws_plan.new_to_compute.data() : prompt_tokens.data() + prefix_len;
             std::memcpy(input_ids->data(), fwd_src, fwd_len * sizeof(int32_t));
 
             if (dev == DeviceType::CUDA) {
@@ -315,8 +308,7 @@ GenerationResult Generator::generate(const std::vector<int32_t>& prompt_tokens,
         // sample from is the last one either way. Slicing with fwd_len-1 here
         // used to read past the end of the sparse buffer (garbage token / SEGV).
         const int64_t logits_rows = logits->shape()[0];
-        auto last_logits =
-            std::make_shared<Tensor>(logits->slice(0, logits_rows - 1, logits_rows));
+        auto last_logits = std::make_shared<Tensor>(logits->slice(0, logits_rows - 1, logits_rows));
 
         if (std::getenv("FORGE_LOGITS_DUMP")) {
             TensorPtr dbg = last_logits;
@@ -335,9 +327,12 @@ GenerationResult Generator::generate(const std::vector<int32_t>& prompt_tokens,
             };
             for (size_t i = 0; i < n; ++i) {
                 float v = p[i];
-                sum += v; sq += double(v) * v;
-                if (v < lo) lo = v;
-                if (v > hi) hi = v;
+                sum += v;
+                sq += double(v) * v;
+                if (v < lo)
+                    lo = v;
+                if (v > hi)
+                    hi = v;
                 if (top.size() < 10) {
                     top.emplace_back(v, (int)i);
                     std::push_heap(top.begin(), top.end(), heap_cmp);
@@ -447,8 +442,8 @@ GenerationResult Generator::generate(const std::vector<int32_t>& prompt_tokens,
         // scopes per token on small launch-bound shapes, where that overhead
         // dominates the very kernels being measured (measured ~5x wall-clock
         // slowdown on a 2B/42-layer target), so the default is host wall clock.
-        forge::PerfProfiler::instance().set_use_cuda_events(
-            std::getenv("FORGE_PERF_CUDA_EVENTS") != nullptr);
+        forge::PerfProfiler::instance().set_use_cuda_events(std::getenv("FORGE_PERF_CUDA_EVENTS") !=
+                                                            nullptr);
     }
 
     // ---- Decode phase (speculative decoding via SpeculativeExecutor) ----
@@ -492,7 +487,8 @@ GenerationResult Generator::generate(const std::vector<int32_t>& prompt_tokens,
                     pos += 1;
                     step += 1;
                     consumed += 1;
-                    if (callback) callback(tok, step - 1);
+                    if (callback)
+                        callback(tok, step - 1);
 
                     if (aborted(config)) {
                         stop_gen = true;
@@ -521,10 +517,10 @@ GenerationResult Generator::generate(const std::vector<int32_t>& prompt_tokens,
 
                 // Early stop mid-output: truncate leftover speculated KV rows.
                 if (consumed < out.tokens.size()) {
-                    spec_executor_->rollback_kv(step_start_pos +
-                                                static_cast<int64_t>(consumed));
+                    spec_executor_->rollback_kv(step_start_pos + static_cast<int64_t>(consumed));
                 }
-                if (stop_gen) goto decode_done;
+                if (stop_gen)
+                    goto decode_done;
                 continue;
             }
         }
@@ -533,73 +529,72 @@ GenerationResult Generator::generate(const std::vector<int32_t>& prompt_tokens,
         {
             int32_t last_token = result.token_ids.back();
 
-        TensorPtr input_ids;
-        {
-            PERF_SCOPE("decode/prepare_input");
-            if (dev == DeviceType::CUDA && decode_input_gpu_) {
+            TensorPtr input_ids;
+            {
+                PERF_SCOPE("decode/prepare_input");
+                if (dev == DeviceType::CUDA && decode_input_gpu_) {
 #ifdef USE_CUDA
-                cudaMemcpyAsync(decode_input_gpu_->data(), &last_token, sizeof(int32_t),
-                                cudaMemcpyHostToDevice);
+                    cudaMemcpyAsync(decode_input_gpu_->data(), &last_token, sizeof(int32_t),
+                                    cudaMemcpyHostToDevice);
 #endif
-                input_ids = decode_input_gpu_;
-            } else {
-                input_ids = std::make_shared<Tensor>(DataType::INT32, std::vector<int64_t>{1},
-                                                     DeviceType::CPU);
-                *static_cast<int32_t*>(input_ids->data()) = last_token;
+                    input_ids = decode_input_gpu_;
+                } else {
+                    input_ids = std::make_shared<Tensor>(DataType::INT32, std::vector<int64_t>{1},
+                                                         DeviceType::CPU);
+                    *static_cast<int32_t*>(input_ids->data()) = last_token;
+                }
             }
-        }
 
-        TensorPtr logits;
-        {
-            PERF_SCOPE("decode/forward");
-            SET_PERF_CONTEXT(0, "decode", -1, dev == DeviceType::CUDA ? "cuda" : "cpu", 1);
-            // Tiered mode: `pos` is the window cursor, so RoPE needs the
-            // logical offset added back in (see the prefill forward above).
-            auto decode_req = ForwardRequest::from_ids(input_ids, pos);
-            decode_req.rope_pos_offset = rope_pos_offset;
-            logits = engine->forward_request(decode_req);
-        }
+            TensorPtr logits;
+            {
+                PERF_SCOPE("decode/forward");
+                SET_PERF_CONTEXT(0, "decode", -1, dev == DeviceType::CUDA ? "cuda" : "cpu", 1);
+                // Tiered mode: `pos` is the window cursor, so RoPE needs the
+                // logical offset added back in (see the prefill forward above).
+                auto decode_req = ForwardRequest::from_ids(input_ids, pos);
+                decode_req.rope_pos_offset = rope_pos_offset;
+                logits = engine->forward_request(decode_req);
+            }
 
-        {
-            PERF_SCOPE("decode/sampler");
-            token_id = sampler_.sample(logits, pos);
-        }
+            {
+                PERF_SCOPE("decode/sampler");
+                token_id = sampler_.sample(logits, pos);
+            }
 
-        result.token_ids.push_back(token_id);
-        pos += 1;
-        step++;
+            result.token_ids.push_back(token_id);
+            pos += 1;
+            step++;
 
+            if (spec_executor_ && spec_executor_->valid()) {
+                spec_executor_->notify_confirmed(token_id);
+            }
 
-        if (spec_executor_ && spec_executor_->valid()) {
-            spec_executor_->notify_confirmed(token_id);
-        }
+            if (callback) {
+                callback(token_id, step - 1);
+            }
 
-        if (callback) {
-            callback(token_id, step - 1);
-        }
-
-        if (aborted(config)) {
-            break;
-        }
-
-        if (config.eos_token_id >= 0 && token_id == config.eos_token_id) {
-            result.finished = true;
-            result.finish_reason = "eos";
-            break;
-        }
-        // Check additional stop tokens
-        bool hit_stop = false;
-        for (int stop_id : config.stop_token_ids) {
-            if (token_id == stop_id) {
-                hit_stop = true;
+            if (aborted(config)) {
                 break;
             }
-        }
-        if (hit_stop) {
-            result.finished = true;
-            result.finish_reason = "stop";
-            break;
-        }
+
+            if (config.eos_token_id >= 0 && token_id == config.eos_token_id) {
+                result.finished = true;
+                result.finish_reason = "eos";
+                break;
+            }
+            // Check additional stop tokens
+            bool hit_stop = false;
+            for (int stop_id : config.stop_token_ids) {
+                if (token_id == stop_id) {
+                    hit_stop = true;
+                    break;
+                }
+            }
+            if (hit_stop) {
+                result.finished = true;
+                result.finish_reason = "stop";
+                break;
+            }
         }  // end normal_decode block
     }
 
@@ -621,9 +616,9 @@ decode_done:
     }
 
     result.num_generated_tokens = static_cast<int>(result.token_ids.size());
-    result.decode_ms = std::chrono::duration<double, std::milli>(
-                          std::chrono::steady_clock::now() - decode_start)
-                          .count();
+    result.decode_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - decode_start)
+            .count();
     result.spec_stats = spec_executor_ ? &spec_executor_->stats() : nullptr;
 
     if (perf_decode) {
@@ -636,8 +631,8 @@ decode_done:
         if (forge::SyncProfiler::enabled())
             forge::SyncProfiler::instance().report("drafter forward", "out/0_forward_total");
 #endif
-        dump_phase_profile("DECODE-ONLY", result.decode_ms,
-                           result.num_generated_tokens, prof.summary());
+        dump_phase_profile("DECODE-ONLY", result.decode_ms, result.num_generated_tokens,
+                           prof.summary());
     }
     return result;
 }

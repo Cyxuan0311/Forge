@@ -25,10 +25,10 @@ class Tensor;
 
 // ---- Per-round verification result ----
 struct SpecVerifyResult {
-    int n_accepted = 0;                      // number of accepted draft tokens
-    std::vector<int32_t> accepted_tokens;    // accepted draft tokens
-    int32_t resampled = -1;                  // token re-sampled by target at first rejection
-    int32_t bonus = -1;                      // bonus token when all drafts accepted
+    int n_accepted = 0;                    // number of accepted draft tokens
+    std::vector<int32_t> accepted_tokens;  // accepted draft tokens
+    int32_t resampled = -1;                // token re-sampled by target at first rejection
+    int32_t bonus = -1;                    // bonus token when all drafts accepted
 
     // Where the DRAFTED token sat in the TARGET's distribution at the first
     // rejected position, and the target's probability mass on it. Diagnostic: it
@@ -40,8 +40,9 @@ struct SpecVerifyResult {
 
 // ---- Runtime statistics ----
 struct SpeculativeStats {
-    int64_t n_spec_steps = 0;       // speculation rounds (one draft->verify cycle each)
-    int64_t n_fallback_steps = 0;   // rounds degraded to plain decode (no candidates / forward failure)
+    int64_t n_spec_steps = 0;  // speculation rounds (one draft->verify cycle each)
+    int64_t n_fallback_steps =
+        0;  // rounds degraded to plain decode (no candidates / forward failure)
     int64_t n_draft_tokens = 0;     // total proposed candidate tokens
     int64_t n_accepted_tokens = 0;  // accepted candidates (excludes resampled/bonus)
     int64_t n_output_tokens = 0;    // tokens produced via spec path (accepted + resampled/bonus)
@@ -52,11 +53,11 @@ struct SpeculativeStats {
     // emptying the batch) and rounds abandoned by the --spec-min-acc floor. A
     // large no-draft count with a healthy acceptance rate means the drafter is
     // working but is being asked for nothing, not that it is inaccurate.
-    int64_t n_fb_no_draft = 0;      // provider returned fewer than n_min candidates
-    int64_t n_fb_min_acc = 0;       // --spec-min-acc floor tripped, speculation disabled
-    int64_t n_fb_verify_fail = 0;   // verify forward returned no usable logits
-    int64_t n_fb_empty = 0;         // verification produced no tokens at all
-    int64_t n_fb_guard = 0;         // no provider / no engine / max_tokens<=1
+    int64_t n_fb_no_draft = 0;     // provider returned fewer than n_min candidates
+    int64_t n_fb_min_acc = 0;      // --spec-min-acc floor tripped, speculation disabled
+    int64_t n_fb_verify_fail = 0;  // verify forward returned no usable logits
+    int64_t n_fb_empty = 0;        // verification produced no tokens at all
+    int64_t n_fb_guard = 0;        // no provider / no engine / max_tokens<=1
 
     // Acceptance by draft position: the first proposed token is by far the most
     // likely to be accepted and the last the least, so a flat curve means the
@@ -82,25 +83,25 @@ struct SpeculativeStats {
     // sampled token reports a meaningless permanent "#1".
     // Populated only when probe_ranks is set (env-gated): it costs a vocab scan
     // per rejection.
-    int64_t n_rank_hist[6] = {0};   // idx 5 aggregates rank >= 5
+    int64_t n_rank_hist[6] = {0};  // idx 5 aggregates rank >= 5
     double rank_prob_sum = 0.0;
     int64_t n_rank_samples = 0;
     bool probe_ranks = false;
 
     void reset();
-    double acceptance_rate() const;   // candidate acceptance rate [0,1]
-    double tokens_per_step() const;   // avg tokens produced per speculation round (>1 means speedup)
+    double acceptance_rate() const;  // candidate acceptance rate [0,1]
+    double tokens_per_step() const;  // avg tokens produced per speculation round (>1 means speedup)
     double acceptance_at(int pos) const;  // -1.0 when that position was never proposed
     void record_truth_rank(int rank, double prob);
 };
 
 // ---- Configuration ----
 struct SpeculativeConfig {
-    bool enabled = false;       // master switch, off by default
-    int n_draft = 5;            // max drafted tokens per round (--spec-draft)
-    int n_min = 0;              // drop the whole round if fewer candidates than this (--spec-n-min)
-    float p_min = 0.0f;         // draft confidence early-stop threshold (Phase 3 model draft)
-    bool print_stats = false;   // CLI: print SpeculativeStats after generation (--spec-stats)
+    bool enabled = false;      // master switch, off by default
+    int n_draft = 5;           // max drafted tokens per round (--spec-draft)
+    int n_min = 0;             // drop the whole round if fewer candidates than this (--spec-n-min)
+    float p_min = 0.0f;        // draft confidence early-stop threshold (Phase 3 model draft)
+    bool print_stats = false;  // CLI: print SpeculativeStats after generation (--spec-stats)
 
     // Size n_draft per round to track the recent accepted length. OFF by default,
     // matching llama.cpp, which uses a static draft length every round
@@ -136,8 +137,9 @@ struct SpeculativeConfig {
     // real value meaning "off" and is distinguishable from unset. Using 0 as the
     // unset marker made `--spec-dspark-conf 0` silently fall back to 0.5, i.e.
     // the opposite of what it reads as.
-    int dspark_top_k = -1;              // truncated candidate re-ranking top-k (0 = full vocab)
-    float dspark_conf_threshold = -1.0f;  // confidence truncation threshold (<0 = from GGUF, 0 = off)
+    int dspark_top_k = -1;  // truncated candidate re-ranking top-k (0 = full vocab)
+    float dspark_conf_threshold =
+        -1.0f;  // confidence truncation threshold (<0 = from GGUF, 0 = off)
 
     // Acceptance floor below which the drafter is judged net-negative and
     // speculation is disabled for the rest of the generation (<=0 = never).
@@ -148,18 +150,19 @@ struct SpeculativeConfig {
     float min_accept_rate = 0.0f;
 
     // n-gram self-speculative parameters
-    bool use_mtp = false;       // DeepSeek-MTP style nextn draft head (qwen35)
-    bool use_ngram = true;      // enable n-gram candidate source
-    bool no_ngram = false;      // --no-ngram: disable ngram fallback (used with --spec-ngram-mod to isolate mod)
-    int ngram_n = 5;            // longest suffix match length
-    int ngram_min = 2;          // shortest suffix match length
+    bool use_mtp = false;   // DeepSeek-MTP style nextn draft head (qwen35)
+    bool use_ngram = true;  // enable n-gram candidate source
+    bool no_ngram =
+        false;  // --no-ngram: disable ngram fallback (used with --spec-ngram-mod to isolate mod)
+    int ngram_n = 5;    // longest suffix match length
+    int ngram_min = 2;  // shortest suffix match length
 
     // n-gram-mod global hash pool (llama.cpp ngram-mod style)
-    bool use_ngram_mod = false;     // enable global hash-pool ngram-mod
-    int ngram_mod_n = 24;           // hash key length (llama n_match)
-    int ngram_mod_n_min = 1;        // min draft tokens to keep when mod truncates (lowered from 48)
-    int ngram_mod_n_max = 64;       // max draft tokens to pull from mod pool
-    size_t ngram_mod_pool_size = 4 * 1024 * 1024; // entries, ~16 MB
+    bool use_ngram_mod = false;  // enable global hash-pool ngram-mod
+    int ngram_mod_n = 24;        // hash key length (llama n_match)
+    int ngram_mod_n_min = 1;     // min draft tokens to keep when mod truncates (lowered from 48)
+    int ngram_mod_n_max = 64;    // max draft tokens to pull from mod pool
+    size_t ngram_mod_pool_size = 4 * 1024 * 1024;  // entries, ~16 MB
 };
 
 // =========================================================================
@@ -293,9 +296,9 @@ private:
     std::vector<int32_t> history_;
 
     // Per-provider bookkeeping for lazy indexing and reset heuristics
-    int i_last_ = 0;              // next history position to index into pool
+    int i_last_ = 0;  // next history position to index into pool
     int n_draft_last_ = 0;
-    int n_low_streak_ = 0;        // consecutive low-accept rounds
+    int n_low_streak_ = 0;  // consecutive low-accept rounds
 
     // ---- Global shared pool (singleton) ----
     struct SharedPool {
@@ -351,9 +354,8 @@ private:
 // Output distribution == plain decode. Greedy mode uses argmax matching.
 // =========================================================================
 
-SpecVerifyResult verify_draft_tokens(
-    const float* logits_all, int vocab_size,
-    const std::vector<int32_t>& draft_tokens,
-    Sampler& sampler, const SpeculativeConfig& config);
+SpecVerifyResult verify_draft_tokens(const float* logits_all, int vocab_size,
+                                     const std::vector<int32_t>& draft_tokens, Sampler& sampler,
+                                     const SpeculativeConfig& config);
 
 }  // namespace forge

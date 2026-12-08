@@ -34,8 +34,8 @@ public:
 
     // c0/c1/c2 hold one code per level frame; sizes must be T, 2T and 4T.
     // Output is mono PCM in [-1, 1] at 24 kHz.
-    bool decode(const std::vector<int>& c0, const std::vector<int>& c1,
-                const std::vector<int>& c2, std::vector<float>* pcm, std::string* err);
+    bool decode(const std::vector<int>& c0, const std::vector<int>& c1, const std::vector<int>& c2,
+                std::vector<float>* pcm, std::string* err);
 
     // Samples produced per coarse frame (4 latent frames x 512 hop).
     static constexpr int kSamplesPerFrame = 2048;

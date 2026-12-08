@@ -23,14 +23,14 @@
 
 #ifdef USE_CUDA
 
-#include <cstdint>
-#include <functional>
-#include <string>
-#include <vector>
+#    include <cuda_runtime.h>
 
-#include <cuda_runtime.h>
+#    include <cstdint>
+#    include <functional>
+#    include <string>
+#    include <vector>
 
-#include "forge/op_enum.h"
+#    include "forge/op_enum.h"
 
 namespace forge {
 
@@ -105,8 +105,7 @@ public:
     // execute_fn: callable that runs ComputeGraph::execute() on the stream.
     //   The runner wraps this with capture logic.
     // stream: CUDA stream to use (typically 0 for default stream).
-    bool try_replay_or_capture(ComputeGraph& graph,
-                               std::function<void()> execute_fn,
+    bool try_replay_or_capture(ComputeGraph& graph, std::function<void()> execute_fn,
                                cudaStream_t stream);
 
     // WP4 plan-B: replay/capture a segmented decode graph. Islands are replayed
@@ -119,9 +118,9 @@ public:
     // execute_gap_fn(start, end): runs ComputeGraph::execute_range(start, end)
     //   on the stream for a gap segment.
     bool try_replay_or_capture_segments(ComputeGraph& graph,
-                                       const std::vector<GraphSegment>& segments,
-                                       cudaStream_t stream,
-                                       std::function<void(int, int)> execute_gap_fn);
+                                        const std::vector<GraphSegment>& segments,
+                                        cudaStream_t stream,
+                                        std::function<void(int, int)> execute_gap_fn);
 
     // Invalidate the captured graph. Next call will re-capture.
     void invalidate();

@@ -12,21 +12,21 @@
 //
 // The binary skips gracefully when no CUDA device is available.
 
+#include <cuda_runtime.h>
+
+#include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <cmath>
 #include <random>
 #include <vector>
-
-#include <cuda_runtime.h>
 
 #include "forge/cuda_kernels.h"
 #include "forge/fp8_utils.h"
 
-using forge::fp8_e4m3_to_fp32;
-using forge::fp8_e5m2_to_fp32;
 using forge::fp32_to_fp8_e4m3;
 using forge::fp32_to_fp8_e5m2;
+using forge::fp8_e4m3_to_fp32;
+using forge::fp8_e5m2_to_fp32;
 using forge::cuda::launch_flash_attention_gqa_vectorized;
 using forge::cuda::launch_fused_flash_attention_gqa_prefill_fp8_e4m3;
 using forge::cuda::launch_fused_flash_attention_gqa_prefill_fp8_e5m2;
@@ -43,7 +43,8 @@ static double cosine(const std::vector<float>& a, const std::vector<float>& b) {
 
 static double max_abs(const std::vector<float>& a, const std::vector<float>& b) {
     double m = 0;
-    for (size_t i = 0; i < a.size(); ++i) m = std::max(m, std::fabs((double)a[i] - (double)b[i]));
+    for (size_t i = 0; i < a.size(); ++i)
+        m = std::max(m, std::fabs((double)a[i] - (double)b[i]));
     return m;
 }
 
@@ -68,7 +69,8 @@ static void ref_gqa(const std::vector<float>& Q, const std::vector<float>& K,
                 }
                 const float* k = &K[(size_t)j * num_kv_heads * head_dim + kv_h * head_dim];
                 float dot = 0.f;
-                for (int d = 0; d < head_dim; ++d) dot += q[d] * k[d];
+                for (int d = 0; d < head_dim; ++d)
+                    dot += q[d] * k[d];
                 dot *= scale;
                 scores[j] = dot;
                 mx = std::max(mx, dot);
@@ -86,10 +88,12 @@ static void ref_gqa(const std::vector<float>& Q, const std::vector<float>& K,
             float inv = 1.f / (sum + 1e-20f);
             float* o = &O[(size_t)qi * num_heads * head_dim + h * head_dim];
             for (int j = 0; j < kv_len; ++j) {
-                if (scores[j] == 0.f) continue;
+                if (scores[j] == 0.f)
+                    continue;
                 const float* v = &V[(size_t)j * num_kv_heads * head_dim + kv_h * head_dim];
                 float w = scores[j] * inv;
-                for (int d = 0; d < head_dim; ++d) o[d] += w * v[d];
+                for (int d = 0; d < head_dim; ++d)
+                    o[d] += w * v[d];
             }
         }
     }
@@ -108,7 +112,8 @@ static void quantize_kv(const std::vector<float>& src, int kv_len, int num_kv_he
         for (int kh = 0; kh < num_kv_heads; ++kh) {
             const float* row = &src[(size_t)j * num_kv_heads * head_dim + kh * head_dim];
             float mx = 0.f;
-            for (int d = 0; d < head_dim; ++d) mx = std::max(mx, std::fabs(row[d]));
+            for (int d = 0; d < head_dim; ++d)
+                mx = std::max(mx, std::fabs(row[d]));
             float s = (mx > 0.f) ? (mx / amax) : 1.0f;
             dst_scales[(size_t)j * num_kv_heads + kh] = s;
             uint8_t* out = dst_bytes.data() + (size_t)j * row_bytes + kh * head_dim;
@@ -145,9 +150,12 @@ static bool run_case(bool e4m3, int head_dim, int q_len, int kv_len, int num_hea
 
     std::vector<float> Q(q_elems), K(kv_elems), V(kv_elems);
     std::uniform_real_distribution<float> ur(-1.0f, 1.0f);
-    for (auto& v : Q) v = ur(rng);
-    for (auto& v : K) v = ur(rng);
-    for (auto& v : V) v = ur(rng);
+    for (auto& v : Q)
+        v = ur(rng);
+    for (auto& v : K)
+        v = ur(rng);
+    for (auto& v : V)
+        v = ur(rng);
 
     // Quantize K/V to FP8 with per-(row, kv_head) scales.
     const float amax = e4m3 ? 240.0f : 57344.0f;
@@ -185,15 +193,13 @@ static bool run_case(bool e4m3, int head_dim, int q_len, int kv_len, int num_hea
     const size_t q_row_size = (size_t)num_kv_heads * head_dim;  // FP8: 1 byte/element
 
     if (e4m3) {
-        launch_fused_flash_attention_gqa_prefill_fp8_e4m3(d_Q, d_qK, d_qV, d_ofp8, q_len, kv_len,
-                                                          num_heads, num_kv_heads, head_dim,
-                                                          q_row_size, nullptr, causal, d_ks, d_vs,
-                                                          0);
+        launch_fused_flash_attention_gqa_prefill_fp8_e4m3(
+            d_Q, d_qK, d_qV, d_ofp8, q_len, kv_len, num_heads, num_kv_heads, head_dim, q_row_size,
+            nullptr, causal, d_ks, d_vs, 0);
     } else {
-        launch_fused_flash_attention_gqa_prefill_fp8_e5m2(d_Q, d_qK, d_qV, d_ofp8, q_len, kv_len,
-                                                          num_heads, num_kv_heads, head_dim,
-                                                          q_row_size, nullptr, causal, d_ks, d_vs,
-                                                          0);
+        launch_fused_flash_attention_gqa_prefill_fp8_e5m2(
+            d_Q, d_qK, d_qV, d_ofp8, q_len, kv_len, num_heads, num_kv_heads, head_dim, q_row_size,
+            nullptr, causal, d_ks, d_vs, 0);
     }
     launch_flash_attention_gqa_vectorized(d_Q, d_Kd, d_Vd, d_ogold, q_len, kv_len, num_heads,
                                           num_kv_heads, head_dim, nullptr, causal, 0);
@@ -211,13 +217,21 @@ static bool run_case(bool e4m3, int head_dim, int q_len, int kv_len, int num_hea
     double cos_ref = cosine(o_fp8, o_ref);
 
     bool ok = (cos_gold >= 0.9999) && (maxabs <= 1e-4) && (cos_ref >= 0.999);
-    printf("  %-5s HD=%-3d q=%d kv=%d h=%d kvh=%d causal=%d  cos(fp8,gold)=%.6f "
-           "maxabs=%.3e cos(fp8,cpu)=%.6f  %s\n",
-           e4m3 ? "E4M3" : "E5M2", head_dim, q_len, kv_len, num_heads, num_kv_heads, (int)causal,
-           cos_gold, maxabs, cos_ref, ok ? "ok" : "FAIL");
+    printf(
+        "  %-5s HD=%-3d q=%d kv=%d h=%d kvh=%d causal=%d  cos(fp8,gold)=%.6f "
+        "maxabs=%.3e cos(fp8,cpu)=%.6f  %s\n",
+        e4m3 ? "E4M3" : "E5M2", head_dim, q_len, kv_len, num_heads, num_kv_heads, (int)causal,
+        cos_gold, maxabs, cos_ref, ok ? "ok" : "FAIL");
 
-    cudaFree(d_Q); cudaFree(d_Kd); cudaFree(d_Vd); cudaFree(d_qK); cudaFree(d_qV);
-    cudaFree(d_ks); cudaFree(d_vs); cudaFree(d_ofp8); cudaFree(d_ogold);
+    cudaFree(d_Q);
+    cudaFree(d_Kd);
+    cudaFree(d_Vd);
+    cudaFree(d_qK);
+    cudaFree(d_qV);
+    cudaFree(d_ks);
+    cudaFree(d_vs);
+    cudaFree(d_ofp8);
+    cudaFree(d_ogold);
     return ok;
 }
 

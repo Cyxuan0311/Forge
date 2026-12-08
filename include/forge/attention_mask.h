@@ -2,8 +2,8 @@
 
 #include <memory>
 
-#include "forge/types.h"
 #include "forge/tensor.h"
+#include "forge/types.h"
 
 namespace forge {
 
@@ -22,20 +22,13 @@ class AttentionMaskBuilder {
 public:
     // Build a KQ mask for a prefill/decode micro-batch.
     // Mask shape: [total_q_tokens, total_kv_len]
-    static TensorPtr build_kq_mask(const InferenceBatch& ubatch,
-                                   const KVCache& kv_cache,
-                                   int layer,
-                                   int num_heads,
-                                   int head_dim,
-                                   bool causal,
-                                   DeviceType dev);
+    static TensorPtr build_kq_mask(const InferenceBatch& ubatch, const KVCache& kv_cache, int layer,
+                                   int num_heads, int head_dim, bool causal, DeviceType dev);
 
     // Build a decode mask (each sequence contributes exactly 1 query token).
     // Returns [n_seqs, total_kv_len] or nullptr if no masking needed.
-    static TensorPtr build_decode_mask(const InferenceBatch& ubatch,
-                                       const KVCache& kv_cache,
-                                       int layer,
-                                       DeviceType dev);
+    static TensorPtr build_decode_mask(const InferenceBatch& ubatch, const KVCache& kv_cache,
+                                       int layer, DeviceType dev);
 };
 
 }  // namespace forge

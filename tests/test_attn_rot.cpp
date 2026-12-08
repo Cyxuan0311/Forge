@@ -168,8 +168,8 @@ int main() {
             for (int i = 0; i < n; ++i)
                 mx = std::max(mx, std::fabs(re[i]));
             const double expect = 1.0 / std::sqrt(static_cast<double>(n));
-            std::snprintf(buf, sizeof(buf), "incoherence: unit spike -> max %.5f (1/sqrt(n) = %.5f)",
-                          mx, expect);
+            std::snprintf(buf, sizeof(buf),
+                          "incoherence: unit spike -> max %.5f (1/sqrt(n) = %.5f)", mx, expect);
             check(std::fabs(mx - expect) < 1e-5, buf);
         }
 
@@ -190,7 +190,8 @@ int main() {
             }
             return e;
         };
-        std::printf("      [info] 4-bit per-32-block MSE, spike/rms vs ratio (sign is NOT fixed):\n");
+        std::printf(
+            "      [info] 4-bit per-32-block MSE, spike/rms vs ratio (sign is NOT fixed):\n");
         for (int ratio : {8, 100, 1000}) {
             std::vector<float> sp(n, 0.0f);
             for (int i = 0; i < n; ++i)
@@ -228,7 +229,7 @@ int main() {
                 v[t * D + i] = std::cos(0.21f * t + 0.41f * i);
             }
         const std::vector<float> rq = rotate_cpu(q, n), rk = rotate_cpu(k, n),
-                               rv = rotate_cpu(v, n);
+                                 rv = rotate_cpu(v, n);
 
         std::vector<float> lr(T), lrot(T);
         for (int t = 0; t < T; ++t) {
@@ -424,8 +425,8 @@ int main() {
             double verr = 0;
             for (size_t i = 0; i < rt.size(); ++i)
                 verr = std::max<double>(verr, std::fabs(rt[i] - v[i]));
-            std::snprintf(buf, sizeof(buf), "executor apply_v+undo_v on CUDA (n=%d) == input, err %.2e",
-                          n, verr);
+            std::snprintf(buf, sizeof(buf),
+                          "executor apply_v+undo_v on CUDA (n=%d) == input, err %.2e", n, verr);
             check(verr < 1e-4, buf);
         }
     }

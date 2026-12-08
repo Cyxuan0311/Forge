@@ -41,9 +41,9 @@ struct Pool {
     // about (both handed-out and cached), so deallocate() is self-describing.
     std::unordered_map<void*, size_t> sizes;
 
-    size_t cached = 0;   // bytes currently sitting in the free list
-    size_t allocs = 0;   // total allocate() calls
-    size_t hits = 0;     // allocate() calls served from the free list
+    size_t cached = 0;  // bytes currently sitting in the free list
+    size_t allocs = 0;  // total allocate() calls
+    size_t hits = 0;    // allocate() calls served from the free list
 
     // ---- Capture scope ----
     // While capture_depth > 0 the whole free list is moved into capture_pool:
@@ -63,9 +63,7 @@ struct Pool {
     std::unordered_set<void*> scope_owned;
     size_t capture_cached = 0;  // bytes parked in capture_pool
 
-    static size_t align_up(size_t bytes) {
-        return (bytes + kAlignment - 1) & ~(kAlignment - 1);
-    }
+    static size_t align_up(size_t bytes) { return (bytes + kAlignment - 1) & ~(kAlignment - 1); }
 };
 
 Pool& pool() {
@@ -128,9 +126,8 @@ void* allocate(size_t bytes) {
                              aligned, attempt, wait_ms);
                 break;
             }
-            std::fprintf(stderr,
-                         "[cuda_mem_pool] cudaMalloc(%zu) retry %d/6 failed: %s\n",
-                         aligned, attempt, cudaGetErrorString(err));
+            std::fprintf(stderr, "[cuda_mem_pool] cudaMalloc(%zu) retry %d/6 failed: %s\n", aligned,
+                         attempt, cudaGetErrorString(err));
         }
     }
     if (err != cudaSuccess) {

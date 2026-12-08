@@ -23,14 +23,14 @@ namespace {
 
 // Router 输入: 可选的 gate_inp_s 缩放 (rms_norm 后乘 scale * 1/sqrt(hidden))。
 TensorPtr build_router_input(const TensorPtr& attn_residual, const LayerWeights& lw,
-                            const ModelConfig& cfg, int seq_len) {
-    if (!lw.ffn_gate_inp_s()) return attn_residual;
+                             const ModelConfig& cfg, int seq_len) {
+    if (!lw.ffn_gate_inp_s())
+        return attn_residual;
 
     bool use_gpu = (attn_residual->device() == DeviceType::CUDA &&
                     lw.ffn_gate_inp_s()->device() == DeviceType::CUDA);
-    auto ones = std::make_shared<Tensor>(DataType::FP32,
-                                        std::vector<int64_t>{1, cfg.hidden_dim},
-                                        use_gpu ? DeviceType::CUDA : DeviceType::CPU);
+    auto ones = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, cfg.hidden_dim},
+                                         use_gpu ? DeviceType::CUDA : DeviceType::CPU);
     float* ones_data = static_cast<float*>(ones->data());
     std::fill_n(ones_data, cfg.hidden_dim, 1.0f);
 
@@ -39,8 +39,8 @@ TensorPtr build_router_input(const TensorPtr& attn_residual, const LayerWeights&
 
 #ifdef USE_CUDA
     if (use_gpu) {
-        auto scaled = std::make_shared<Tensor>(DataType::FP32, normed_for_router->shape(),
-                                              DeviceType::CUDA);
+        auto scaled =
+            std::make_shared<Tensor>(DataType::FP32, normed_for_router->shape(), DeviceType::CUDA);
         cuda::launch_moe_router_scale(static_cast<const float*>(normed_for_router->data()),
                                       static_cast<const float*>(lw.ffn_gate_inp_s()->data()),
                                       static_cast<float*>(scaled->data()), cfg.hidden_dim, inv_sqrt,
@@ -51,7 +51,8 @@ TensorPtr build_router_input(const TensorPtr& attn_residual, const LayerWeights&
     normed_for_router = ensure_cpu(normed_for_router);
     float* nr_data = static_cast<float*>(normed_for_router->data());
     int nr_n = static_cast<int>(normed_for_router->numel());
-    for (int i = 0; i < nr_n; ++i) nr_data[i] *= inv_sqrt;
+    for (int i = 0; i < nr_n; ++i)
+        nr_data[i] *= inv_sqrt;
     auto s_cpu = ensure_cpu(lw.ffn_gate_inp_s());
     const float* s_data = static_cast<const float*>(s_cpu->data());
     for (int s = 0; s < seq_len; ++s) {
@@ -226,8 +227,8 @@ TensorPtr Gemma4Moe::apply(const TensorPtr& attn_residual, const LayerExecutionC
     if (gpu_fused && router_logits->device() == DeviceType::CUDA && dev == DeviceType::CUDA) {
 #ifdef USE_CUDA
         // 全 GPU 路径, 无 CPU 往返。
-        auto router = run_moe_router_gpu(static_cast<const float*>(router_logits->data()),
-                                         n_expert, n_expert_used, seq_len);
+        auto router = run_moe_router_gpu(static_cast<const float*>(router_logits->data()), n_expert,
+                                         n_expert_used, seq_len);
         auto indices_tensor = router.indices;
         auto weights_tensor = router.weights;
 
@@ -301,7 +302,8 @@ TensorPtr Gemma4Moe::apply(const TensorPtr& attn_residual, const LayerExecutionC
             float max_logit = -std::numeric_limits<float>::infinity();
             for (int e = 0; e < n_expert; ++e) {
                 probs[e] = logits_data[s * n_expert + e];
-                if (probs[e] > max_logit) max_logit = probs[e];
+                if (probs[e] > max_logit)
+                    max_logit = probs[e];
             }
             float sum_exp = 0.0f;
             for (int e = 0; e < n_expert; ++e) {
@@ -326,8 +328,7 @@ TensorPtr Gemma4Moe::apply(const TensorPtr& attn_residual, const LayerExecutionC
             // later phases can page them onto the device. P0: no-op when engine
             // is null or sync_experts_resident() is the default empty impl.
             if (engine && n_expert_used > 0) {
-                std::vector<int> active(indices.begin(),
-                                         indices.begin() + n_expert_used);
+                std::vector<int> active(indices.begin(), indices.begin() + n_expert_used);
                 engine->sync_experts_resident(lctx.layer_idx, active);
             }
 
@@ -349,19 +350,26 @@ TensorPtr Gemma4Moe::apply(const TensorPtr& attn_residual, const LayerExecutionC
                 // expert 轴动态定位 (按 size == n_expert), 不硬编码 axis 2 ——
                 // 不同的 gemma 变体把 expert 轴放在不同位置。
                 auto extract_expert_2d = [&](const TensorPtr& w3d) -> TensorPtr {
-                    if (!w3d) return nullptr;
+                    if (!w3d)
+                        return nullptr;
                     auto& shp = w3d->shape();
-                    if (shp.size() < 2) return w3d;
+                    if (shp.size() < 2)
+                        return w3d;
                     if (shp.size() == 3) {
                         int axis = -1;
                         for (int a = 0; a < 3; ++a) {
-                            if (shp[a] == n_expert) { axis = a; break; }
+                            if (shp[a] == n_expert) {
+                                axis = a;
+                                break;
+                            }
                         }
-                        if (axis < 0 || expert_idx >= shp[axis]) return w3d;
+                        if (axis < 0 || expert_idx >= shp[axis])
+                            return w3d;
                         auto expert_slice = w3d->slice(axis, expert_idx, expert_idx + 1);
                         std::vector<int64_t> d2;
                         for (int a = 0; a < 3; ++a) {
-                            if (a != axis) d2.push_back(expert_slice.shape()[a]);
+                            if (a != axis)
+                                d2.push_back(expert_slice.shape()[a]);
                         }
                         return std::make_shared<Tensor>(expert_slice.view(d2));
                     }

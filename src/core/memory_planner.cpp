@@ -3,10 +3,9 @@
 #include <algorithm>
 #include <cstring>
 
-#include "forge/quant_traits.h"
-
 #include "forge/compute_graph.h"
 #include "forge/logger.h"
+#include "forge/quant_traits.h"
 #include "forge/types.h"
 
 namespace forge {
@@ -52,8 +51,8 @@ size_t MemoryPlanner::estimate_output_size(const GraphNode& node,
     case OpType::BM3_MLA_ATTN:
     case OpType::BM3_GDN_CONV:
     case OpType::BM3_MOE:
-        return static_cast<size_t>(node.op_params[8]) *
-               static_cast<size_t>(node.op_params[9]) * sizeof(float);
+        return static_cast<size_t>(node.op_params[8]) * static_cast<size_t>(node.op_params[9]) *
+               sizeof(float);
 
     case OpType::MUL_MAT_TRANSB: {
         if (node.input_indices.size() < 2)
@@ -65,8 +64,8 @@ size_t MemoryPlanner::estimate_output_size(const GraphNode& node,
             int64_t cols = weight->shape()[0];
             // 6-A-6.2: size by the (first) input's element width, not hardcoded FP32 — an FP16
             // chain must allocate an FP16-sized buffer (no FP32 promotion in the planner).
-            size_t es = first_input->numel() ? first_input->nbytes() / first_input->numel()
-                                             : sizeof(float);
+            size_t es =
+                first_input->numel() ? first_input->nbytes() / first_input->numel() : sizeof(float);
             return static_cast<size_t>(rows * cols * es);
         }
         return 0;
@@ -91,8 +90,8 @@ size_t MemoryPlanner::estimate_output_size(const GraphNode& node,
         // 6-A-7: size by the (first) input's element width, not hardcoded FP32 —
         // same 6-A-6.2口径 as MUL_MAT_TRANSB above. An FP16 attention chain must
         // allocate an FP16-sized output (no FP32 promotion in the planner).
-        size_t es = first_input->numel() ? first_input->nbytes() / first_input->numel()
-                                         : sizeof(float);
+        size_t es =
+            first_input->numel() ? first_input->nbytes() / first_input->numel() : sizeof(float);
         return static_cast<size_t>(seq_len_q * num_heads * head_dim * es);
     }
 
@@ -187,9 +186,8 @@ void MemoryPlanner::release_region(size_t offset, size_t size) {
         return;
 
     // Find insertion point to keep free_regions_ sorted by offset
-    auto it = std::lower_bound(
-        free_regions_.begin(), free_regions_.end(), offset,
-        [](const FreeRegion& r, size_t off) { return r.offset < off; });
+    auto it = std::lower_bound(free_regions_.begin(), free_regions_.end(), offset,
+                               [](const FreeRegion& r, size_t off) { return r.offset < off; });
 
     // Check if we can merge with the previous region
     bool merged_prev = false;
@@ -239,15 +237,13 @@ bool MemoryPlanner::verify_plan() const {
             if (!live_together)
                 continue;
             if (a.offset < b.offset + b.alloc_size && b.offset < a.offset + a.alloc_size) {
-                LOG_ERROR("MemoryPlanner: LIVE overlap between node " +
-                          std::to_string(a.node_idx) + " [" +
-                          std::to_string(a.lifetime_begin) + "," +
-                          std::to_string(a.lifetime_end) + "] @+" +
-                          std::to_string(a.offset) + "(" + std::to_string(a.alloc_size) +
-                          "B) and node " + std::to_string(b.node_idx) + " [" +
-                          std::to_string(b.lifetime_begin) + "," +
-                          std::to_string(b.lifetime_end) + "] @+" +
-                          std::to_string(b.offset) + "(" + std::to_string(b.alloc_size) + "B)");
+                LOG_ERROR("MemoryPlanner: LIVE overlap between node " + std::to_string(a.node_idx) +
+                          " [" + std::to_string(a.lifetime_begin) + "," +
+                          std::to_string(a.lifetime_end) + "] @+" + std::to_string(a.offset) + "(" +
+                          std::to_string(a.alloc_size) + "B) and node " +
+                          std::to_string(b.node_idx) + " [" + std::to_string(b.lifetime_begin) +
+                          "," + std::to_string(b.lifetime_end) + "] @+" + std::to_string(b.offset) +
+                          "(" + std::to_string(b.alloc_size) + "B)");
                 return false;
             }
         }
@@ -280,8 +276,8 @@ void MemoryPlanner::plan(const ComputeGraph& graph, bool release_intermediates) 
 
     // Step 1: Build consumer relationships and compute lifetimes
     struct NodeAllocInfo {
-        size_t size = 0;           // logical size
-        size_t alloc_size = 0;     // backend-aligned size
+        size_t size = 0;        // logical size
+        size_t alloc_size = 0;  // backend-aligned size
         int lifetime_begin = -1;
         int lifetime_end = -1;
         bool is_output = false;
@@ -394,14 +390,12 @@ void MemoryPlanner::plan(const ComputeGraph& graph, bool release_intermediates) 
         // Phimoe typed MoE: dims come from op_params {seq_len, n_expert_used,
         // n_expert, K, N} (the planner has no weight-shape shortcuts here).
         if (node.op_type == OpType::MOE_ROUTER) {
-            const int64_t n_ids =
-                (int64_t)node.op_params[0] * (int64_t)node.op_params[1];
+            const int64_t n_ids = (int64_t)node.op_params[0] * (int64_t)node.op_params[1];
             const int64_t n_sm = (int64_t)node.op_params[0] * (int64_t)node.op_params[2];
             out_shape = {2 * n_ids + n_sm};
         } else if (node.op_type == OpType::MOE_GATEUP) {
-            const int64_t n_gated =
-                (int64_t)node.op_params[0] * (int64_t)node.op_params[1] *
-                (int64_t)node.op_params[4];
+            const int64_t n_gated = (int64_t)node.op_params[0] * (int64_t)node.op_params[1] *
+                                    (int64_t)node.op_params[4];
             out_shape = {2 * n_gated};
         } else if (node.op_type == OpType::MOE_SILU_MUL) {
             out_shape = {(int64_t)node.op_params[0] * (int64_t)node.op_params[1] *
@@ -411,8 +405,7 @@ void MemoryPlanner::plan(const ComputeGraph& graph, bool release_intermediates) 
         }
         // BailingMoE3 typed stages: the builder bakes the exact output shape
         // ([8]=rows [9]=cols) because none of them preserve input[0]'s width.
-        if (node.op_type == OpType::BM3_MLA_ATTN ||
-            node.op_type == OpType::BM3_GDN_CONV ||
+        if (node.op_type == OpType::BM3_MLA_ATTN || node.op_type == OpType::BM3_GDN_CONV ||
             node.op_type == OpType::BM3_MOE) {
             out_shape = {(int64_t)node.op_params[8], (int64_t)node.op_params[9]};
         }
@@ -448,7 +441,8 @@ void MemoryPlanner::plan(const ComputeGraph& graph, bool release_intermediates) 
         // topological (index) order, which the graph builder guarantees.
         if (!node_shapes[i].empty()) {
             size_t n = 1;
-            for (auto d : node_shapes[i]) n *= static_cast<size_t>(d);
+            for (auto d : node_shapes[i])
+                n *= static_cast<size_t>(d);
             node_info[i].size = n * dtype_size(node_dtypes[i]);
         } else {
             node_info[i].size = estimate_output_size(graph.node(i), graph.inputs());
@@ -461,8 +455,7 @@ void MemoryPlanner::plan(const ComputeGraph& graph, bool release_intermediates) 
             } else {
                 // Default: align to 256 bytes
                 constexpr size_t alignment = 256;
-                node_info[i].alloc_size =
-                    (node_info[i].size + alignment - 1) & ~(alignment - 1);
+                node_info[i].alloc_size = (node_info[i].size + alignment - 1) & ~(alignment - 1);
             }
         }
     }
@@ -489,7 +482,7 @@ void MemoryPlanner::plan(const ComputeGraph& graph, bool release_intermediates) 
 
         // Allocate for this node
         size_t offset = allocate_with_lifetime(info.alloc_size, info.lifetime_begin,
-                                                info.lifetime_end, info.is_output);
+                                               info.lifetime_end, info.is_output);
 
         PlannedAllocation alloc;
         alloc.node_idx = i;

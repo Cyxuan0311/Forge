@@ -10,19 +10,19 @@
 // elementwise_kernels.h.
 
 #ifdef USE_VSX
-#include <altivec.h>
+#    include <altivec.h>
 #endif
+#include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <cmath>
 
 namespace forge {
 namespace cpu {
 
 // ---- Q8_0 activation block (for dot products, not for storage) ----
 struct block_q8_0_act {
-    float   d;       // scale (FP32)
-    int8_t  qs[32];  // quantized values
+    float d;        // scale (FP32)
+    int8_t qs[32];  // quantized values
 };
 
 #ifdef USE_VSX
@@ -33,7 +33,7 @@ namespace vsx_dot {
 
 // Software fp16-to-fp32 (same as vec.h — kept self-contained for vec_dot)
 static inline float fp16_to_fp32(uint16_t bits) {
-    uint32_t sign     = (bits >> 15) & 1;
+    uint32_t sign = (bits >> 15) & 1;
     uint32_t exponent = (bits >> 10) & 0x1F;
     uint32_t mantissa = bits & 0x3FF;
     float value;
@@ -49,8 +49,7 @@ static inline float fp16_to_fp32(uint16_t bits) {
 // Expand 16 packed nibble bytes into 32 unsigned bytes in [0..15].
 // Input: 16 bytes with 2 nibbles each (low nibble = even element, high = odd).
 // Output: lo=[e0,e2,...,e30], hi=[e1,e3,...,e31].
-static inline void nibbles_to_bytes_32(const uint8_t* src,
-                                       __vector unsigned char& lo,
+static inline void nibbles_to_bytes_32(const uint8_t* src, __vector unsigned char& lo,
                                        __vector unsigned char& hi) {
     __vector unsigned char tmp = vec_xl(0, src);
     __vector unsigned char mask = vec_splats((unsigned char)0x0F);
@@ -64,16 +63,11 @@ static inline void nibbles_to_bytes_32(const uint8_t* src,
 // Uses vec_perm with shuffle masks equivalent to NEON vzip1/vzip2.
 static inline void interleave_nibbles_vsx(const __vector unsigned char& lo,
                                           const __vector unsigned char& hi,
-                                          __vector unsigned char& q0,
-                                          __vector unsigned char& q1) {
-    static const __vector unsigned char perm_mask_z1 = {
-         0, 16,  1, 17,  2, 18,  3, 19,
-         4, 20,  5, 21,  6, 22,  7, 23
-    };
-    static const __vector unsigned char perm_mask_z2 = {
-         8, 24,  9, 25, 10, 26, 11, 27,
-        12, 28, 13, 29, 14, 30, 15, 31
-    };
+                                          __vector unsigned char& q0, __vector unsigned char& q1) {
+    static const __vector unsigned char perm_mask_z1 = {0, 16, 1, 17, 2, 18, 3, 19,
+                                                        4, 20, 5, 21, 6, 22, 7, 23};
+    static const __vector unsigned char perm_mask_z2 = {8,  24, 9,  25, 10, 26, 11, 27,
+                                                        12, 28, 13, 29, 14, 30, 15, 31};
     q0 = vec_perm(lo, hi, perm_mask_z1);
     q1 = vec_perm(lo, hi, perm_mask_z2);
 }
@@ -91,7 +85,10 @@ static inline int dot_16_nibble_q8(__vector unsigned char q4_nibbles,
     __vector signed int so = vec_sum4s(po, zero);
     __vector signed int s32 = se + so;
     // Horizontal sum of 4 int32 lanes
-    union { __vector signed int vi; int i[4]; } u;
+    union {
+        __vector signed int vi;
+        int i[4];
+    } u;
     u.vi = s32;
     return u.i[0] + u.i[1] + u.i[2] + u.i[3];
 }
@@ -105,7 +102,10 @@ static inline int dot_16_signed_signed(__vector signed char a, __vector signed c
     __vector signed int se = vec_sum4s(pe, zero);
     __vector signed int so = vec_sum4s(po, zero);
     __vector signed int s32 = se + so;
-    union { __vector signed int vi; int i[4]; } u;
+    union {
+        __vector signed int vi;
+        int i[4];
+    } u;
     u.vi = s32;
     return u.i[0] + u.i[1] + u.i[2] + u.i[3];
 }
@@ -121,7 +121,8 @@ static inline void quantize_row_q8_0_act(const float* src, block_q8_0_act* dst, 
         float amax = 0.0f;
         for (int j = 0; j < QK; ++j) {
             float v = std::fabs(src[i * QK + j]);
-            if (v > amax) amax = v;
+            if (v > amax)
+                amax = v;
         }
         float d = amax / 127.0f;
         float id = (amax > 0.0f) ? (1.0f / d) : 0.0f;
@@ -129,8 +130,10 @@ static inline void quantize_row_q8_0_act(const float* src, block_q8_0_act* dst, 
         for (int j = 0; j < QK; ++j) {
             float x = src[i * QK + j] * id;
             x = (x >= 0.0f) ? (x + 0.5f) : (x - 0.5f);
-            if (x > 127.0f) x = 127.0f;
-            if (x < -128.0f) x = -128.0f;
+            if (x > 127.0f)
+                x = 127.0f;
+            if (x < -128.0f)
+                x = -128.0f;
             dst[i].qs[j] = static_cast<int8_t>(static_cast<int>(x));
         }
     }
@@ -140,7 +143,8 @@ static inline void quantize_row_q8_0_act(const float* src, block_q8_0_act* dst, 
         float amax = 0.0f;
         for (int j = 0; j < rem; ++j) {
             float v = std::fabs(src[nb * QK + j]);
-            if (v > amax) amax = v;
+            if (v > amax)
+                amax = v;
         }
         float d = amax / 127.0f;
         float id = (amax > 0.0f) ? (1.0f / d) : 0.0f;
@@ -149,11 +153,14 @@ static inline void quantize_row_q8_0_act(const float* src, block_q8_0_act* dst, 
         for (j = 0; j < rem; ++j) {
             float x = src[nb * QK + j] * id;
             x = (x >= 0.0f) ? (x + 0.5f) : (x - 0.5f);
-            if (x > 127.0f) x = 127.0f;
-            if (x < -128.0f) x = -128.0f;
+            if (x > 127.0f)
+                x = 127.0f;
+            if (x < -128.0f)
+                x = -128.0f;
             dst[nb].qs[j] = static_cast<int8_t>(static_cast<int>(x));
         }
-        for (; j < QK; ++j) dst[nb].qs[j] = 0;
+        for (; j < QK; ++j)
+            dst[nb].qs[j] = 0;
     }
 }
 
@@ -161,9 +168,7 @@ static inline void quantize_row_q8_0_act(const float* src, block_q8_0_act* dst, 
 // Q4_0 block layout (18 bytes): d[2] (fp16) + qs[16] (32 × 4-bit nibbles)
 // Q4_0 value = (nibble - 8) * scale_w
 // dot = scale_w * scale_a * (sum(nibble * q8) - 8 * sum(q8))
-static inline float vec_dot_q4_0_q8_0_vsx(const uint8_t* w_row,
-                                           const block_q8_0_act* act,
-                                           int nb) {
+static inline float vec_dot_q4_0_q8_0_vsx(const uint8_t* w_row, const block_q8_0_act* act, int nb) {
     constexpr int BLOCK_BYTES = 18;
     float result = 0.0f;
 
@@ -191,7 +196,8 @@ static inline float vec_dot_q4_0_q8_0_vsx(const uint8_t* w_row,
         // Bias correction: subtract 8 * sum(q8) since nibble values
         // are [0..15] but mathematically represent (nibble - 8) * scale.
         int sum_q8 = 0;
-        for (int j = 0; j < 32; ++j) sum_q8 += (int)act[i].qs[j];
+        for (int j = 0; j < 32; ++j)
+            sum_q8 += (int)act[i].qs[j];
 
         result += scale * static_cast<float>(dot_i32 - sum_q8 * 8);
     }
@@ -201,9 +207,7 @@ static inline float vec_dot_q4_0_q8_0_vsx(const uint8_t* w_row,
 // ---- vec_dot_q8_0_q8_0_vsx ----
 // Q8_0 block layout (34 bytes): d[2] (fp16) + qs[32] (signed int8)
 // Both weight and activation are signed int8 — no bias correction needed.
-static inline float vec_dot_q8_0_q8_0_vsx(const uint8_t* w_row,
-                                           const block_q8_0_act* act,
-                                           int nb) {
+static inline float vec_dot_q8_0_q8_0_vsx(const uint8_t* w_row, const block_q8_0_act* act, int nb) {
     constexpr int BLOCK_BYTES = 34;
     float result = 0.0f;
 
@@ -213,10 +217,8 @@ static inline float vec_dot_q8_0_q8_0_vsx(const uint8_t* w_row,
         float scale = vsx_dot::fp16_to_fp32(scale_bits) * act[i].d;
 
         // Load weight quants as signed int8
-        __vector signed char w_lo = (__vector signed char)vec_xl(0,
-            w_row + i * BLOCK_BYTES + 2);
-        __vector signed char w_hi = (__vector signed char)vec_xl(0,
-            w_row + i * BLOCK_BYTES + 18);
+        __vector signed char w_lo = (__vector signed char)vec_xl(0, w_row + i * BLOCK_BYTES + 2);
+        __vector signed char w_hi = (__vector signed char)vec_xl(0, w_row + i * BLOCK_BYTES + 18);
         // Load activation quants
         __vector signed char a_lo = (__vector signed char)vec_xl(0, act[i].qs);
         __vector signed char a_hi = (__vector signed char)vec_xl(0, act[i].qs + 16);
@@ -233,9 +235,7 @@ static inline float vec_dot_q8_0_q8_0_vsx(const uint8_t* w_row,
 // Q4_1 block layout (20 bytes): d[2] + m[2] (both fp16) + qs[16] (32 nibbles)
 // Q4_1 value = nibble * d + m  (nibble values 0..15 are raw, no -8 bias)
 // dot = d_scale * sum(nibble * q8) + m_scale * sum(q8)
-static inline float vec_dot_q4_1_q8_0_vsx(const uint8_t* w_row,
-                                           const block_q8_0_act* act,
-                                           int nb) {
+static inline float vec_dot_q4_1_q8_0_vsx(const uint8_t* w_row, const block_q8_0_act* act, int nb) {
     constexpr int BLOCK_BYTES = 20;
     float acc_d = 0.0f, acc_m = 0.0f;
 
@@ -263,7 +263,8 @@ static inline float vec_dot_q4_1_q8_0_vsx(const uint8_t* w_row,
 
         // Sum of activation quants for the m term
         int sum_act = 0;
-        for (int j = 0; j < 32; ++j) sum_act += (int)act[i].qs[j];
+        for (int j = 0; j < 32; ++j)
+            sum_act += (int)act[i].qs[j];
 
         acc_d += d_scale * static_cast<float>(dot_i32);
         acc_m += m_scale * static_cast<float>(sum_act);
@@ -271,7 +272,7 @@ static inline float vec_dot_q4_1_q8_0_vsx(const uint8_t* w_row,
     return acc_d + acc_m;
 }
 
-#endif // USE_VSX
+#endif  // USE_VSX
 
 }  // namespace cpu
 }  // namespace forge

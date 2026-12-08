@@ -26,9 +26,12 @@ namespace forge {
 namespace {
 const char* device_name(DeviceType dev) {
     switch (dev) {
-    case DeviceType::CPU: return "CPU";
-    case DeviceType::CUDA: return "CUDA";
-    default: return "?";
+    case DeviceType::CPU:
+        return "CPU";
+    case DeviceType::CUDA:
+        return "CUDA";
+    default:
+        return "?";
     }
 }
 }  // namespace
@@ -52,7 +55,6 @@ bool node_trace_env_enabled() {
     static const bool cached = (std::getenv("FORGE_NODE_TRACE") != nullptr);
     return cached;
 }
-
 
 // Storage-preserving ops: output dtype follows the (first) input dtype.
 // Attention / exotic ops would differ, but those aren't FP16-native yet (6-A-7).
@@ -162,7 +164,8 @@ bool ComputeGraph::allocate_graph() {
     std::unordered_map<DeviceType, std::vector<std::pair<int, size_t>>> per_dev_allocs;
     for (int i = 0; i < n; ++i) {
         auto* alloc = planner_->get_allocation(i);
-        if (!alloc || alloc->alloc_size == 0) continue;
+        if (!alloc || alloc->alloc_size == 0)
+            continue;
         per_dev_allocs[nodes_[i].device].push_back({i, alloc->offset});
     }
 
@@ -175,17 +178,19 @@ bool ComputeGraph::allocate_graph() {
         size_t current_offset = 0;
         for (const auto& [node_idx, orig_offset] : allocs) {
             auto* alloc = planner_->get_allocation(node_idx);
-            if (!alloc) continue;
+            if (!alloc)
+                continue;
             current_offset = (current_offset + 255) & ~255ULL;  // 256-byte alignment
             node_buffer_map_[node_idx] = {nullptr, current_offset};
             current_offset += alloc->alloc_size;
         }
 
         size_t buf_size = current_offset;
-        if (buf_size == 0) continue;
+        if (buf_size == 0)
+            continue;
 
-        auto buf = std::make_unique<GraphBuffer>(
-            BackendManager::instance().get_backend(dev), buf_size);
+        auto buf =
+            std::make_unique<GraphBuffer>(BackendManager::instance().get_backend(dev), buf_size);
         if (!buf->valid()) {
             LOG_ERROR("ComputeGraph: failed to allocate " + std::to_string(buf_size) +
                       " bytes for " + device_name(dev) + " backend");
@@ -194,7 +199,8 @@ bool ComputeGraph::allocate_graph() {
 
         // Fill in buffer pointers for all nodes on this device
         for (const auto& [node_idx, orig_offset] : allocs) {
-            if (node_buffer_map_[node_idx].offset == SIZE_MAX) continue;
+            if (node_buffer_map_[node_idx].offset == SIZE_MAX)
+                continue;
             node_buffer_map_[node_idx].buffer = buf.get();
         }
 
@@ -245,7 +251,8 @@ TensorPtr ComputeGraph::execute(cudaStream_t stream) {
     return execute_nodes(cached_exec_order_, stream, ref_count);
 }
 
-void ComputeGraph::compute_exec_plan(std::vector<int>& ref_count, std::vector<int>& exec_order) const {
+void ComputeGraph::compute_exec_plan(std::vector<int>& ref_count,
+                                     std::vector<int>& exec_order) const {
     const int n = static_cast<int>(nodes_.size());
     ref_count.assign(n, 0);
     for (const auto& node : nodes_) {
@@ -324,8 +331,10 @@ void ComputeGraph::compute_exec_plan(std::vector<int>& ref_count, std::vector<in
 
 TensorPtr ComputeGraph::execute_range(int start, int end, cudaStream_t stream) {
     const int n = static_cast<int>(nodes_.size());
-    if (start < 0) start = 0;
-    if (end > n) end = n;
+    if (start < 0)
+        start = 0;
+    if (end > n)
+        end = n;
     if (start >= end)
         return last_output();
 
@@ -368,7 +377,7 @@ void ComputeGraph::ensure_exec_plan() const {
 }
 
 TensorPtr ComputeGraph::execute_nodes(const std::vector<int>& exec_order, cudaStream_t stream,
-                                     std::vector<int>& ref_count) {
+                                      std::vector<int>& ref_count) {
     // FORGE_NODE_GPU_TIME=1 diagnostic: transient per-node CUDA event pairs
     // around each dispatch (non-captured path only; spans include launch gaps).
 #ifdef USE_CUDA
@@ -416,7 +425,8 @@ TensorPtr ComputeGraph::execute_nodes(const std::vector<int>& exec_order, cudaSt
             if (trace) {
                 std::string ptrs;
                 for (auto& t : node.resolved_inputs)
-                    ptrs += " " + (t ? std::to_string(reinterpret_cast<uintptr_t>(t->data())) : std::string("NULL"));
+                    ptrs += " " + (t ? std::to_string(reinterpret_cast<uintptr_t>(t->data()))
+                                     : std::string("NULL"));
                 std::string idxs;
                 for (int idx : node.input_indices)
                     idxs += " " + std::to_string(idx);
@@ -472,10 +482,10 @@ TensorPtr ComputeGraph::execute_nodes(const std::vector<int>& exec_order, cudaSt
             // path via ops::gelu / ops::gelu_tanh), so no gate change for them.
             // 6-B-5: ADD + MUL join the retired set (real BF16 dst branches
             // above) -- the residual-add and scale nodes of BF16 graphs.
-            bool inputs_fp16 = !node.resolved_inputs.empty() &&
-                               node.resolved_inputs[0]->dtype() == DataType::FP16;
-            bool inputs_bf16 = !node.resolved_inputs.empty() &&
-                               node.resolved_inputs[0]->dtype() == DataType::BF16;
+            bool inputs_fp16 =
+                !node.resolved_inputs.empty() && node.resolved_inputs[0]->dtype() == DataType::FP16;
+            bool inputs_bf16 =
+                !node.resolved_inputs.empty() && node.resolved_inputs[0]->dtype() == DataType::BF16;
             // 6-C-2: FP8 joins -- RMS_NORM only (real FP8 dst branch in
             // rms_norm_kernel_dst); every other op keeps FP8 out of dst.
             bool inputs_fp8 = !node.resolved_inputs.empty() &&
@@ -483,14 +493,13 @@ TensorPtr ComputeGraph::execute_nodes(const std::vector<int>& exec_order, cudaSt
             bool dst_fp16_capable =
                 (node.op_type == OpType::RMS_NORM || node.op_type == OpType::SILU ||
                  node.op_type == OpType::ADD || node.op_type == OpType::MUL);
-            bool dst_bf16_capable = (node.op_type == OpType::RMS_NORM ||
-                                     node.op_type == OpType::SILU || node.op_type == OpType::ADD ||
-                                     node.op_type == OpType::MUL);
+            bool dst_bf16_capable =
+                (node.op_type == OpType::RMS_NORM || node.op_type == OpType::SILU ||
+                 node.op_type == OpType::ADD || node.op_type == OpType::MUL);
             bool dst_fp8_capable =
                 (node.op_type == OpType::RMS_NORM || node.op_type == OpType::SILU);
             use_dst = has_dst && alloc && alloc->size > 0 && buf_map &&
-                      (!inputs_fp16 || dst_fp16_capable) &&
-                      (!inputs_bf16 || dst_bf16_capable) &&
+                      (!inputs_fp16 || dst_fp16_capable) && (!inputs_bf16 || dst_bf16_capable) &&
                       (!inputs_fp8 || dst_fp8_capable);
 
             // DEBUG (set FORGE_NO_DST=1): disable dst injection to test whether the
@@ -499,8 +508,7 @@ TensorPtr ComputeGraph::execute_nodes(const std::vector<int>& exec_order, cudaSt
             // kernels, for A/B against the legacy allocate + copy path.
             {
                 static const bool no_dst = (std::getenv("FORGE_NO_DST") != nullptr);
-                static const bool no_matmul_dst =
-                    (std::getenv("FORGE_NO_MATMUL_DST") != nullptr);
+                static const bool no_matmul_dst = (std::getenv("FORGE_NO_MATMUL_DST") != nullptr);
                 static const bool no_attn_dst = (std::getenv("FORGE_NO_ATTN_DST") != nullptr);
                 if (no_dst)
                     use_dst = false;
@@ -514,8 +522,7 @@ TensorPtr ComputeGraph::execute_nodes(const std::vector<int>& exec_order, cudaSt
                 // Construct dst view into the pre-allocated per-backend buffer, with the
                 // operator's REAL output dtype (storage-preserving: follows the input dtype,
                 // never forced to FP32).
-                void* planned_ptr =
-                    static_cast<char*>(buf_map->buffer->data()) + buf_map->offset;
+                void* planned_ptr = static_cast<char*>(buf_map->buffer->data()) + buf_map->offset;
                 DeviceType buf_dev = buf_map->buffer->device();
                 DataType out_dtype = infer_output_dtype(node.op_type, node.resolved_inputs);
                 // Phase 11: prefer the planner's propagated OUTPUT shape.
@@ -532,9 +539,8 @@ TensorPtr ComputeGraph::execute_nodes(const std::vector<int>& exec_order, cudaSt
                 node.output = dst;
             } else {
                 // Legacy path: execute (allocates internally), then copy to graph buffer
-                node.output = OpDispatch::instance().execute(node.op_type, node.device,
-                                                             node.resolved_inputs, node.op_params,
-                                                             stream);
+                node.output = OpDispatch::instance().execute(
+                    node.op_type, node.device, node.resolved_inputs, node.op_params, stream);
 
                 // Copy to pre-allocated per-backend buffer and free temp memory
                 if (node.output && buf_map) {
@@ -589,17 +595,15 @@ TensorPtr ComputeGraph::execute_nodes(const std::vector<int>& exec_order, cudaSt
         // DEBUG (set FORGE_GRAPH_SYNCEACH=1): per-node CUDA sync + error check to
         // localize illegal-memory-access / OOB kernels in the GraphRuntime path.
         {
-            static const bool dbg_sync =
-                (std::getenv("FORGE_GRAPH_SYNCEACH") != nullptr);
+            static const bool dbg_sync = (std::getenv("FORGE_GRAPH_SYNCEACH") != nullptr);
             if (dbg_sync && node.device == DeviceType::CUDA) {
 #ifdef USE_CUDA
                 static bool reported = false;
                 cudaError_t e = cudaStreamSynchronize(stream);
                 if (e != cudaSuccess && !reported) {
                     reported = true;
-                    LOG_ERROR("GraphRuntime: first CUDA error at node " + std::to_string(i) +
-                              " (" + node.name + ") — prior kernel likely OOB. " +
-                              cudaGetErrorString(e));
+                    LOG_ERROR("GraphRuntime: first CUDA error at node " + std::to_string(i) + " (" +
+                              node.name + ") — prior kernel likely OOB. " + cudaGetErrorString(e));
                 }
 #endif
             }
@@ -611,9 +615,8 @@ TensorPtr ComputeGraph::execute_nodes(const std::vector<int>& exec_order, cudaSt
             rec.name = node.name;
             rec.device = node.device;
             rec.dst_injected = use_dst;
-            rec.output_dtype = node.output
-                                   ? node.output->dtype()
-                                   : infer_output_dtype(node.op_type, node.resolved_inputs);
+            rec.output_dtype = node.output ? node.output->dtype()
+                                           : infer_output_dtype(node.op_type, node.resolved_inputs);
             for (auto& t : node.resolved_inputs)
                 rec.input_dtypes.push_back(t ? t->dtype() : DataType::FP32);
             dtype_trace_.push_back(std::move(rec));
@@ -662,9 +665,10 @@ TensorPtr ComputeGraph::execute_nodes(const std::vector<int>& exec_order, cudaSt
         }
         if (++graphs % 16 == 0) {
             double total = 0;
-            for (auto& [k, v] : acc_ms) total += v;
-            fprintf(stderr, "[node-gpu] %zu-node graph, %d graphs, GPU ms totals:\n",
-                    nodes_.size(), graphs);
+            for (auto& [k, v] : acc_ms)
+                total += v;
+            fprintf(stderr, "[node-gpu] %zu-node graph, %d graphs, GPU ms totals:\n", nodes_.size(),
+                    graphs);
             for (auto& [k, v] : acc_ms) {
                 long long c = acc_cnt[k];
                 fprintf(stderr, "  %-22s %9.3f ms  (%.1f us x %lld)\n", k.c_str(), v,
@@ -749,7 +753,8 @@ Backend* ComputeGraph::workspace_backend() {
 
 int ComputeGraph::insert_copy_nodes() {
     int n = static_cast<int>(nodes_.size());
-    if (n == 0) return 0;
+    if (n == 0)
+        return 0;
 
     // Collect all cross-device edges: (producer_idx, consumer_idx, input_slot)
     struct CrossDevEdge {
@@ -762,30 +767,30 @@ int ComputeGraph::insert_copy_nodes() {
     for (int i = 0; i < n; ++i) {
         for (size_t j = 0; j < nodes_[i].input_indices.size(); ++j) {
             int ref = nodes_[i].input_indices[j];
-            if (ref >= 0) continue;  // graph input
+            if (ref >= 0)
+                continue;  // graph input
             int prod = -ref - 1;
-            if (prod < 0 || prod >= n) continue;
-            if (nodes_[prod].device == nodes_[i].device) continue;
+            if (prod < 0 || prod >= n)
+                continue;
+            if (nodes_[prod].device == nodes_[i].device)
+                continue;
 
             edges.push_back({prod, i, static_cast<int>(j)});
         }
     }
 
-    if (edges.empty()) return 0;
+    if (edges.empty())
+        return 0;
 
     // Process in reverse consumer order so indices stay valid
     std::sort(edges.begin(), edges.end(),
-              [](const CrossDevEdge& a, const CrossDevEdge& b) {
-                  return a.consumer > b.consumer;
-              });
+              [](const CrossDevEdge& a, const CrossDevEdge& b) { return a.consumer > b.consumer; });
 
     int inserted = 0;
     for (const auto& e : edges) {
         DeviceType dst_dev = nodes_[e.consumer].device;
         int copy_idx = add_node(
-            "copy_device",
-            "copy_device",
-            {-(e.producer + 1)},
+            "copy_device", "copy_device", {-(e.producer + 1)},
             [dst_dev](const std::vector<TensorPtr>& inputs) -> TensorPtr {
                 auto src = inputs[0];
                 auto dst = std::make_shared<Tensor>(src->dtype(), src->shape(), dst_dev);

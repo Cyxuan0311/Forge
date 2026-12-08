@@ -1,5 +1,5 @@
-#include "forge/arch_weight_inits.h"
 #include "forge/arch_registry.h"
+#include "forge/arch_weight_inits.h"
 #include "forge/logger.h"
 #include "forge/weight_store.h"
 
@@ -536,12 +536,14 @@ void init_inkling2_layer_weights(LayerWeightInitContext& ctx) {
     auto& lw = ctx.lw;
     std::string base = "layers." + std::to_string(ctx.layer_idx);
     const auto& cfg = ctx.config;
-    const bool is_swa = (ctx.layer_idx < (int)cfg.swa_layers.size()) && cfg.swa_layers[ctx.layer_idx] == 1;
+    const bool is_swa =
+        (ctx.layer_idx < (int)cfg.swa_layers.size()) && cfg.swa_layers[ctx.layer_idx] == 1;
 
     lw.layer_type = is_swa ? LayerType::LinearAttention : LayerType::FullAttention;
 
     // Norms
-    if (is_swa) load_if_present(store, lw, "attn_norm", base + ".attn_norm");
+    if (is_swa)
+        load_if_present(store, lw, "attn_norm", base + ".attn_norm");
     else {
         load_if_present(store, lw, "attn_q_norm", base + ".attn_q_norm");
         load_if_present(store, lw, "attn_k_norm", base + ".attn_k_norm");

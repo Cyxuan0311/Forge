@@ -12,15 +12,15 @@
 //   /tmp/test_iq2xs            (validation, 4000 trials)
 //   /tmp/test_iq2xs bench      (micro-benchmark of new vs old vs ref)
 
+#include <immintrin.h>
+
+#include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <cmath>
-#include <chrono>
 #include <string>
 #include <vector>
-
-#include <immintrin.h>
 
 #include "src/operators/cpu/common/quant_helpers.h"
 namespace forge {
@@ -28,8 +28,8 @@ namespace cpu {
 __m256 q3_k_sb_dot_avx2(const uint8_t* q3_sb, const block_q8_K* q8);
 float dot_q2_K_q8_K_avx2(const uint8_t* q2_row, const block_q8_K* q8, int nb,
                          const uint8_t* scales_row);
-}
-}
+}  // namespace cpu
+}  // namespace forge
 
 #include "src/operators/cpu/arch/x86/quants.h"
 
@@ -37,7 +37,7 @@ namespace forge {
 namespace ops {
 #include "test_iq2xs_old.inc"
 }
-}
+}  // namespace forge
 
 namespace ref_iq234 {
 #include "arch/iq234nl_common.inc"
@@ -51,14 +51,16 @@ static bool approx(float got, float want) {
     return rel <= 1e-3f;
 }
 
-static double bench_dot(int nb, int iters, const uint8_t* row,
-                        const cpu::block_q8_K* q8, float (*fn)(const uint8_t*, const cpu::block_q8_K*, int)) {
+static double bench_dot(int nb, int iters, const uint8_t* row, const cpu::block_q8_K* q8,
+                        float (*fn)(const uint8_t*, const cpu::block_q8_K*, int)) {
     // Warmup
     volatile float sink = 0;
-    for (int i = 0; i < 200; ++i) sink += fn(row, q8, nb);
+    for (int i = 0; i < 200; ++i)
+        sink += fn(row, q8, nb);
 
     auto t0 = std::chrono::high_resolution_clock::now();
-    for (int i = 0; i < iters; ++i) sink += fn(row, q8, nb);
+    for (int i = 0; i < iters; ++i)
+        sink += fn(row, q8, nb);
     auto t1 = std::chrono::high_resolution_clock::now();
     (void)sink;
     return std::chrono::duration<double, std::micro>(t1 - t0).count() / iters;
@@ -86,8 +88,10 @@ int main(int argc, char** argv) {
             const float oldd = ops::dot_iq2_xs_q8_K_avx2_old(row.data(), q8.data(), nb);
             const float refd = ref_iq234::ref_dot_iq2_xs_q8_K(row.data(), q8.data(), nb);
 
-            double e_nv = std::fabs((double)newd - oldd) / (std::fabs(newd) + std::fabs(oldd) + 1.0);
-            double e_nr = std::fabs((double)newd - refd) / (std::fabs(newd) + std::fabs(refd) + 1.0);
+            double e_nv =
+                std::fabs((double)newd - oldd) / (std::fabs(newd) + std::fabs(oldd) + 1.0);
+            double e_nr =
+                std::fabs((double)newd - refd) / (std::fabs(newd) + std::fabs(refd) + 1.0);
             max_nv = std::max(max_nv, e_nv);
             max_nr = std::max(max_nr, e_nr);
 
@@ -102,7 +106,8 @@ int main(int argc, char** argv) {
         printf("trials=4000\n");
         printf("iq2xs new-vs-old max_rel=%e  new-vs-ref max_rel=%e\n", max_nv, max_nr);
         printf("fails=%d\n", fails);
-        if (fails != 0) return 1;
+        if (fails != 0)
+            return 1;
     }
 
     if (bench) {
@@ -116,9 +121,10 @@ int main(int argc, char** argv) {
 
             const int iters = 2000000 / nb;
             double t_new = bench_dot(nb, iters, row.data(), q8.data(), ops::dot_iq2_xs_q8_K_avx2);
-            double t_old = bench_dot(nb, iters, row.data(), q8.data(), ops::dot_iq2_xs_q8_K_avx2_old);
-            printf("nb=%3d  new=%7.2f us  old=%7.2f us  speedup=%.2fx\n",
-                   nb, t_new, t_old, t_old / t_new);
+            double t_old =
+                bench_dot(nb, iters, row.data(), q8.data(), ops::dot_iq2_xs_q8_K_avx2_old);
+            printf("nb=%3d  new=%7.2f us  old=%7.2f us  speedup=%.2fx\n", nb, t_new, t_old,
+                   t_old / t_new);
         }
     }
     return 0;

@@ -1,8 +1,7 @@
 #include "forge/inference/layers/gemma4_attention.h"
 
-#include <cmath>
-
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <mutex>
 #include <stdexcept>
@@ -111,23 +110,23 @@ TensorPtr swa_band_mask(int q_len, int kv_len, int total_len, int window, Device
     }
 
     const int row_offset = total_len - kv_len;
-    auto host = std::make_shared<Tensor>(DataType::FP32,
-                                         std::vector<int64_t>{q_len, kv_len}, DeviceType::CPU);
+    auto host = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{q_len, kv_len},
+                                         DeviceType::CPU);
     float* m = static_cast<float*>(host->data());
     for (int i = 0; i < q_len; ++i) {
         const int pos = total_len - q_len + i;
         const int lo = std::max(0, pos - window + 1);
         float* row = m + static_cast<size_t>(i) * kv_len;
         std::fill(row, row + kv_len, 0.0f);
-        const int lo_rel = lo - row_offset;    // 可见区起点(相对切片)
-        const int hi_rel = pos - row_offset;   // 因果上界(相对切片)
+        const int lo_rel = lo - row_offset;   // 可见区起点(相对切片)
+        const int hi_rel = pos - row_offset;  // 因果上界(相对切片)
         if (lo_rel > 0)
             std::fill(row, row + std::min(lo_rel, kv_len), -1e30f);
         if (hi_rel + 1 < kv_len)
             std::fill(row + std::max(hi_rel + 1, 0), row + kv_len, -1e30f);
     }
-    auto dev_mask = std::make_shared<Tensor>(DataType::FP32,
-                                             std::vector<int64_t>{q_len, kv_len}, dev);
+    auto dev_mask =
+        std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{q_len, kv_len}, dev);
     dev_mask->copy_from(*host);
 
     victim->q_len = q_len;
@@ -190,13 +189,14 @@ TensorPtr Gemma4Attention::attend(const TensorPtr& normed, const LayerExecutionC
 
     // full-attention 层使用 Proportional RoPE 频率因子; SWA 层不使用。
     auto resolve_freq_factors = [&](const TensorPtr& ref, TensorPtr& gpu_temp) -> const float* {
-        if (is_swa_layer || !rope_freqs_) return nullptr;
+        if (is_swa_layer || !rope_freqs_)
+            return nullptr;
         if (ref->device() == DeviceType::CUDA) {
             if (rope_freqs_->device() == DeviceType::CUDA) {
                 return static_cast<const float*>(rope_freqs_->data());
             }
-            gpu_temp = std::make_shared<Tensor>(DataType::FP32, rope_freqs_->shape(),
-                                                DeviceType::CUDA);
+            gpu_temp =
+                std::make_shared<Tensor>(DataType::FP32, rope_freqs_->shape(), DeviceType::CUDA);
             gpu_temp->copy_from(*rope_freqs_);
             return static_cast<const float*>(gpu_temp->data());
         }
@@ -240,10 +240,9 @@ TensorPtr Gemma4Attention::attend(const TensorPtr& normed, const LayerExecutionC
 #ifdef USE_CUDA
             if (v->device() == DeviceType::CUDA) {
                 auto v_out = std::make_shared<Tensor>(DataType::FP32, v->shape(), DeviceType::CUDA);
-                cuda::launch_rms_norm_unweighted(static_cast<const float*>(v->data()),
-                                                 static_cast<float*>(v_out->data()),
-                                                 seq_len * num_kv_heads, head_dim,
-                                                 cfg.rms_norm_eps);
+                cuda::launch_rms_norm_unweighted(
+                    static_cast<const float*>(v->data()), static_cast<float*>(v_out->data()),
+                    seq_len * num_kv_heads, head_dim, cfg.rms_norm_eps);
                 v = v_out;
             } else
 #endif
@@ -272,11 +271,10 @@ TensorPtr Gemma4Attention::attend(const TensorPtr& normed, const LayerExecutionC
             q = ensure_cpu(q);
             k = ensure_cpu(k);
             k_rope = std::make_shared<Tensor>(DataType::FP32, k->shape(), DeviceType::CPU);
-            rope_gemma4_cpu(static_cast<const float*>(q->data()),
-                            static_cast<const float*>(k->data()),
-                            static_cast<float*>(q_rope->data()),
-                            static_cast<float*>(k_rope->data()), seq_len, num_heads, num_kv_heads,
-                            head_dim, rope_pos, theta, d_freq_factors);
+            rope_gemma4_cpu(
+                static_cast<const float*>(q->data()), static_cast<const float*>(k->data()),
+                static_cast<float*>(q_rope->data()), static_cast<float*>(k_rope->data()), seq_len,
+                num_heads, num_kv_heads, head_dim, rope_pos, theta, d_freq_factors);
         }
 
         {
@@ -338,9 +336,9 @@ TensorPtr Gemma4Attention::attend(const TensorPtr& normed, const LayerExecutionC
                      num_heads, num_kv_heads, head_dim, dev);
 }
 
-TensorPtr Gemma4Attention::attend_kv(const TensorPtr& q_rope, const ModelConfig& cfg,
-                                     int layer_idx, int seq_id, int seq_len, bool is_swa_layer,
-                                     bool has_kv, int num_heads, int num_kv_heads, int head_dim,
+TensorPtr Gemma4Attention::attend_kv(const TensorPtr& q_rope, const ModelConfig& cfg, int layer_idx,
+                                     int seq_id, int seq_len, bool is_swa_layer, bool has_kv,
+                                     int num_heads, int num_kv_heads, int head_dim,
                                      DeviceType dev) {
     PERF_SCOPE("layer/attention");
     int total_len = 0;
@@ -381,17 +379,17 @@ TensorPtr Gemma4Attention::attend_kv(const TensorPtr& q_rope, const ModelConfig&
         // 分页 prefill 融合路径: 一次按 page 表读完该序列的 KV, 执行整段 query
         // 的 tiled flash prefill, 不再逐层物化窗口 (物化在 CUDA 页池上不可用)。
         if (seq_len > 1) {
-            if (auto fused = attend_paged_prefill(q_rope, cfg, read_layer, sid, total_len,
-                                                  read_is_swa, num_heads, attn_num_kv_heads,
-                                                  attn_head_dim, dev)) {
+            if (auto fused =
+                    attend_paged_prefill(q_rope, cfg, read_layer, sid, total_len, read_is_swa,
+                                         num_heads, attn_num_kv_heads, attn_head_dim, dev)) {
                 return fused;
             }
         }
         // 分页 decode 融合路径: 有 CUDA 分页存储的 page 表时直接读页, 不物化。
         if (seq_len == 1) {
-            if (auto fused = attend_paged_decode(q_rope, cfg, read_layer, sid, total_len,
-                                                 read_is_swa, num_heads, attn_num_kv_heads,
-                                                 attn_head_dim, dev)) {
+            if (auto fused =
+                    attend_paged_decode(q_rope, cfg, read_layer, sid, total_len, read_is_swa,
+                                        num_heads, attn_num_kv_heads, attn_head_dim, dev)) {
                 return fused;
             }
         }
@@ -520,15 +518,14 @@ TensorPtr Gemma4Attention::attend_paged_decode(const TensorPtr& q_rope, const Mo
     const int page_size = st.page_size();
     const size_t row_bytes = KVCache::block_nbytes(tk, attn_num_kv_heads * attn_head_dim);
 
-    auto out = std::make_shared<Tensor>(DataType::FP32,
-                                        std::vector<int64_t>{1, num_heads * attn_head_dim},
-                                        DeviceType::CUDA);
+    auto out = std::make_shared<Tensor>(
+        DataType::FP32, std::vector<int64_t>{1, num_heads * attn_head_dim}, DeviceType::CUDA);
     const float* Q = static_cast<const float*>(q_rope->data());
     float* O = static_cast<float*>(out->data());
 
-#define FORGE_GEMMA4_PAGED_DECODE(LAUNCH_FN)                        \
-    LAUNCH_FN(Q, k_pages, v_pages, d_page_ids, O, total_len, num_heads, \
-              attn_num_kv_heads, attn_head_dim, page_size, row_bytes, nullptr, kv_start, 0)
+#    define FORGE_GEMMA4_PAGED_DECODE(LAUNCH_FN)                                               \
+        LAUNCH_FN(Q, k_pages, v_pages, d_page_ids, O, total_len, num_heads, attn_num_kv_heads, \
+                  attn_head_dim, page_size, row_bytes, nullptr, kv_start, 0)
 
     switch (tk) {
     case KVCacheDType::FP32:
@@ -552,7 +549,7 @@ TensorPtr Gemma4Attention::attend_paged_decode(const TensorPtr& q_rope, const Mo
     default:
         return nullptr;
     }
-#undef FORGE_GEMMA4_PAGED_DECODE
+#    undef FORGE_GEMMA4_PAGED_DECODE
 
     return out;
 #else
@@ -576,8 +573,7 @@ TensorPtr Gemma4Attention::attend_paged_prefill(const TensorPtr& q_rope, const M
                                                 int attn_num_kv_heads, int attn_head_dim,
                                                 DeviceType dev) {
 #ifdef USE_CUDA
-    if (!kv_mem_ || dev != DeviceType::CUDA || seq_id < 0 ||
-        q_rope->device() != DeviceType::CUDA)
+    if (!kv_mem_ || dev != DeviceType::CUDA || seq_id < 0 || q_rope->device() != DeviceType::CUDA)
         return nullptr;
     KVStorage& st = kv_mem_->storage();
     if (!st.is_cuda() || st.page_size() <= 0)
@@ -629,16 +625,15 @@ TensorPtr Gemma4Attention::attend_paged_prefill(const TensorPtr& q_rope, const M
     const int ring_pages = st.ring_pages(read_layer);
     const size_t row_bytes = KVCache::block_nbytes(tk, attn_num_kv_heads * attn_head_dim);
 
-    auto out = std::make_shared<Tensor>(DataType::FP32,
-                                        std::vector<int64_t>{q_len, num_heads * attn_head_dim},
-                                        DeviceType::CUDA);
+    auto out = std::make_shared<Tensor>(
+        DataType::FP32, std::vector<int64_t>{q_len, num_heads * attn_head_dim}, DeviceType::CUDA);
     const float* Q = static_cast<const float*>(q_rope->data());
     float* O = static_cast<float*>(out->data());
 
-#define FORGE_GEMMA4_PAGED_PREFILL(LAUNCH_FN)                                               \
-    LAUNCH_FN(Q, k_pages, v_pages, d_page_ids, O, q_len, total_len, num_heads,              \
-              attn_num_kv_heads, attn_head_dim, page_size, row_bytes, d_mask,               \
-              /*causal=*/!swa_clamped, nullptr, nullptr, 0, ring_pages)
+#    define FORGE_GEMMA4_PAGED_PREFILL(LAUNCH_FN)                                  \
+        LAUNCH_FN(Q, k_pages, v_pages, d_page_ids, O, q_len, total_len, num_heads, \
+                  attn_num_kv_heads, attn_head_dim, page_size, row_bytes, d_mask,  \
+                  /*causal=*/!swa_clamped, nullptr, nullptr, 0, ring_pages)
 
     switch (tk) {
     case KVCacheDType::FP32:
@@ -656,7 +651,7 @@ TensorPtr Gemma4Attention::attend_paged_prefill(const TensorPtr& q_rope, const M
     default:
         return nullptr;
     }
-#undef FORGE_GEMMA4_PAGED_PREFILL
+#    undef FORGE_GEMMA4_PAGED_PREFILL
 
     return out;
 #else
@@ -713,11 +708,9 @@ bool Gemma4Attention::BatchScratch::reserve(int n_rows, int n_q_elems, int n_k_e
     }
     if (!q_rope || n_rows > static_cast<int>(q_rope->shape()[0]) ||
         n_q_elems != static_cast<int>(q_rope->shape()[1]) || n_k_elems != k_elems) {
-        q_rope = std::make_shared<Tensor>(DataType::FP32,
-                                          std::vector<int64_t>{n_rows, n_q_elems},
+        q_rope = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{n_rows, n_q_elems},
                                           DeviceType::CUDA);
-        k_rope = std::make_shared<Tensor>(DataType::FP32,
-                                          std::vector<int64_t>{n_rows, n_k_elems},
+        k_rope = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{n_rows, n_k_elems},
                                           DeviceType::CUDA);
         k_elems = n_k_elems;
     }
@@ -759,8 +752,7 @@ TensorPtr Gemma4Attention::attend_paged_decode_batch(
     }
     // 内核按 head 分组映射 KV head, 复用层的几何必须与本层一致; Gemma4 的共享
     // KV 层正好复用同几何的层, 不一致说明配置异常, 回退物化路径。
-    if (attn_head_dim != head_dim || attn_num_kv_heads <= 0 ||
-        num_heads % attn_num_kv_heads != 0)
+    if (attn_head_dim != head_dim || attn_num_kv_heads <= 0 || num_heads % attn_num_kv_heads != 0)
         return nullptr;
 
     // 融合内核用一个行宽同时解析 K/V, 只支持 K/V 同 dtype; 其它组合走回退。
@@ -808,10 +800,10 @@ TensorPtr Gemma4Attention::attend_paged_decode_batch(
             static_cast<float*>(batch_scratch_.k_rope->data()), num_heads, num_kv_heads, head_dim,
             rows, theta, d_freq_factors, std::sqrt(static_cast<float>(head_dim)), d_positions);
     } else {
-        cuda::launch_rope_gemma4_q_only_rows(
-            static_cast<const float*>(q->data()),
-            static_cast<float*>(batch_scratch_.q_rope->data()), num_heads, head_dim, rows, theta,
-            d_freq_factors, d_positions);
+        cuda::launch_rope_gemma4_q_only_rows(static_cast<const float*>(q->data()),
+                                             static_cast<float*>(batch_scratch_.q_rope->data()),
+                                             num_heads, head_dim, rows, theta, d_freq_factors,
+                                             d_positions);
     }
 
     // ---- KV 写: 每序列一 token ----
@@ -831,14 +823,12 @@ TensorPtr Gemma4Attention::attend_paged_decode_batch(
         } else {
             for (int i = 0; i < rows; ++i) {
                 const auto& item = batch.items[i];
-                auto k_row = std::make_shared<Tensor>(
-                    batch_scratch_.k_rope->slice(0, i, i + 1));
+                auto k_row = std::make_shared<Tensor>(batch_scratch_.k_rope->slice(0, i, i + 1));
                 auto v_row = std::make_shared<Tensor>(v->slice(0, i, i + 1));
                 if (!kv_mem_->write_kv(layer_idx, item.seq_id, item.start_pos, 1, k_row, v_row)) {
-                    throw KVOverflowError("paged KV write failed at layer " +
-                                          std::to_string(layer_idx) + ": pos=" +
-                                          std::to_string(item.start_pos) +
-                                          " (page pool exhausted)");
+                    throw KVOverflowError(
+                        "paged KV write failed at layer " + std::to_string(layer_idx) +
+                        ": pos=" + std::to_string(item.start_pos) + " (page pool exhausted)");
                 }
             }
         }
@@ -854,41 +844,41 @@ TensorPtr Gemma4Attention::attend_paged_decode_batch(
         // 过大的 max_len 只会让内核放弃 fp32 smem staging(更慢但数值正确)。
         max_len = st.max_seq_len();
     } else {
-    std::vector<int32_t> kv_len(static_cast<size_t>(rows));
-    std::vector<int32_t> kv_start(static_cast<size_t>(rows));
-    std::vector<const int32_t*> tables(static_cast<size_t>(rows));
-    for (int i = 0; i < rows; ++i) {
-        const int sid = batch.items[i].seq_id;
-        const int total = sid >= 0 ? st.seq_filled(read_layer, sid) : st.filled(read_layer);
-        const int32_t* table = st.upload_seq_page_table(read_layer, sid);
-        if (total <= 0 || !table) {
-            // 空视图(还没有任何 KV) 交给逐序列路径返回零输出。
-            return nullptr;
+        std::vector<int32_t> kv_len(static_cast<size_t>(rows));
+        std::vector<int32_t> kv_start(static_cast<size_t>(rows));
+        std::vector<const int32_t*> tables(static_cast<size_t>(rows));
+        for (int i = 0; i < rows; ++i) {
+            const int sid = batch.items[i].seq_id;
+            const int total = sid >= 0 ? st.seq_filled(read_layer, sid) : st.filled(read_layer);
+            const int32_t* table = st.upload_seq_page_table(read_layer, sid);
+            if (total <= 0 || !table) {
+                // 空视图(还没有任何 KV) 交给逐序列路径返回零输出。
+                return nullptr;
+            }
+            tables[static_cast<size_t>(i)] = table;
+            kv_len[static_cast<size_t>(i)] = total;
+            int start = 0;
+            if (read_is_swa && cfg.n_swa > 0 && total > cfg.n_swa)
+                start = total - cfg.n_swa;
+            kv_start[static_cast<size_t>(i)] = start;
+            max_len = std::max(max_len, total);
         }
-        tables[static_cast<size_t>(i)] = table;
-        kv_len[static_cast<size_t>(i)] = total;
-        int start = 0;
-        if (read_is_swa && cfg.n_swa > 0 && total > cfg.n_swa)
-            start = total - cfg.n_swa;
-        kv_start[static_cast<size_t>(i)] = start;
-        max_len = std::max(max_len, total);
-    }
 
-    if (kv_len != last_kv_len_) {
-        cudaMemcpyAsync(batch_scratch_.d_kv_len, kv_len.data(),
-                        sizeof(int32_t) * static_cast<size_t>(rows), cudaMemcpyHostToDevice);
-        last_kv_len_ = kv_len;
-    }
-    if (kv_start != last_kv_start_) {
-        cudaMemcpyAsync(batch_scratch_.d_kv_start, kv_start.data(),
-                        sizeof(int32_t) * static_cast<size_t>(rows), cudaMemcpyHostToDevice);
-        last_kv_start_ = kv_start;
-    }
-    // 页表指针每层都不同, 因此每层刷新一次(rows 个指针, 几十字节)。
-    cudaMemcpyAsync(batch_scratch_.d_page_ids, tables.data(),
-                    sizeof(void*) * static_cast<size_t>(rows), cudaMemcpyHostToDevice);
+        if (kv_len != last_kv_len_) {
+            cudaMemcpyAsync(batch_scratch_.d_kv_len, kv_len.data(),
+                            sizeof(int32_t) * static_cast<size_t>(rows), cudaMemcpyHostToDevice);
+            last_kv_len_ = kv_len;
+        }
+        if (kv_start != last_kv_start_) {
+            cudaMemcpyAsync(batch_scratch_.d_kv_start, kv_start.data(),
+                            sizeof(int32_t) * static_cast<size_t>(rows), cudaMemcpyHostToDevice);
+            last_kv_start_ = kv_start;
+        }
+        // 页表指针每层都不同, 因此每层刷新一次(rows 个指针, 几十字节)。
+        cudaMemcpyAsync(batch_scratch_.d_page_ids, tables.data(),
+                        sizeof(void*) * static_cast<size_t>(rows), cudaMemcpyHostToDevice);
 
-    k_pages = st.d_key_page_ptrs(read_layer);
+        k_pages = st.d_key_page_ptrs(read_layer);
     }
     void* const* v_pages = st.d_value_page_ptrs(read_layer);
     if (!k_pages || !v_pages)
@@ -907,13 +897,12 @@ TensorPtr Gemma4Attention::attend_paged_decode_batch(
         gb ? gb->d_tables_attn + static_cast<size_t>(read_layer) * rows
            : reinterpret_cast<const int32_t* const*>(batch_scratch_.d_page_ids);
     const int* d_len = gb ? gb->d_kv_len : static_cast<const int*>(batch_scratch_.d_kv_len);
-    const int* d_start =
-        gb ? gb->d_kv_start + (read_is_swa ? rows : 0)
-           : static_cast<const int*>(batch_scratch_.d_kv_start);
+    const int* d_start = gb ? gb->d_kv_start + (read_is_swa ? rows : 0)
+                            : static_cast<const int*>(batch_scratch_.d_kv_start);
 
-#define FORGE_GEMMA4_PAGED_DECODE_ROWS(LAUNCH_FN)                                              \
-    LAUNCH_FN(Q, k_pages, v_pages, d_tables, O, rows, d_len, d_start, num_heads,               \
-              attn_num_kv_heads, attn_head_dim, page_size, row_bytes, max_len, 0)
+#    define FORGE_GEMMA4_PAGED_DECODE_ROWS(LAUNCH_FN)                                \
+        LAUNCH_FN(Q, k_pages, v_pages, d_tables, O, rows, d_len, d_start, num_heads, \
+                  attn_num_kv_heads, attn_head_dim, page_size, row_bytes, max_len, 0)
 
     switch (tk) {
     case KVCacheDType::FP32:
@@ -929,17 +918,15 @@ TensorPtr Gemma4Attention::attend_paged_decode_batch(
         FORGE_GEMMA4_PAGED_DECODE_ROWS(cuda::launch_paged_flash_attention_gqa_decode_rows_q4_0);
         break;
     case KVCacheDType::FP8_E4M3:
-        FORGE_GEMMA4_PAGED_DECODE_ROWS(
-            cuda::launch_paged_flash_attention_gqa_decode_rows_fp8_e4m3);
+        FORGE_GEMMA4_PAGED_DECODE_ROWS(cuda::launch_paged_flash_attention_gqa_decode_rows_fp8_e4m3);
         break;
     case KVCacheDType::FP8_E5M2:
-        FORGE_GEMMA4_PAGED_DECODE_ROWS(
-            cuda::launch_paged_flash_attention_gqa_decode_rows_fp8_e5m2);
+        FORGE_GEMMA4_PAGED_DECODE_ROWS(cuda::launch_paged_flash_attention_gqa_decode_rows_fp8_e5m2);
         break;
     default:
         return nullptr;
     }
-#undef FORGE_GEMMA4_PAGED_DECODE_ROWS
+#    undef FORGE_GEMMA4_PAGED_DECODE_ROWS
 
     return out;
 #else
@@ -1012,8 +999,7 @@ TensorPtr Gemma4Attention::attend_batch(const TensorPtr& normed,
         if (lw.attn_k_norm()) {
             PERF_SCOPE("layer/k_norm");
 #ifdef USE_CUDA
-            if (k->device() == DeviceType::CUDA &&
-                lw.attn_k_norm()->device() == DeviceType::CUDA) {
+            if (k->device() == DeviceType::CUDA && lw.attn_k_norm()->device() == DeviceType::CUDA) {
                 auto k_out = std::make_shared<Tensor>(DataType::FP32, k->shape(), DeviceType::CUDA);
                 cuda::launch_rms_norm(static_cast<const float*>(k->data()),
                                       static_cast<const float*>(lw.attn_k_norm()->data()),
@@ -1074,8 +1060,8 @@ TensorPtr Gemma4Attention::attend_batch(const TensorPtr& normed,
     // 能真正扩展的地方(GEMV->GEMM 只解决投影段)。不适用时(CPU 计算、
     // 非 CUDA 页池、混合 KV dtype)回退下面的逐序列路径。
 #ifdef USE_CUDA
-    if (auto fused = attend_paged_decode_batch(q, k, v, batch, cfg, layer_idx, is_swa_layer,
-                                               has_kv, num_heads, num_kv_heads, head_dim, theta,
+    if (auto fused = attend_paged_decode_batch(q, k, v, batch, cfg, layer_idx, is_swa_layer, has_kv,
+                                               num_heads, num_kv_heads, head_dim, theta,
                                                d_freq_factors, lctx.request.batch_graph))
         return fused;
     // 图模式下融合批式注意力不可用无法回退到逐序列路径(补行的行数与
@@ -1096,9 +1082,7 @@ TensorPtr Gemma4Attention::attend_batch(const TensorPtr& normed,
 
     for (int i = 0; i < bs; ++i) {
         const auto& item = batch.items[i];
-        const int64_t pos = item.positions.empty()
-                                ? item.start_pos
-                                : item.positions[0];
+        const int64_t pos = item.positions.empty() ? item.start_pos : item.positions[0];
 
         auto slice_row = [](const TensorPtr& t, int row) {
             return std::make_shared<Tensor>(t->slice(0, row, row + 1));
@@ -1125,11 +1109,10 @@ TensorPtr Gemma4Attention::attend_batch(const TensorPtr& normed,
                 k_i = ensure_cpu(k_i);
                 q_rope_i = std::make_shared<Tensor>(DataType::FP32, q_i->shape(), DeviceType::CPU);
                 k_rope_i = std::make_shared<Tensor>(DataType::FP32, k_i->shape(), DeviceType::CPU);
-                rope_gemma4_cpu(static_cast<const float*>(q_i->data()),
-                                static_cast<const float*>(k_i->data()),
-                                static_cast<float*>(q_rope_i->data()),
-                                static_cast<float*>(k_rope_i->data()), 1, num_heads, num_kv_heads,
-                                head_dim, pos, theta, d_freq_factors);
+                rope_gemma4_cpu(
+                    static_cast<const float*>(q_i->data()), static_cast<const float*>(k_i->data()),
+                    static_cast<float*>(q_rope_i->data()), static_cast<float*>(k_rope_i->data()), 1,
+                    num_heads, num_kv_heads, head_dim, pos, theta, d_freq_factors);
             }
 
             // KV 写: 每序列写到自己的 (seq_id, start_pos)。
@@ -1138,19 +1121,17 @@ TensorPtr Gemma4Attention::attend_batch(const TensorPtr& normed,
                 if (kv_mem_) {
                     if (!kv_mem_->write_kv(layer_idx, item.seq_id, item.start_pos, 1, k_rope_i,
                                            v_i)) {
-                        throw KVOverflowError("paged KV write failed at layer " +
-                                              std::to_string(layer_idx) + ": pos=" +
-                                              std::to_string(item.start_pos) +
-                                              " (page pool exhausted)");
+                        throw KVOverflowError(
+                            "paged KV write failed at layer " + std::to_string(layer_idx) +
+                            ": pos=" + std::to_string(item.start_pos) + " (page pool exhausted)");
                     }
                 } else if (kv_cache_.update(layer_idx, item.seq_id, item.start_pos, k_rope_i, v_i,
                                             1) < 0) {
-                    throw KVOverflowError("context too long for the KV cache at layer " +
-                                          std::to_string(layer_idx) + ": writing 1 token at " +
-                                          "position " + std::to_string(item.start_pos) +
-                                          ", which exceeds the " +
-                                          std::to_string(kv_cache_.max_seq_len()) +
-                                          "-token context");
+                    throw KVOverflowError(
+                        "context too long for the KV cache at layer " + std::to_string(layer_idx) +
+                        ": writing 1 token at " + "position " + std::to_string(item.start_pos) +
+                        ", which exceeds the " + std::to_string(kv_cache_.max_seq_len()) +
+                        "-token context");
                 }
             }
         } else {
@@ -1179,9 +1160,8 @@ TensorPtr Gemma4Attention::attend_batch(const TensorPtr& normed,
         // 收集本序列的 attention 输出到 flat 结果的第 i 行。
 #ifdef USE_CUDA
         if (dev == DeviceType::CUDA && attn_i->device() == DeviceType::CUDA) {
-            cudaMemcpyAsync(out_data + i * out_row,
-                            static_cast<const float*>(attn_i->data()), out_row * sizeof(float),
-                            cudaMemcpyDeviceToDevice);
+            cudaMemcpyAsync(out_data + i * out_row, static_cast<const float*>(attn_i->data()),
+                            out_row * sizeof(float), cudaMemcpyDeviceToDevice);
         } else
 #endif
         {

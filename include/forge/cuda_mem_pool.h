@@ -42,9 +42,9 @@ void release_capture();  // free all reserved blocks (graph destroyed)
 
 // Diagnostics (peak working set is kept small by design).
 size_t cached_bytes();
-size_t alloc_count();   // total allocate() calls
-size_t hit_count();     // reuses from the cache
-size_t live_count();    // distinct buffers currently handed out or cached
+size_t alloc_count();  // total allocate() calls
+size_t hit_count();    // reuses from the cache
+size_t live_count();   // distinct buffers currently handed out or cached
 void print_stats();
 
 }  // namespace cuda_mem

@@ -12,8 +12,6 @@
 //   /tmp/test_mhc
 // Or via CMake with -DFORGE_BUILD_TESTS=ON (target forge-mhc-test).
 
-#include "forge/operator_mhc.h"
-
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -22,6 +20,7 @@
 #include <vector>
 
 #include "cpu/common/thread_pool.h"
+#include "forge/operator_mhc.h"
 
 namespace {
 
@@ -53,8 +52,8 @@ void naive_route(const float* a, const float* b, const float* w, const float* bi
             lg[k] = acc * rms + bias[k];
         }
 
-        const float pre0  = 1.0f / (1.0f + expf(-lg[0]));
-        const float pre1  = 1.0f / (1.0f + expf(-lg[1]));
+        const float pre0 = 1.0f / (1.0f + expf(-lg[0]));
+        const float pre1 = 1.0f / (1.0f + expf(-lg[1]));
         const float post0 = 2.0f / (1.0f + expf(-lg[2]));
         const float post1 = 2.0f / (1.0f + expf(-lg[3]));
 
@@ -86,8 +85,8 @@ void naive_route(const float* a, const float* b, const float* w, const float* bi
     }
 }
 
-void naive_merge(const float* a, const float* b, const float* x, const float* packed,
-                 float* merged, int seq, int d) {
+void naive_merge(const float* a, const float* b, const float* x, const float* packed, float* merged,
+                 int seq, int d) {
     const int packed_stride = d + 6;
     const int out_stride = 2 * d;
 
@@ -100,16 +99,16 @@ void naive_merge(const float* a, const float* b, const float* x, const float* pa
 
         const float post0 = vp[d + 0];
         const float post1 = vp[d + 1];
-        const float m00   = vp[d + 2];
-        const float m01   = vp[d + 3];
-        const float m10   = vp[d + 4];
-        const float m11   = vp[d + 5];
+        const float m00 = vp[d + 2];
+        const float m01 = vp[d + 3];
+        const float m10 = vp[d + 4];
+        const float m11 = vp[d + 5];
 
         for (int i = 0; i < d; ++i) {
             const float vav = va[i];
             const float vbv = vb[i];
             const float vxv = vx[i];
-            vo[i]     = m00 * vav + m01 * vbv + post0 * vxv;
+            vo[i] = m00 * vav + m01 * vbv + post0 * vxv;
             vo[d + i] = m10 * vav + m11 * vbv + post1 * vxv;
         }
     }
@@ -147,11 +146,16 @@ bool run_case(int seq, int d, uint32_t seed, int nthreads) {
 
     std::vector<float> a(seq * d), b(seq * d), x(seq * d);
     std::vector<float> w(2 * d * 8), bias(8);
-    for (float& v : a) v = dist(rng);
-    for (float& v : b) v = dist(rng);
-    for (float& v : x) v = dist(rng);
-    for (float& v : w) v = wdist(rng);
-    for (float& v : bias) v = dist(rng) * 0.5f;
+    for (float& v : a)
+        v = dist(rng);
+    for (float& v : b)
+        v = dist(rng);
+    for (float& v : x)
+        v = dist(rng);
+    for (float& v : w)
+        v = wdist(rng);
+    for (float& v : bias)
+        v = dist(rng) * 0.5f;
 
     const int pstride = d + 6;
     const int mstride = 2 * d;
@@ -162,13 +166,15 @@ bool run_case(int seq, int d, uint32_t seed, int nthreads) {
     naive_route(a.data(), b.data(), w.data(), bias.data(), packed_ref.data(), seq, d);
     forge::ops::mhc_route(a.data(), b.data(), w.data(), bias.data(), packed_got.data(), seq, d,
                           forge::DeviceType::CPU);
-    if (!bit_equal(packed_got.data(), packed_ref.data(), packed_got.size(), "route")) return false;
+    if (!bit_equal(packed_got.data(), packed_ref.data(), packed_got.size(), "route"))
+        return false;
 
     // ---- merge (feed the routed packed row + arbitrary sublayer output x) ----
     naive_merge(a.data(), b.data(), x.data(), packed_ref.data(), merged_ref.data(), seq, d);
     forge::ops::mhc_merge(a.data(), b.data(), x.data(), packed_got.data(), merged_got.data(), seq,
                           d, forge::DeviceType::CPU);
-    if (!bit_equal(merged_got.data(), merged_ref.data(), merged_got.size(), "merge")) return false;
+    if (!bit_equal(merged_got.data(), merged_ref.data(), merged_got.size(), "merge"))
+        return false;
 
     return true;
 }

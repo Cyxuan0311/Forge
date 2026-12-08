@@ -103,12 +103,14 @@ static inline void gelu_mul_f32_vec(const float* gate, const float* up, float* o
         // GELU: 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
         __m256 x3 = _mm256_mul_ps(gv, _mm256_mul_ps(gv, gv));
         __m256 inner = _mm256_mul_ps(_mm256_set1_ps(sqrt_2_over_pi),
-                                      _mm256_add_ps(gv, _mm256_mul_ps(_mm256_set1_ps(coeff), x3)));
+                                     _mm256_add_ps(gv, _mm256_mul_ps(_mm256_set1_ps(coeff), x3)));
         __m256 inner2 = _mm256_mul_ps(inner, inner);
-        __m256 tanh_approx =
-            _mm256_mul_ps(inner, _mm256_div_ps(_mm256_add_ps(_mm256_set1_ps(27.0f), inner2),
-                                                _mm256_add_ps(_mm256_set1_ps(27.0f), _mm256_mul_ps(_mm256_set1_ps(9.0f), inner2))));
-        tanh_approx = _mm256_min_ps(_mm256_max_ps(tanh_approx, _mm256_set1_ps(-1.0f)), _mm256_set1_ps(1.0f));
+        __m256 tanh_approx = _mm256_mul_ps(
+            inner, _mm256_div_ps(_mm256_add_ps(_mm256_set1_ps(27.0f), inner2),
+                                 _mm256_add_ps(_mm256_set1_ps(27.0f),
+                                               _mm256_mul_ps(_mm256_set1_ps(9.0f), inner2))));
+        tanh_approx =
+            _mm256_min_ps(_mm256_max_ps(tanh_approx, _mm256_set1_ps(-1.0f)), _mm256_set1_ps(1.0f));
         __m256 one_plus_tanh = _mm256_add_ps(_mm256_set1_ps(1.0f), tanh_approx);
         __m256 gelu_val = _mm256_mul_ps(_mm256_set1_ps(0.5f), _mm256_mul_ps(gv, one_plus_tanh));
         _mm256_storeu_ps(out + i, _mm256_mul_ps(gelu_val, uv));
@@ -123,8 +125,8 @@ static inline void gelu_mul_f32_vec(const float* gate, const float* up, float* o
 // In-place logit scale + softcap: out = cap * tanh((x*scale)/cap).
 // Uses a degree-6 exp2 expansion for tanh, accurate to ~1e-6 over the logit
 // range; much faster than a scalar libm tanh call on a full vocab tensor.
-static inline void logit_softcap_inplace_avx2(float* data, int n, float scale,
-                                              float cap, bool apply_cap) {
+static inline void logit_softcap_inplace_avx2(float* data, int n, float scale, float cap,
+                                              bool apply_cap) {
     const __m256 vscale = _mm256_set1_ps(scale);
     const __m256 vcap = _mm256_set1_ps(cap);
     const __m256 ln2 = _mm256_set1_ps(0.6931471805599453f);
@@ -149,8 +151,7 @@ static inline void logit_softcap_inplace_avx2(float* data, int n, float scale,
             p = _mm256_fmadd_ps(p, z, _mm256_set1_ps(0.5f));
             p = _mm256_fmadd_ps(p, z, _mm256_set1_ps(1.0f));
             p = _mm256_fmadd_ps(p, z, _mm256_set1_ps(1.0f));
-            __m256i exp_bits =
-                _mm256_slli_epi32(_mm256_add_epi32(in, _mm256_set1_epi32(127)), 23);
+            __m256i exp_bits = _mm256_slli_epi32(_mm256_add_epi32(in, _mm256_set1_epi32(127)), 23);
             __m256 e = _mm256_mul_ps(p, _mm256_castsi256_ps(exp_bits));
             __m256 mag = _mm256_div_ps(_mm256_sub_ps(e, _mm256_set1_ps(1.0f)),
                                        _mm256_add_ps(e, _mm256_set1_ps(1.0f)));

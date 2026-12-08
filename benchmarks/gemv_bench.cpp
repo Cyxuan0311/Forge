@@ -32,8 +32,8 @@
 #include <utility>
 #include <vector>
 
-#include "cpu/arch/x86/gemm_microkernel.h"
 #include "cpu/arch/x86/fused.h"
+#include "cpu/arch/x86/gemm_microkernel.h"
 #include "cpu/arch/x86/quants.h"
 
 using namespace forge::cpu;
@@ -45,10 +45,13 @@ namespace forge {
 namespace host_mem {
 void* allocate(size_t bytes) {
     void* p = nullptr;
-    if (posix_memalign(&p, 64, bytes) != 0) return nullptr;
+    if (posix_memalign(&p, 64, bytes) != 0)
+        return nullptr;
     return p;
 }
-void deallocate(void* ptr) { free(ptr); }
+void deallocate(void* ptr) {
+    free(ptr);
+}
 }  // namespace host_mem
 }  // namespace forge
 
@@ -67,7 +70,8 @@ static std::vector<uint8_t> make_q4_0(int64_t K, int64_t N) {
     for (size_t off = 0; off < w.size(); off += 18) {
         const uint16_t d = 0x3C00;  // fp16 1.0 -- keeps dot products well scaled
         std::memcpy(w.data() + off, &d, 2);
-        for (int j = 0; j < 16; ++j) w[off + 2 + j] = (uint8_t)rnd();
+        for (int j = 0; j < 16; ++j)
+            w[off + 2 + j] = (uint8_t)rnd();
     }
     return w;
 }
@@ -77,7 +81,8 @@ static std::vector<uint8_t> make_q6_K(int64_t K, int64_t N) {
     const int64_t nb = K / 256;
     std::vector<uint8_t> w((size_t)N * nb * 210);
     for (size_t off = 0; off < w.size(); off += 210) {
-        for (int i = 0; i < 208; ++i) w[off + i] = (uint8_t)rnd();
+        for (int i = 0; i < 208; ++i)
+            w[off + i] = (uint8_t)rnd();
         const uint16_t d = 0x3800;  // fp16 0.5
         std::memcpy(w.data() + off + 208, &d, 2);
     }
@@ -91,7 +96,8 @@ static std::vector<uint8_t> make_iq2_s(int64_t K, int64_t N) {
     for (size_t off = 0; off < w.size(); off += 82) {
         const uint16_t d = 0x3C00;
         std::memcpy(w.data() + off, &d, 2);
-        for (int i = 2; i < 82; ++i) w[off + i] = (uint8_t)rnd();
+        for (int i = 2; i < 82; ++i)
+            w[off + i] = (uint8_t)rnd();
     }
     return w;
 }
@@ -107,7 +113,8 @@ static std::vector<uint8_t> make_iq2_xxs(int64_t K, int64_t N) {
             const uint16_t q = (uint16_t)(rnd() & 0x01FF);
             std::memcpy(w.data() + off + 2 + i * 2, &q, 2);
         }
-        for (int i = 34; i < 66; ++i) w[off + i] = (uint8_t)(rnd() & 0x0F);
+        for (int i = 34; i < 66; ++i)
+            w[off + i] = (uint8_t)(rnd() & 0x0F);
     }
     return w;
 }
@@ -119,7 +126,8 @@ static std::vector<uint8_t> make_iq3_xxs(int64_t K, int64_t N) {
     for (size_t off = 0; off < w.size(); off += 98) {
         const uint16_t d = 0x3800;
         std::memcpy(w.data() + off, &d, 2);
-        for (int i = 2; i < 98; ++i) w[off + i] = (uint8_t)rnd();
+        for (int i = 2; i < 98; ++i)
+            w[off + i] = (uint8_t)rnd();
     }
     return w;
 }
@@ -135,30 +143,33 @@ static std::vector<float> make_act(int64_t K) {
 
 template <typename F>
 static double bench_ms(F&& f, int iters, int warmup = 3) {
-    for (int i = 0; i < warmup; ++i) f();
+    for (int i = 0; i < warmup; ++i)
+        f();
     auto t0 = clk::now();
-    for (int i = 0; i < iters; ++i) f();
+    for (int i = 0; i < iters; ++i)
+        f();
     auto t1 = clk::now();
     return std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
 }
 
 static bool any_bad(const float* p, size_t n) {
     for (size_t i = 0; i < n; ++i)
-        if (!std::isfinite(p[i])) return true;
+        if (!std::isfinite(p[i]))
+            return true;
     return false;
 }
 
-static void report(const char* name, int64_t K, int64_t N, double bytes, double ms,
-                   bool bad) {
+static void report(const char* name, int64_t K, int64_t N, double bytes, double ms, bool bad) {
     const double gbs = bytes / (ms * 1e-3) / 1e9;
-    std::printf("  %-34s K=%6lld N=%7lld  %9.4f ms  %7.2f GB/s%s\n", name,
-                (long long)K, (long long)N, ms, gbs, bad ? "   <-- NaN/Inf!" : "");
+    std::printf("  %-34s K=%6lld N=%7lld  %9.4f ms  %7.2f GB/s%s\n", name, (long long)K,
+                (long long)N, ms, gbs, bad ? "   <-- NaN/Inf!" : "");
 }
 
 int main(int argc, char** argv) {
     bool sweep = false;
     for (int i = 1; i < argc; ++i)
-        if (std::string(argv[i]) == "--sweep") sweep = true;
+        if (std::string(argv[i]) == "--sweep")
+            sweep = true;
 
     const int nth = get_num_threads();
     std::printf("GEMV benchmark -- threads=%d (FORGE_NUM_THREADS to change)\n\n", nth);
@@ -181,11 +192,13 @@ int main(int argc, char** argv) {
         } else {
             auto a = make_act(K);
             std::vector<float> out((size_t)N * 2);
-            double ms = bench_ms([&] {
-                gemv_q4_0_fused_ffn_up_8x8_avx2(a.data(), r1.first, r2.first, out.data(), K, N);
-            }, 200);
-            report("gemv_q4_0_fused_ffn_up_8x8", K, N * 2,
-                   2.0 * (double)K * N * BPE_Q4_0, ms, any_bad(out.data(), out.size()));
+            double ms = bench_ms(
+                [&] {
+                    gemv_q4_0_fused_ffn_up_8x8_avx2(a.data(), r1.first, r2.first, out.data(), K, N);
+                },
+                200);
+            report("gemv_q4_0_fused_ffn_up_8x8", K, N * 2, 2.0 * (double)K * N * BPE_Q4_0, ms,
+                   any_bad(out.data(), out.size()));
             delete[] r1.first;
             delete[] r2.first;
         }
@@ -201,11 +214,13 @@ int main(int argc, char** argv) {
         } else {
             auto a = make_act(K);
             std::vector<float> res((size_t)N, 0.5f), out((size_t)N);
-            double ms = bench_ms([&] {
-                gemv_q4_0_8x8_residual_avx2(a.data(), r.first, res.data(), out.data(), K, N);
-            }, 200);
-            report("gemv_q4_0_8x8_residual (ffn_down)", K, N,
-                   (double)K * N * BPE_Q4_0, ms, any_bad(out.data(), out.size()));
+            double ms = bench_ms(
+                [&] {
+                    gemv_q4_0_8x8_residual_avx2(a.data(), r.first, res.data(), out.data(), K, N);
+                },
+                200);
+            report("gemv_q4_0_8x8_residual (ffn_down)", K, N, (double)K * N * BPE_Q4_0, ms,
+                   any_bad(out.data(), out.size()));
             delete[] r.first;
         }
     }
@@ -220,11 +235,13 @@ int main(int argc, char** argv) {
         } else {
             auto a = make_act(K);
             std::vector<float> res((size_t)N, 0.5f), out((size_t)N);
-            double ms = bench_ms([&] {
-                gemv_q4_0_8x8_residual_avx2(a.data(), r.first, res.data(), out.data(), K, N);
-            }, 500);
-            report("gemv_q4_0_8x8_residual (attn_proj)", K, N,
-                   (double)K * N * BPE_Q4_0, ms, any_bad(out.data(), out.size()));
+            double ms = bench_ms(
+                [&] {
+                    gemv_q4_0_8x8_residual_avx2(a.data(), r.first, res.data(), out.data(), K, N);
+                },
+                500);
+            report("gemv_q4_0_8x8_residual (attn_proj)", K, N, (double)K * N * BPE_Q4_0, ms,
+                   any_bad(out.data(), out.size()));
             delete[] r.first;
         }
     }
@@ -243,11 +260,12 @@ int main(int argc, char** argv) {
         } else {
             auto a = make_act(K);
             std::vector<float> oq((size_t)N_q), ok((size_t)N_k), ov((size_t)N_v);
-            double ms = bench_ms([&] {
-                gemv_q4_0_fused_qkv_8x8_avx2(a.data(), rq.first, rk.first, rv.first,
-                                             oq.data(), ok.data(), ov.data(),
-                                             K, N_q, N_k, N_v);
-            }, 500);
+            double ms = bench_ms(
+                [&] {
+                    gemv_q4_0_fused_qkv_8x8_avx2(a.data(), rq.first, rk.first, rv.first, oq.data(),
+                                                 ok.data(), ov.data(), K, N_q, N_k, N_v);
+                },
+                500);
             const double bytes = (double)K * (N_q + N_k + N_v) * BPE_Q4_0;
             report("gemv_q4_0_fused_qkv_8x8", K, N_q + N_k + N_v, bytes, ms,
                    any_bad(oq.data(), oq.size()));
@@ -263,10 +281,12 @@ int main(int argc, char** argv) {
         auto w = make_q6_K(K, N);
         auto a = make_act(K);
         std::vector<float> native_out((size_t)N), q6_res((size_t)N, 0.5f);
-        double native_ms = bench_ms([&] {
-            forge::cpu::gemv_q6_k_attn_proj_residual_avx2(
-                a.data(), w.data(), q6_res.data(), native_out.data(), (int)K, (int)N);
-        }, 30);
+        double native_ms = bench_ms(
+            [&] {
+                forge::cpu::gemv_q6_k_attn_proj_residual_avx2(a.data(), w.data(), q6_res.data(),
+                                                              native_out.data(), (int)K, (int)N);
+            },
+            30);
         report("gemv_q6_k_native_residual", K, N, (double)K * N * BPE_Q6_K, native_ms,
                any_bad(native_out.data(), native_out.size()));
 
@@ -275,9 +295,9 @@ int main(int argc, char** argv) {
             std::printf("  output_proj: repack failed\n");
         } else {
             std::vector<float> out((size_t)N);
-            double ms = bench_ms([&] {
-                gemv_q6_K_8x8_q8_K_avx2(a.data(), r.first, out.data(), (int)K, (int)N);
-            }, 30);
+            double ms = bench_ms(
+                [&] { gemv_q6_K_8x8_q8_K_avx2(a.data(), r.first, out.data(), (int)K, (int)N); },
+                30);
             report("gemv_q6_K_8x8_q8_K", K, N, (double)K * N * BPE_Q6_K, ms,
                    any_bad(out.data(), out.size()));
             delete[] r.first;
@@ -294,9 +314,12 @@ int main(int argc, char** argv) {
         std::vector<float> out((size_t)N);
 
         auto wi = make_iq2_s(K, N);
-        double ms = bench_ms([&] {
-            forge::ops::gemv_iq2_s_q8k_transB_avx2(a.data(), wi.data(), out.data(), 1, (int)K, (int)N);
-        }, 100);
+        double ms = bench_ms(
+            [&] {
+                forge::ops::gemv_iq2_s_q8k_transB_avx2(a.data(), wi.data(), out.data(), 1, (int)K,
+                                                       (int)N);
+            },
+            100);
         report("gemv_iq2_s_q8k_transB", K, N, (double)K * N * bpe_iq2s, ms,
                any_bad(out.data(), out.size()));
 
@@ -304,32 +327,45 @@ int main(int argc, char** argv) {
             auto wg = make_iq2_s(K, N), wu = make_iq2_s(K, N);
             std::vector<float> gate((size_t)N), up((size_t)N), fused((size_t)N);
             const double bytes2 = 2.0 * (double)K * N * bpe_iq2s;
-            double ms_sep = bench_ms([&] {
-                forge::ops::gemv_iq2_s_q8k_transB_avx2(a.data(), wg.data(), gate.data(), 1, (int)K, (int)N);
-                forge::ops::gemv_iq2_s_q8k_transB_avx2(a.data(), wu.data(), up.data(), 1, (int)K, (int)N);
-                for (int64_t i = 0; i < N; ++i)
-                    gate[i] = (gate[i] / (1.0f + std::exp(-gate[i]))) * up[i];
-            }, 100);
-            report("iq2_s gate+up separate", K, N, bytes2, ms_sep, any_bad(gate.data(), gate.size()));
-            double ms_fused = bench_ms([&] {
-                forge::cpu::gemv_iq2_s_fused_ffn_up_avx2(a.data(), wg.data(), wu.data(),
-                                                          fused.data(), (int)K, (int)N);
-            }, 100);
+            double ms_sep = bench_ms(
+                [&] {
+                    forge::ops::gemv_iq2_s_q8k_transB_avx2(a.data(), wg.data(), gate.data(), 1,
+                                                           (int)K, (int)N);
+                    forge::ops::gemv_iq2_s_q8k_transB_avx2(a.data(), wu.data(), up.data(), 1,
+                                                           (int)K, (int)N);
+                    for (int64_t i = 0; i < N; ++i)
+                        gate[i] = (gate[i] / (1.0f + std::exp(-gate[i]))) * up[i];
+                },
+                100);
+            report("iq2_s gate+up separate", K, N, bytes2, ms_sep,
+                   any_bad(gate.data(), gate.size()));
+            double ms_fused = bench_ms(
+                [&] {
+                    forge::cpu::gemv_iq2_s_fused_ffn_up_avx2(a.data(), wg.data(), wu.data(),
+                                                             fused.data(), (int)K, (int)N);
+                },
+                100);
             report("iq2_s gate+up fused", K, N, bytes2, ms_fused,
                    any_bad(fused.data(), fused.size()));
         }
 
         wi = make_iq2_xxs(K, N);
-        ms = bench_ms([&] {
-            forge::ops::gemv_iq2_xxs_q8k_transB_avx2(a.data(), wi.data(), out.data(), 1, (int)K, (int)N);
-        }, 100);
+        ms = bench_ms(
+            [&] {
+                forge::ops::gemv_iq2_xxs_q8k_transB_avx2(a.data(), wi.data(), out.data(), 1, (int)K,
+                                                         (int)N);
+            },
+            100);
         report("gemv_iq2_xxs_q8k_transB", K, N, (double)K * N * bpe_iq2xxs, ms,
                any_bad(out.data(), out.size()));
 
         wi = make_iq3_xxs(K, N);
-        ms = bench_ms([&] {
-            forge::ops::gemv_iq3_xxs_q8k_transB_avx2(a.data(), wi.data(), out.data(), 1, (int)K, (int)N);
-        }, 100);
+        ms = bench_ms(
+            [&] {
+                forge::ops::gemv_iq3_xxs_q8k_transB_avx2(a.data(), wi.data(), out.data(), 1, (int)K,
+                                                         (int)N);
+            },
+            100);
         report("gemv_iq3_xxs_q8k_transB", K, N, (double)K * N * bpe_iq3xxs, ms,
                any_bad(out.data(), out.size()));
     }
@@ -342,13 +378,16 @@ int main(int argc, char** argv) {
             const int64_t K = 3584;
             auto w = make_q4_0(K, N);
             auto r = repack_q4_0_weights_8x8(w.data(), K, N);
-            if (!r.first) continue;
+            if (!r.first)
+                continue;
             auto a = make_act(K);
             std::vector<float> res((size_t)N, 0.5f), out((size_t)N);
             const int iters = N <= 4096 ? 2000 : (N <= 16384 ? 500 : 200);
-            double ms = bench_ms([&] {
-                gemv_q4_0_8x8_residual_avx2(a.data(), r.first, res.data(), out.data(), K, N);
-            }, iters);
+            double ms = bench_ms(
+                [&] {
+                    gemv_q4_0_8x8_residual_avx2(a.data(), r.first, res.data(), out.data(), K, N);
+                },
+                iters);
             const double mb = (double)K * N * BPE_Q4_0 / 1e6;
             std::printf("  %-12lld %12.2f %12.4f %10.2f\n", (long long)N, mb, ms,
                         mb / 1e3 / (ms * 1e-3));

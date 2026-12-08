@@ -15,9 +15,8 @@ namespace cpu {
 // kv_data:  [seq_len, num_kv_heads, head_dim]  (row-major)
 // out_data: [seq_len, num_heads,    head_dim]  (row-major)
 // kv_groups = num_heads / num_kv_heads
-static inline void expand_kv_heads_f32(const float* kv_data, float* out_data,
-                                       int seq_len, int num_heads, int num_kv_heads,
-                                       int head_dim) {
+static inline void expand_kv_heads_f32(const float* kv_data, float* out_data, int seq_len,
+                                       int num_heads, int num_kv_heads, int head_dim) {
     int kv_groups = num_heads / num_kv_heads;
     for (int s = 0; s < seq_len; ++s) {
         const float* kv_row = kv_data + s * num_kv_heads * head_dim;

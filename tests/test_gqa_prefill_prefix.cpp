@@ -39,8 +39,8 @@ using forge::TensorPtr;
 // Naive FP32 causal GQA reference. Q layout [q_len, nh*hd] (head h at offset
 // h*hd within a row); K/V layout [kv_len, nkv*hd] (kvh at offset kvh*hd).
 void ref_gqa_prefill(const std::vector<float>& Q, const std::vector<float>& K,
-                     const std::vector<float>& V, std::vector<float>& O, int q_len,
-                     int kv_len, int nh, int nkv, int hd) {
+                     const std::vector<float>& V, std::vector<float>& O, int q_len, int kv_len,
+                     int nh, int nkv, int hd) {
     const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
     const int kg = nh / nkv;
     O.assign((size_t)q_len * nh * hd, 0.0f);
@@ -60,7 +60,8 @@ void ref_gqa_prefill(const std::vector<float>& Q, const std::vector<float>& K,
                 for (int d = 0; d < hd; ++d)
                     dot += qr[d] * K[((size_t)j * nkv + kvh) * hd + d];
                 scores[j] = dot * scale;
-                if (scores[j] > mx) mx = scores[j];
+                if (scores[j] > mx)
+                    mx = scores[j];
             }
             float sum = 0.0f;
             for (int j = 0; j < kv_len; ++j) {
@@ -83,12 +84,13 @@ float run_case(int q_len, int kv_len, int nh, int nkv, int hd, std::mt19937& g, 
     const int kv_dim = nkv * hd;
     std::vector<float> Q((size_t)q_len * q_dim), K((size_t)kv_len * kv_dim),
         V((size_t)kv_len * kv_dim);
-    auto rnd = [&](float s) {
-        return (g() % 1000) / 1000.0f * 2.0f * s - s;
-    };
-    for (auto& x : Q) x = rnd(1.0f);
-    for (auto& x : K) x = rnd(1.0f);
-    for (auto& x : V) x = rnd(1.0f);
+    auto rnd = [&](float s) { return (g() % 1000) / 1000.0f * 2.0f * s - s; };
+    for (auto& x : Q)
+        x = rnd(1.0f);
+    for (auto& x : K)
+        x = rnd(1.0f);
+    for (auto& x : V)
+        x = rnd(1.0f);
 
     auto q = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{q_len, q_dim},
                                       DeviceType::CPU);
@@ -100,8 +102,8 @@ float run_case(int q_len, int kv_len, int nh, int nkv, int hd, std::mt19937& g, 
     std::memcpy(k->data(), K.data(), K.size() * sizeof(float));
     std::memcpy(v->data(), V.data(), V.size() * sizeof(float));
 
-    auto out = forge::ops::scaled_dot_product_attention_2d_gqa(
-        q, k, v, q_len, kv_len, nh, nkv, hd, nullptr, true, nullptr);
+    auto out = forge::ops::scaled_dot_product_attention_2d_gqa(q, k, v, q_len, kv_len, nh, nkv, hd,
+                                                               nullptr, true, nullptr);
 
     std::vector<float> ref;
     ref_gqa_prefill(Q, K, V, ref, q_len, kv_len, nh, nkv, hd);
@@ -113,8 +115,8 @@ float run_case(int q_len, int kv_len, int nh, int nkv, int hd, std::mt19937& g, 
     const float tol = 1e-2f;
     if (max_abs >= tol) {
         ++fail;
-        std::printf("  FAIL q=%d kv=%d nh=%d nkv=%d hd=%d : max_abs=%.3e\n", q_len, kv_len, nh,
-                    nkv, hd, max_abs);
+        std::printf("  FAIL q=%d kv=%d nh=%d nkv=%d hd=%d : max_abs=%.3e\n", q_len, kv_len, nh, nkv,
+                    hd, max_abs);
     }
     return max_abs;
 }
@@ -131,9 +133,8 @@ int main() {
         int q, kv, nh, nkv, hd;
     };
     Case targeted[] = {
-        {35, 67, 32, 8, 128},   // exact production regression shape
-        {35, 67, 8, 2, 64},
-        {33, 96, 32, 8, 64},    // q_len just over BLOCK_Q
+        {35, 67, 32, 8, 128},                        // exact production regression shape
+        {35, 67, 8, 2, 64},    {33, 96, 32, 8, 64},  // q_len just over BLOCK_Q
         {3, 130, 16, 4, 64},    // tiny q, large kv -- early rows fully masked in last tile
         {40, 100, 32, 8, 128},  // non-multiple kv_len
         {20, 128, 16, 4, 128},  // kv_len multiple of 64
@@ -153,9 +154,11 @@ int main() {
         int hd = (g() % 2 == 0) ? 64 : 128;
         int nh = (g() % 3 == 0) ? 8 : (g() % 3 == 1 ? 16 : 32);
         int nkv = nh / (1 << (g() % 3));
-        if (nkv < 1) nkv = 1;
+        if (nkv < 1)
+            nkv = 1;
         int kg = nh / nkv;
-        if (kg * nkv != nh) nkv = 1;  // keep GQA integral
+        if (kg * nkv != nh)
+            nkv = 1;  // keep GQA integral
         run_case(q_len, kv_len, nh, nkv, hd, g, fail);
     }
 

@@ -14,11 +14,10 @@
 #include <cstddef>
 #include <string>
 #include <unordered_map>
-
-#include "forge/tts/common/weight_map.h"
 #include <vector>
 
 #include "forge/gguf_model.h"
+#include "forge/tts/common/weight_map.h"
 
 namespace forge {
 namespace tts {
@@ -30,13 +29,12 @@ public:
 
     // features: row-major [T][160] stacked SeamlessM4T features; mask: [T] (1=valid).
     // Output: normalized semantic features [T][1024] (from hidden layer 17).
-    bool encode(const float* features, const int* mask, int frames,
-                std::vector<float>& out, std::string* err = nullptr);
+    bool encode(const float* features, const int* mask, int frames, std::vector<float>& out,
+                std::string* err = nullptr);
 
     // Debug: dump one Conformer layer's output [frames][1024] (0=projection,
     // 1..24 = after layer 0..23). Used for golden validation only.
-    bool debug_layer(const float* features, int frames, int layer,
-                     std::vector<float>& out);
+    bool debug_layer(const float* features, int frames, int layer, std::vector<float>& out);
 
 private:
     WeightMap w_;

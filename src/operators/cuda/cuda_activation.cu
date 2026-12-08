@@ -1,8 +1,8 @@
-#include <cmath>
-
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
+
+#include <cmath>
 
 #include "cuda_activation.h"
 #include "forge/cuda_stream_route.h"  // CUDA Graph capture stream routing
@@ -355,7 +355,7 @@ void launch_gelu_tanh_fp8(const uint8_t* x, uint8_t* out, int n, cudaStream_t st
     if (tail > 0) {
         int blocks = (tail + threads - 1) / threads;
         gelu_tanh_kernel_fp8<<<blocks, threads, 0, stream>>>(x + ngroups * 16, out + ngroups * 16,
-                                                              tail);
+                                                             tail);
     }
 }
 

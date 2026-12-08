@@ -27,7 +27,9 @@ public:
 
 private:
     // CPU state: key = seq_id*4096+layer_idx ; value = [K_prev | V_prev].
-    struct KVState { std::vector<float> data; };
+    struct KVState {
+        std::vector<float> data;
+    };
     std::unordered_map<int64_t, KVState> kv_state_;
 #ifdef USE_CUDA
     // GPU state for the CUDA path (same layout, device tensors).

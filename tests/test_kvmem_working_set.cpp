@@ -56,15 +56,13 @@ std::vector<int32_t> make_prompt(int n, int32_t head_marker = 777) {
 // The sink tokens must be the head of the prompt: slots [0, sink) carry
 // logical [0, sink), which under the plan is prompt[sink_reuse,
 // sink_reuse+sink_forward).
-bool sink_covers_prompt_head(const std::vector<int32_t>& prompt,
-                             const KVemTurnPlan& p) {
+bool sink_covers_prompt_head(const std::vector<int32_t>& prompt, const KVemTurnPlan& p) {
     const int64_t sink_end = p.sink_reuse + p.sink_forward;
     if (sink_end <= 0)
         return false;
     if (sink_end > static_cast<int64_t>(prompt.size()))
         return false;
-    return prompt[static_cast<size_t>(p.sink_reuse)] ==
-           prompt[static_cast<size_t>(0)];
+    return prompt[static_cast<size_t>(p.sink_reuse)] == prompt[static_cast<size_t>(0)];
 }
 
 void test_no_sink_when_prompt_fits() {
@@ -82,8 +80,7 @@ void test_no_sink_when_prompt_fits() {
     check(p.sink_forward == 0, "no sink is materialised when nothing is clipped");
     check(p.sink_reuse == 0, "no sink reuse either");
     check(p.new_window_len <= 4096, "window within budget");
-    check(static_cast<int64_t>(p.new_to_compute.size()) == 512,
-          "the whole prompt is forwarded");
+    check(static_cast<int64_t>(p.new_to_compute.size()) == 512, "the whole prompt is forwarded");
     check(p.max_generate == 4096 - p.new_window_len, "decode headroom is the rest");
 }
 
@@ -105,18 +102,15 @@ void test_sink_pinned_under_pressure(int budget, int64_t prompt_len) {
     check(sink_covers_prompt_head(prompt, p),
           "the sink carries the very first prompt token (needle reachable)");
     check(p.new_window_len <= budget, "window within budget");
-    check(p.sink_forward + static_cast<int64_t>(p.new_to_compute.size()) ==
-              p.new_window_len,
+    check(p.sink_forward + static_cast<int64_t>(p.new_to_compute.size()) == p.new_window_len,
           "window == sink segment + tail (no double counting)");
     check(p.new_window_len > p.sink_forward,
           "some tail survives alongside the sink (not sink-only)");
     // The tail must be the *most recent* tokens, not the ones just after the
     // sink, otherwise the model would attend to ancient context.
     const int64_t tail_start =
-        static_cast<int64_t>(prompt.size()) -
-        static_cast<int64_t>(p.new_to_compute.size());
-    check(tail_start > static_cast<int64_t>(p.sink_forward),
-          "the tail starts well past the sink");
+        static_cast<int64_t>(prompt.size()) - static_cast<int64_t>(p.new_to_compute.size());
+    check(tail_start > static_cast<int64_t>(p.sink_forward), "the tail starts well past the sink");
     check(!p.new_to_compute.empty(), "tail is non-empty");
 }
 
@@ -138,8 +132,7 @@ void test_prefix_reuse_across_turns() {
     p2.push_back(31337);
     const KVemTurnPlan b = mgr.on_prompt(p2, 32);
     check(b.kept_window_len == 100, "turn 2 reuses all 100 resident slots");
-    check(static_cast<int64_t>(b.new_to_compute.size()) == 1,
-          "turn 2 forwards only the new token");
+    check(static_cast<int64_t>(b.new_to_compute.size()) == 1, "turn 2 forwards only the new token");
 
     auto p3 = p2;
     p3.push_back(4242);
@@ -212,8 +205,7 @@ void test_rope_offset_is_logical() {
     check(c.sink_slots > 0, "clip pins a sink");
     check(c.tail_base > c.sink_slots,
           "the tail's logical base is beyond the sink (a gap really was dropped)");
-    check(c.tail_rope_offset == c.tail_base - c.sink_slots,
-          "tail rope offset == tail_base - sink");
+    check(c.tail_rope_offset == c.tail_base - c.sink_slots, "tail rope offset == tail_base - sink");
 
     // Sink slots: logical == slot, so a sink forward must use offset 0.
     check(c.tail_rope_offset != 0, "tail offset is non-zero after a clip");
@@ -249,8 +241,8 @@ void check_tiling(const KVemTurnPlan& p, const char* what) {
         check(p.tail_slot_start >= cursor,
               (std::string(what) + ": tail starts at or after the sink").c_str());
     }
-    const int64_t reused_tail = p.kept_window_len - std::min<int64_t>(p.kept_window_len,
-                                                                    p.sink_reuse);
+    const int64_t reused_tail =
+        p.kept_window_len - std::min<int64_t>(p.kept_window_len, p.sink_reuse);
     if (reused_tail > 0)
         ranges.push_back({cursor, reused_tail}), cursor += reused_tail;
     const int64_t fresh = static_cast<int64_t>(p.new_to_compute.size());
@@ -338,8 +330,7 @@ void test_generated_tokens_folded_into_history() {
 
     // Decode writes the reply at slots [40, 48).
     const int64_t folded = mgr.append_generated(reply, t1.new_window_len);
-    check(folded == static_cast<int64_t>(reply.size()),
-          "every generated token is folded in");
+    check(folded == static_cast<int64_t>(reply.size()), "every generated token is folded in");
 
     // Turn 2's prompt = turn 1's prompt + the reply + a new question. This is
     // exactly what a chat template produces when the assistant turn is real.
@@ -385,8 +376,7 @@ void test_unrelated_reply_does_not_break_matching() {
         p2.push_back(9999);  // not the folded reply
     p2.push_back(5555);
     const KVemTurnPlan t2 = mgr.on_prompt(p2, 32);
-    check(t2.kept_window_len <= 40,
-          "the match stops where the prompt diverges from the reply");
+    check(t2.kept_window_len <= 40, "the match stops where the prompt diverges from the reply");
     check(t2.new_window_len <= 4096, "window still within budget");
     check_tiling(t2, "divergent-reply");
 }
@@ -405,11 +395,13 @@ void test_budget_invariants_random() {
             const auto prompt = make_prompt(len);
             const KVemTurnPlan p = mgr.on_prompt(prompt, 16);
             ++checked;
-            if (p.new_window_len > budget) ++overflows;
+            if (p.new_window_len > budget)
+                ++overflows;
             if (p.kept_window_len < 0 || p.sink_reuse < 0 || p.sink_forward < 0 ||
                 p.max_generate < 0 || p.new_window_len < 0)
                 ++negatives;
-            if (p.window_overflow) ++overflows;
+            if (p.window_overflow)
+                ++overflows;
         }
     }
     check(overflows == 0, "no window ever exceeded the budget or overflowed");
@@ -470,21 +462,20 @@ void test_recall_scorer_acceleration() {
         auto v = mgr.score_recall_candidates(query);
         (void)v;
     }
-    const double fast_ms = std::chrono::duration<double, std::milli>(
-                               std::chrono::steady_clock::now() - t0).count() /
-                           reps;
+    const double fast_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() /
+        reps;
     t0 = std::chrono::steady_clock::now();
     for (int r = 0; r < reps; ++r) {
         auto v = mgr.score_recall_brute_force(query);
         (void)v;
     }
-    const double slow_ms = std::chrono::duration<double, std::milli>(
-                               std::chrono::steady_clock::now() - t0).count() /
-                           reps;
-    printf("  archive=%zu pages, query=%zu tokens, %d reps/turn\n", N, query.size(),
-           reps);
-    printf("  accelerated=%.1f us/turn  reference=%.1f us/turn  speedup=%.2fx\n",
-           fast_ms * 1000.0, slow_ms * 1000.0, slow_ms / fast_ms);
+    const double slow_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() /
+        reps;
+    printf("  archive=%zu pages, query=%zu tokens, %d reps/turn\n", N, query.size(), reps);
+    printf("  accelerated=%.1f us/turn  reference=%.1f us/turn  speedup=%.2fx\n", fast_ms * 1000.0,
+           slow_ms * 1000.0, slow_ms / fast_ms);
     check(fast_ms < slow_ms, "inverted-index path is at least as fast as brute force");
 }
 
@@ -604,15 +595,18 @@ static void test_recall_ab_quality() {
     cfg.gen_reserve = 8;
     cfg.num_kv_heads = 4;
     cfg.head_dim = 8;
-    const int K = 8;                 // archived pages
-    const int NEEDLE_TOK = 99999;    // exclusive rare keyword on the needle page
-    const int FILLER_TOK = 5;        // shared high-df filler
+    const int K = 8;               // archived pages
+    const int NEEDLE_TOK = 99999;  // exclusive rare keyword on the needle page
+    const int FILLER_TOK = 5;      // shared high-df filler
 
     auto norm = [](std::vector<float>& v) {
         double s = 0.0;
-        for (float x : v) s += static_cast<double>(x) * x;
+        for (float x : v)
+            s += static_cast<double>(x) * x;
         s = std::sqrt(s);
-        if (s > 0.0) for (float& x : v) x /= static_cast<float>(s);
+        if (s > 0.0)
+            for (float& x : v)
+                x /= static_cast<float>(s);
     };
 
     int lex_hits = 0, sem_hits = 0, sem_recent_hits = 0, ideal_hits = 0;
@@ -623,12 +617,14 @@ static void test_recall_ab_quality() {
         std::vector<std::vector<float>> mean_ks(K);
         for (int i = 0; i < K; ++i) {
             mean_ks[i].resize(kv_dim);
-            for (int d = 0; d < kv_dim; ++d) mean_ks[i][d] = g(rng);
+            for (int d = 0; d < kv_dim; ++d)
+                mean_ks[i][d] = g(rng);
             norm(mean_ks[i]);
         }
         const int npos = static_cast<int>(rng() % K);  // needle anywhere (mod first!)
         std::vector<std::vector<int32_t>> tokens(K);
-        for (int i = 0; i < K; ++i) tokens[i].assign(16, FILLER_TOK);
+        for (int i = 0; i < K; ++i)
+            tokens[i].assign(16, FILLER_TOK);
         tokens[npos][0] = NEEDLE_TOK;  // exclusive rare token on the needle page
         // Lexical arm: query == full-history token set (CLI behaviour).
         KVWorkingSetManager mgr(cfg, /*page_size=*/16, /*pool_tokens=*/(1 << 20));
@@ -636,19 +632,24 @@ static void test_recall_ab_quality() {
         mgr.set_recall_mean_k_min_score(0.0);
         mgr.inject_archive_for_test(tokens, mean_ks);
         std::vector<int32_t> alltok;
-        for (const auto& t : tokens) for (int x : t) alltok.push_back(x);
+        for (const auto& t : tokens)
+            for (int x : t)
+                alltok.push_back(x);
         std::sort(alltok.begin(), alltok.end());
         alltok.erase(std::unique(alltok.begin(), alltok.end()), alltok.end());
         auto lex = mgr.score_recall_candidates(alltok);
-        if (!lex.empty() && lex[0].idx == npos) ++lex_hits;
+        if (!lex.empty() && lex[0].idx == npos)
+            ++lex_hits;
 
         // Semantic arm: query == most-recent archived page centroid (real arch).
         const int recent = K - 1;
         mgr.set_recall_query_mean_k(mean_ks[recent]);
         auto sem = mgr.score_recall_mean_k(mean_ks[recent]);
         if (!sem.empty()) {
-            if (sem[0].idx == npos) ++sem_hits;
-            if (sem[0].idx == recent) ++sem_recent_hits;
+            if (sem[0].idx == npos)
+                ++sem_hits;
+            if (sem[0].idx == recent)
+                ++sem_recent_hits;
         }
 
         // Ideal semantic arm: query encodes the needle page itself (upper bound).
@@ -658,7 +659,8 @@ static void test_recall_ab_quality() {
         mgr2.inject_archive_for_test(tokens, mean_ks);
         mgr2.set_recall_query_mean_k(mean_ks[npos]);
         auto ideal = mgr2.score_recall_mean_k(mean_ks[npos]);
-        if (!ideal.empty() && ideal[0].idx == npos) ++ideal_hits;
+        if (!ideal.empty() && ideal[0].idx == npos)
+            ++ideal_hits;
     }
 
     auto pct = [&](int h) { return 100.0 * h / trials; };
@@ -672,7 +674,8 @@ static void test_recall_ab_quality() {
     check(sem_recent_hits > sem_hits,
           "real-arch semantic query mostly returns the recent page, not the needle");
     check(ideal_hits > sem_hits,
-          "semantic method CAN hit the needle when the query encodes it (architectural limit, not method)");
+          "semantic method CAN hit the needle when the query encodes it (architectural limit, not "
+          "method)");
 }
 
 // ---------------------------------------------------------------------------
@@ -706,7 +709,7 @@ static std::vector<float> mean_k_expected(const std::vector<float>& k, int rows,
 }
 
 static void check_mean_k_capture_case(const char* label, KVCacheDType dtype, int kv_dim,
-                                       int page_size, int fill_rows) {
+                                      int page_size, int fill_rows) {
     PagedKVStorage storage;
     KVCacheTypeConfig ccfg;
     ccfg.type_k = dtype;
@@ -741,8 +744,8 @@ static void check_mean_k_capture_case(const char* label, KVCacheDType dtype, int
 void test_mean_k_capture_from_host_kv() {
     printf("[kvmem] Mean-K capture from host KV (CPU/contiguous path)\n");
     // Full FP32 page, non-uniform K: validates row stride and the average.
-    check_mean_k_capture_case("FP32 full page: Mean-K == per-token K mean", KVCacheDType::FP32,
-                              16, 8, 8);
+    check_mean_k_capture_case("FP32 full page: Mean-K == per-token K mean", KVCacheDType::FP32, 16,
+                              8, 8);
     // Partially-filled FP32 page: the full-page (zero-padded) denominator must NOT
     // dilute the Mean-K. This is the regression guard for capture-side arithmetic.
     check_mean_k_capture_case("FP32 partial page: denominator uses filled rows only",
@@ -832,19 +835,19 @@ void test_mean_k_performance() {
         auto v = mgr.score_recall_mean_k(query);
         (void)v;
     }
-    const double sem_us = std::chrono::duration<double, std::micro>(
-                              std::chrono::steady_clock::now() - t0).count() /
-                          reps;
+    const double sem_us =
+        std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() /
+        reps;
     t0 = std::chrono::steady_clock::now();
     for (int r = 0; r < reps; ++r) {
         auto v = mgr.score_recall_candidates(lex_query);
         (void)v;
     }
-    const double lex_us = std::chrono::duration<double, std::micro>(
-                              std::chrono::steady_clock::now() - t0).count() /
-                          reps;
-    printf("  scoring: N=%zu kv_dim=%d -> semantic=%.1f us/turn  lexical=%.1f us/turn\n", N,
-           kv_dim, sem_us, lex_us);
+    const double lex_us =
+        std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() /
+        reps;
+    printf("  scoring: N=%zu kv_dim=%d -> semantic=%.1f us/turn  lexical=%.1f us/turn\n", N, kv_dim,
+           sem_us, lex_us);
 
     // Capture cost on the archive path (PagedKVStorage, CPU FP32). Two identical
     // storages so plain-archive and capture-archive measure the same page state.
@@ -867,9 +870,10 @@ void test_mean_k_performance() {
     std::vector<float> scratch;
     const double plain_us = bench_archive(plain, false, kv_dim, kLayers, kPages, 200, scratch);
     const double capt_us = bench_archive(capt, true, kv_dim, kLayers, kPages, 200, scratch);
-    printf("  capture: plain_archive=%.1f us/turn  mean_k_archive=%.1f us/turn  "
-           "delta=%.1f us/turn (%d pages x %d layers, kv_dim=%d)\n",
-           plain_us, capt_us, capt_us - plain_us, kPages, kLayers, kv_dim);
+    printf(
+        "  capture: plain_archive=%.1f us/turn  mean_k_archive=%.1f us/turn  "
+        "delta=%.1f us/turn (%d pages x %d layers, kv_dim=%d)\n",
+        plain_us, capt_us, capt_us - plain_us, kPages, kLayers, kv_dim);
 }
 
 int main() {

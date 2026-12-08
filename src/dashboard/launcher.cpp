@@ -23,11 +23,12 @@
 #ifdef _WIN32
 #    include <windows.h>
 #else
-#    include <cerrno>
 #    include <fcntl.h>
 #    include <signal.h>
 #    include <sys/wait.h>
 #    include <unistd.h>
+
+#    include <cerrno>
 #endif
 
 #ifdef __APPLE__
@@ -50,17 +51,20 @@ std::string ProcessLauncher::current_executable_path() {
 #ifdef _WIN32
     wchar_t buf[MAX_PATH] = {0};
     DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
-    if (n == 0) return {};
+    if (n == 0)
+        return {};
     // Convert wide to UTF-8 narrow.
     int need = WideCharToMultiByte(CP_UTF8, 0, buf, -1, nullptr, 0, nullptr, nullptr);
-    if (need <= 0) return {};
+    if (need <= 0)
+        return {};
     std::string out(static_cast<size_t>(need) - 1, '\0');
     WideCharToMultiByte(CP_UTF8, 0, buf, -1, &out[0], need, nullptr, nullptr);
     return out;
 #elif defined(__APPLE__)
     char buf[4096] = {0};
     uint32_t size = sizeof(buf);
-    if (_NSGetExecutablePath(buf, &size) != 0) return {};  // buffer too small; ignore
+    if (_NSGetExecutablePath(buf, &size) != 0)
+        return {};  // buffer too small; ignore
     // _NSGetExecutablePath may be relative; resolve.
     if (char* resolved = realpath(buf, nullptr)) {
         std::string s(resolved);
@@ -71,7 +75,8 @@ std::string ProcessLauncher::current_executable_path() {
 #else  // Linux / generic POSIX
     char buf[4096] = {0};
     ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
-    if (n > 0) return std::string(buf, static_cast<size_t>(n));
+    if (n > 0)
+        return std::string(buf, static_cast<size_t>(n));
     return {};
 #endif
 }
@@ -196,7 +201,8 @@ bool ProcessLauncher::start(const LaunchConfig& cfg, std::string& error) {
     // Build a command line (CreateProcess wants a single string).
     std::ostringstream cmd;
     for (size_t i = 0; i < args.size(); ++i) {
-        if (i) cmd << ' ';
+        if (i)
+            cmd << ' ';
         // Quote tokens that contain spaces.
         if (args[i].find(' ') != std::string::npos)
             cmd << '"' << args[i] << '"';
@@ -210,8 +216,8 @@ bool ProcessLauncher::start(const LaunchConfig& cfg, std::string& error) {
     si.hStdError = logh;
     si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
     PROCESS_INFORMATION pi{};
-    if (!CreateProcessA(exe.c_str(), const_cast<char*>(cmd.str().c_str()), nullptr, nullptr, TRUE, 0,
-                       nullptr, nullptr, &si, &pi)) {
+    if (!CreateProcessA(exe.c_str(), const_cast<char*>(cmd.str().c_str()), nullptr, nullptr, TRUE,
+                        0, nullptr, nullptr, &si, &pi)) {
         CloseHandle(logh);
         error = "CreateProcess failed (code " + std::to_string(GetLastError()) + ")";
         return false;
@@ -244,7 +250,8 @@ bool ProcessLauncher::start(const LaunchConfig& cfg, std::string& error) {
         // stdout/stderr at the log file.
         dup2(logfd, 1);
         dup2(logfd, 2);
-        if (logfd > 2) ::close(logfd);
+        if (logfd > 2)
+            ::close(logfd);
         // Best-effort: don't let the child inherit the dashboard's listen fds
         // beyond what it needs. setsid to detach from the terminal.
         setsid();

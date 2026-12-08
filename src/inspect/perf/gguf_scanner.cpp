@@ -1,9 +1,9 @@
 #include "perf/gguf_scanner.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
-#include <cerrno>
 #include <unordered_map>
 
 #include "../core/platform.h"
@@ -18,40 +18,74 @@ constexpr uint32_t GGUF_MAGIC = 0x46554747;
 // GGML tensor type -> human-readable name (superset of what Forge loads).
 const char* ggml_dtype_name(GgmlDType dt) {
     switch (dt) {
-    case GgmlDType::F32:     return "F32";
-    case GgmlDType::F16:     return "F16";
-    case GgmlDType::Q4_0:    return "Q4_0";
-    case GgmlDType::Q4_1:    return "Q4_1";
-    case GgmlDType::Q5_0:    return "Q5_0";
-    case GgmlDType::Q5_1:    return "Q5_1";
-    case GgmlDType::Q8_0:    return "Q8_0";
-    case GgmlDType::Q8_1:    return "Q8_1";
-    case GgmlDType::Q2_K:    return "Q2_K";
-    case GgmlDType::Q3_K:    return "Q3_K";
-    case GgmlDType::Q4_K:    return "Q4_K";
-    case GgmlDType::Q5_K:    return "Q5_K";
-    case GgmlDType::Q6_K:    return "Q6_K";
-    case GgmlDType::Q8_K:    return "Q8_K";
-    case GgmlDType::IQ2_XXS: return "IQ2_XXS";
-    case GgmlDType::IQ2_XS:  return "IQ2_XS";
-    case GgmlDType::IQ3_XXS: return "IQ3_XXS";
-    case GgmlDType::IQ1_S:   return "IQ1_S";
-    case GgmlDType::IQ4_NL:  return "IQ4_NL";
-    case GgmlDType::IQ3_S:   return "IQ3_S";
-    case GgmlDType::IQ2_S:   return "IQ2_S";
-    case GgmlDType::IQ4_XS:  return "IQ4_XS";
-    case GgmlDType::IQ1_M:   return "IQ1_M";
-    case GgmlDType::BF16:    return "BF16";
-    case GgmlDType::I8:      return "I8";
-    case GgmlDType::I16:     return "I16";
-    case GgmlDType::I32:     return "I32";
-    case GgmlDType::I64:     return "I64";
-    case GgmlDType::F64:     return "F64";
-    case GgmlDType::TQ1_0:   return "TQ1_0";
-    case GgmlDType::NVFP4:   return "NVFP4";
-    case GgmlDType::Q2_0:    return "Q2_0";
-    case GgmlDType::PTQ1_0:  return "PTQ1_0";
-    default:                 return "UNKNOWN";
+    case GgmlDType::F32:
+        return "F32";
+    case GgmlDType::F16:
+        return "F16";
+    case GgmlDType::Q4_0:
+        return "Q4_0";
+    case GgmlDType::Q4_1:
+        return "Q4_1";
+    case GgmlDType::Q5_0:
+        return "Q5_0";
+    case GgmlDType::Q5_1:
+        return "Q5_1";
+    case GgmlDType::Q8_0:
+        return "Q8_0";
+    case GgmlDType::Q8_1:
+        return "Q8_1";
+    case GgmlDType::Q2_K:
+        return "Q2_K";
+    case GgmlDType::Q3_K:
+        return "Q3_K";
+    case GgmlDType::Q4_K:
+        return "Q4_K";
+    case GgmlDType::Q5_K:
+        return "Q5_K";
+    case GgmlDType::Q6_K:
+        return "Q6_K";
+    case GgmlDType::Q8_K:
+        return "Q8_K";
+    case GgmlDType::IQ2_XXS:
+        return "IQ2_XXS";
+    case GgmlDType::IQ2_XS:
+        return "IQ2_XS";
+    case GgmlDType::IQ3_XXS:
+        return "IQ3_XXS";
+    case GgmlDType::IQ1_S:
+        return "IQ1_S";
+    case GgmlDType::IQ4_NL:
+        return "IQ4_NL";
+    case GgmlDType::IQ3_S:
+        return "IQ3_S";
+    case GgmlDType::IQ2_S:
+        return "IQ2_S";
+    case GgmlDType::IQ4_XS:
+        return "IQ4_XS";
+    case GgmlDType::IQ1_M:
+        return "IQ1_M";
+    case GgmlDType::BF16:
+        return "BF16";
+    case GgmlDType::I8:
+        return "I8";
+    case GgmlDType::I16:
+        return "I16";
+    case GgmlDType::I32:
+        return "I32";
+    case GgmlDType::I64:
+        return "I64";
+    case GgmlDType::F64:
+        return "F64";
+    case GgmlDType::TQ1_0:
+        return "TQ1_0";
+    case GgmlDType::NVFP4:
+        return "NVFP4";
+    case GgmlDType::Q2_0:
+        return "Q2_0";
+    case GgmlDType::PTQ1_0:
+        return "PTQ1_0";
+    default:
+        return "UNKNOWN";
     }
 }
 
@@ -64,40 +98,107 @@ struct BlockLayout {
 BlockLayout ggml_layout(GgmlDType dt) {
     BlockLayout l;
     switch (dt) {
-    case GgmlDType::F32:   l.elem_size = 4; break;
-    case GgmlDType::F16:   l.elem_size = 2; break;
-    case GgmlDType::BF16:  l.elem_size = 2; break;
-    case GgmlDType::I8:    l.elem_size = 1; break;
-    case GgmlDType::I16:   l.elem_size = 2; break;
-    case GgmlDType::I32:   l.elem_size = 4; break;
-    case GgmlDType::I64:   l.elem_size = 8; break;
-    case GgmlDType::F64:   l.elem_size = 8; break;
-    case GgmlDType::Q4_0:  l = {32, 18, 0}; break;
-    case GgmlDType::Q4_1:  l = {32, 20, 0}; break;
-    case GgmlDType::Q5_0:  l = {32, 22, 0}; break;
-    case GgmlDType::Q5_1:  l = {32, 24, 0}; break;
-    case GgmlDType::Q8_0:  l = {32, 34, 0}; break;
-    case GgmlDType::Q8_1:  l = {32, 36, 0}; break;
-    case GgmlDType::Q2_K:  l = {256, 84, 0}; break;
-    case GgmlDType::Q3_K:  l = {256, 110, 0}; break;
-    case GgmlDType::Q4_K:  l = {256, 144, 0}; break;
-    case GgmlDType::Q5_K:  l = {256, 176, 0}; break;
-    case GgmlDType::Q6_K:  l = {256, 210, 0}; break;
-    case GgmlDType::Q8_K:  l = {256, 292, 0}; break;
-    case GgmlDType::IQ2_XXS: l = {256, 66, 0}; break;
-    case GgmlDType::IQ2_XS:  l = {256, 74, 0}; break;
-    case GgmlDType::IQ3_XXS: l = {256, 110, 0}; break;
-    case GgmlDType::IQ1_S:   l = {256, 34, 0}; break;
-    case GgmlDType::IQ4_NL:  l = {32, 18, 0}; break;
-    case GgmlDType::IQ3_S:   l = {256, 110, 0}; break;
-    case GgmlDType::IQ2_S:   l = {256, 82, 0}; break;
-    case GgmlDType::IQ4_XS:  l = {256, 90, 0}; break;
-    case GgmlDType::IQ1_M:   l = {256, 40, 0}; break;
-    case GgmlDType::Q2_0:    l = {64, 18, 0}; break;
-    case GgmlDType::TQ1_0:   l = {256, 54, 0}; break;
-    case GgmlDType::NVFP4:   l = {64, 36, 0}; break;
-    case GgmlDType::PTQ1_0:  l = {128, 28, 0}; break;
-    default: break;
+    case GgmlDType::F32:
+        l.elem_size = 4;
+        break;
+    case GgmlDType::F16:
+        l.elem_size = 2;
+        break;
+    case GgmlDType::BF16:
+        l.elem_size = 2;
+        break;
+    case GgmlDType::I8:
+        l.elem_size = 1;
+        break;
+    case GgmlDType::I16:
+        l.elem_size = 2;
+        break;
+    case GgmlDType::I32:
+        l.elem_size = 4;
+        break;
+    case GgmlDType::I64:
+        l.elem_size = 8;
+        break;
+    case GgmlDType::F64:
+        l.elem_size = 8;
+        break;
+    case GgmlDType::Q4_0:
+        l = {32, 18, 0};
+        break;
+    case GgmlDType::Q4_1:
+        l = {32, 20, 0};
+        break;
+    case GgmlDType::Q5_0:
+        l = {32, 22, 0};
+        break;
+    case GgmlDType::Q5_1:
+        l = {32, 24, 0};
+        break;
+    case GgmlDType::Q8_0:
+        l = {32, 34, 0};
+        break;
+    case GgmlDType::Q8_1:
+        l = {32, 36, 0};
+        break;
+    case GgmlDType::Q2_K:
+        l = {256, 84, 0};
+        break;
+    case GgmlDType::Q3_K:
+        l = {256, 110, 0};
+        break;
+    case GgmlDType::Q4_K:
+        l = {256, 144, 0};
+        break;
+    case GgmlDType::Q5_K:
+        l = {256, 176, 0};
+        break;
+    case GgmlDType::Q6_K:
+        l = {256, 210, 0};
+        break;
+    case GgmlDType::Q8_K:
+        l = {256, 292, 0};
+        break;
+    case GgmlDType::IQ2_XXS:
+        l = {256, 66, 0};
+        break;
+    case GgmlDType::IQ2_XS:
+        l = {256, 74, 0};
+        break;
+    case GgmlDType::IQ3_XXS:
+        l = {256, 110, 0};
+        break;
+    case GgmlDType::IQ1_S:
+        l = {256, 34, 0};
+        break;
+    case GgmlDType::IQ4_NL:
+        l = {32, 18, 0};
+        break;
+    case GgmlDType::IQ3_S:
+        l = {256, 110, 0};
+        break;
+    case GgmlDType::IQ2_S:
+        l = {256, 82, 0};
+        break;
+    case GgmlDType::IQ4_XS:
+        l = {256, 90, 0};
+        break;
+    case GgmlDType::IQ1_M:
+        l = {256, 40, 0};
+        break;
+    case GgmlDType::Q2_0:
+        l = {64, 18, 0};
+        break;
+    case GgmlDType::TQ1_0:
+        l = {256, 54, 0};
+        break;
+    case GgmlDType::NVFP4:
+        l = {64, 36, 0};
+        break;
+    case GgmlDType::PTQ1_0:
+        l = {128, 28, 0};
+        break;
+    default:
+        break;
     }
     return l;
 }
@@ -112,7 +213,9 @@ int64_t packed_bytes_impl(GgmlDType dt, int64_t numel) {
     return numel * l.elem_size;
 }
 
-bool is_quantized_dtype(GgmlDType dt) { return ggml_layout(dt).block_size > 0; }
+bool is_quantized_dtype(GgmlDType dt) {
+    return ggml_layout(dt).block_size > 0;
+}
 
 // Read a length-prefixed GGUF string at [off]; returns "" on OOB.
 std::string read_gguf_string(const uint8_t* data, size_t size, size_t& off) {
@@ -140,60 +243,73 @@ size_t kv_skip(const uint8_t* data, size_t size, size_t off, uint32_t vtype) {
         return v;
     };
     switch (vtype) {
-        case 0: case 1: case 7: return 1;                       // u8/i8/bool
-        case 2: case 3: return 2;                               // u16/i16
-        case 4: case 5: case 6: return 4;                       // u32/i32/f32
-        case 10: case 11: case 12: return 8;                    // u64/i64/f64
-        case 8: {                                               // string
-            if (avail < 8)
-                return 0;
-            const uint64_t len = peek_u64(off);
-            const uint64_t room = avail - 8;
-            return 8 + (len > room ? room : len);
+    case 0:
+    case 1:
+    case 7:
+        return 1;  // u8/i8/bool
+    case 2:
+    case 3:
+        return 2;  // u16/i16
+    case 4:
+    case 5:
+    case 6:
+        return 4;  // u32/i32/f32
+    case 10:
+    case 11:
+    case 12:
+        return 8;  // u64/i64/f64
+    case 8: {      // string
+        if (avail < 8)
+            return 0;
+        const uint64_t len = peek_u64(off);
+        const uint64_t room = avail - 8;
+        return 8 + (len > room ? room : len);
+    }
+    case 9: {  // array
+        if (avail < 12)
+            return 0;
+        uint32_t arr_type;
+        std::memcpy(&arr_type, data + off, 4);
+        const uint64_t n = peek_u64(off + 4);
+        size_t p = off + 12;
+        if (arr_type == 8) {  // string array
+            size_t total = 0;
+            for (uint64_t i = 0; i < n && p + total + 8 <= size; ++i)
+                total += 8 + peek_u64(p + total);
+            return (p - off) + total;
         }
-        case 9: {                                               // array
-            if (avail < 12)
-                return 0;
-            uint32_t arr_type;
-            std::memcpy(&arr_type, data + off, 4);
-            const uint64_t n = peek_u64(off + 4);
-            size_t p = off + 12;
-            if (arr_type == 8) {                                // string array
-                size_t total = 0;
-                for (uint64_t i = 0; i < n && p + total + 8 <= size; ++i)
-                    total += 8 + peek_u64(p + total);
-                return (p - off) + total;
+        if (arr_type == 9) {  // array of arrays
+            size_t cur = p;
+            for (uint64_t i = 0; i < n; ++i) {
+                const size_t adv = kv_skip(data, size, cur, 9);
+                if (adv == 0)
+                    return (size > off) ? (size - off) : 0;
+                cur += adv;
             }
-            if (arr_type == 9) {                                // array of arrays
-                size_t cur = p;
-                for (uint64_t i = 0; i < n; ++i) {
-                    const size_t adv = kv_skip(data, size, cur, 9);
-                    if (adv == 0)
-                        return (size > off) ? (size - off) : 0;
-                    cur += adv;
-                }
-                return cur - off;
-            }
-            // Fixed-width elements. bool (7) is 1 byte, NOT 8 — treating it as
-            // 8 desynchronised the walk and made later keys decode as garbage.
-            const size_t elem = (arr_type <= 1 || arr_type == 7) ? 1
-                                : (arr_type <= 3)               ? 2
-                                : (arr_type <= 6)               ? 4
-                                : (arr_type <= 12)              ? 8
-                                                                : 4;
-            uint64_t count = n;
-            if (count > (avail - 12) / elem)
-                count = (avail - 12) / elem;
-            return 12 + count * elem;
+            return cur - off;
         }
-        default:
-            return 8;
+        // Fixed-width elements. bool (7) is 1 byte, NOT 8 — treating it as
+        // 8 desynchronised the walk and made later keys decode as garbage.
+        const size_t elem = (arr_type <= 1 || arr_type == 7) ? 1
+                            : (arr_type <= 3)                ? 2
+                            : (arr_type <= 6)                ? 4
+                            : (arr_type <= 12)               ? 8
+                                                             : 4;
+        uint64_t count = n;
+        if (count > (avail - 12) / elem)
+            count = (avail - 12) / elem;
+        return 12 + count * elem;
+    }
+    default:
+        return 8;
     }
 }
 
 }  // namespace
 
-int64_t packed_bytes(GgmlDType dt, int64_t numel) { return packed_bytes_impl(dt, numel); }
+int64_t packed_bytes(GgmlDType dt, int64_t numel) {
+    return packed_bytes_impl(dt, numel);
+}
 
 // Human-readable name for a GGML tensor type, e.g. "Q4_K".
 std::string dtype_name(GgmlDType dt) {
@@ -257,8 +373,8 @@ GgufSnapshot load_gguf(const std::string& path, int threads, ThreadPool* pool) {
     std::memcpy(&magic, data, 4);
     if (magic != GGUF_MAGIC) {
         char buf[96];
-        std::snprintf(buf, sizeof(buf),
-                      "not a GGUF file (bad magic 0x%08x, expected 0x46554747)", magic);
+        std::snprintf(buf, sizeof(buf), "not a GGUF file (bad magic 0x%08x, expected 0x46554747)",
+                      magic);
         return fail(buf);
     }
 
@@ -353,17 +469,86 @@ GgufSnapshot load_gguf(const std::string& path, int threads, ThreadPool* pool) {
                 off += 4;
             }
             switch (vtype) {
-            case 0: { uint8_t v; if (off + 1 > size) break; std::memcpy(&v, data + off, 1); off += 1; part.meta_int[key] = v; break; }
-            case 1: { int8_t v; if (off + 1 > size) break; std::memcpy(&v, data + off, 1); off += 1; part.meta_int[key] = v; break; }
-            case 2: { uint16_t v; if (off + 2 > size) break; std::memcpy(&v, data + off, 2); off += 2; part.meta_int[key] = v; break; }
-            case 3: { int16_t v; if (off + 2 > size) break; std::memcpy(&v, data + off, 2); off += 2; part.meta_int[key] = v; break; }
-            case 4: { uint32_t v; if (off + 4 > size) break; std::memcpy(&v, data + off, 4); off += 4; part.meta_int[key] = v; break; }
-            case 5: { int32_t v; if (off + 4 > size) break; std::memcpy(&v, data + off, 4); off += 4; part.meta_int[key] = v; break; }
-            case 6: { float v; if (off + 4 > size) break; std::memcpy(&v, data + off, 4); off += 4; part.meta_float[key] = v; break; }
-            case 7: { bool v; if (off + 1 > size) break; std::memcpy(&v, data + off, 1); off += 1; part.meta_int[key] = v ? 1 : 0; break; }
-            case 8: { std::string v = read_gguf_string(data, size, off); part.meta_str[key] = v; break; }
+            case 0: {
+                uint8_t v;
+                if (off + 1 > size)
+                    break;
+                std::memcpy(&v, data + off, 1);
+                off += 1;
+                part.meta_int[key] = v;
+                break;
+            }
+            case 1: {
+                int8_t v;
+                if (off + 1 > size)
+                    break;
+                std::memcpy(&v, data + off, 1);
+                off += 1;
+                part.meta_int[key] = v;
+                break;
+            }
+            case 2: {
+                uint16_t v;
+                if (off + 2 > size)
+                    break;
+                std::memcpy(&v, data + off, 2);
+                off += 2;
+                part.meta_int[key] = v;
+                break;
+            }
+            case 3: {
+                int16_t v;
+                if (off + 2 > size)
+                    break;
+                std::memcpy(&v, data + off, 2);
+                off += 2;
+                part.meta_int[key] = v;
+                break;
+            }
+            case 4: {
+                uint32_t v;
+                if (off + 4 > size)
+                    break;
+                std::memcpy(&v, data + off, 4);
+                off += 4;
+                part.meta_int[key] = v;
+                break;
+            }
+            case 5: {
+                int32_t v;
+                if (off + 4 > size)
+                    break;
+                std::memcpy(&v, data + off, 4);
+                off += 4;
+                part.meta_int[key] = v;
+                break;
+            }
+            case 6: {
+                float v;
+                if (off + 4 > size)
+                    break;
+                std::memcpy(&v, data + off, 4);
+                off += 4;
+                part.meta_float[key] = v;
+                break;
+            }
+            case 7: {
+                bool v;
+                if (off + 1 > size)
+                    break;
+                std::memcpy(&v, data + off, 1);
+                off += 1;
+                part.meta_int[key] = v ? 1 : 0;
+                break;
+            }
+            case 8: {
+                std::string v = read_gguf_string(data, size, off);
+                part.meta_str[key] = v;
+                break;
+            }
             case 9: {
-                if (off + 12 > size) break;
+                if (off + 12 > size)
+                    break;
                 uint32_t arr_type;
                 std::memcpy(&arr_type, data + off, 4);
                 off += 4;
@@ -373,7 +558,8 @@ GgufSnapshot load_gguf(const std::string& path, int threads, ThreadPool* pool) {
                 if (arr_type == 5) {
                     std::vector<int32_t> arr(arr_len);
                     for (uint64_t j = 0; j < arr_len; ++j) {
-                        if (off + 4 > size) break;
+                        if (off + 4 > size)
+                            break;
                         std::memcpy(&arr[j], data + off, 4);
                         off += 4;
                     }
@@ -381,7 +567,8 @@ GgufSnapshot load_gguf(const std::string& path, int threads, ThreadPool* pool) {
                 } else if (arr_type == 7) {
                     std::vector<int32_t> arr(arr_len);
                     for (uint64_t j = 0; j < arr_len; ++j) {
-                        if (off + 1 > size) break;
+                        if (off + 1 > size)
+                            break;
                         bool v;
                         std::memcpy(&v, data + off, 1);
                         off += 1;
@@ -395,14 +582,42 @@ GgufSnapshot load_gguf(const std::string& path, int threads, ThreadPool* pool) {
                     for (uint64_t j = 0; j < arr_len; ++j)
                         read_gguf_string(data, size, off);
                 } else {
-                    size_t elem = (arr_type <= 1) ? 1 : (arr_type <= 3) ? 2 : (arr_type <= 6) ? 4 : (arr_type <= 12) ? 8 : 4;
+                    size_t elem = (arr_type <= 1)    ? 1
+                                  : (arr_type <= 3)  ? 2
+                                  : (arr_type <= 6)  ? 4
+                                  : (arr_type <= 12) ? 8
+                                                     : 4;
                     off += static_cast<size_t>(arr_len) * elem;
                 }
                 break;
             }
-            case 10: { uint64_t v; if (off + 8 > size) break; std::memcpy(&v, data + off, 8); off += 8; part.meta_int[key] = static_cast<int64_t>(v); break; }
-            case 11: { int64_t v; if (off + 8 > size) break; std::memcpy(&v, data + off, 8); off += 8; part.meta_int[key] = v; break; }
-            case 12: { double v; if (off + 8 > size) break; std::memcpy(&v, data + off, 8); off += 8; part.meta_float[key] = v; break; }
+            case 10: {
+                uint64_t v;
+                if (off + 8 > size)
+                    break;
+                std::memcpy(&v, data + off, 8);
+                off += 8;
+                part.meta_int[key] = static_cast<int64_t>(v);
+                break;
+            }
+            case 11: {
+                int64_t v;
+                if (off + 8 > size)
+                    break;
+                std::memcpy(&v, data + off, 8);
+                off += 8;
+                part.meta_int[key] = v;
+                break;
+            }
+            case 12: {
+                double v;
+                if (off + 8 > size)
+                    break;
+                std::memcpy(&v, data + off, 8);
+                off += 8;
+                part.meta_float[key] = v;
+                break;
+            }
             default:
                 off += 8;
                 break;

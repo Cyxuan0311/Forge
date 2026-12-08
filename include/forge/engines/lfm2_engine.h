@@ -41,7 +41,8 @@ protected:
     // virtual at the Lfm2 level so Lfm3Engine (LFM3 sandwich norms + gated
     // attention + factor-based partial RoPE) can override just these pieces
     // while reusing the shortconv machinery wholesale.
-    virtual TensorPtr apply_ffn(const TensorPtr& hidden_after_attn, const LayerExecutionContext& lctx);
+    virtual TensorPtr apply_ffn(const TensorPtr& hidden_after_attn,
+                                const LayerExecutionContext& lctx);
 
     virtual TensorPtr attention_cpu(const TensorPtr& normed, const LayerExecutionContext& lctx);
     TensorPtr shortconv_cpu(const TensorPtr& normed, const LayerExecutionContext& lctx);

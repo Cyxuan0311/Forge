@@ -5,12 +5,11 @@
 
 #include <memory>
 #include <string>
-
-#include "forge/tts/common/weight_map.h"
 #include <vector>
 
 #include "forge/gguf_model.h"
 #include "forge/tts/common/gpu_gemm.h"
+#include "forge/tts/common/weight_map.h"
 #include "forge/tts/indextts/index_tts_dit_gpu.h"
 
 namespace forge {
@@ -26,9 +25,8 @@ public:
 
     // x/prompt_x: [T,80] (mel frames x channels). cond: [T,512].
     // style: [192]. t: scalar. out: [T,80].
-    bool forward(const float* x, const float* prompt_x, int T,
-                 float t, const float* style, const float* cond,
-                 std::vector<float>& out, std::string* err = nullptr);
+    bool forward(const float* x, const float* prompt_x, int T, float t, const float* style,
+                 const float* cond, std::vector<float>& out, std::string* err = nullptr);
 
 private:
     WeightMap w_;

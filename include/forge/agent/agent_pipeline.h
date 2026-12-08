@@ -44,9 +44,9 @@ public:
 
     /// Splice the dialect-rendered tool catalogue into the system message.
     /// Empty `tools` passes messages through unchanged and clears `*active`.
-    std::vector<ChatTemplateMessage> inject_tools(
-        const std::vector<ChatTemplateMessage>& msgs, const std::vector<ToolSpec>& tools,
-        const std::string& tool_choice, bool* active);
+    std::vector<ChatTemplateMessage> inject_tools(const std::vector<ChatTemplateMessage>& msgs,
+                                                  const std::vector<ToolSpec>& tools,
+                                                  const std::string& tool_choice, bool* active);
 
     /// Streaming path: split one decoded delta. Returns the client-visible
     /// part; the reasoning part is written to `reasoning_out` (may be null).

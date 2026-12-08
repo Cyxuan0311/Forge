@@ -12,11 +12,10 @@
 #include <cstdint>
 #include <string>
 #include <unordered_map>
-
-#include "forge/tts/common/weight_map.h"
 #include <vector>
 
 #include "forge/gguf_model.h"
+#include "forge/tts/common/weight_map.h"
 
 namespace forge {
 namespace tts {

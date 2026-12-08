@@ -1,12 +1,12 @@
-#include "forge/tts/indextts/index_tts_bigvgan_gpu.h"
-#include "forge/tts/common/gpu_gemm.h"
-
 #include "forge/cuda_kernels.h"
+#include "forge/tts/common/gpu_gemm.h"
+#include "forge/tts/indextts/index_tts_bigvgan_gpu.h"
 
 #ifdef USE_CUDA
 
-#    include <cuda_runtime.h>
 #    include <cublas_v2.h>
+#    include <cuda_runtime.h>
+
 #    include <cmath>
 #    include <cstdio>
 #    include <cstdlib>
@@ -23,23 +23,30 @@ constexpr int UP_KERNELS[N_UP] = {8, 8, 4, 4, 4, 4};
 constexpr int RES_KERNELS[3] = {3, 7, 11};
 constexpr int RES_DIL[3][3] = {{1, 3, 5}, {1, 3, 5}, {1, 3, 5}};
 
-inline int blocks(int n) { return (n + 255) / 256; }
+inline int blocks(int n) {
+    return (n + 255) / 256;
+}
 
 // Alias up FIR: in [C,T] replicate-padded by 5; convT K=12 stride=2, crop 15.
 // uz[ch,2T+k] = 2 * sum_{j: (15+k-j) even} up[ch,(15+k-j)/2] * uf[j],
 // where up[p] = in[ch, clamp(p-5,0,T-1)].
 __global__ void k_alias_up(const float* in, const float* uf, float* uz, int C, int T) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= C * 2 * T) return;
+    if (idx >= C * 2 * T)
+        return;
     int ch = idx / (2 * T), k = idx % (2 * T);
     const float* inch = in + ch * T;
     float s = 0.f;
     for (int j = 0; j < 12; ++j) {
         int q = 15 + k - j;
-        if (q & 1) continue;
+        if (q & 1)
+            continue;
         int p = q >> 1;
         int xi = p - 5;
-        if (xi < 0) xi = 0; else if (xi >= T) xi = T - 1;
+        if (xi < 0)
+            xi = 0;
+        else if (xi >= T)
+            xi = T - 1;
         s += inch[xi] * uf[j];
     }
     uz[idx] = 2.f * s;
@@ -49,13 +56,17 @@ __global__ void k_alias_up(const float* in, const float* uf, float* uz, int C, i
 // out[ch,t] = sum_k uz[ch, clamp(t*2+k-5,0,2T-1)] * df[k].
 __global__ void k_alias_down(const float* uz, const float* df, float* out, int C, int T) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= C * T) return;
+    if (idx >= C * T)
+        return;
     int ch = idx / T, t = idx % T;
     const float* chz = uz + ch * 2 * T;
     float s = 0.f;
     for (int k = 0; k < 12; ++k) {
         int xi = t * 2 + k - 5;
-        if (xi < 0) xi = 0; else if (xi >= 2 * T) xi = 2 * T - 1;
+        if (xi < 0)
+            xi = 0;
+        else if (xi >= 2 * T)
+            xi = 2 * T - 1;
         s += chz[xi] * df[k];
     }
     out[idx] = s;
@@ -67,16 +78,17 @@ IndexTtsBigVganGpu::~IndexTtsBigVganGpu() = default;
 
 bool IndexTtsBigVganGpu::init(const std::unordered_map<std::string, std::vector<float>>& w,
                               GpuGemm* gemm) {
-#ifdef USE_CUDA
+#    ifdef USE_CUDA
     return upload_weights(w, gemm);
-#else
-    (void)w; (void)gemm;
+#    else
+    (void)w;
+    (void)gemm;
     return false;
-#endif
+#    endif
 }
 
 void IndexTtsBigVganGpu::launches(int T, float* dm, float* dout) {
-#ifdef USE_CUDA
+#    ifdef USE_CUDA
     auto& gg = *gemm_;
     cublasHandle_t ch = gg.cublas();
     const float alpha = 1.f, beta = 0.f;
@@ -86,24 +98,25 @@ void IndexTtsBigVganGpu::launches(int T, float* dm, float* dout) {
     };
 
     // Dense Conv1d [Cin,T] -> [Cout,T].
-    auto CONV = [&](const float* x, int Cin, int Cout, const std::string& wn,
-                    const std::string& bn, int K, int pad, int dil, int stride, float* y) {
+    auto CONV = [&](const float* x, int Cin, int Cout, const std::string& wn, const std::string& bn,
+                    int K, int pad, int dil, int stride, float* y) {
         const int dim = Cin * K;
         float* M = buf("_im2col", (size_t)dim * T);
         ::forge::cuda::launch_im2col_conv1d_cf(x, M, T, Cin, K, T, stride, dil, pad, false, 0);
-        cublasSgemm(ch, CUBLAS_OP_N, CUBLAS_OP_N, T, Cout, dim, &alpha,
-                    M, T, W(wn), dim, &beta, y, T);
+        cublasSgemm(ch, CUBLAS_OP_N, CUBLAS_OP_N, T, Cout, dim, &alpha, M, T, W(wn), dim, &beta, y,
+                    T);
         if (!bn.empty()) {
             const float* bp = W(bn);
-            if (bp) ::forge::cuda::launch_add_bias_channels_inplace(y, bp, Cout, T, 0);
+            if (bp)
+                ::forge::cuda::launch_add_bias_channels_inplace(y, bp, Cout, T, 0);
         }
     };
     // alias_activation [C,T] -> [C,T]
     auto ALIAS = [&](const float* x, int C, const std::string& pre, float* out) {
         float* uz = buf("_uz", (size_t)C * 2 * T);
         k_alias_up<<<blocks(C * 2 * T), 256>>>(x, W(pre + "upsample.filter"), uz, C, T);
-        ::forge::cuda::launch_snake_beta_exp(uz, W(pre + "act.alpha"), W(pre + "act.beta"),
-                                              uz, 2 * T, C, 0);
+        ::forge::cuda::launch_snake_beta_exp(uz, W(pre + "act.alpha"), W(pre + "act.beta"), uz,
+                                             2 * T, C, 0);
         k_alias_down<<<blocks(C * T), 256>>>(uz, W(pre + "downsample.lowpass.filter"), out, C, T);
     };
 
@@ -111,8 +124,8 @@ void IndexTtsBigVganGpu::launches(int T, float* dm, float* dout) {
     float* dmcf = buf("dmcf", (size_t)MEL * T);
     ::forge::cuda::launch_transpose(dm, dmcf, T, MEL, 0);
     float* x = buf("x", (size_t)INIT * T);
-    CONV(dmcf, MEL, INIT, "generator.conv_pre.weight__folded", "generator.conv_pre.bias",
-         7, 3, 1, 1, x);
+    CONV(dmcf, MEL, INIT, "generator.conv_pre.weight__folded", "generator.conv_pre.bias", 7, 3, 1,
+         1, x);
 
     for (int ui = 0; ui < N_UP; ++ui) {
         const int cin = INIT / (1 << ui), cout = INIT / (1 << (ui + 1));
@@ -122,19 +135,20 @@ void IndexTtsBigVganGpu::launches(int T, float* dm, float* dout) {
         float* R = buf("_ctR", (size_t)cout * ker * T);
         float* y = buf("y" + std::to_string(ui), (size_t)cout * Tout);
         cudaMemset(y, 0, (size_t)cout * Tout * sizeof(float));
-        cublasSgemm(ch, CUBLAS_OP_N, CUBLAS_OP_N, T, cout * ker, cin, &alpha,
-                    x, T, W("generator.ups." + std::to_string(ui) + ".0.weight__folded_t"),
-                    cin, &beta, R, T);
+        cublasSgemm(ch, CUBLAS_OP_N, CUBLAS_OP_N, T, cout * ker, cin, &alpha, x, T,
+                    W("generator.ups." + std::to_string(ui) + ".0.weight__folded_t"), cin, &beta, R,
+                    T);
         ::forge::cuda::launch_convt_scatter_cf(R, y, cout, T, ker, rate, pad, 0);
         ::forge::cuda::launch_add_bias_channels_inplace(
             y, W("generator.ups." + std::to_string(ui) + ".0.bias"), cout, Tout, 0);
-        x = y; T = Tout;
+        x = y;
+        T = Tout;
 
         const int CH = cout;
         float* xs = buf("xs", (size_t)CH * T);
         cudaMemset(xs, 0, (size_t)CH * T * sizeof(float));
-        float* a1 = buf("r_a1", (size_t)CH * T), *y1 = buf("r_y1", (size_t)CH * T);
-        float* a2 = buf("r_a2", (size_t)CH * T), *y2 = buf("r_y2", (size_t)CH * T);
+        float *a1 = buf("r_a1", (size_t)CH * T), *y1 = buf("r_y1", (size_t)CH * T);
+        float *a2 = buf("r_a2", (size_t)CH * T), *y2 = buf("r_y2", (size_t)CH * T);
         float* xb = buf("xb", (size_t)CH * T);
         for (int j = 0; j < 3; ++j) {
             cudaMemcpy(xb, x, (size_t)CH * T * sizeof(float), cudaMemcpyDeviceToDevice);
@@ -145,8 +159,8 @@ void IndexTtsBigVganGpu::launches(int T, float* dm, float* dout) {
                 const std::string A = B + "activations." + std::to_string(2 * c) + ".";
                 ALIAS(xb, CH, A, a1);
                 CONV(a1, CH, CH, B + "convs1." + std::to_string(c) + ".weight__folded",
-                     B + "convs1." + std::to_string(c) + ".bias", Kc,
-                     (Kc - 1) * dil / 2, dil, 1, y1);
+                     B + "convs1." + std::to_string(c) + ".bias", Kc, (Kc - 1) * dil / 2, dil, 1,
+                     y1);
                 const std::string A2 = B + "activations." + std::to_string(2 * c + 1) + ".";
                 ALIAS(y1, CH, A2, a2);
                 CONV(a2, CH, CH, B + "convs2." + std::to_string(c) + ".weight__folded",
@@ -162,20 +176,23 @@ void IndexTtsBigVganGpu::launches(int T, float* dm, float* dout) {
     }
 
     // activation_post
-    { float* ap = buf("ap", 24 * T);
-      ALIAS(x, 24, "generator.activation_post.", ap);
-      x = ap; }
+    {
+        float* ap = buf("ap", 24 * T);
+        ALIAS(x, 24, "generator.activation_post.", ap);
+        x = ap;
+    }
     // conv_post [24,T] -> [1,T] -> clamp
     float* post = buf("post", T);
-    CONV(x, 24, 1, "generator.conv_post.weight__folded", "generator.conv_post.bias",
-         7, 3, 1, 1, post);
+    CONV(x, 24, 1, "generator.conv_post.weight__folded", "generator.conv_post.bias", 7, 3, 1, 1,
+         post);
     ::forge::cuda::launch_clamp(post, dout, T, -1.f, 1.f, 0);
-#endif
+#    endif
 }
 
 bool IndexTtsBigVganGpu::synthesize(const float* mel, int frames, float* out) {
-#ifdef USE_CUDA
-    if (!ok_) return false;
+#    ifdef USE_CUDA
+    if (!ok_)
+        return false;
     float* dm = buf("in_mel", (size_t)frames * MEL);
     float* dout = buf("out_wav", (size_t)frames * 256);
     cudaMemcpy(dm, mel, (size_t)frames * MEL * sizeof(float), cudaMemcpyHostToDevice);
@@ -183,9 +200,12 @@ bool IndexTtsBigVganGpu::synthesize(const float* mel, int frames, float* out) {
     launches(T, dm, dout);
     cudaMemcpy(out, dout, (size_t)frames * 256 * sizeof(float), cudaMemcpyDeviceToHost);
     return true;
-#else
-    (void)mel; (void)frames; (void)out; return false;
-#endif
+#    else
+    (void)mel;
+    (void)frames;
+    (void)out;
+    return false;
+#    endif
 }
 
 }  // namespace indextts

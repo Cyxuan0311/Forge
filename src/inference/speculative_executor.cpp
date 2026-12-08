@@ -1,8 +1,7 @@
 #include "forge/speculative_executor.h"
 
-#include <cstdlib>
-
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 
 #include "forge/context.h"
@@ -80,8 +79,8 @@ SpeculativeExecutor::SpeculativeExecutor(InferenceContext& ctx, Sampler& sampler
             }
         }
     }
-    if (!cfg_.draft_model_path.empty() &&
-        cfg_.draft_arch != "dflash" && cfg_.draft_arch != "dspark") {
+    if (!cfg_.draft_model_path.empty() && cfg_.draft_arch != "dflash" &&
+        cfg_.draft_arch != "dspark") {
         auto draft = std::make_unique<ModelDraftProvider>(cfg_, ctx_.params(),
                                                           ctx_.model().config().vocab_size);
         if (draft->valid()) {
@@ -135,11 +134,14 @@ SpeculativeExecutor::~SpeculativeExecutor() = default;
 
 int adaptive_draft_target(double accept_len_ewma, int cur, int max_draft, double gain,
                           double accepted, double proposed) {
-    if (max_draft < 1) return max_draft;
-    if (cur < 1) return std::min(max_draft, std::max(1, max_draft));
+    if (max_draft < 1)
+        return max_draft;
+    if (cur < 1)
+        return std::min(max_draft, std::max(1, max_draft));
     // Negative means "no measurement yet" -> hold the current value rather than
     // reacting to an uninitialised signal.
-    if (accept_len_ewma < 0.0) return cur;
+    if (accept_len_ewma < 0.0)
+        return cur;
 
     int target;
     if (accept_len_ewma < 1.0) {
@@ -162,8 +164,10 @@ int adaptive_draft_target(double accept_len_ewma, int cur, int max_draft, double
     // swing the draft across its whole range, and the response is gradual enough
     // that a transient dip (one hard token) does not collapse a drafter that is
     // otherwise performing -- which is exactly what the old rate-based rule did.
-    if (target > cur) return std::min(target, cur + 1);
-    if (target < cur) return std::max(target, cur - 1);
+    if (target > cur)
+        return std::min(target, cur + 1);
+    if (target < cur)
+        return std::max(target, cur - 1);
     return cur;
 }
 
@@ -201,9 +205,9 @@ SpeculativeExecutor::StepOutput SpeculativeExecutor::step(const StepInput& in) {
         if (!warned_top) {
             warned_top = true;
             LOG_WARN("SpecExecutor: top-guard fallback (chain=" + std::to_string(has_chain) +
-                     " legacy=" + std::to_string(has_legacy) + " engine=" +
-                     std::to_string(engine != nullptr) + " max_tokens=" +
-                     std::to_string(in.max_tokens) + ")");
+                     " legacy=" + std::to_string(has_legacy) +
+                     " engine=" + std::to_string(engine != nullptr) +
+                     " max_tokens=" + std::to_string(in.max_tokens) + ")");
         }
         ++stats_.n_fallback_steps;
         ++stats_.n_fb_guard;
@@ -245,15 +249,14 @@ SpeculativeExecutor::StepOutput SpeculativeExecutor::step(const StepInput& in) {
         if (adaptive_draft_ <= 0) {
             adaptive_draft_ = cfg_.n_draft;  // start at the ceiling to gather signal fast
         } else {
-            adaptive_draft_ =
-                adaptive_draft_target(accept_len_ewma_, adaptive_draft_, cfg_.n_draft,
-                                      kDraftLenGain, kEwmaAccepted, kEwmaProposed);
+            adaptive_draft_ = adaptive_draft_target(accept_len_ewma_, adaptive_draft_, cfg_.n_draft,
+                                                    kDraftLenGain, kEwmaAccepted, kEwmaProposed);
         }
     }
     const int n_draft = std::min({adaptive_draft_, cfg_.n_draft, in.max_tokens - 1});
     if (n_draft <= 0) {
-        LOG_WARN("SpecExecutor: fallback n_draft<=0 (adaptive=" +
-                 std::to_string(adaptive_draft_) + " cfg=" + std::to_string(cfg_.n_draft) +
+        LOG_WARN("SpecExecutor: fallback n_draft<=0 (adaptive=" + std::to_string(adaptive_draft_) +
+                 " cfg=" + std::to_string(cfg_.n_draft) +
                  " max_tokens=" + std::to_string(in.max_tokens) + ")");
         ++stats_.n_fallback_steps;
         ++stats_.n_fb_guard;
@@ -276,8 +279,7 @@ SpeculativeExecutor::StepOutput SpeculativeExecutor::step(const StepInput& in) {
         if (accept_ewma_ >= 0.0 && accept_ewma_ < spec_min_acc_) {
             if (++spec_off_streak_ >= kSpecOffStreak) {
                 spec_off_ = true;
-                LOG_WARN("SpecExecutor: acceptance EWMA=" +
-                         std::to_string(accept_ewma_ * 100.0) +
+                LOG_WARN("SpecExecutor: acceptance EWMA=" + std::to_string(accept_ewma_ * 100.0) +
                          "% < floor=" + std::to_string(spec_min_acc_ * 100.0) +
                          "% -> drafter net-negative, disabling speculation for this "
                          "generation (falling back to plain decode)");
@@ -367,8 +369,9 @@ SpeculativeExecutor::StepOutput SpeculativeExecutor::step(const StepInput& in) {
         tf->set_capture_layer_hiddens(false);
 
     if (!capture_layers_.empty() && !verify_hiddens)
-        LOG_WARN("SpecExecutor: verify forward produced no target hiddens for the capture "
-                 "layers; the drafter will fall back to a target re-forward this round");
+        LOG_WARN(
+            "SpecExecutor: verify forward produced no target hiddens for the capture "
+            "layers; the drafter will fall back to a target re-forward this round");
     // Hand the hiddens over: replaces any previous stash. Callers that add tokens
     // the target did not just compute (plain-decode confirmations) must call
     // invalidate_verify_hiddens() instead, since a stale stash would silently
@@ -454,8 +457,7 @@ SpeculativeExecutor::StepOutput SpeculativeExecutor::step(const StepInput& in) {
         if (accept_len_ewma_ < 0.0) {
             accept_len_ewma_ = round_len;
         } else {
-            accept_len_ewma_ =
-                kEwmaAccepted * accept_len_ewma_ + kEwmaProposed * round_len;
+            accept_len_ewma_ = kEwmaAccepted * accept_len_ewma_ + kEwmaProposed * round_len;
         }
     }
 

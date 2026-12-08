@@ -11,15 +11,15 @@
 //       /usr/local/cuda-12.8/lib64/libcudart.so /usr/local/cuda-12.8/lib64/libcublas.so \
 //       /usr/lib/gcc/x86_64-linux-gnu/11/libgomp.so -lpthread -ldl -o /tmp/bench_ffn_q2k
 
+#include <immintrin.h>
+#include <omp.h>
+
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <immintrin.h>
 #include <memory>
 #include <random>
 #include <vector>
-
-#include <omp.h>
 
 #include "forge/operator_matmul.h"
 
@@ -41,16 +41,19 @@ int main(int argc, char** argv) {
 
     std::mt19937 rng(42);
     int nb = (K + QK - 1) / QK;
-    size_t row_bytes = (size_t)nb * Q2K_BLK;       // 1344 B/row
-    size_t mat_bytes = (size_t)N * row_bytes;       // 19.3 MB per matrix
-    size_t total_bytes = 2 * mat_bytes;             // 38.5 MB gate+up
+    size_t row_bytes = (size_t)nb * Q2K_BLK;   // 1344 B/row
+    size_t mat_bytes = (size_t)N * row_bytes;  // 19.3 MB per matrix
+    size_t total_bytes = 2 * mat_bytes;        // 38.5 MB gate+up
 
     std::vector<uint8_t> gate(mat_bytes), up(mat_bytes);
-    for (auto& b : gate) b = (uint8_t)(rng() >> 16);
-    for (auto& b : up) b = (uint8_t)(rng() >> 16);
+    for (auto& b : gate)
+        b = (uint8_t)(rng() >> 16);
+    for (auto& b : up)
+        b = (uint8_t)(rng() >> 16);
 
     std::vector<float> in(K);
-    for (auto& v : in) v = (float)((int)(rng() % 2000) - 1000) / 100.0f;
+    for (auto& v : in)
+        v = (float)((int)(rng() % 2000) - 1000) / 100.0f;
 
     TensorPtr t_in = std::make_shared<Tensor>(
         Tensor::from_buffer(in.data(), DataType::FP32, std::vector<int64_t>{1, K}));
@@ -65,13 +68,14 @@ int main(int argc, char** argv) {
     double best_memcpy = 1e30;
     for (int r = 0; r < iters; ++r) {
         double t0 = omp_get_wtime();
-        #pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(static)
         for (int64_t i = 0; i < (int64_t)total_bytes / 4096; ++i) {
             const uint8_t* src = (i < (int64_t)blocks_per_mat) ? gate.data() : up.data();
             memcpy(dst.data() + i * 4096, src + (size_t)(i % blocks_per_mat) * 4096, 4096);
         }
         double dt = omp_get_wtime() - t0;
-        if (dt < best_memcpy) best_memcpy = dt;
+        if (dt < best_memcpy)
+            best_memcpy = dt;
     }
 
     // Reference 2: pure vectorized read of gate+up rows (no dot compute), same pattern
@@ -80,7 +84,7 @@ int main(int argc, char** argv) {
     for (int r = 0; r < iters; ++r) {
         double t0 = omp_get_wtime();
         uint64_t acc = 0;
-        #pragma omp parallel for schedule(static) reduction(+:acc)
+#pragma omp parallel for schedule(static) reduction(+ : acc)
         for (int n = 0; n < N; ++n) {
             const uint8_t* gr = gate.data() + (size_t)n * row_bytes;
             const uint8_t* ur = up.data() + (size_t)n * row_bytes;
@@ -95,7 +99,8 @@ int main(int argc, char** argv) {
         }
         read_sum += acc;
         double dt = omp_get_wtime() - t0;
-        if (dt < best_read) best_read = dt;
+        if (dt < best_read)
+            best_read = dt;
     }
 
     // Reference 3: real fused FFN-up (decode path)
@@ -104,7 +109,8 @@ int main(int argc, char** argv) {
         double t0 = omp_get_wtime();
         auto out = forge::ops::matmul_transB_fused_ffn_up_q2_k(t_in, t_gate, t_up);
         double dt = omp_get_wtime() - t0;
-        if (dt < best_real) best_real = dt;
+        if (dt < best_real)
+            best_real = dt;
         volatile float sink = *(float*)out->data();
         (void)sink;
     }

@@ -16,8 +16,8 @@
 #include "forge/types.h"
 
 #ifdef USE_CUDA
-#include <memory>
-#include <vector>
+#    include <memory>
+#    include <vector>
 #endif
 
 namespace forge {
@@ -62,10 +62,9 @@ inline MoeRouterScratch run_moe_router_gpu(const float* router_logits, int n_exp
         DataType::FP32, std::vector<int64_t>{seq_len * n_expert_used}, DeviceType::CUDA);
     s.softmax = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{seq_len * n_expert},
                                          DeviceType::CUDA);
-    cuda::launch_moe_router(router_logits, static_cast<int*>(s.indices->data()),
-                            static_cast<float*>(s.weights->data()),
-                            static_cast<float*>(s.softmax->data()), n_expert, n_expert_used,
-                            seq_len);
+    cuda::launch_moe_router(
+        router_logits, static_cast<int*>(s.indices->data()), static_cast<float*>(s.weights->data()),
+        static_cast<float*>(s.softmax->data()), n_expert, n_expert_used, seq_len);
     return s;
 }
 #endif

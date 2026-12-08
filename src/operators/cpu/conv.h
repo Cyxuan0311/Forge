@@ -20,8 +20,8 @@ TensorPtr load_conv_weight(const TensorPtr& w, int k_size, int dim);
 // Depthwise causal conv1d (kernel = k_size) followed by SiLU, applied in place
 // to x ([seq_len, dim]). `state` is a caller-owned buffer of size
 // [(k_size - 1) * dim] holding the per-channel running window.
-void conv1d_depthwise_silu(TensorPtr& x, const TensorPtr& weight, float* state,
-                           int seq_len, int dim, int k_size);
+void conv1d_depthwise_silu(TensorPtr& x, const TensorPtr& weight, float* state, int seq_len,
+                           int dim, int k_size);
 
 }  // namespace ops
 }  // namespace forge

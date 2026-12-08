@@ -95,8 +95,7 @@ public:
     // (if paging is on) make each resident on `target`.
     void record_active(int layer, const std::vector<int>& active_experts, int64_t step,
                        bool paging_enabled, const std::vector<TensorPtr>& src3d,
-                       const std::vector<ExpertSlot>& slots, int expert_dim,
-                       DeviceTarget target);
+                       const std::vector<ExpertSlot>& slots, int expert_dim, DeviceTarget target);
 
     // ---- Budget / LRU --------------------------------------------------------
     void set_budget_bytes(int64_t b) { budget_bytes_ = b; }
@@ -111,8 +110,8 @@ public:
     // ---- Reporting -----------------------------------------------------------
     struct Stats {
         int n_layers = 0;
-        std::vector<int> n_experts;                        // per layer
-        std::vector<std::vector<int64_t>> activations;     // [layer][expert]
+        std::vector<int> n_experts;                     // per layer
+        std::vector<std::vector<int64_t>> activations;  // [layer][expert]
         int64_t total_activations = 0;
         int64_t hits = 0, misses = 0, evictions = 0;
         int64_t resident_bytes = 0;

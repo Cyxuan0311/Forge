@@ -8,13 +8,13 @@ namespace forge::inspect {
 
 // Report output formats.
 enum class Format {
-    Text,       // indented key/value + Unicode tree & bar chart (default)
-    Table,      // box-drawing aligned tables, width-aware chart
-    Json,       // single structured JSON object (no color)
-    Yaml,       // nested YAML (no color)
-    Markdown,   // markdown tables for each section
-    Csv,        // flat tables separated by blank lines (no color)
-    Ini,        // strict [section] k = v metadata dump (no color)
+    Text,      // indented key/value + Unicode tree & bar chart (default)
+    Table,     // box-drawing aligned tables, width-aware chart
+    Json,      // single structured JSON object (no color)
+    Yaml,      // nested YAML (no color)
+    Markdown,  // markdown tables for each section
+    Csv,       // flat tables separated by blank lines (no color)
+    Ini,       // strict [section] k = v metadata dump (no color)
 };
 
 // "text" -> Format::Text. Returns false for unknown names.

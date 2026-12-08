@@ -1,5 +1,5 @@
-#include <cmath>
 #include <cfloat>
+#include <cmath>
 
 #include "cuda_common.h"
 #include "cuda_gemv_common.cuh"  // block_q8_1_gemv, vec_dot_*_q8_1, GEMV_Q*_K macros
@@ -18,12 +18,11 @@ namespace cuda {
 //   Top-K via sequential selection (small K, small n_expert).
 
 __global__ void moe_router_kernel(
-    const float* __restrict__ logits,     // [seq_len, n_expert]
-    int* __restrict__ expert_indices,     // [seq_len, n_expert_used] (output)
-    float* __restrict__ expert_weights,   // [seq_len, n_expert_used] (output)
-    float* __restrict__ softmax_buf,      // [seq_len * n_expert] temporary
-    int n_expert, int n_expert_used, int seq_len)
-{
+    const float* __restrict__ logits,    // [seq_len, n_expert]
+    int* __restrict__ expert_indices,    // [seq_len, n_expert_used] (output)
+    float* __restrict__ expert_weights,  // [seq_len, n_expert_used] (output)
+    float* __restrict__ softmax_buf,     // [seq_len * n_expert] temporary
+    int n_expert, int n_expert_used, int seq_len) {
     // Process one token per block
     int s = blockIdx.x;
     int tid = threadIdx.x;
@@ -48,7 +47,8 @@ __global__ void moe_router_kernel(
     for (int offset = 16; offset > 0; offset >>= 1) {
         my_val = fmaxf(my_val, __shfl_down_sync(0xFFFFFFFF, my_val, offset));
     }
-    if (tid == 0) s_max_val = my_val;
+    if (tid == 0)
+        s_max_val = my_val;
     __syncthreads();
 
     // Exp + sum
@@ -61,7 +61,8 @@ __global__ void moe_router_kernel(
     for (int offset = 16; offset > 0; offset >>= 1) {
         my_exp += __shfl_down_sync(0xFFFFFFFF, my_exp, offset);
     }
-    if (tid == 0) s_inv_sum = 1.0f / (my_exp + 1e-8f);
+    if (tid == 0)
+        s_inv_sum = 1.0f / (my_exp + 1e-8f);
     __syncthreads();
 
     if (tid < n) {
@@ -91,9 +92,13 @@ __global__ void moe_router_kernel(
         int best = -1;
         float bv = -1.0f;
         for (int e = tid; e < n; e += blockDim.x) {
-            if (s_used[e]) continue;
+            if (s_used[e])
+                continue;
             const float v = s_scores[e];
-            if (v > bv) { bv = v; best = e; }
+            if (v > bv) {
+                bv = v;
+                best = e;
+            }
         }
         for (int off = 16; off > 0; off >>= 1) {
             const float ov = __shfl_down_sync(0xFFFFFFFFu, bv, off);
@@ -103,7 +108,10 @@ __global__ void moe_router_kernel(
                 best = oi;
             }
         }
-        if (lane == 0) { s_warp_val[warp] = bv; s_warp_idx[warp] = best; }
+        if (lane == 0) {
+            s_warp_val[warp] = bv;
+            s_warp_idx[warp] = best;
+        }
         __syncthreads();
         if (tid == 0) {
             float fb = -1.0f;
@@ -111,9 +119,13 @@ __global__ void moe_router_kernel(
             for (int w = 0; w < nwarps; ++w) {
                 const float v = s_warp_val[w];
                 const int i = s_warp_idx[w];
-                if (v > fb || (v == fb && i >= 0 && (fi < 0 || i < fi))) { fb = v; fi = i; }
+                if (v > fb || (v == fb && i >= 0 && (fi < 0 || i < fi))) {
+                    fb = v;
+                    fi = i;
+                }
             }
-            if (fi < 0) fi = 0;  // unreachable: every score is finite
+            if (fi < 0)
+                fi = 0;  // unreachable: every score is finite
             s_indices[k] = fi;
             s_weights[k] = fb;
             s_used[fi] = 1;
@@ -124,22 +136,20 @@ __global__ void moe_router_kernel(
     }
 
     // Stage 3: renormalize top-K weights
-    if (tid < n_expert_used) s_weights[tid] *= s_inv_topk;
+    if (tid < n_expert_used)
+        s_weights[tid] *= s_inv_topk;
 }
 
-void launch_moe_router(
-    const float* logits, int* expert_indices, float* expert_weights,
-    float* softmax_buf, int n_expert, int n_expert_used, int seq_len,
-    cudaStream_t stream)
-{
+void launch_moe_router(const float* logits, int* expert_indices, float* expert_weights,
+                       float* softmax_buf, int n_expert, int n_expert_used, int seq_len,
+                       cudaStream_t stream) {
     stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     // Whole warps only: the top-K block reduction shuffles full masks, so a
     // partial last warp would shuffle lanes that never launched.
     const int threads = min(((max(n_expert, 32) + 31) / 32) * 32, 256);
     const size_t smem = (size_t)n_expert * (sizeof(float) + 1);
     moe_router_kernel<<<seq_len, threads, smem, stream>>>(
-        logits, expert_indices, expert_weights, softmax_buf,
-        n_expert, n_expert_used, seq_len);
+        logits, expert_indices, expert_weights, softmax_buf, n_expert, n_expert_used, seq_len);
 }
 
 // ============================================================================
@@ -150,19 +160,17 @@ void launch_moe_router(
 //   sel[e]   = bias ? probs[e] + bias[e] : probs[e]
 //   分组 mask: 组分 = 组内 sel 的 top1+top2, 保留 top n_group_used 组,
 //              其余专家 sel = -FLT_MAX
-//   top-k: sel 降序 (平局取小 index, 顺序扫描严格 > 即保持); 
+//   top-k: sel 降序 (平局取小 index, 顺序扫描严格 > 即保持);
 //   w[k]   = norm_w ? probs[idx[k]] / max(topk_sum, 6.103515625e-5) : probs[idx[k]],
 //          再乘 w_scale (仅当 w_scale 不为 0/1)。
 // 每 token 一个 block; n_expert <= 256。消掉每层 ensure_cpu(router_logits)
 // 的同步 D2H 管线排空 (decode 每步 23 次)。
 __global__ void moe_router_sigmoid_kernel(
-    const float* __restrict__ logits,       // [seq_len, n_expert]
-    const float* __restrict__ bias,         // [n_expert] 或 nullptr
-    int* __restrict__ expert_indices,       // [seq_len, n_expert_used]
-    float* __restrict__ expert_weights,     // [seq_len, n_expert_used]
-    int n_expert, int n_expert_used, int n_group, int n_group_used,
-    int norm_w, float w_scale)
-{
+    const float* __restrict__ logits,    // [seq_len, n_expert]
+    const float* __restrict__ bias,      // [n_expert] 或 nullptr
+    int* __restrict__ expert_indices,    // [seq_len, n_expert_used]
+    float* __restrict__ expert_weights,  // [seq_len, n_expert_used]
+    int n_expert, int n_expert_used, int n_group, int n_group_used, int norm_w, float w_scale) {
     __shared__ float s_probs[256];
     __shared__ float s_sel[256];
     __shared__ float s_group[256];
@@ -189,8 +197,12 @@ __global__ void moe_router_sigmoid_kernel(
             float top1 = -FLT_MAX, top2 = -FLT_MAX;
             for (int j = 0; j < n_per_group; ++j) {
                 const float v = s_sel[tid * n_per_group + j];
-                if (v > top1) { top2 = top1; top1 = v; }
-                else if (v > top2) { top2 = v; }
+                if (v > top1) {
+                    top2 = top1;
+                    top1 = v;
+                } else if (v > top2) {
+                    top2 = v;
+                }
             }
             s_group[tid] = top1 + top2;
             s_keep[tid] = 0;
@@ -201,11 +213,15 @@ __global__ void moe_router_sigmoid_kernel(
                 int best = -1;
                 float bv = -FLT_MAX;
                 for (int g = 0; g < n_group; ++g)
-                    if (!s_keep[g] && s_group[g] > bv) { bv = s_group[g]; best = g; }
+                    if (!s_keep[g] && s_group[g] > bv) {
+                        bv = s_group[g];
+                        best = g;
+                    }
                 s_keep[best] = 1;
             }
             for (int e = 0; e < n; ++e)
-                if (!s_keep[e / n_per_group]) s_sel[e] = -FLT_MAX;
+                if (!s_keep[e / n_per_group])
+                    s_sel[e] = -FLT_MAX;
         }
         __syncthreads();
     }
@@ -219,7 +235,10 @@ __global__ void moe_router_sigmoid_kernel(
             int best = -1;
             float bv = -FLT_MAX;
             for (int e = 0; e < n; ++e)
-                if (!s_used[e] && s_sel[e] > bv) { bv = s_sel[e]; best = e; }
+                if (!s_used[e] && s_sel[e] > bv) {
+                    bv = s_sel[e];
+                    best = e;
+                }
             s_used[best] = 1;
             s_idx[k] = best;
             s_w[k] = s_probs[best];
@@ -228,24 +247,23 @@ __global__ void moe_router_sigmoid_kernel(
         const float denom = norm_w ? fmaxf(topk_sum, 6.103515625e-5f) : 1.0f;
         for (int k = 0; k < n_expert_used; ++k) {
             float w = norm_w ? s_w[k] / denom : s_w[k];
-            if (w_scale != 0.0f && w_scale != 1.0f) w *= w_scale;
+            if (w_scale != 0.0f && w_scale != 1.0f)
+                w *= w_scale;
             s_w[k] = w;
         }
     }
 }
 
-void launch_moe_router_sigmoid(
-    const float* logits, const float* bias, int* expert_indices, float* expert_weights,
-    int n_expert, int n_expert_used, int n_group, int n_group_used,
-    int norm_w, float w_scale, int seq_len, cudaStream_t stream)
-{
+void launch_moe_router_sigmoid(const float* logits, const float* bias, int* expert_indices,
+                               float* expert_weights, int n_expert, int n_expert_used, int n_group,
+                               int n_group_used, int norm_w, float w_scale, int seq_len,
+                               cudaStream_t stream) {
     stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     const int threads = min(n_expert, 256);
     moe_router_sigmoid_kernel<<<seq_len, threads, 0, stream>>>(
-        logits, bias, expert_indices, expert_weights,
-        n_expert, n_expert_used, n_group, n_group_used, norm_w, w_scale);
+        logits, bias, expert_indices, expert_weights, n_expert, n_expert_used, n_group,
+        n_group_used, norm_w, w_scale);
 }
-
 
 // ============================================================================
 // MoE Router Scaling Kernel — pre-norm + inv_sqrt + element-wise scale
@@ -253,11 +271,10 @@ void launch_moe_router_sigmoid(
 // Applies: x = rms_norm(x, ones, eps) * (1/sqrt(hidden_dim)) * scale_per_dim
 
 __global__ void moe_router_scale_kernel(
-    const float* __restrict__ x,            // [seq_len, hidden_dim]
-    const float* __restrict__ scale,         // [hidden_dim] per-dim scale (ffn_gate_inp_s)
-    float* __restrict__ out,                 // [seq_len, hidden_dim] (output)
-    int hidden_dim, float inv_sqrt, float eps, int seq_len)
-{
+    const float* __restrict__ x,      // [seq_len, hidden_dim]
+    const float* __restrict__ scale,  // [hidden_dim] per-dim scale (ffn_gate_inp_s)
+    float* __restrict__ out,          // [seq_len, hidden_dim] (output)
+    int hidden_dim, float inv_sqrt, float eps, int seq_len) {
     int s = blockIdx.x;  // One block per token
     int tid = threadIdx.x;
 
@@ -285,15 +302,12 @@ __global__ void moe_router_scale_kernel(
     }
 }
 
-void launch_moe_router_scale(
-    const float* x, const float* scale, float* out,
-    int hidden_dim, float inv_sqrt, float eps, int seq_len,
-    cudaStream_t stream)
-{
+void launch_moe_router_scale(const float* x, const float* scale, float* out, int hidden_dim,
+                             float inv_sqrt, float eps, int seq_len, cudaStream_t stream) {
     stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     int threads = min(hidden_dim, 1024);
-    moe_router_scale_kernel<<<seq_len, threads, 0, stream>>>(
-        x, scale, out, hidden_dim, inv_sqrt, eps, seq_len);
+    moe_router_scale_kernel<<<seq_len, threads, 0, stream>>>(x, scale, out, hidden_dim, inv_sqrt,
+                                                             eps, seq_len);
 }
 
 // ============================================================================
@@ -316,9 +330,8 @@ void launch_moe_router_scale(
 // -127/max, RNE rounding. Handles the leading n_tokens dimension so the MoE
 // path can quantize the whole batch once and reuse it across every routed
 // expert (they share the activation).
-__global__ void quantize_q8_1_batch_kernel(
-    const float* __restrict__ x, block_q8_1_gemv* __restrict__ q8, int K, int n_tokens)
-{
+__global__ void quantize_q8_1_batch_kernel(const float* __restrict__ x,
+                                           block_q8_1_gemv* __restrict__ q8, int K, int n_tokens) {
     int groups_per_row = (K + 255) / 256;
     // Per-token block stride MUST match the consumers' num_q8_blocks =
     // (K + 31) / 32 (launch_moe_expert_{gateup,down}_slots). ceil(K/256)*8
@@ -328,7 +341,8 @@ __global__ void quantize_q8_1_batch_kernel(
     // activation block and the writes ran past the end of the scratch buffer.
     int blocks_per_row = (K + 31) / 32;
     int bi = blockIdx.x * blockDim.x + threadIdx.x;
-    if (bi >= n_tokens * groups_per_row) return;
+    if (bi >= n_tokens * groups_per_row)
+        return;
 
     int tok = bi / groups_per_row;
     int g = bi - tok * groups_per_row;
@@ -387,28 +401,24 @@ __global__ void quantize_q8_1_batch_kernel(
 
 // Per (expert row, weight block) Q8_1 dot product. Specialized per DT.
 template <DataType DT>
-__device__ __forceinline__ float moe_dot_q8_1(
-    const uint8_t* __restrict__ row_ptr, int bi,
-    const block_q8_1_gemv* __restrict__ x_q8_token);
+__device__ __forceinline__ float moe_dot_q8_1(const uint8_t* __restrict__ row_ptr, int bi,
+                                              const block_q8_1_gemv* __restrict__ x_q8_token);
 
 template <>
 __device__ __forceinline__ float moe_dot_q8_1<DataType::Q4_0>(
-    const uint8_t* __restrict__ row_ptr, int bi,
-    const block_q8_1_gemv* __restrict__ x_q8_token) {
+    const uint8_t* __restrict__ row_ptr, int bi, const block_q8_1_gemv* __restrict__ x_q8_token) {
     return vec_dot_q4_0_q8_1(row_ptr + (size_t)bi * 18, x_q8_token + bi);
 }
 
 template <>
 __device__ __forceinline__ float moe_dot_q8_1<DataType::Q8_0>(
-    const uint8_t* __restrict__ row_ptr, int bi,
-    const block_q8_1_gemv* __restrict__ x_q8_token) {
+    const uint8_t* __restrict__ row_ptr, int bi, const block_q8_1_gemv* __restrict__ x_q8_token) {
     return vec_dot_q8_0_q8_1(row_ptr + (size_t)bi * 34, x_q8_token + bi);
 }
 
 template <>
 __device__ __forceinline__ float moe_dot_q8_1<DataType::Q4_K>(
-    const uint8_t* __restrict__ row_ptr, int bi,
-    const block_q8_1_gemv* __restrict__ x_q8_token) {
+    const uint8_t* __restrict__ row_ptr, int bi, const block_q8_1_gemv* __restrict__ x_q8_token) {
     constexpr int q8_stride = GEMV_QR4_K * GEMV_QI4_K / GEMV_QI8_1;  // 8
     float sum = 0.0f;
     const block_q8_1_gemv* row_q8 = x_q8_token + (size_t)bi * q8_stride;
@@ -419,8 +429,7 @@ __device__ __forceinline__ float moe_dot_q8_1<DataType::Q4_K>(
 
 template <>
 __device__ __forceinline__ float moe_dot_q8_1<DataType::Q5_K>(
-    const uint8_t* __restrict__ row_ptr, int bi,
-    const block_q8_1_gemv* __restrict__ x_q8_token) {
+    const uint8_t* __restrict__ row_ptr, int bi, const block_q8_1_gemv* __restrict__ x_q8_token) {
     constexpr int q8_stride = GEMV_QR5_K * GEMV_QI5_K / GEMV_QI8_1;  // 8
     float sum = 0.0f;
     const block_q8_1_gemv* row_q8 = x_q8_token + (size_t)bi * q8_stride;
@@ -431,8 +440,7 @@ __device__ __forceinline__ float moe_dot_q8_1<DataType::Q5_K>(
 
 template <>
 __device__ __forceinline__ float moe_dot_q8_1<DataType::Q6_K>(
-    const uint8_t* __restrict__ row_ptr, int bi,
-    const block_q8_1_gemv* __restrict__ x_q8_token) {
+    const uint8_t* __restrict__ row_ptr, int bi, const block_q8_1_gemv* __restrict__ x_q8_token) {
     constexpr int q8_stride = GEMV_QR6_K * GEMV_QI6_K / GEMV_QI8_1;  // 8
     float sum = 0.0f;
     const block_q8_1_gemv* row_q8 = x_q8_token + (size_t)bi * q8_stride;
@@ -443,8 +451,7 @@ __device__ __forceinline__ float moe_dot_q8_1<DataType::Q6_K>(
 
 template <>
 __device__ __forceinline__ float moe_dot_q8_1<DataType::Q5_0>(
-    const uint8_t* __restrict__ row_ptr, int bi,
-    const block_q8_1_gemv* __restrict__ x_q8_token) {
+    const uint8_t* __restrict__ row_ptr, int bi, const block_q8_1_gemv* __restrict__ x_q8_token) {
     // Q5_0 block = 32 elements/22 bytes, 1:1 with a single Q8_1 block.
     return vec_dot_q5_0_q8_1(row_ptr + (size_t)bi * 22, x_q8_token + bi);
 }
@@ -455,8 +462,7 @@ __device__ __forceinline__ float moe_dot_q8_1<DataType::Q5_0>(
 // 注意绝不能用 MMQ 块大小。ensure_iq_moe_tables() 已在对应 launcher 顶部调用。
 template <>
 __device__ __forceinline__ float moe_dot_q8_1<DataType::IQ4_NL>(
-    const uint8_t* __restrict__ row_ptr, int bi,
-    const block_q8_1_gemv* __restrict__ x_q8_token) {
+    const uint8_t* __restrict__ row_ptr, int bi, const block_q8_1_gemv* __restrict__ x_q8_token) {
     return vec_dot_iq4_nl_q8_1(row_ptr + (size_t)bi * 18, x_q8_token + bi);
 }
 
@@ -466,8 +472,7 @@ __device__ __forceinline__ float moe_dot_q8_1<DataType::IQ4_NL>(
 // signed sum of the Q8_1 activations -- no FP32 weight materialization.
 template <>
 __device__ __forceinline__ float moe_dot_q8_1<DataType::TQ1_0>(
-    const uint8_t* __restrict__ row_ptr, int bi,
-    const block_q8_1_gemv* __restrict__ x_row) {
+    const uint8_t* __restrict__ row_ptr, int bi, const block_q8_1_gemv* __restrict__ x_row) {
     constexpr int BS = 54;
     const int kPow3[6] = {1, 3, 9, 27, 81, 243};
     const uint8_t* blk = row_ptr + (size_t)bi * BS;
@@ -512,15 +517,18 @@ __device__ __forceinline__ float moe_dot_q8_1<DataType::TQ1_0>(
 // and rejected: every lane then needs its own runtime (j -> byte/level)
 // mapping, which diverges and loses the constant folding.
 template <int NBLK>
-__global__ void moe_gateup_tq1_rows_kernel(
-    const block_q8_1_gemv* __restrict__ x_q8, const uint8_t* __restrict__ q_gate,
-    const uint8_t* __restrict__ q_up, float* __restrict__ out_gate,
-    float* __restrict__ out_up, const int* __restrict__ expert_indices, int N, int n_expert_used,
-    int n_tokens, int num_q8_blocks, int rows_per_block) {
+__global__ void moe_gateup_tq1_rows_kernel(const block_q8_1_gemv* __restrict__ x_q8,
+                                           const uint8_t* __restrict__ q_gate,
+                                           const uint8_t* __restrict__ q_up,
+                                           float* __restrict__ out_gate, float* __restrict__ out_up,
+                                           const int* __restrict__ expert_indices, int N,
+                                           int n_expert_used, int n_tokens, int num_q8_blocks,
+                                           int rows_per_block) {
     constexpr int BS = 54;
     const int slot = blockIdx.x;
     const int chunk = blockIdx.y;
-    if (slot >= n_tokens * n_expert_used) return;
+    if (slot >= n_tokens * n_expert_used)
+        return;
 
     const int token = slot / n_expert_used;
     const int expert = expert_indices[slot];
@@ -553,15 +561,18 @@ __global__ void moe_gateup_tq1_rows_kernel(
 }
 
 template <int NBLK>
-__global__ void moe_down_tq1_rows_kernel(
-    const block_q8_1_gemv* __restrict__ x_q8, const uint8_t* __restrict__ q_down,
-    float* __restrict__ out, const int* __restrict__ expert_indices,
-    const float* __restrict__ expert_weights, int N, int n_expert_used, int n_tokens,
-    int num_q8_blocks, int rows_per_block) {
+__global__ void moe_down_tq1_rows_kernel(const block_q8_1_gemv* __restrict__ x_q8,
+                                         const uint8_t* __restrict__ q_down,
+                                         float* __restrict__ out,
+                                         const int* __restrict__ expert_indices,
+                                         const float* __restrict__ expert_weights, int N,
+                                         int n_expert_used, int n_tokens, int num_q8_blocks,
+                                         int rows_per_block) {
     constexpr int BS = 54;
     const int token = blockIdx.x;
     const int chunk = blockIdx.y;
-    if (token >= n_tokens) return;
+    if (token >= n_tokens)
+        return;
 
     constexpr int RPW = 32 / NBLK;
     const int lane = threadIdx.x & 31;
@@ -583,10 +594,13 @@ __global__ void moe_down_tq1_rows_kernel(
         const block_q8_1_gemv* x_slot = x_q8 + (size_t)slot * num_q8_blocks;
         float s = moe_dot_q8_1<DataType::TQ1_0>(row_ptr, blk, x_slot);
 #pragma unroll
-        for (int o = NBLK / 2; o > 0; o >>= 1) s += __shfl_down_sync(rmask, s, o, NBLK);
-        if (blk == 0) acc += expert_weights[slot] * s;
+        for (int o = NBLK / 2; o > 0; o >>= 1)
+            s += __shfl_down_sync(rmask, s, o, NBLK);
+        if (blk == 0)
+            acc += expert_weights[slot] * s;
     }
-    if (active && blk == 0) out[(size_t)token * N + row] = acc;
+    if (active && blk == 0)
+        out[(size_t)token * N + row] = acc;
 }
 
 // Row packing needs a power-of-two block count; anything else (or > 32
@@ -596,10 +610,10 @@ static inline bool tq1_rows_ok(int nblk) {
 }
 
 template <int NBLK>
-static void launch_gateup_tq1_rows(const block_q8_1_gemv* x_q8, const uint8_t* g,
-                                   const uint8_t* u, float* og, float* ou, const int* indices,
-                                   int N, int n_expert_used, int n_tokens, int num_q8_blocks,
-                                   int slots, int warps, cudaStream_t stream) {
+static void launch_gateup_tq1_rows(const block_q8_1_gemv* x_q8, const uint8_t* g, const uint8_t* u,
+                                   float* og, float* ou, const int* indices, int N,
+                                   int n_expert_used, int n_tokens, int num_q8_blocks, int slots,
+                                   int warps, cudaStream_t stream) {
     const int rpb = (32 / NBLK) * warps;
     const int chunks = (N + rpb - 1) / rpb;
     dim3 grid(slots, chunks);
@@ -609,9 +623,9 @@ static void launch_gateup_tq1_rows(const block_q8_1_gemv* x_q8, const uint8_t* g
 
 template <int NBLK>
 static void launch_down_tq1_rows(const block_q8_1_gemv* x_q8, const uint8_t* w, float* out,
-                                 const int* indices, const float* weights, int N,
-                                 int n_expert_used, int n_tokens, int num_q8_blocks, int tokens,
-                                 int warps, cudaStream_t stream) {
+                                 const int* indices, const float* weights, int N, int n_expert_used,
+                                 int n_tokens, int num_q8_blocks, int tokens, int warps,
+                                 cudaStream_t stream) {
     const int rpb = (32 / NBLK) * warps;
     const int chunks = (N + rpb - 1) / rpb;
     dim3 grid(tokens, chunks);
@@ -621,8 +635,7 @@ static void launch_down_tq1_rows(const block_q8_1_gemv* x_q8, const uint8_t* w, 
 
 template <>
 __device__ __forceinline__ float moe_dot_q8_1<DataType::IQ2_XS>(
-    const uint8_t* __restrict__ row_ptr, int bi,
-    const block_q8_1_gemv* __restrict__ x_row) {
+    const uint8_t* __restrict__ row_ptr, int bi, const block_q8_1_gemv* __restrict__ x_row) {
     constexpr int q8_stride = 8;  // 与 gemv_iq2_xs_q8_1_kernel 一致
     const block_q8_1_gemv* row_q8 = x_row + (size_t)bi * q8_stride;
     float sum = 0.0f;
@@ -633,21 +646,21 @@ __device__ __forceinline__ float moe_dot_q8_1<DataType::IQ2_XS>(
 
 template <DataType DT>
 __global__ void moe_expert_gemv_kernel(
-    const block_q8_1_gemv* __restrict__ x_q8,   // [n_tokens, K/32] pre-quantized
-    const uint8_t* __restrict__ q_w_3d,          // [N, K, n_expert] quantized
-    float* __restrict__ out,                      // [n_tokens, N] (output, pre-zeroed)
-    const int* __restrict__ expert_indices,       // [n_tokens, n_expert_used] on GPU
-    const float* __restrict__ expert_weights,     // [n_tokens, n_expert_used] on GPU
+    const block_q8_1_gemv* __restrict__ x_q8,  // [n_tokens, K/32] pre-quantized
+    const uint8_t* __restrict__ q_w_3d,        // [N, K, n_expert] quantized
+    float* __restrict__ out,                   // [n_tokens, N] (output, pre-zeroed)
+    const int* __restrict__ expert_indices,    // [n_tokens, n_expert_used] on GPU
+    const float* __restrict__ expert_weights,  // [n_tokens, n_expert_used] on GPU
     int K, int N, int n_expert, int n_expert_used, int n_tokens, int num_q8_blocks,
-    bool apply_weight)
-{
+    bool apply_weight) {
     constexpr int BE = CudaQuantTraits<DT>::block_elements;
     constexpr int BS = CudaQuantTraits<DT>::block_size;
     int num_blocks_row = (K + BE - 1) / BE;
 
     int token = blockIdx.x;
     int expert_k = blockIdx.y;
-    if (token >= n_tokens || expert_k >= n_expert_used) return;
+    if (token >= n_tokens || expert_k >= n_expert_used)
+        return;
 
     int expert_idx = expert_indices[token * n_expert_used + expert_k];
     float weight = expert_weights[token * n_expert_used + expert_k];
@@ -687,12 +700,10 @@ __global__ void moe_expert_gemv_kernel(
 }
 
 template <DataType DT>
-void launch_moe_expert_gemv(
-    const float* x, const void* q_w_3d, float* out,
-    const int* expert_indices, const float* expert_weights,
-    int K, int N, int n_expert, int n_expert_used, int n_tokens,
-    cudaStream_t stream, bool apply_weight)
-{
+void launch_moe_expert_gemv(const float* x, const void* q_w_3d, float* out,
+                            const int* expert_indices, const float* expert_weights, int K, int N,
+                            int n_expert, int n_expert_used, int n_tokens, cudaStream_t stream,
+                            bool apply_weight) {
     stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     // Phase 1-A: quantize the activation x ([n_tokens, K]) to Q8_1 ONCE. All
     // routed experts for a token share the same activation, so a single
@@ -713,27 +724,26 @@ void launch_moe_expert_gemv(
     int warps = min(max(N, 4), 32);  // 4~32 warps per block
     int threads = warps * 32;
     moe_expert_gemv_kernel<DT><<<grid, threads, 0, stream>>>(
-        x_q8, static_cast<const uint8_t*>(q_w_3d), out,
-        expert_indices, expert_weights,
-        K, N, n_expert, n_expert_used, n_tokens, num_q8_blocks, apply_weight);
+        x_q8, static_cast<const uint8_t*>(q_w_3d), out, expert_indices, expert_weights, K, N,
+        n_expert, n_expert_used, n_tokens, num_q8_blocks, apply_weight);
 }
 
 // Explicit template instantiations
-template void launch_moe_expert_gemv<DataType::Q4_0>(
-    const float*, const void*, float*, const int*, const float*,
-    int, int, int, int, int, cudaStream_t, bool);
-template void launch_moe_expert_gemv<DataType::Q4_K>(
-    const float*, const void*, float*, const int*, const float*,
-    int, int, int, int, int, cudaStream_t, bool);
-template void launch_moe_expert_gemv<DataType::Q5_0>(
-    const float*, const void*, float*, const int*, const float*,
-    int, int, int, int, int, cudaStream_t, bool);
-template void launch_moe_expert_gemv<DataType::Q6_K>(
-    const float*, const void*, float*, const int*, const float*,
-    int, int, int, int, int, cudaStream_t, bool);
-template void launch_moe_expert_gemv<DataType::Q8_0>(
-    const float*, const void*, float*, const int*, const float*,
-    int, int, int, int, int, cudaStream_t, bool);
+template void launch_moe_expert_gemv<DataType::Q4_0>(const float*, const void*, float*, const int*,
+                                                     const float*, int, int, int, int, int,
+                                                     cudaStream_t, bool);
+template void launch_moe_expert_gemv<DataType::Q4_K>(const float*, const void*, float*, const int*,
+                                                     const float*, int, int, int, int, int,
+                                                     cudaStream_t, bool);
+template void launch_moe_expert_gemv<DataType::Q5_0>(const float*, const void*, float*, const int*,
+                                                     const float*, int, int, int, int, int,
+                                                     cudaStream_t, bool);
+template void launch_moe_expert_gemv<DataType::Q6_K>(const float*, const void*, float*, const int*,
+                                                     const float*, int, int, int, int, int,
+                                                     cudaStream_t, bool);
+template void launch_moe_expert_gemv<DataType::Q8_0>(const float*, const void*, float*, const int*,
+                                                     const float*, int, int, int, int, int,
+                                                     cudaStream_t, bool);
 
 // ============================================================================
 // Slot-Indexed Fused MoE GEMV — per-expert activation semantics
@@ -878,30 +888,27 @@ __global__ void moe_expert_down_slots_kernel(
 template <DataType DT>
 void launch_moe_expert_gateup_slots(const float* x, const void* q_gate, const void* q_up,
                                     float* out_gate, float* out_up, const int* expert_indices,
-                                    int K, int N, int n_expert, int n_expert_used,
-                                    int n_tokens, cudaStream_t stream);
+                                    int K, int N, int n_expert, int n_expert_used, int n_tokens,
+                                    cudaStream_t stream);
 
 template <DataType DT, int LANES>
 __global__ void moe_expert_gateup_slots_rp_kernel(
-    const block_q8_1_gemv* __restrict__ x_q8,
-    const uint8_t* __restrict__ q_gate, const uint8_t* __restrict__ q_up,
-    float* __restrict__ out_gate, float* __restrict__ out_up,
-    const int* __restrict__ expert_indices, int nb, int N, int num_q8_blocks,
-    int n_expert_used) {
+    const block_q8_1_gemv* __restrict__ x_q8, const uint8_t* __restrict__ q_gate,
+    const uint8_t* __restrict__ q_up, float* __restrict__ out_gate, float* __restrict__ out_up,
+    const int* __restrict__ expert_indices, int nb, int N, int num_q8_blocks, int n_expert_used) {
     constexpr int BS = CudaQuantTraits<DT>::block_size;
     const int slot = blockIdx.x;
     const int rows_per_block = blockDim.x / LANES;
     const int lg = threadIdx.x % LANES;
     const int row = blockIdx.y * rows_per_block + threadIdx.x / LANES;
-    if (row >= N) return;
+    if (row >= N)
+        return;
 
     const int token = slot / n_expert_used;
     const int expert = expert_indices[slot];
     const block_q8_1_gemv* x_row = x_q8 + (size_t)token * num_q8_blocks;
-    const uint8_t* g_row =
-        q_gate + (size_t)expert * N * nb * BS + (size_t)row * nb * BS;
-    const uint8_t* u_row =
-        q_up + (size_t)expert * N * nb * BS + (size_t)row * nb * BS;
+    const uint8_t* g_row = q_gate + (size_t)expert * N * nb * BS + (size_t)row * nb * BS;
+    const uint8_t* u_row = q_up + (size_t)expert * N * nb * BS + (size_t)row * nb * BS;
 
     float sg = 0.0f, su = 0.0f;
     if (lg < nb) {
@@ -920,10 +927,10 @@ __global__ void moe_expert_gateup_slots_rp_kernel(
 }
 
 template <DataType DT, int LANES>
-static void launch_gateup_slots_rp(const block_q8_1_gemv* x_q8, const uint8_t* g,
-                                   const uint8_t* u, float* og, float* ou, const int* idx,
-                                   int nb, int N, int n_expert_used, int n_tokens,
-                                   int num_q8_blocks, cudaStream_t stream) {
+static void launch_gateup_slots_rp(const block_q8_1_gemv* x_q8, const uint8_t* g, const uint8_t* u,
+                                   float* og, float* ou, const int* idx, int nb, int N,
+                                   int n_expert_used, int n_tokens, int num_q8_blocks,
+                                   cudaStream_t stream) {
     const int threads = 256;
     const int rows_per_block = threads / LANES;
     dim3 grid(n_tokens * n_expert_used, (N + rows_per_block - 1) / rows_per_block);
@@ -933,16 +940,16 @@ static void launch_gateup_slots_rp(const block_q8_1_gemv* x_q8, const uint8_t* g
 
 template <DataType DT>
 void launch_moe_expert_gateup_slots_rp(const float* x, const void* q_gate, const void* q_up,
-                                       float* out_gate, float* out_up,
-                                       const int* expert_indices, int K, int N, int n_expert,
-                                       int n_expert_used, int n_tokens, cudaStream_t stream) {
+                                       float* out_gate, float* out_up, const int* expert_indices,
+                                       int K, int N, int n_expert, int n_expert_used, int n_tokens,
+                                       cudaStream_t stream) {
     stream = ::forge::cuda::route(stream);
-    const int nb = (K + CudaQuantTraits<DT>::block_elements - 1) /
-                   CudaQuantTraits<DT>::block_elements;
+    const int nb =
+        (K + CudaQuantTraits<DT>::block_elements - 1) / CudaQuantTraits<DT>::block_elements;
     if (nb > 8) {
         // 块数太多时行并行会把 x 的复用打散, 退回通用 slot 内核。
-        launch_moe_expert_gateup_slots<DT>(x, q_gate, q_up, out_gate, out_up, expert_indices, K,
-                                           N, n_expert, n_expert_used, n_tokens, stream);
+        launch_moe_expert_gateup_slots<DT>(x, q_gate, q_up, out_gate, out_up, expert_indices, K, N,
+                                           n_expert, n_expert_used, n_tokens, stream);
         return;
     }
     const int num_q8_blocks = (K + 31) / 32;
@@ -970,7 +977,8 @@ void launch_moe_expert_gateup_slots_rp(const float* x, const void* q_gate, const
 // 下实测慢 ~18%（41.7 vs 34.3 ms/tok，Phi-mini-MoE）；8 又偏碎（35.8）。
 static inline int moe_slots_rows_per_block_env() {
     const char* e = getenv("FORGE_MOE_SLOTS_RPB");
-    if (!e) return 32;
+    if (!e)
+        return 32;
     int v = atoi(e);
     return v > 0 ? v : 32;
 }
@@ -981,7 +989,8 @@ void launch_moe_expert_gateup_slots(const float* x, const void* q_gate, const vo
                                     int K, int N, int n_expert, int n_expert_used, int n_tokens,
                                     cudaStream_t stream) {
     stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
-    if (DT == DataType::IQ2_XS || DT == DataType::IQ4_NL) ensure_iq_moe_tables();
+    if (DT == DataType::IQ2_XS || DT == DataType::IQ4_NL)
+        ensure_iq_moe_tables();
     // x 只需量化一次: 同一 token 的所有 slot 共享激活。
     int num_q8_blocks = (K + 31) / 32;
     size_t q8_bytes = (size_t)n_tokens * num_q8_blocks * sizeof(block_q8_1_gemv);
@@ -1006,18 +1015,30 @@ void launch_moe_expert_gateup_slots(const float* x, const void* q_gate, const vo
             const auto* g = static_cast<const uint8_t*>(q_gate);
             const auto* u = static_cast<const uint8_t*>(q_up);
             const int slots = n_tokens * n_expert_used;
-#define FORGE_LAUNCH_GATEUP_TQ1(NB)                                                        \
-    launch_gateup_tq1_rows<NB>(x_q8, g, u, out_gate, out_up, expert_indices, N,            \
-                               n_expert_used, n_tokens, num_q8_blocks, slots,              \
-                               warps_per_block, stream)
+#define FORGE_LAUNCH_GATEUP_TQ1(NB)                                                            \
+    launch_gateup_tq1_rows<NB>(x_q8, g, u, out_gate, out_up, expert_indices, N, n_expert_used, \
+                               n_tokens, num_q8_blocks, slots, warps_per_block, stream)
             switch (nblk) {
-            case 1: FORGE_LAUNCH_GATEUP_TQ1(1); break;
-            case 2: FORGE_LAUNCH_GATEUP_TQ1(2); break;
-            case 4: FORGE_LAUNCH_GATEUP_TQ1(4); break;
-            case 8: FORGE_LAUNCH_GATEUP_TQ1(8); break;
-            case 16: FORGE_LAUNCH_GATEUP_TQ1(16); break;
-            case 32: FORGE_LAUNCH_GATEUP_TQ1(32); break;
-            default: break;
+            case 1:
+                FORGE_LAUNCH_GATEUP_TQ1(1);
+                break;
+            case 2:
+                FORGE_LAUNCH_GATEUP_TQ1(2);
+                break;
+            case 4:
+                FORGE_LAUNCH_GATEUP_TQ1(4);
+                break;
+            case 8:
+                FORGE_LAUNCH_GATEUP_TQ1(8);
+                break;
+            case 16:
+                FORGE_LAUNCH_GATEUP_TQ1(16);
+                break;
+            case 32:
+                FORGE_LAUNCH_GATEUP_TQ1(32);
+                break;
+            default:
+                break;
             }
 #undef FORGE_LAUNCH_GATEUP_TQ1
             return;
@@ -1035,7 +1056,8 @@ void launch_moe_expert_down_slots(const float* x, const void* q_down, float* out
                                   int N, int n_expert, int n_expert_used, int n_tokens,
                                   cudaStream_t stream) {
     stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
-    if (DT == DataType::IQ2_XS || DT == DataType::IQ4_NL) ensure_iq_moe_tables();
+    if (DT == DataType::IQ2_XS || DT == DataType::IQ4_NL)
+        ensure_iq_moe_tables();
     // 这里的 x 是 gated [n_tokens*n_expert_used, K]: 每个 slot 一行, 需整批量化。
     int num_q8_blocks = (K + 31) / 32;
     int n_rows = n_tokens * n_expert_used;
@@ -1058,18 +1080,30 @@ void launch_moe_expert_down_slots(const float* x, const void* q_down, float* out
         const int nblk = (K + 255) / 256;
         if (tq1_rows_ok(nblk)) {
             const auto* w = static_cast<const uint8_t*>(q_down);
-#define FORGE_LAUNCH_DOWN_TQ1(NB)                                                          \
-    launch_down_tq1_rows<NB>(x_q8, w, out, expert_indices, expert_weights, N,              \
-                             n_expert_used, n_tokens, num_q8_blocks, n_tokens,             \
-                             warps_per_block, stream)
+#define FORGE_LAUNCH_DOWN_TQ1(NB)                                                            \
+    launch_down_tq1_rows<NB>(x_q8, w, out, expert_indices, expert_weights, N, n_expert_used, \
+                             n_tokens, num_q8_blocks, n_tokens, warps_per_block, stream)
             switch (nblk) {
-            case 1: FORGE_LAUNCH_DOWN_TQ1(1); break;
-            case 2: FORGE_LAUNCH_DOWN_TQ1(2); break;
-            case 4: FORGE_LAUNCH_DOWN_TQ1(4); break;
-            case 8: FORGE_LAUNCH_DOWN_TQ1(8); break;
-            case 16: FORGE_LAUNCH_DOWN_TQ1(16); break;
-            case 32: FORGE_LAUNCH_DOWN_TQ1(32); break;
-            default: break;
+            case 1:
+                FORGE_LAUNCH_DOWN_TQ1(1);
+                break;
+            case 2:
+                FORGE_LAUNCH_DOWN_TQ1(2);
+                break;
+            case 4:
+                FORGE_LAUNCH_DOWN_TQ1(4);
+                break;
+            case 8:
+                FORGE_LAUNCH_DOWN_TQ1(8);
+                break;
+            case 16:
+                FORGE_LAUNCH_DOWN_TQ1(16);
+                break;
+            case 32:
+                FORGE_LAUNCH_DOWN_TQ1(32);
+                break;
+            default:
+                break;
             }
 #undef FORGE_LAUNCH_DOWN_TQ1
             return;
@@ -1087,12 +1121,11 @@ void launch_moe_expert_down_slots(const float* x, const void* q_down, float* out
 // split over (slot, row), so every lane does one dot and there are 3x more
 // resident warps. Per-slot partials are reduced in a second tiny kernel.
 template <DataType DT>
-__global__ void moe_expert_down_slots_v3_kernel(
-    const block_q8_1_gemv* __restrict__ x_q8,
-    const uint8_t* __restrict__ q_down,
-    float* __restrict__ part,
-    const int* __restrict__ expert_indices,
-    int K, int N, int num_q8_blocks, int n_expert_used) {
+__global__ void moe_expert_down_slots_v3_kernel(const block_q8_1_gemv* __restrict__ x_q8,
+                                                const uint8_t* __restrict__ q_down,
+                                                float* __restrict__ part,
+                                                const int* __restrict__ expert_indices, int K,
+                                                int N, int num_q8_blocks, int n_expert_used) {
     constexpr int BE = CudaQuantTraits<DT>::block_elements;
     constexpr int BS = CudaQuantTraits<DT>::block_size;
     const int nb = (K + BE - 1) / BE;
@@ -1104,18 +1137,22 @@ __global__ void moe_expert_down_slots_v3_kernel(
         int expert = expert_indices[slot];
         const uint8_t* d_row = q_down + (size_t)expert * N * nb * BS + (size_t)row * nb * BS;
         const block_q8_1_gemv* x_slot = x_q8 + (size_t)slot * num_q8_blocks;
-        if (bi < nb) sum = moe_dot_q8_1<DT>(d_row, bi, x_slot);
+        if (bi < nb)
+            sum = moe_dot_q8_1<DT>(d_row, bi, x_slot);
     }
     sum += __shfl_down_sync(0xffffffffu, sum, 1);
     sum += __shfl_down_sync(0xffffffffu, sum, 2);
-    if (bi == 0 && row < N) part[(size_t)slot * N + row] = sum;
+    if (bi == 0 && row < N)
+        part[(size_t)slot * N + row] = sum;
 }
 
 __global__ void moe_down_slots_reduce_kernel(const float* __restrict__ part,
-    const float* __restrict__ weights, float* __restrict__ out, int N, int n_expert_used,
-    int total) {
+                                             const float* __restrict__ weights,
+                                             float* __restrict__ out, int N, int n_expert_used,
+                                             int total) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= total) return;
+    if (idx >= total)
+        return;
     int token = idx / N;
     int row = idx - token * N;
     float acc = 0.0f;
@@ -1127,8 +1164,8 @@ __global__ void moe_down_slots_reduce_kernel(const float* __restrict__ part,
 
 template <DataType DT>
 void launch_moe_expert_down_slots_v3(const float* x, const void* q_down, float* out, float* part,
-                                     const int* expert_indices, const float* expert_weights,
-                                     int K, int N, int n_expert, int n_expert_used, int n_tokens,
+                                     const int* expert_indices, const float* expert_weights, int K,
+                                     int N, int n_expert, int n_expert_used, int n_tokens,
                                      cudaStream_t stream) {
     stream = ::forge::cuda::route(stream);
     int num_q8_blocks = (K + 31) / 32;
@@ -1141,13 +1178,13 @@ void launch_moe_expert_down_slots_v3(const float* x, const void* q_down, float* 
     quantize_q8_1_batch_kernel<<<q_groups, q_threads, 0, stream>>>(x, x_q8, K, n_rows);
 
     dim3 grid(n_rows, (N + 63) / 64);
-    moe_expert_down_slots_v3_kernel<DT><<<grid, 256, 0, stream>>>(
-        x_q8, static_cast<const uint8_t*>(q_down), part, expert_indices, K, N,
-        num_q8_blocks, n_expert_used);
+    moe_expert_down_slots_v3_kernel<DT>
+        <<<grid, 256, 0, stream>>>(x_q8, static_cast<const uint8_t*>(q_down), part, expert_indices,
+                                   K, N, num_q8_blocks, n_expert_used);
 
     int total = n_tokens * N;
-    moe_down_slots_reduce_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
-        part, expert_weights, out, N, n_expert_used, total);
+    moe_down_slots_reduce_kernel<<<(total + 255) / 256, 256, 0, stream>>>(part, expert_weights, out,
+                                                                          N, n_expert_used, total);
 }
 
 #define FORGE_INSTANTIATE_MOE_SLOTS(DT)                                                           \
@@ -1175,10 +1212,10 @@ FORGE_INSTANTIATE_MOE_SLOTS(DataType::TQ1_0)
 
 #undef FORGE_INSTANTIATE_MOE_SLOTS
 
-#define FORGE_INSTANTIATE_MOE_GATEUP_RP(DT)                                                       \
-    template void launch_moe_expert_gateup_slots_rp<DT>(                                           \
-        const float*, const void*, const void*, float*, float*, const int*, int, int, int, int,   \
-        int, cudaStream_t);
+#define FORGE_INSTANTIATE_MOE_GATEUP_RP(DT)                                                        \
+    template void launch_moe_expert_gateup_slots_rp<DT>(const float*, const void*, const void*,    \
+                                                        float*, float*, const int*, int, int, int, \
+                                                        int, int, cudaStream_t);
 
 FORGE_INSTANTIATE_MOE_GATEUP_RP(DataType::Q4_0)
 FORGE_INSTANTIATE_MOE_GATEUP_RP(DataType::Q4_K)
@@ -1196,33 +1233,30 @@ FORGE_INSTANTIATE_MOE_GATEUP_RP(DataType::Q8_0)
 // Output: out     [n_tokens, half_dim]    (gelu(gate) * up)
 
 __global__ void gelu_tanh_multiply_split_kernel(
-    const float* __restrict__ gate_up,    // [n_tokens, 2*half_dim]
-    float* __restrict__ out,              // [n_tokens, half_dim]
-    int half_dim, int total_out)
-{
+    const float* __restrict__ gate_up,  // [n_tokens, 2*half_dim]
+    float* __restrict__ out,            // [n_tokens, half_dim]
+    int half_dim, int total_out) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= total_out) return;
+    if (idx >= total_out)
+        return;
 
     int s = idx / half_dim;
     int d = idx % half_dim;
 
-    float g = gate_up[s * 2 * half_dim + d];              // gate half
-    float u = gate_up[s * 2 * half_dim + half_dim + d];   // up half
+    float g = gate_up[s * 2 * half_dim + d];             // gate half
+    float u = gate_up[s * 2 * half_dim + half_dim + d];  // up half
 
     // GELU(tanh) approximation
     float gelu = 0.5f * g * (1.0f + tanhf(0.7978845608f * (g + 0.044715f * g * g * g)));
     out[idx] = gelu * u;
 }
 
-void launch_gelu_tanh_multiply_split(
-    const float* gate_up, float* out, int half_dim, int n_tokens,
-    cudaStream_t stream)
-{
+void launch_gelu_tanh_multiply_split(const float* gate_up, float* out, int half_dim, int n_tokens,
+                                     cudaStream_t stream) {
     int total = n_tokens * half_dim;
     int threads = 256;
     int blocks = (total + threads - 1) / threads;
-    gelu_tanh_multiply_split_kernel<<<blocks, threads, 0, stream>>>(
-        gate_up, out, half_dim, total);
+    gelu_tanh_multiply_split_kernel<<<blocks, threads, 0, stream>>>(gate_up, out, half_dim, total);
 }
 
 }  // namespace cuda

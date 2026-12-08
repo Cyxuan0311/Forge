@@ -29,24 +29,37 @@ std::vector<std::unique_ptr<ToolDefinition>>& registry() {
 // Type name for diagnostics. JSON Schema allows an array of names; we report
 // the first so the message stays short.
 std::string json_type_name(const json& v) {
-    if (v.is_null()) return "null";
-    if (v.is_boolean()) return "boolean";
-    if (v.is_number_integer() || v.is_number_float()) return "number";
-    if (v.is_string()) return "string";
-    if (v.is_array()) return "array";
-    if (v.is_object()) return "object";
+    if (v.is_null())
+        return "null";
+    if (v.is_boolean())
+        return "boolean";
+    if (v.is_number_integer() || v.is_number_float())
+        return "number";
+    if (v.is_string())
+        return "string";
+    if (v.is_array())
+        return "array";
+    if (v.is_object())
+        return "object";
     return "unknown";
 }
 
 bool type_matches(const std::string& expected, const json& v) {
-    if (expected == "string") return v.is_string();
-    if (expected == "integer") return v.is_number_integer();
+    if (expected == "string")
+        return v.is_string();
+    if (expected == "integer")
+        return v.is_number_integer();
     // JSON Schema "number" accepts ints too.
-    if (expected == "number") return v.is_number_integer() || v.is_number_float();
-    if (expected == "boolean") return v.is_boolean();
-    if (expected == "array") return v.is_array();
-    if (expected == "object") return v.is_object();
-    if (expected == "null") return v.is_null();
+    if (expected == "number")
+        return v.is_number_integer() || v.is_number_float();
+    if (expected == "boolean")
+        return v.is_boolean();
+    if (expected == "array")
+        return v.is_array();
+    if (expected == "object")
+        return v.is_object();
+    if (expected == "null")
+        return v.is_null();
     // Unknown constraint word: accept rather than reject a valid call.
     return true;
 }
@@ -86,7 +99,8 @@ bool check_node(const json& schema, const json& value, const std::string& path, 
             }
         }
         if (!found) {
-            if (err) *err = path + ": value not in enum " + schema["enum"].dump();
+            if (err)
+                *err = path + ": value not in enum " + schema["enum"].dump();
             return false;
         }
     }
@@ -107,7 +121,8 @@ bool check_node(const json& schema, const json& value, const std::string& path, 
             if (!req.is_string())
                 continue;
             if (value.find(req.get<std::string>()) == value.end()) {
-                if (err) *err = "missing required argument '" + req.get<std::string>() + "'";
+                if (err)
+                    *err = "missing required argument '" + req.get<std::string>() + "'";
                 return false;
             }
         }
@@ -270,6 +285,8 @@ void ensure_default_tools() {
 // Exposed for the individual tool TUs without leaking registry internals.
 namespace forge {
 namespace tool_registry_detail {
-void add_tool(std::unique_ptr<ToolDefinition> def) { register_tool(std::move(def)); }
+void add_tool(std::unique_ptr<ToolDefinition> def) {
+    register_tool(std::move(def));
+}
 }  // namespace tool_registry_detail
 }  // namespace forge

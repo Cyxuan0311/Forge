@@ -21,8 +21,8 @@
 
 // --- Include NEON GEMV headers (vec_dot.h must come before gemv.h) ---
 #define USE_NEON
-#include "vec_dot.h"
 #include "gemv.h"
+#include "vec_dot.h"
 
 using namespace forge::cpu;
 
@@ -52,14 +52,15 @@ static void gemv_q4_0_ref(const float* a, const uint8_t* w, float* out, int M, i
             float sum = 0.0f;
             const uint8_t* wr = w + (size_t)n * nb * BLK;
             for (int bi = 0; bi < nb; ++bi) {
-                uint16_t ws; std::memcpy(&ws, wr + (size_t)bi * BLK, 2);
+                uint16_t ws;
+                std::memcpy(&ws, wr + (size_t)bi * BLK, 2);
                 float sw = arm_dot::fp16_to_fp32(ws);
                 float s = sw * q8[bi].d;
                 const uint8_t* qs = wr + (size_t)bi * BLK + 2;
                 int32_t d = 0;
-                for (int j = 0; j < QK/2; ++j) {
-                    d += (int32_t)((qs[j] & 0xF) - 8) * (int32_t)q8[bi].qs[j*2];
-                    d += (int32_t)((qs[j] >> 4) - 8)   * (int32_t)q8[bi].qs[j*2+1];
+                for (int j = 0; j < QK / 2; ++j) {
+                    d += (int32_t)((qs[j] & 0xF) - 8) * (int32_t)q8[bi].qs[j * 2];
+                    d += (int32_t)((qs[j] >> 4) - 8) * (int32_t)q8[bi].qs[j * 2 + 1];
                 }
                 sum += s * (float)d;
             }
@@ -78,12 +79,14 @@ static void gemv_q8_0_ref(const float* a, const uint8_t* w, float* out, int M, i
             float sum = 0.0f;
             const uint8_t* wr = w + (size_t)n * nb * BLK;
             for (int bi = 0; bi < nb; ++bi) {
-                uint16_t ws; std::memcpy(&ws, wr + (size_t)bi * BLK, 2);
+                uint16_t ws;
+                std::memcpy(&ws, wr + (size_t)bi * BLK, 2);
                 float sw = arm_dot::fp16_to_fp32(ws);
                 float s = sw * q8[bi].d;
                 const int8_t* qs = (const int8_t*)(wr + (size_t)bi * BLK + 2);
                 int32_t d = 0;
-                for (int j = 0; j < QK; ++j) d += (int32_t)qs[j] * (int32_t)q8[bi].qs[j];
+                for (int j = 0; j < QK; ++j)
+                    d += (int32_t)qs[j] * (int32_t)q8[bi].qs[j];
                 sum += s * (float)d;
             }
             out[(size_t)m * N + n] = sum;
@@ -102,8 +105,10 @@ static void check_fp32(const char* label, int M, int K, int N) {
     float *a = new float[as], *b = new float[bs];
     float *neon = new float[os], *ref = new float[os];
 
-    for (size_t i = 0; i < as; ++i) a[i] = (float)((int)(i % 37) - 18) * 0.1f;
-    for (size_t i = 0; i < bs; ++i) b[i] = (float)((int)(i % 53) - 26) * 0.1f;
+    for (size_t i = 0; i < as; ++i)
+        a[i] = (float)((int)(i % 37) - 18) * 0.1f;
+    for (size_t i = 0; i < bs; ++i)
+        b[i] = (float)((int)(i % 53) - 26) * 0.1f;
 
     memset(neon, 0, os * sizeof(float));
     gemv_fp32_transB_neon(a, b, neon, M, K, N);
@@ -116,32 +121,38 @@ static void check_fp32(const char* label, int M, int K, int N) {
             if (d > 1e-4f) {
                 printf("  FAIL [%s] m=%d n=%d NEON=%f REF=%f\n", label, m, n,
                        neon[(size_t)m * N + n], ref[(size_t)m * N + n]);
-                ok = false; ++errors;
+                ok = false;
+                ++errors;
             }
         }
     }
     if (ok) {
         printf("  OK   %-35s M=%d K=%d N=%d\n", label, M, K, N);
         for (int m = 0; m < M; ++m)
-            printf("    row[%d]: NEON=%-12.6f REF=%-12.6f\n", m, neon[(size_t)m * N], ref[(size_t)m * N]);
+            printf("    row[%d]: NEON=%-12.6f REF=%-12.6f\n", m, neon[(size_t)m * N],
+                   ref[(size_t)m * N]);
     }
 
-    delete[] a; delete[] b; delete[] neon; delete[] ref;
+    delete[] a;
+    delete[] b;
+    delete[] neon;
+    delete[] ref;
 }
 
-template<void (*NEON)(const float*, const uint8_t*, float*, int, int, int)>
+template <void (*NEON)(const float*, const uint8_t*, float*, int, int, int)>
 static void check_quant(const char* label, int M, int K, int N,
-                         void (*REF)(const float*, const uint8_t*, float*, int, int, int)) {
+                        void (*REF)(const float*, const uint8_t*, float*, int, int, int)) {
     const int QK = 32;
     int BLK = (label[0] == 'Q' && label[1] == '4') ? 18 : 34;
     int nb = K / QK;
 
     size_t as = (size_t)M * K, ws = (size_t)N * nb * BLK, os = (size_t)M * N;
-    float   *a = new float[as];
-    uint8_t *w = new uint8_t[ws];
+    float* a = new float[as];
+    uint8_t* w = new uint8_t[ws];
     float *neon = new float[os], *ref = new float[os];
 
-    for (size_t i = 0; i < as; ++i) a[i] = (float)((int)(i % 37) - 18) * 0.1f;
+    for (size_t i = 0; i < as; ++i)
+        a[i] = (float)((int)(i % 37) - 18) * 0.1f;
 
     // Build quantized weights
     for (int nn = 0; nn < N; ++nn) {
@@ -153,31 +164,45 @@ static void check_quant(const char* label, int M, int K, int N,
                 amax = fmaxf(amax, fabsf(vals[j]));
             }
             float d = amax / ((BLK == 18) ? 7.0f : 127.0f);
-            if (d == 0.0f) d = 1.0f;
+            if (d == 0.0f)
+                d = 1.0f;
 
             // Store fp16 scale
             uint16_t f16 = 0;
             {
-                uint32_t bits; memcpy(&bits, &d, 4);
+                uint32_t bits;
+                memcpy(&bits, &d, 4);
                 uint32_t sgn = (bits >> 31) & 1;
                 int exp = (int)((bits >> 23) & 0xFF) - 127;
-                if (exp < -14) exp = -14; if (exp > 15) exp = 15;
+                if (exp < -14)
+                    exp = -14;
+                if (exp > 15)
+                    exp = 15;
                 f16 = (uint16_t)((sgn << 15) | ((exp + 15) << 10));
             }
             memcpy(w + off, &f16, 2);
 
-            if (BLK == 18) { // Q4_0
-                for (int j = 0; j < QK/2; ++j) {
-                    int v0 = (int)roundf(vals[j*2]/d), v1 = (int)roundf(vals[j*2+1]/d);
-                    if (v0 < -8) v0 = -8; if (v0 > 7) v0 = 7;
-                    if (v1 < -8) v1 = -8; if (v1 > 7) v1 = 7;
-                    w[off+2+j] = (uint8_t)((v0 & 0xF) | ((v1 & 0xF) << 4));
+            if (BLK == 18) {  // Q4_0
+                for (int j = 0; j < QK / 2; ++j) {
+                    int v0 = (int)roundf(vals[j * 2] / d), v1 = (int)roundf(vals[j * 2 + 1] / d);
+                    if (v0 < -8)
+                        v0 = -8;
+                    if (v0 > 7)
+                        v0 = 7;
+                    if (v1 < -8)
+                        v1 = -8;
+                    if (v1 > 7)
+                        v1 = 7;
+                    w[off + 2 + j] = (uint8_t)((v0 & 0xF) | ((v1 & 0xF) << 4));
                 }
-            } else { // Q8_0
+            } else {  // Q8_0
                 for (int j = 0; j < QK; ++j) {
-                    int v = (int)roundf(vals[j]/d);
-                    if (v < -127) v = -127; if (v > 127) v = 127;
-                    w[off+2+j] = (uint8_t)(int8_t)v;
+                    int v = (int)roundf(vals[j] / d);
+                    if (v < -127)
+                        v = -127;
+                    if (v > 127)
+                        v = 127;
+                    w[off + 2 + j] = (uint8_t)(int8_t)v;
                 }
             }
         }
@@ -195,17 +220,22 @@ static void check_quant(const char* label, int M, int K, int N,
             if (d > tol) {
                 printf("  FAIL [%s] m=%d n=%d NEON=%f REF=%f diff=%f\n", label, m, n,
                        neon[(size_t)m * N + n], ref[(size_t)m * N + n], d);
-                ok = false; ++errors;
+                ok = false;
+                ++errors;
             }
         }
     }
     if (ok) {
         printf("  OK   %-35s M=%d K=%d N=%d\n", label, M, K, N);
         for (int m = 0; m < M; ++m)
-            printf("    row[%d]: NEON=%-12.6f REF=%-12.6f\n", m, neon[(size_t)m * N], ref[(size_t)m * N]);
+            printf("    row[%d]: NEON=%-12.6f REF=%-12.6f\n", m, neon[(size_t)m * N],
+                   ref[(size_t)m * N]);
     }
 
-    delete[] a; delete[] w; delete[] neon; delete[] ref;
+    delete[] a;
+    delete[] w;
+    delete[] neon;
+    delete[] ref;
 }
 
 int main() {

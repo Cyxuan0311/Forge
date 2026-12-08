@@ -2,13 +2,13 @@
 
 #ifdef USE_CUDA
 
-#include <cstdlib>
-#include <cstring>
+#    include <cstdlib>
+#    include <cstring>
 
-#include "forge/cuda_mem_pool.h"
-#include "forge/cuda_stream_route.h"
-#include "forge/inference_batch.h"
-#include "forge/logger.h"
+#    include "forge/cuda_mem_pool.h"
+#    include "forge/cuda_stream_route.h"
+#    include "forge/inference_batch.h"
+#    include "forge/logger.h"
 
 namespace forge {
 
@@ -24,8 +24,8 @@ namespace forge {
 //   3. hooks->commit: commit_decode_write(游标推进) + 拷出前 bs 行 logits
 // =========================================================================
 
-BatchGraphRunner::BatchGraphRunner(BatchGraphHooks* hooks, int n_layers, int hidden_dim,
-                                   int vocab, int rows_reserve)
+BatchGraphRunner::BatchGraphRunner(BatchGraphHooks* hooks, int n_layers, int hidden_dim, int vocab,
+                                   int rows_reserve)
     : hooks_(hooks),
       n_layers_(n_layers),
       hidden_dim_(hidden_dim),
@@ -34,9 +34,8 @@ BatchGraphRunner::BatchGraphRunner(BatchGraphHooks* hooks, int n_layers, int hid
 
 BatchGraphRunner::~BatchGraphRunner() {
     const size_t tiers = execs_.size();
-    LOG_INFO("BatchGraphRunner: captured=" + std::to_string(capture_count_) +
-             " replayed=" + std::to_string(replay_count_) +
-             " over_cap=" + std::to_string(over_cap_count_) +
+    LOG_INFO("BatchGraphRunner: captured=" + std::to_string(capture_count_) + " replayed=" +
+             std::to_string(replay_count_) + " over_cap=" + std::to_string(over_cap_count_) +
              " cached_tiers=" + std::to_string(tiers));
     teardown();
 }
@@ -67,13 +66,11 @@ TensorPtr BatchGraphRunner::run(const InferenceBatch& batch) {
     cached.reserve(execs_.size());
     for (const auto& [rows, ex] : execs_)
         cached.push_back(rows);
-    const auto plan =
-        batch_graph_plan_tier(bs, rows_reserve_, rows_buf_, cached, kMaxCachedTiers);
+    const auto plan = batch_graph_plan_tier(bs, rows_reserve_, rows_buf_, cached, kMaxCachedTiers);
     if (plan.over_cap) {
         ++over_cap_count_;
-        LOG_WARN("BatchGraphRunner: bs=" + std::to_string(bs) +
-                 " exceeds reserved rows_cap=" + std::to_string(rows_buf_) +
-                 ", falling back to flat decode");
+        LOG_WARN("BatchGraphRunner: bs=" + std::to_string(bs) + " exceeds reserved rows_cap=" +
+                 std::to_string(rows_buf_) + ", falling back to flat decode");
         return nullptr;
     }
 
@@ -109,8 +106,9 @@ TensorPtr BatchGraphRunner::run(const InferenceBatch& batch) {
         if (execs_.size() >= kMaxCachedTiers)
             evict_lru_();
         if (!do_capture(batch, tier)) {
-            LOG_WARN("BatchGraphRunner: capture failed, disabling graph decode "
-                     "(falling back to the imperative path)");
+            LOG_WARN(
+                "BatchGraphRunner: capture failed, disabling graph decode "
+                "(falling back to the imperative path)");
             disabled_ = true;
             return nullptr;
         }
@@ -123,12 +121,10 @@ TensorPtr BatchGraphRunner::run(const InferenceBatch& batch) {
     hooks_->commit(batch, *this);
 
     // 拷出前 bs 行(补行输出是复制的 row0 输入产生的数据, 不外泄)。
-    auto out = std::make_shared<Tensor>(DataType::FP32,
-                                        std::vector<int64_t>{bs, vocab_},
+    auto out = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{bs, vocab_},
                                         DeviceType::CUDA);
     cudaMemcpyAsync(out->data(), logits_out_->data(),
-                    sizeof(float) * static_cast<size_t>(bs) * vocab_,
-                    cudaMemcpyDeviceToDevice, 0);
+                    sizeof(float) * static_cast<size_t>(bs) * vocab_, cudaMemcpyDeviceToDevice, 0);
     return out;
 }
 
@@ -159,8 +155,7 @@ bool BatchGraphRunner::do_capture(const InferenceBatch& batch, int tier) {
     bool ok = false;
     hooks_->region(batch, 0, *this);  // warmup: 真实执行(KV 写 + 本步 warmup 输出)
     do {
-        cudaError_t err =
-            cudaStreamBeginCapture(capture_stream_, cudaStreamCaptureModeGlobal);
+        cudaError_t err = cudaStreamBeginCapture(capture_stream_, cudaStreamCaptureModeGlobal);
         if (err != cudaSuccess) {
             LOG_WARN("BatchGraphRunner: cudaStreamBeginCapture failed: " +
                      std::string(cudaGetErrorString(err)));
@@ -263,11 +258,9 @@ void BatchGraphRunner::teardown() {
 
 bool BatchGraphRunner::alloc_buffers(int rows) {
     const size_t rc = static_cast<size_t>(rows);
-    hidden_in_ = std::make_shared<Tensor>(DataType::FP32,
-                                          std::vector<int64_t>{rows, hidden_dim_},
+    hidden_in_ = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{rows, hidden_dim_},
                                           DeviceType::CUDA);
-    logits_out_ = std::make_shared<Tensor>(DataType::FP32,
-                                           std::vector<int64_t>{rows, vocab_},
+    logits_out_ = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{rows, vocab_},
                                            DeviceType::CUDA);
     hidden_row_bytes_ = sizeof(float) * static_cast<size_t>(hidden_dim_);
     auto p = [](size_t bytes) { return static_cast<int32_t*>(cuda_mem::allocate(bytes)); };
@@ -276,19 +269,16 @@ bool BatchGraphRunner::alloc_buffers(int rows) {
     d_kv_start_ = p(sizeof(int32_t) * 2 * rc);
     d_tables_attn_ = p(sizeof(void*) * n_layers_ * rc);
     d_tables_write_ = p(sizeof(void*) * n_layers_ * rc);
-    if (!hidden_in_->data() || !logits_out_->data() || !d_pos_ || !d_kv_len_ ||
-        !d_kv_start_ || !d_tables_attn_ || !d_tables_write_)
+    if (!hidden_in_->data() || !logits_out_->data() || !d_pos_ || !d_kv_len_ || !d_kv_start_ ||
+        !d_tables_attn_ || !d_tables_write_)
         return false;
     state_.d_pos = static_cast<const int64_t*>(d_pos_);
     state_.d_kv_len = static_cast<const int*>(d_kv_len_);
     state_.d_kv_start = static_cast<const int*>(d_kv_start_);
     state_.d_tables_attn = static_cast<const int32_t* const*>(d_tables_attn_);
     state_.d_tables_write = static_cast<const int32_t* const*>(d_tables_write_);
-    auto hp = [](size_t bytes, void** slot) {
-        return cudaMallocHost(slot, bytes) == cudaSuccess;
-    };
-    if (!hp(sizeof(int32_t) * rc, (void**)&h_ids_) ||
-        !hp(sizeof(int64_t) * rc, (void**)&h_pos_) ||
+    auto hp = [](size_t bytes, void** slot) { return cudaMallocHost(slot, bytes) == cudaSuccess; };
+    if (!hp(sizeof(int32_t) * rc, (void**)&h_ids_) || !hp(sizeof(int64_t) * rc, (void**)&h_pos_) ||
         !hp(sizeof(int32_t) * rc, (void**)&h_kv_len_) ||
         !hp(sizeof(int32_t) * 2 * rc, (void**)&h_kv_start_) ||
         !hp(sizeof(void*) * n_layers_ * rc, (void**)&h_tables_attn_) ||

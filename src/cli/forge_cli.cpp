@@ -899,9 +899,8 @@ int run_cli(const CliArgs& args) {
             std::cerr << "Error: encoding produced no tokens\n";
             return 1;
         }
-        auto input_ids =
-            std::make_shared<Tensor>(DataType::INT32, std::vector<int64_t>{(int64_t)ids.size()},
-                                     DeviceType::CPU);
+        auto input_ids = std::make_shared<Tensor>(
+            DataType::INT32, std::vector<int64_t>{(int64_t)ids.size()}, DeviceType::CPU);
         std::memcpy(input_ids->data(), ids.data(), ids.size() * sizeof(int32_t));
         auto embd = ctx.engine()->forward_request(ForwardRequest::from_ids(input_ids, 0, 0));
         if (!embd) {

@@ -10,33 +10,29 @@ namespace forge {
 namespace cuda {
 
 void launch_flash_attention(const float* Q, const float* K, const float* V, float* O, int q_len,
-                            int kv_len, int num_heads, int head_dim,
-                            const float* mask = nullptr,
-                            bool causal = true,
-                            cudaStream_t stream = 0);
+                            int kv_len, int num_heads, int head_dim, const float* mask = nullptr,
+                            bool causal = true, cudaStream_t stream = 0);
 
 void launch_flash_attention_gqa(const float* Q, const float* K, const float* V, float* O, int q_len,
                                 int kv_len, int num_heads, int num_kv_heads, int head_dim,
-                                const float* mask = nullptr,
-                                bool causal = true,
+                                const float* mask = nullptr, bool causal = true,
                                 cudaStream_t stream = 0);
 
 void launch_flash_attention_gqa_vectorized(const float* Q, const float* K, const float* V, float* O,
-                                            int q_len, int kv_len, int num_heads, int num_kv_heads,
-                                            int head_dim, const float* mask = nullptr,
-                                            bool causal = true, cudaStream_t stream = 0,
-                                            // per-head attention-sink logits ([num_heads]
-                                            // FP32, on the current device); nullptr = none.
-                                            // Must match the forge/cuda_kernels.h declaration
-                                            // exactly: overload mangled names differ, and a
-                                            // mismatch here makes TUs that include this
-                                            // header fail to link (undefined reference).
-                                            const float* sinks = nullptr);
+                                           int q_len, int kv_len, int num_heads, int num_kv_heads,
+                                           int head_dim, const float* mask = nullptr,
+                                           bool causal = true, cudaStream_t stream = 0,
+                                           // per-head attention-sink logits ([num_heads]
+                                           // FP32, on the current device); nullptr = none.
+                                           // Must match the forge/cuda_kernels.h declaration
+                                           // exactly: overload mangled names differ, and a
+                                           // mismatch here makes TUs that include this
+                                           // header fail to link (undefined reference).
+                                           const float* sinks = nullptr);
 
 void launch_flash_attention_gqa_decode(const float* Q, const float* K, const float* V, float* O,
                                        int kv_len, int num_heads, int num_kv_heads, int head_dim,
-                                       const float* mask_row = nullptr,
-                                       cudaStream_t stream = 0);
+                                       const float* mask_row = nullptr, cudaStream_t stream = 0);
 
 // 6-A-7: native FP16 GQA decode. __half Q/K/V/O storage, FP32 QK^T / online
 // softmax / PV, FP16 output. Structural mirror of the FP32 streaming decode
@@ -44,10 +40,9 @@ void launch_flash_attention_gqa_decode(const float* Q, const float* K, const flo
 // Supported head_dim: 16/32/64/96/128. Larger dims are rejected host-side
 // (see flash_attn_gqa_kernel in op_kernels.cpp) — never silently reinterpreted.
 void launch_flash_attention_gqa_decode_fp16(const __half* Q, const __half* K, const __half* V,
-                                             __half* O, int kv_len, int num_heads,
-                                             int num_kv_heads, int head_dim,
-                                             const __half* mask_row_or_null = nullptr,
-                                             cudaStream_t stream = 0);
+                                            __half* O, int kv_len, int num_heads, int num_kv_heads,
+                                            int head_dim, const __half* mask_row_or_null = nullptr,
+                                            cudaStream_t stream = 0);
 
 // 6-B-6: native BF16-Q GQA decode (decode-first). Mixed storage contract: Q is
 // __nv_bfloat16, K/V stay float (authoritative FP32 KV store), all math FP32
@@ -95,13 +90,10 @@ void launch_flash_attention_gqa_prefill_fp16(const __half* Q, const __half* K, c
 
 // Explicit vectorized baseline (frozen 6-A-7.2 kernel). Test/bench A/B arm
 // vs the promoted wmma path, and the fallback target.
-void launch_flash_attention_gqa_prefill_fp16_vectorized(const __half* Q, const __half* K,
-                                                        const __half* V, __half* O, int q_len,
-                                                        int kv_len, int num_heads,
-                                                        int num_kv_heads, int head_dim,
-                                                        const __half* mask_or_null = nullptr,
-                                                        bool causal = true,
-                                                        cudaStream_t stream = 0);
+void launch_flash_attention_gqa_prefill_fp16_vectorized(
+    const __half* Q, const __half* K, const __half* V, __half* O, int q_len, int kv_len,
+    int num_heads, int num_kv_heads, int head_dim, const __half* mask_or_null = nullptr,
+    bool causal = true, cudaStream_t stream = 0);
 
 }  // namespace cuda
 }  // namespace forge

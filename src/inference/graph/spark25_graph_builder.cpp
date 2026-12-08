@@ -9,7 +9,9 @@
 namespace forge {
 
 // 图内节点引用使用负数编码, 与 GraphNode::input_indices 约定一致。
-inline int ref(int node_idx) { return -(node_idx + 1); }
+inline int ref(int node_idx) {
+    return -(node_idx + 1);
+}
 
 int Spark25GraphBuilder::build_layer(const GraphBuildContext& bctx) {
     ComputeGraph& graph = bctx.graph;
@@ -31,7 +33,7 @@ int Spark25GraphBuilder::build_layer(const GraphBuildContext& bctx) {
         kcfg.rope_theta = cfg.rope_theta;
         DecodeLayerHooks h;
         h.attn_gate = DecodeLayerHooks::AttnGate::HeadwiseMulHead;  // SIGMOID_MUL_HEAD
-        h.ffn_gelu = true;                                        // GeGLU
+        h.ffn_gelu = true;                                          // GeGLU
         h.rope = [](const GraphBuildContext& b, int src, int is_q, int num_h) -> int {
             const auto& c = b.config;
             const int layer = b.layer_idx;
@@ -70,9 +72,8 @@ int Spark25GraphBuilder::build_layer(const GraphBuildContext& bctx) {
 
     // ---- Attention norm ----
     int attn_norm_w_idx = graph.add_input(lw.attn_norm());
-    int attn_normed_idx =
-        graph.add_node("attn_norm", OpType::RMS_NORM,
-                       {hidden_idx, attn_norm_w_idx}, eps_params, dev);
+    int attn_normed_idx = graph.add_node("attn_norm", OpType::RMS_NORM,
+                                         {hidden_idx, attn_norm_w_idx}, eps_params, dev);
 
     // ---- Per-layer RoPE config: SWA 层旋转完整 256 维 @10k, full 层仅旋转前
     //      64 维 @5M (split-half)。n_rot/theta 每层不同, 烘焙进 rope 节点参数。----
@@ -88,12 +89,12 @@ int Spark25GraphBuilder::build_layer(const GraphBuildContext& bctx) {
     int wq_idx = graph.add_input(lw.wq());
     int wk_idx = graph.add_input(lw.wk());
     int wv_idx = graph.add_input(lw.wv());
-    int q_idx = graph.add_node("q_proj", OpType::MUL_MAT_TRANSB,
-                               {ref(attn_normed_idx), wq_idx}, nullptr, dev);
-    int k_idx = graph.add_node("k_proj", OpType::MUL_MAT_TRANSB,
-                               {ref(attn_normed_idx), wk_idx}, nullptr, dev);
-    int v_idx = graph.add_node("v_proj", OpType::MUL_MAT_TRANSB,
-                               {ref(attn_normed_idx), wv_idx}, nullptr, dev);
+    int q_idx = graph.add_node("q_proj", OpType::MUL_MAT_TRANSB, {ref(attn_normed_idx), wq_idx},
+                               nullptr, dev);
+    int k_idx = graph.add_node("k_proj", OpType::MUL_MAT_TRANSB, {ref(attn_normed_idx), wk_idx},
+                               nullptr, dev);
+    int v_idx = graph.add_node("v_proj", OpType::MUL_MAT_TRANSB, {ref(attn_normed_idx), wv_idx},
+                               nullptr, dev);
 
     // ---- RoPE (split-half partial, 单边 n_rot/theta 烘焙; start_pos 捕获安全:
     //      [8] 旗标 + [10..11] dev_dyn 指针, 内核读 dev_dyn[0] 取每步位置;
@@ -101,9 +102,12 @@ int Spark25GraphBuilder::build_layer(const GraphBuildContext& bctx) {
     //      缺省 dev_dyn 路径时捕获图会烤死构建期位置 → token-1 对、token-2+ 偏。----
     const bool q_use_dev_pos = (bctx.dev_dyn_params != nullptr);
     int32_t q_rope_params[OP_PARAMS_MAX_SIZE / sizeof(int32_t)] = {};
-    q_rope_params[0] = num_heads; q_rope_params[1] = head_dim; q_rope_params[2] = seq_len;
+    q_rope_params[0] = num_heads;
+    q_rope_params[1] = head_dim;
+    q_rope_params[2] = seq_len;
     std::memcpy(q_rope_params + 6, &theta, sizeof(float));
-    q_rope_params[7] = n_rot; q_rope_params[9] = (dev == DeviceType::CUDA) ? 1 : 0;
+    q_rope_params[7] = n_rot;
+    q_rope_params[9] = (dev == DeviceType::CUDA) ? 1 : 0;
     q_rope_params[8] = q_use_dev_pos ? 1 : 0;
     std::memcpy(q_rope_params + 10, &bctx.dev_dyn_params, sizeof(void*));
     int q_rope_idx =
@@ -111,9 +115,12 @@ int Spark25GraphBuilder::build_layer(const GraphBuildContext& bctx) {
     bctx.record_start_pos_slot(q_rope_idx, 4);
 
     int32_t k_rope_params[OP_PARAMS_MAX_SIZE / sizeof(int32_t)] = {};
-    k_rope_params[0] = num_kv_heads; k_rope_params[1] = head_dim; k_rope_params[2] = seq_len;
+    k_rope_params[0] = num_kv_heads;
+    k_rope_params[1] = head_dim;
+    k_rope_params[2] = seq_len;
     std::memcpy(k_rope_params + 6, &theta, sizeof(float));
-    k_rope_params[7] = n_rot; k_rope_params[9] = (dev == DeviceType::CUDA) ? 1 : 0;
+    k_rope_params[7] = n_rot;
+    k_rope_params[9] = (dev == DeviceType::CUDA) ? 1 : 0;
     k_rope_params[8] = q_use_dev_pos ? 1 : 0;
     std::memcpy(k_rope_params + 10, &bctx.dev_dyn_params, sizeof(void*));
     int k_rope_idx =
@@ -143,12 +150,11 @@ int Spark25GraphBuilder::build_layer(const GraphBuildContext& bctx) {
 
     // ---- Output projection ----
     int wo_idx = graph.add_input(lw.wo());
-    int attn_proj_idx = graph.add_node("attn_proj", OpType::MUL_MAT_TRANSB,
-                                       {ref(gated_idx), wo_idx}, nullptr, dev);
+    int attn_proj_idx =
+        graph.add_node("attn_proj", OpType::MUL_MAT_TRANSB, {ref(gated_idx), wo_idx}, nullptr, dev);
 
-    int attn_residual_idx =
-        graph.add_node("attn_residual", OpType::ADD,
-                       {hidden_idx, ref(attn_proj_idx)}, nullptr, dev);
+    int attn_residual_idx = graph.add_node("attn_residual", OpType::ADD,
+                                           {hidden_idx, ref(attn_proj_idx)}, nullptr, dev);
 
     // ---- FFN (GeGLU: gelu(gate)*up, 精确 erf GELU; 节点化, 逐位一致) ----
     // 复用公共 kit emit_ffn(gelu=true): ffn_norm -> (FFN_UP_FUSED_GELU[Q4_K 融合]
@@ -158,8 +164,8 @@ int Spark25GraphBuilder::build_layer(const GraphBuildContext& bctx) {
 }
 
 int Spark25GraphBuilder::build_output(ComputeGraph& graph, int hidden_idx,
-                                     const ModelWeights& weights, const ModelConfig& cfg,
-                                     DeviceType dev) {
+                                      const ModelWeights& weights, const ModelConfig& cfg,
+                                      DeviceType dev) {
     // Mirror TransformerEngine::forward_layers tail: optional output_norm
     // (RMS_NORM) followed by the LM-head projection. Only decode (seq_len == 1)
     // reaches the graph path, so the OUTPUT_PROJ node only needs its M == 1
@@ -180,8 +186,8 @@ int Spark25GraphBuilder::build_output(ComputeGraph& graph, int hidden_idx,
     }
     if (output_weight) {
         int out_w_idx = graph.add_input(output_weight);
-        return graph.add_node("output_proj", OpType::OUTPUT_PROJ,
-                              {ref(normed_idx), out_w_idx}, nullptr, dev);
+        return graph.add_node("output_proj", OpType::OUTPUT_PROJ, {ref(normed_idx), out_w_idx},
+                              nullptr, dev);
     }
     return normed_idx;
 }

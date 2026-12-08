@@ -97,10 +97,10 @@ public:
 
 private:
     struct Entry {
-        size_t bytes = 0;      // live payload bytes (k+v), budget accounting
-        size_t on_disk = 0;    // record size incl. header, dead-space accounting
-        uint32_t seg = 0;      // segment file holding the record
-        uint64_t offset = 0;   // record offset within that segment
+        size_t bytes = 0;     // live payload bytes (k+v), budget accounting
+        size_t on_disk = 0;   // record size incl. header, dead-space accounting
+        uint32_t seg = 0;     // segment file holding the record
+        uint64_t offset = 0;  // record offset within that segment
         uint64_t k_bytes = 0;
         uint64_t v_bytes = 0;
         std::list<uint64_t>::iterator lru_it{};

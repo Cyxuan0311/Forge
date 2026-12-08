@@ -20,11 +20,11 @@
 #include "forge/engines/bailingmoe3_engine.h"
 #include "forge/engines/deepseek_engine.h"
 #include "forge/engines/dflash_engine.h"
+#include "forge/engines/flint_engine.h"
 #include "forge/engines/gemma4_engine.h"
 #include "forge/engines/gemma_embedding2_engine.h"
-#include "forge/engines/inkling_engine.h"
 #include "forge/engines/generic_engine.h"
-#include "forge/engines/flint_engine.h"
+#include "forge/engines/inkling_engine.h"
 #include "forge/engines/lfm2_engine.h"
 #include "forge/engines/lfm3_engine.h"
 #include "forge/engines/mellum_engine.h"
@@ -88,7 +88,7 @@ static EngineAutoRegister _eng_granite("granite", make_generic);
 static ConfigParserAutoRegister _cfg_granite("granite", parse_granite_config);
 static WeightInitAutoRegister _winit_granite("granite", init_gqa_layer_weights);
 static ArchCapabilityAutoRegister _cap_granite("granite", ArchCapability{.use_gqa = true,
-                                                                          .use_neox_rope = true});
+                                                                         .use_neox_rope = true});
 
 // --- Mistral ---
 static EngineAutoRegister _eng_mistral("mistral", make_generic);
@@ -145,8 +145,9 @@ static ArchCapabilityAutoRegister _cap_qwen3tts("qwen3tts", ArchCapability{.use_
 static EngineAutoRegister _eng_hunyuan_dense("hunyuan-dense", make_generic);
 static ConfigParserAutoRegister _cfg_hunyuan_dense("hunyuan-dense", parse_hunyuan_dense_config);
 static WeightInitAutoRegister _winit_hunyuan_dense("hunyuan-dense", init_gqa_layer_weights);
-static ArchCapabilityAutoRegister _cap_hunyuan_dense("hunyuan-dense", ArchCapability{.use_gqa = true,
-                                                                                     .use_qk_norm = true});
+static ArchCapabilityAutoRegister _cap_hunyuan_dense("hunyuan-dense",
+                                                     ArchCapability{.use_gqa = true,
+                                                                    .use_qk_norm = true});
 
 // --- Phi-3 (no dedicated engine — falls back to capability-based lookup) ---
 // No EngineAutoRegister for phi3
@@ -214,20 +215,20 @@ static ArchCapabilityAutoRegister _cap_gemma4("gemma4", ArchCapability{
 
 // --- Gemma-embedding2 (EmbeddingGemma 2: embedding-only Gemma4 stack) ---
 static EngineAutoRegister _eng_gemma_embedding2(
-    "gemma-embedding2",
-    [](Model& m, InferenceContext& c) -> std::unique_ptr<InferenceEngine> {
+    "gemma-embedding2", [](Model& m, InferenceContext& c) -> std::unique_ptr<InferenceEngine> {
         return std::make_unique<GemmaEmbedding2Engine>(m, c);
     });
 static ConfigParserAutoRegister _cfg_gemma_embedding2("gemma-embedding2",
                                                       parse_gemma_embedding2_config);
 static WeightInitAutoRegister _winit_gemma_embedding2("gemma-embedding2",
                                                       init_gemma4_layer_weights);
-static ArchCapabilityAutoRegister _cap_gemma_embedding2(
-    "gemma-embedding2", ArchCapability{.use_gqa = true,
-                                       .use_neox_rope = true,
-                                       .ffn_activation = ActivationType::GeGLU,
-                                       .use_qk_norm = true,
-                                       .embedding_scale = true});
+static ArchCapabilityAutoRegister _cap_gemma_embedding2("gemma-embedding2",
+                                                        ArchCapability{
+                                                            .use_gqa = true,
+                                                            .use_neox_rope = true,
+                                                            .ffn_activation = ActivationType::GeGLU,
+                                                            .use_qk_norm = true,
+                                                            .embedding_scale = true});
 
 // ============================================================================
 // Falcon (LayerNorm + bias + parallel residual)
@@ -299,8 +300,9 @@ static EngineAutoRegister _eng_qwen4exp(
     });
 static ConfigParserAutoRegister _cfg_qwen4exp("qwen4exp", parse_qwen4exp_config);
 static WeightInitAutoRegister _winit_qwen4exp("qwen4exp", init_qwen4exp_layer_weights);
-static ArchCapabilityAutoRegister _cap_qwen4exp(
-    "qwen4exp", ArchCapability{.use_ssm = true, .use_mrope = true, .use_qk_norm = true});
+static ArchCapabilityAutoRegister _cap_qwen4exp("qwen4exp", ArchCapability{.use_ssm = true,
+                                                                           .use_mrope = true,
+                                                                           .use_qk_norm = true});
 
 // Aion: dense GQA + QK-norm + YaRN + SWA, standard GenericEngine path.
 static EngineAutoRegister _eng_aion("aion", make_generic);
@@ -313,33 +315,34 @@ static ArchCapabilityAutoRegister _cap_aion("aion", ArchCapability{.use_gqa = tr
 // dedicated SensenovaLoopEngine). Reuses qwen35 weight layout for the trunk.
 // ============================================================================
 
-static EngineAutoRegister _eng_sensenova_loop("sensenova_loop",
-                                      [](Model& m,
-                                         InferenceContext& c) -> std::unique_ptr<InferenceEngine> {
-                                          return std::make_unique<SensenovaLoopEngine>(m, c);
-                                      });
+static EngineAutoRegister _eng_sensenova_loop(
+    "sensenova_loop", [](Model& m, InferenceContext& c) -> std::unique_ptr<InferenceEngine> {
+        return std::make_unique<SensenovaLoopEngine>(m, c);
+    });
 static ConfigParserAutoRegister _cfg_sensenova_loop("sensenova_loop", parse_sensenova_loop_config);
 static WeightInitAutoRegister _winit_sensenova_loop("sensenova_loop", init_qwen35_layer_weights);
 static ArchCapabilityAutoRegister _cap_sensenova_loop("sensenova_loop",
-                                              ArchCapability{.use_ssm = true, .use_mrope = true});
+                                                      ArchCapability{.use_ssm = true,
+                                                                     .use_mrope = true});
 
 // ============================================================================
 // Olala 7A1B (Mamba3-MIMO 'M' + Diff-TPA-V2 'V' + latent MoE + geodesic).
 // ============================================================================
 static EngineAutoRegister _eng_olala("olala",
-    [](Model& m, InferenceContext& c) -> std::unique_ptr<InferenceEngine> {
-        return std::make_unique<OlalaEngine>(m, c);
-    });
+                                     [](Model& m,
+                                        InferenceContext& c) -> std::unique_ptr<InferenceEngine> {
+                                         return std::make_unique<OlalaEngine>(m, c);
+                                     });
 static ConfigParserAutoRegister _cfg_olala("olala", parse_olala_config);
 static WeightInitAutoRegister _winit_olala("olala", init_olala_layer_weights);
 static ArchCapabilityAutoRegister _cap_olala("olala",
-                                    ArchCapability{.use_gqa = true, .use_ssm = true});
+                                             ArchCapability{.use_gqa = true, .use_ssm = true});
 
 // Inkling-2-Mini (looped MoE transformer, CPU path).
 static ConfigParserAutoRegister _cfg_inkling2("inkling2", parse_inkling2_config);
 static WeightInitAutoRegister _winit_inkling2("inkling2", init_inkling2_layer_weights);
-static EngineAutoRegister _eng_inkling2("inkling2",
-    [](Model& m, InferenceContext& c) -> std::unique_ptr<InferenceEngine> {
+static EngineAutoRegister _eng_inkling2(
+    "inkling2", [](Model& m, InferenceContext& c) -> std::unique_ptr<InferenceEngine> {
         return std::make_unique<InklingEngine>(m, c);
     });
 
@@ -348,46 +351,48 @@ static EngineAutoRegister _eng_inkling2("inkling2",
 // per-head sigmoid output gate, GeGLU, tied embeddings)
 // ============================================================================
 
-static EngineAutoRegister _eng_spark25(
-    "spark2_5", [](Model& m, InferenceContext& c) -> std::unique_ptr<InferenceEngine> {
-        return std::make_unique<Spark25Engine>(m, c);
-    });
+static EngineAutoRegister _eng_spark25("spark2_5",
+                                       [](Model& m,
+                                          InferenceContext& c) -> std::unique_ptr<InferenceEngine> {
+                                           return std::make_unique<Spark25Engine>(m, c);
+                                       });
 static ConfigParserAutoRegister _cfg_spark25("spark2_5", parse_spark25_config);
 static WeightInitAutoRegister _winit_spark25("spark2_5", init_spark25_layer_weights);
 static ArchCapabilityAutoRegister _cap_spark25("spark2_5",
-                                               ArchCapability{.use_gqa = true,
-                                                              .use_neox_rope = true,
-                                                              .ffn_activation = ActivationType::GeGLU});
+                                               ArchCapability{
+                                                   .use_gqa = true,
+                                                   .use_neox_rope = true,
+                                                   .ffn_activation = ActivationType::GeGLU});
 
 // ============================================================================
 // LFM2 / LFM2.5 (LiquidAI: hybrid shortconv operator + GQA attention,
 // tied embeddings, QK-norm + NeoX RoPE)
 // ============================================================================
 
-static EngineAutoRegister _eng_lfm2(
-    "lfm2", [](Model& m, InferenceContext& c) -> std::unique_ptr<InferenceEngine> {
-        return std::make_unique<Lfm2Engine>(m, c);
-    });
+static EngineAutoRegister _eng_lfm2("lfm2",
+                                    [](Model& m,
+                                       InferenceContext& c) -> std::unique_ptr<InferenceEngine> {
+                                        return std::make_unique<Lfm2Engine>(m, c);
+                                    });
 static ConfigParserAutoRegister _cfg_lfm2("lfm2", parse_lfm2_config);
 static WeightInitAutoRegister _winit_lfm2("lfm2", init_lfm2_layer_weights);
 static ArchCapabilityAutoRegister _cap_lfm2("lfm2",
-                                            ArchCapability{.use_gqa = true,
-                                                           .use_qk_norm = true});
+                                            ArchCapability{.use_gqa = true, .use_qk_norm = true});
 
 // ============================================================================
 // LFM3 (LiquidAI: same hybrid topology as LFM2 + sandwich norms + sigmoid
 // output gates + interleaved SWA + factor-based partial RoPE)
 // ============================================================================
 
-static EngineAutoRegister _eng_lfm3(
-    "lfm3", [](Model& m, InferenceContext& c) -> std::unique_ptr<InferenceEngine> {
-        return std::make_unique<Lfm3Engine>(m, c);
-    });
+static EngineAutoRegister _eng_lfm3("lfm3",
+                                    [](Model& m,
+                                       InferenceContext& c) -> std::unique_ptr<InferenceEngine> {
+                                        return std::make_unique<Lfm3Engine>(m, c);
+                                    });
 static ConfigParserAutoRegister _cfg_lfm3("lfm3", parse_lfm3_config);
 static WeightInitAutoRegister _winit_lfm3("lfm3", init_lfm2_layer_weights);
 static ArchCapabilityAutoRegister _cap_lfm3("lfm3",
-                                            ArchCapability{.use_gqa = true,
-                                                           .use_qk_norm = true});
+                                            ArchCapability{.use_gqa = true, .use_qk_norm = true});
 
 // ============================================================================
 // BailingMoE3 (Ling 3.0: hybrid MoE + MLA + SSM/KDA recurrent attention)
@@ -405,20 +410,19 @@ static EngineAutoRegister _eng_bailingmoe3(
         return std::make_unique<Bailingmoe3Engine>(m, c);
     });
 static ConfigParserAutoRegister _cfg_bailingmoe3("bailingmoe3", parse_bailingmoe3_config);
-static WeightInitAutoRegister _winit_bailingmoe3("bailingmoe3",
-                                                 init_bailingmoe3_layer_weights);
-static ArchCapabilityAutoRegister _cap_bailingmoe3(
-    "bailingmoe3",
-    ArchCapability{.use_mla = true, .use_ssm = true});
+static WeightInitAutoRegister _winit_bailingmoe3("bailingmoe3", init_bailingmoe3_layer_weights);
+static ArchCapabilityAutoRegister _cap_bailingmoe3("bailingmoe3", ArchCapability{.use_mla = true,
+                                                                                 .use_ssm = true});
 
 // ============================================================================
 // Xing4.0 (China Telecom): absorbed MLA + sigmoid MoE + mHC hyper-connections
 // ============================================================================
 
-static EngineAutoRegister _eng_xing4_0(
-    "xing4_0", [](Model& m, InferenceContext& c) -> std::unique_ptr<InferenceEngine> {
-        return std::make_unique<Xing4_0Engine>(m, c);
-    });
+static EngineAutoRegister _eng_xing4_0("xing4_0",
+                                       [](Model& m,
+                                          InferenceContext& c) -> std::unique_ptr<InferenceEngine> {
+                                           return std::make_unique<Xing4_0Engine>(m, c);
+                                       });
 static ConfigParserAutoRegister _cfg_xing4_0("xing4_0", parse_xing4_0_config);
 static WeightInitAutoRegister _winit_xing4_0("xing4_0", init_xing4_0_layer_weights);
 static ArchCapabilityAutoRegister _cap_xing4_0("xing4_0",
@@ -429,31 +433,35 @@ static ArchCapabilityAutoRegister _cap_xing4_0("xing4_0",
 // 全注意力层 yarn)。张量名与 gemma4 兼容 → 权重 init 直接复用 init_gemma4_layer_weights。
 // ============================================================================
 
-static EngineAutoRegister _eng_mellum(
-    "mellum", [](Model& m, InferenceContext& c) -> std::unique_ptr<InferenceEngine> {
-        return std::make_unique<MellumEngine>(m, c);
-    });
+static EngineAutoRegister _eng_mellum("mellum",
+                                      [](Model& m,
+                                         InferenceContext& c) -> std::unique_ptr<InferenceEngine> {
+                                          return std::make_unique<MellumEngine>(m, c);
+                                      });
 static ConfigParserAutoRegister _cfg_mellum("mellum", parse_mellum_config);
 static WeightInitAutoRegister _winit_mellum("mellum", init_gemma4_layer_weights);
 static ArchCapabilityAutoRegister _cap_mellum("mellum",
-                                              ArchCapability{.use_gqa = true,
-                                                             .ffn_activation = ActivationType::SiLU_GELU,
-                                                             .use_qk_norm = true});
+                                              ArchCapability{
+                                                  .use_gqa = true,
+                                                  .ffn_activation = ActivationType::SiLU_GELU,
+                                                  .use_qk_norm = true});
 
 // ============================================================================
 // Maple Preview: Mellum-shaped MoE + partial rotary (n_rot=64 < head_dim=128)
 // + clamped MoE SwiGLU. TQ1_0 weights use the generic dequant path.
 // ============================================================================
-static EngineAutoRegister _eng_maple(
-    "maple", [](Model& m, InferenceContext& c) -> std::unique_ptr<InferenceEngine> {
-        return std::make_unique<MellumEngine>(m, c);
-    });
+static EngineAutoRegister _eng_maple("maple",
+                                     [](Model& m,
+                                        InferenceContext& c) -> std::unique_ptr<InferenceEngine> {
+                                         return std::make_unique<MellumEngine>(m, c);
+                                     });
 static ConfigParserAutoRegister _cfg_maple("maple", parse_maple_config);
 static WeightInitAutoRegister _winit_maple("maple", init_gemma4_layer_weights);
 static ArchCapabilityAutoRegister _cap_maple("maple",
-                                             ArchCapability{.use_gqa = true,
-                                                            .ffn_activation = ActivationType::SiLU_GELU,
-                                                            .use_qk_norm = true});
+                                             ArchCapability{
+                                                 .use_gqa = true,
+                                                 .ffn_activation = ActivationType::SiLU_GELU,
+                                                 .use_qk_norm = true});
 
 // ============================================================================
 // Muse-Glimmer (Muse-Glimmer-30B): Llama4-family dense GQA with per-head QK
@@ -464,8 +472,7 @@ static ArchCapabilityAutoRegister _cap_maple("maple",
 // ============================================================================
 static EngineAutoRegister _eng_muse_glimmer("muse-glimmer", make_generic);
 static ConfigParserAutoRegister _cfg_muse_glimmer("muse-glimmer", parse_muse_glimmer_config);
-static WeightInitAutoRegister _winit_muse_glimmer("muse-glimmer",
-                                                  init_muse_glimmer_layer_weights);
+static WeightInitAutoRegister _winit_muse_glimmer("muse-glimmer", init_muse_glimmer_layer_weights);
 static ArchCapabilityAutoRegister _cap_muse_glimmer("muse-glimmer",
                                                     ArchCapability{.use_gqa = true,
                                                                    .use_neox_rope = true,
@@ -496,16 +503,18 @@ static ArchCapabilityAutoRegister _cap_muse_spark("muse-spark",
 // flint_engine.cpp would let the linker drop the TU from static-library builds.
 // ============================================================================
 
-static EngineAutoRegister _eng_flint(
-    "flint", [](Model& m, InferenceContext& c) -> std::unique_ptr<InferenceEngine> {
-        return std::make_unique<FlintEngine>(m, c);
-    });
+static EngineAutoRegister _eng_flint("flint",
+                                     [](Model& m,
+                                        InferenceContext& c) -> std::unique_ptr<InferenceEngine> {
+                                         return std::make_unique<FlintEngine>(m, c);
+                                     });
 static ConfigParserAutoRegister _cfg_flint("flint", parse_flint_config);
 static WeightInitAutoRegister _winit_flint("flint", init_flint_layer_weights);
 static ArchCapabilityAutoRegister _cap_flint("flint",
-                                             ArchCapability{.use_gqa = true,
-                                                            .ffn_activation = ActivationType::SiLU_GELU,
-                                                            .use_qk_norm = true});
+                                             ArchCapability{
+                                                 .use_gqa = true,
+                                                 .ffn_activation = ActivationType::SiLU_GELU,
+                                                 .use_qk_norm = true});
 
 // MiniCPM5-MoE: plain GQA + attention output gate + sigmoid MoE with routing
 // bias/shared expert. Reuses FlintEngine's MoE path with bias/gate support.
@@ -514,12 +523,11 @@ static EngineAutoRegister _eng_minicpm5_moe(
         return std::make_unique<FlintEngine>(m, c);
     });
 static ConfigParserAutoRegister _cfg_minicpm5_moe("minicpm5_moe", parse_minicpm5_moe_config);
-static WeightInitAutoRegister _winit_minicpm5_moe("minicpm5_moe",
-                                                  init_minicpm5_moe_layer_weights);
+static WeightInitAutoRegister _winit_minicpm5_moe("minicpm5_moe", init_minicpm5_moe_layer_weights);
 static ArchCapabilityAutoRegister _cap_minicpm5_moe(
-    "minicpm5_moe", ArchCapability{.use_gqa = true,
-                                   .use_neox_rope = true,
-                                   .ffn_activation = ActivationType::SiLU_GELU});
+    "minicpm5_moe",
+    ArchCapability{
+        .use_gqa = true, .use_neox_rope = true, .ffn_activation = ActivationType::SiLU_GELU});
 
 // ============================================================================
 // DFlash / DSPark (standalone lightweight drafter for speculative decoding)

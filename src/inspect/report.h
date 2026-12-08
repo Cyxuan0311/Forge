@@ -14,8 +14,8 @@ enum class OutputMode { Summary, Tree, Chart, Metadata, OpPipeline, Peaks, Layer
 
 // Architecture info derived from a GGUF snapshot's metadata.
 struct ArchInfo {
-    std::string arch;       // e.g. "llama"
-    std::string family;     // e.g. "gqa"
+    std::string arch;    // e.g. "llama"
+    std::string family;  // e.g. "gqa"
     std::string model_name;
     std::string file_type;  // e.g. "Q4_K_M"
     bool supported = false;
@@ -27,19 +27,19 @@ struct ArchInfo {
     // Added for the memory / KV estimates. Derived where the file does not state
     // them outright (head_dim is usually only implied), and left 0 when absent so
     // a caller can tell "not stated" from "computed as 0".
-    int64_t head_dim = 0;          // attention.key_length, else hidden / n_heads
-    int64_t context_length = 0;    // trained max, 0 if not stated
-    int64_t vocab_size = 0;        // tokenizer.ggml.tokens.length
-    int64_t n_expert = 0;          // MoE expert count, 0 = dense
-    int64_t n_expert_used = 0;     // experts used per token
+    int64_t head_dim = 0;        // attention.key_length, else hidden / n_heads
+    int64_t context_length = 0;  // trained max, 0 if not stated
+    int64_t vocab_size = 0;      // tokenizer.ggml.tokens.length
+    int64_t n_expert = 0;        // MoE expert count, 0 = dense
+    int64_t n_expert_used = 0;   // experts used per token
     // Hybrid architectures (lfm2, qwen35) store a PER-LAYER attention.head_count_kv
     // array in which 0 marks a layer with no attention at all. n_attn_layers is
     // how many entries are > 0; n_kv_heads is the max, which is what Forge's
     // config parser derives and what its uniform KV allocation actually uses.
     int64_t n_attn_layers = 0;
-    bool per_layer_kv = false;     // true when the array was present
-    double rope_theta = 0.0;       // rope.freq_base
-    int64_t sliding_window = 0;    // attention.sliding_window, 0 = full attention
+    bool per_layer_kv = false;   // true when the array was present
+    double rope_theta = 0.0;     // rope.freq_base
+    int64_t sliding_window = 0;  // attention.sliding_window, 0 = full attention
     // True when any metadata key the KV estimate depends on was missing, so the
     // estimate can be reported as incomplete instead of silently wrong.
     bool kv_estimable = false;
@@ -67,16 +67,16 @@ bool parse_kv_dtype(const std::string& s, std::string* out);
 // VRAM budget. All figures are estimates and the assumptions are stated in the
 // rendered output rather than hidden here.
 struct MemoryEstimate {
-    bool ok = false;            // false when the file lacks the metadata to estimate
-    std::string reason;         // why not ok
-    int64_t ctx = 0;            // context length assumed
-    std::string kv_dtype;       // assumed cache dtype
+    bool ok = false;       // false when the file lacks the metadata to estimate
+    std::string reason;    // why not ok
+    int64_t ctx = 0;       // context length assumed
+    std::string kv_dtype;  // assumed cache dtype
     double bytes_per_elem = 2.0;
 
     int64_t kv_bytes_per_token = 0;
     int64_t kv_bytes_total = 0;
 
-    int64_t weight_bytes = 0;   // tensor data as stored
+    int64_t weight_bytes = 0;     // tensor data as stored
     int64_t compute_reserve = 0;  // activations + workspace, a fixed overhead
 
     // Fit against a user-supplied budget. -1 means "no budget given".
@@ -97,12 +97,10 @@ MemoryEstimate estimate_memory(const GgufSnapshot& snap, const ArchInfo& ai, int
                                const std::string& kv_dtype, int64_t vram_budget,
                                double overhead_frac = 0.15, int64_t overhead_floor_mb = 192);
 
-std::string render_memory(const GgufSnapshot& snap, const ArchInfo& ai,
-                          const MemoryEstimate& me);
+std::string render_memory(const GgufSnapshot& snap, const ArchInfo& ai, const MemoryEstimate& me);
 
 std::string render_header_line(const std::string& path, const GgufSnapshot& snap);
-std::string render_summary(const GgufSnapshot& snap, const ArchInfo& ai,
-                           const TensorStats& stats);
+std::string render_summary(const GgufSnapshot& snap, const ArchInfo& ai, const TensorStats& stats);
 std::string render_tree(const GgufSnapshot& snap, const TensorStats& stats, int depth);
 std::string render_chart(const TensorStats& stats);
 std::string render_metadata(const GgufSnapshot& snap, const std::string& arch);
@@ -113,8 +111,7 @@ std::string render_op_pipeline(const ArchInfo& ai);
 // Returns the header line and the number of matches so the caller can say
 // "N of M match" rather than silently printing an empty section.
 std::string render_peak_tensors(const GgufSnapshot& snap, int top,
-                                const std::string& filter = std::string(),
-                                int* matched = nullptr);
+                                const std::string& filter = std::string(), int* matched = nullptr);
 
 // Full detail for one tensor, by exact name. Empty when there is no such tensor;
 // `found` distinguishes "not found" from "found but empty".

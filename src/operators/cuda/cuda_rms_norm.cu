@@ -1,15 +1,15 @@
-#include <algorithm>
-#include <cmath>
-#include <cstdint>
-
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+
 #include "cuda_common.h"
 #include "cuda_rms_norm.h"
-#include "forge/fp8_utils.h"
 #include "forge/cuda_stream_route.h"  // CUDA Graph capture stream routing
+#include "forge/fp8_utils.h"
 
 namespace forge {
 namespace cuda {
@@ -55,7 +55,6 @@ __device__ inline uint32_t float4_to_fp8x4(float4 f) {
         __nv_cvt_float2_to_fp8x2(make_float2(f.z, f.w), __NV_SATFINITE, __NV_E4M3);
     return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
 }
-
 
 __global__ void rms_norm_kernel(const float* x, const float* weight, float* out, int rows, int cols,
                                 float eps) {
@@ -330,7 +329,7 @@ __global__ void rms_norm_kernel_bf16(const __nv_bfloat16* x, const __nv_bfloat16
 }
 
 void launch_rms_norm_bf16(const __nv_bfloat16* x, const __nv_bfloat16* weight, __nv_bfloat16* out,
-                           int rows, int cols, float eps, cudaStream_t stream) {
+                          int rows, int cols, float eps, cudaStream_t stream) {
     stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     int threads = std::min(cols, 1024);
     rms_norm_kernel_bf16<<<rows, threads, 0, stream>>>(x, weight, out, rows, cols, eps);
@@ -338,8 +337,8 @@ void launch_rms_norm_bf16(const __nv_bfloat16* x, const __nv_bfloat16* weight, _
 
 // Unweighted BF16 RMSNorm (6-B-2): BF16 storage/arithmetic with an FP32 reduction
 // (out = x * rsqrt(mean(x^2) + eps)). Native BF16 path, not "all-bfloat16".
-__global__ void rms_norm_unweighted_kernel_bf16(const __nv_bfloat16* x, __nv_bfloat16* out, int rows,
-                                                int cols, float eps) {
+__global__ void rms_norm_unweighted_kernel_bf16(const __nv_bfloat16* x, __nv_bfloat16* out,
+                                                int rows, int cols, float eps) {
     int row = blockIdx.x;
     if (row >= rows)
         return;
@@ -465,10 +464,9 @@ __global__ void rms_norm_kernel_fp8_vec16(const uint8_t* x, const uint8_t* weigh
         float4 f1 = fp8x4_to_float4(xv.y);
         float4 f2 = fp8x4_to_float4(xv.z);
         float4 f3 = fp8x4_to_float4(xv.w);
-        sum_sq += f0.x * f0.x + f0.y * f0.y + f0.z * f0.z + f0.w * f0.w +
-                  f1.x * f1.x + f1.y * f1.y + f1.z * f1.z + f1.w * f1.w +
-                  f2.x * f2.x + f2.y * f2.y + f2.z * f2.z + f2.w * f2.w +
-                  f3.x * f3.x + f3.y * f3.y + f3.z * f3.z + f3.w * f3.w;
+        sum_sq += f0.x * f0.x + f0.y * f0.y + f0.z * f0.z + f0.w * f0.w + f1.x * f1.x +
+                  f1.y * f1.y + f1.z * f1.z + f1.w * f1.w + f2.x * f2.x + f2.y * f2.y +
+                  f2.z * f2.z + f2.w * f2.w + f3.x * f3.x + f3.y * f3.y + f3.z * f3.z + f3.w * f3.w;
     }
 
     for (int offset = 16; offset > 0; offset >>= 1) {
@@ -507,14 +505,14 @@ __global__ void rms_norm_kernel_fp8_vec16(const uint8_t* x, const uint8_t* weigh
         float4 w2 = fp8x4_to_float4(wv.z);
         float4 w3 = fp8x4_to_float4(wv.w);
         uint4 ov;
-        ov.x = float4_to_fp8x4(make_float4(x0.x * rms * w0.x, x0.y * rms * w0.y,
-                                           x0.z * rms * w0.z, x0.w * rms * w0.w));
-        ov.y = float4_to_fp8x4(make_float4(x1.x * rms * w1.x, x1.y * rms * w1.y,
-                                           x1.z * rms * w1.z, x1.w * rms * w1.w));
-        ov.z = float4_to_fp8x4(make_float4(x2.x * rms * w2.x, x2.y * rms * w2.y,
-                                           x2.z * rms * w2.z, x2.w * rms * w2.w));
-        ov.w = float4_to_fp8x4(make_float4(x3.x * rms * w3.x, x3.y * rms * w3.y,
-                                           x3.z * rms * w3.z, x3.w * rms * w3.w));
+        ov.x = float4_to_fp8x4(make_float4(x0.x * rms * w0.x, x0.y * rms * w0.y, x0.z * rms * w0.z,
+                                           x0.w * rms * w0.w));
+        ov.y = float4_to_fp8x4(make_float4(x1.x * rms * w1.x, x1.y * rms * w1.y, x1.z * rms * w1.z,
+                                           x1.w * rms * w1.w));
+        ov.z = float4_to_fp8x4(make_float4(x2.x * rms * w2.x, x2.y * rms * w2.y, x2.z * rms * w2.z,
+                                           x2.w * rms * w2.w));
+        ov.w = float4_to_fp8x4(make_float4(x3.x * rms * w3.x, x3.y * rms * w3.y, x3.z * rms * w3.z,
+                                           x3.w * rms * w3.w));
         out_vec[i] = ov;
     }
 }
@@ -605,10 +603,9 @@ __global__ void rms_norm_unweighted_kernel_fp8_vec16(const uint8_t* x, uint8_t* 
         float4 f1 = fp8x4_to_float4(xv.y);
         float4 f2 = fp8x4_to_float4(xv.z);
         float4 f3 = fp8x4_to_float4(xv.w);
-        sum_sq += f0.x * f0.x + f0.y * f0.y + f0.z * f0.z + f0.w * f0.w +
-                  f1.x * f1.x + f1.y * f1.y + f1.z * f1.z + f1.w * f1.w +
-                  f2.x * f2.x + f2.y * f2.y + f2.z * f2.z + f2.w * f2.w +
-                  f3.x * f3.x + f3.y * f3.y + f3.z * f3.z + f3.w * f3.w;
+        sum_sq += f0.x * f0.x + f0.y * f0.y + f0.z * f0.z + f0.w * f0.w + f1.x * f1.x +
+                  f1.y * f1.y + f1.z * f1.z + f1.w * f1.w + f2.x * f2.x + f2.y * f2.y +
+                  f2.z * f2.z + f2.w * f2.w + f3.x * f3.x + f3.y * f3.y + f3.z * f3.z + f3.w * f3.w;
     }
 
     for (int offset = 16; offset > 0; offset >>= 1) {
@@ -738,8 +735,8 @@ __global__ void layer_norm_kernel(const float* __restrict__ x, const float* __re
     }
 }
 
-void launch_layer_norm(const float* x, const float* weight, const float* bias, float* out,
-                       int rows, int cols, float eps, cudaStream_t stream) {
+void launch_layer_norm(const float* x, const float* weight, const float* bias, float* out, int rows,
+                       int cols, float eps, cudaStream_t stream) {
     // One block per row; 1024 threads covers the widest head dim the vision
     // towers use, and fewer threads just means each one strides further.
     const int threads = std::min(cols, 1024);

@@ -21,10 +21,10 @@ struct Qwen35Rope {
 
     // YaRN-aware variant used by SenseNova-Loop (rope_type=yarn). pair_scale
     // has n_rot/2 entries (per rotation pair); cos/sin are scaled by mscale.
-    static void apply_yarn_cpu(const float* q_data, const float* k_data, float* q_out,
-                               float* k_out, int seq_len, int num_heads, int num_kv_heads,
-                               int head_dim, int n_rot, int64_t start_pos, float theta,
-                               const float* pair_scale, float mscale);
+    static void apply_yarn_cpu(const float* q_data, const float* k_data, float* q_out, float* k_out,
+                               int seq_len, int num_heads, int num_kv_heads, int head_dim,
+                               int n_rot, int64_t start_pos, float theta, const float* pair_scale,
+                               float mscale);
 };
 
 }  // namespace forge

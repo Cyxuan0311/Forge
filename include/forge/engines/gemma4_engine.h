@@ -50,8 +50,7 @@ protected:
     TensorPtr forward_batch_decode(const InferenceBatch& batch) override;
     bool batch_decode_supported(const ModelConfig& cfg) const override;
     TensorPtr batch_graph_embed(const TensorPtr& ids_on_dev, int rows) override;
-    TensorPtr batch_graph_head(TensorPtr h, const ModelConfig& cfg,
-                               bool set_last_hidden) override;
+    TensorPtr batch_graph_head(TensorPtr h, const ModelConfig& cfg, bool set_last_hidden) override;
     bool batch_graph_layer_has_kv(int layer) const override;
     int batch_graph_kv_read_layer(int layer) const override;
 
@@ -63,7 +62,7 @@ private:
     Gemma4Attention attention_;
 
     // GPU-side cache for suppress tokens (used by logit softcap kernel)
-    TensorPtr suppress_tokens_gpu_;   // [num_suppress] int32 on CUDA
+    TensorPtr suppress_tokens_gpu_;  // [num_suppress] int32 on CUDA
 
     // 每层 layer_out_scale 标量缓存(层索引 -> 标量)。权重常驻 CUDA, 直接读要
     // 付出同步 D2H, 且在批量图捕获步内非法; warmup(非活跃捕获)首次解码后,

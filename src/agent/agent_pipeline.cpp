@@ -24,8 +24,8 @@ constexpr const char* kDefaultPromptDialect = "forge_text";
 
 AgentPipeline::AgentPipeline(AgentPipelineConfig cfg) : cfg_(std::move(cfg)) {
     ensure_default_tool_dialects();
-    prompt_dialect_ = find_tool_dialect(
-        cfg_.dialect == "auto" ? kDefaultPromptDialect : cfg_.dialect);
+    prompt_dialect_ =
+        find_tool_dialect(cfg_.dialect == "auto" ? kDefaultPromptDialect : cfg_.dialect);
     if (!prompt_dialect_)  // unknown FORGE_TOOL_DIALECT value: fall back
         prompt_dialect_ = find_tool_dialect(kDefaultPromptDialect);
 }
@@ -43,8 +43,8 @@ std::vector<ChatTemplateMessage> AgentPipeline::inject_tools(
     if (cfg_.native_template_tools)
         return msgs;
     std::vector<ChatTemplateMessage> out = msgs;
-    const std::string block = prompt_dialect_ ? prompt_dialect_->render_catalogue(tools, tool_choice)
-                                              : "";
+    const std::string block =
+        prompt_dialect_ ? prompt_dialect_->render_catalogue(tools, tool_choice) : "";
     if (!out.empty() && out[0].role == "system") {
         out[0].content += "\n\n" + block;
     } else {

@@ -23,12 +23,12 @@ struct InferenceBatch;
 // （pinned staging → 恒定设备缓冲）。所有逐行/逐层变化的量都走设备数组，
 // launch 形状与每步取值无关 —— 这是可捕获的前提。
 struct GraphBatchState {
-    int rows_cap = 0;  // 固定捕获行数（实际 bs 不足时补行）
-    const int64_t* d_pos = nullptr;        // [rows_cap] 每行 RoPE/KV 写位置
-    const int* d_kv_len = nullptr;         // [rows_cap] 注意力可见长度 (pos+1)
-    const int* d_kv_start = nullptr;       // [2][rows_cap] [0]=全因果, [1]=SWA 窗口起点
-    const int32_t* const* d_tables_attn = nullptr;  // [n_layers][rows_cap] 读页表
-    const int32_t* const* d_tables_write = nullptr; // [n_layers][rows_cap] 写页表
+    int rows_cap = 0;                                // 固定捕获行数（实际 bs 不足时补行）
+    const int64_t* d_pos = nullptr;                  // [rows_cap] 每行 RoPE/KV 写位置
+    const int* d_kv_len = nullptr;                   // [rows_cap] 注意力可见长度 (pos+1)
+    const int* d_kv_start = nullptr;                 // [2][rows_cap] [0]=全因果, [1]=SWA 窗口起点
+    const int32_t* const* d_tables_attn = nullptr;   // [n_layers][rows_cap] 读页表
+    const int32_t* const* d_tables_write = nullptr;  // [n_layers][rows_cap] 写页表
 };
 
 struct ForwardRequest {

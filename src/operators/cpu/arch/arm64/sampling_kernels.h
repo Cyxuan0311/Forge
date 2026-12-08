@@ -8,10 +8,10 @@
 // Numerically distinct from elementwise kernels — must NOT be merged.
 
 #ifdef USE_NEON
-#include <arm_neon.h>
+#    include <arm_neon.h>
 #endif
-#include <cmath>
 #include <algorithm>
+#include <cmath>
 
 namespace forge {
 namespace cpu {
@@ -49,12 +49,18 @@ static inline int softcap_and_argmax_f32(float* logits, int n, float cap) {
         float vals[4];
         vst1q_f32(vals, result);
         for (int j = 0; j < 4; ++j) {
-            if (vals[j] > best_val) { best_val = vals[j]; best = i + j; }
+            if (vals[j] > best_val) {
+                best_val = vals[j];
+                best = i + j;
+            }
         }
     }
     for (; i < n; ++i) {
         logits[i] = std::tanh(logits[i] / cap) * cap;
-        if (logits[i] > best_val) { best_val = logits[i]; best = i; }
+        if (logits[i] > best_val) {
+            best_val = logits[i];
+            best = i;
+        }
     }
     return best;
 }
@@ -74,12 +80,18 @@ static inline int argmax_f32(const float* data, int n) {
             float vals[4];
             vst1q_f32(vals, v);
             for (int j = 0; j < 4; ++j) {
-                if (vals[j] > best_val) { best_val = vals[j]; best = i + j; }
+                if (vals[j] > best_val) {
+                    best_val = vals[j];
+                    best = i + j;
+                }
             }
         }
     }
     for (; i < n; ++i) {
-        if (data[i] > best_val) { best_val = data[i]; best = i; }
+        if (data[i] > best_val) {
+            best_val = data[i];
+            best = i;
+        }
     }
     return best;
 }
@@ -94,7 +106,8 @@ static inline float max_f32(const float* data, int n) {
     }
     float result = vmaxvq_f32(max_v);
     for (; i < n; ++i) {
-        if (data[i] > result) result = data[i];
+        if (data[i] > result)
+            result = data[i];
     }
     return result;
 }
@@ -118,12 +131,14 @@ static inline float softcap_and_max_f32(float* data, int n, float cap) {
         float vals[4];
         vst1q_f32(vals, result);
         for (int j = 0; j < 4; ++j) {
-            if (vals[j] > best_val) best_val = vals[j];
+            if (vals[j] > best_val)
+                best_val = vals[j];
         }
     }
     for (; i < n; ++i) {
         data[i] = std::tanh(data[i] / cap) * cap;
-        if (data[i] > best_val) best_val = data[i];
+        if (data[i] > best_val)
+            best_val = data[i];
     }
     return best_val;
 }
@@ -132,7 +147,8 @@ static inline float softcap_and_max_f32(float* data, int n, float cap) {
 // exp(x) approximated as 2^f where integer part is separated:
 //   2^f ≈ 1 + f*(c1 + f*(c2 + f*c3))  with c1=0.693147, c2=0.240227, c3=0.055504
 // Matches the x86 AVX2 fast-exp sampler path exactly.
-static inline float exp_and_sum_f32(const float* data, float* out, int n, float max_val, float inv_temp) {
+static inline float exp_and_sum_f32(const float* data, float* out, int n, float max_val,
+                                    float inv_temp) {
     const float log2e = 1.4426950408889634f;
     const float c1 = 0.6931471805599453f;
     const float c2 = 0.2402265069591006f;
@@ -143,8 +159,8 @@ static inline float exp_and_sum_f32(const float* data, float* out, int n, float 
     for (; i + 3 < n; i += 4) {
         float32x4_t d = vld1q_f32(data + i);
         // x = (d - max_val) * inv_temp * log2(e)
-        float32x4_t x = vmulq_f32(vsubq_f32(d, vdupq_n_f32(max_val)),
-                                  vdupq_n_f32(inv_temp * log2e));
+        float32x4_t x =
+            vmulq_f32(vsubq_f32(d, vdupq_n_f32(max_val)), vdupq_n_f32(inv_temp * log2e));
         // Floor to get integer exponent
         int32x4_t x_int = vcvtq_s32_f32(x);
         // Fractional part f = x - floor(x) in [0, 1)
@@ -156,7 +172,8 @@ static inline float exp_and_sum_f32(const float* data, float* out, int n, float 
         poly = vmlaq_f32(vdupq_n_f32(1.0f), poly, f);
         // Scale by 2^int: ldexpf via integer add to exponent
         int32x4_t exp_bias = vshlq_n_s32(x_int, 23);
-        float32x4_t result = vreinterpretq_f32_s32(vaddq_s32(vreinterpretq_s32_f32(poly), exp_bias));
+        float32x4_t result =
+            vreinterpretq_f32_s32(vaddq_s32(vreinterpretq_s32_f32(poly), exp_bias));
 
         vst1q_f32(out + i, result);
         sum_all = vaddq_f32(sum_all, result);
@@ -193,9 +210,9 @@ static inline void scale_normalize_f32(float* data, int n, float inv_sum) {
         float32x4_t d1 = vld1q_f32(data + i + 4);
         float32x4_t d2 = vld1q_f32(data + i + 8);
         float32x4_t d3 = vld1q_f32(data + i + 12);
-        vst1q_f32(data + i,      vmulq_f32(d0, s));
-        vst1q_f32(data + i + 4,  vmulq_f32(d1, s));
-        vst1q_f32(data + i + 8,  vmulq_f32(d2, s));
+        vst1q_f32(data + i, vmulq_f32(d0, s));
+        vst1q_f32(data + i + 4, vmulq_f32(d1, s));
+        vst1q_f32(data + i + 8, vmulq_f32(d2, s));
         vst1q_f32(data + i + 12, vmulq_f32(d3, s));
     }
     for (; i + 3 < n; i += 4) {
@@ -207,7 +224,7 @@ static inline void scale_normalize_f32(float* data, int n, float inv_sum) {
     }
 }
 
-#endif // USE_NEON
+#endif  // USE_NEON
 
 }  // namespace cpu
 }  // namespace forge

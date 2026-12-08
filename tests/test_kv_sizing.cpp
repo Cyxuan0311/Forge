@@ -177,8 +177,7 @@ void test_swa_layer_page_cap() {
           "old min(swa_pages+1, page_cap) is insufficient for 4 sequences");
 
     const int cap = swa_layer_page_cap(window, page_size, seqs, page_cap);
-    check(cap >= seqs * (swa_pages + 1),
-          "new cap covers 4 sequences at full window length");
+    check(cap >= seqs * (swa_pages + 1), "new cap covers 4 sequences at full window length");
     check(cap <= page_cap, "new cap respects the device-memory page budget");
     check(cap > old_cap, "new cap is strictly larger than the old one");
 

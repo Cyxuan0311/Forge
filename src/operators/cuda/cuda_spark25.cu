@@ -1,6 +1,6 @@
-#include "forge/cuda_kernels.h"
-
 #include <cmath>
+
+#include "forge/cuda_kernels.h"
 
 namespace forge {
 namespace cuda {
@@ -57,8 +57,8 @@ void launch_rope_partial_gqa(const float* q, const float* k, float* q_out, float
 
     int k_total = seq_len * num_kv_heads * head_dim;
     int k_blocks = (k_total + threads - 1) / threads;
-    rope_partial_kernel<<<k_blocks, threads, 0, stream>>>(k, k_out, seq_len, num_kv_heads,
-                                                          head_dim, n_rot, pos, theta, pos_dev);
+    rope_partial_kernel<<<k_blocks, threads, 0, stream>>>(k, k_out, seq_len, num_kv_heads, head_dim,
+                                                          n_rot, pos, theta, pos_dev);
 }
 
 void launch_rope_partial_one(const float* x, float* out, int num_heads, int head_dim, int n_rot,
@@ -68,7 +68,7 @@ void launch_rope_partial_one(const float* x, float* out, int num_heads, int head
     int total = seq_len * num_heads * head_dim;
     int blocks = (total + threads - 1) / threads;
     rope_partial_kernel<<<blocks, threads, 0, stream>>>(x, out, seq_len, num_heads, head_dim, n_rot,
-                                                       pos, theta, pos_dev);
+                                                        pos, theta, pos_dev);
 }
 
 // Per-head sigmoid 门控 (原地): x[s, h*head_dim+d] *= sigmoid(gate[s, h])。

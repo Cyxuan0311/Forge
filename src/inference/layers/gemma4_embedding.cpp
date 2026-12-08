@@ -11,8 +11,8 @@
 namespace forge {
 
 TensorPtr Gemma4Embedding::embed(const TensorPtr& ids_on_dev, const TensorPtr& token_emb,
-                                const ModelWeights& weights, const ModelConfig& cfg,
-                                DeviceType dev, int seq_len) {
+                                 const ModelWeights& weights, const ModelConfig& cfg,
+                                 DeviceType dev, int seq_len) {
     TensorPtr hidden;
     {
         PERF_SCOPE("forward/embedding");
@@ -53,10 +53,12 @@ TensorPtr Gemma4Embedding::embed(const TensorPtr& ids_on_dev, const TensorPtr& t
                 for (int l = 0; l < n_layer; ++l) {
                     float* chunk = proj_data + s * n_layer * n_per + l * n_per;
                     float ss = 0.0f;
-                    for (int d = 0; d < n_per; ++d) ss += chunk[d] * chunk[d];
+                    for (int d = 0; d < n_per; ++d)
+                        ss += chunk[d] * chunk[d];
                     float inv_rms = 1.0f / (std::sqrt(ss / n_per + cfg.rms_norm_eps));
                     const float* nw = static_cast<const float*>(norm_w->data());
-                    for (int d = 0; d < n_per; ++d) chunk[d] = chunk[d] * inv_rms * nw[d];
+                    for (int d = 0; d < n_per; ++d)
+                        chunk[d] = chunk[d] * inv_rms * nw[d];
                 }
             }
         }
@@ -119,8 +121,8 @@ void Gemma4Embedding::ensure_ple_dev() {
     const int64_t need = per_layer_input_cache_->numel();
     bool need_upload = false;
     if (!ple_dev_ || ple_dev_->numel() < need) {
-        ple_dev_ = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{need},
-                                            DeviceType::CUDA);
+        ple_dev_ =
+            std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{need}, DeviceType::CUDA);
         need_upload = true;
     }
     // The closure path calls this once per layer; only the first call of a request
@@ -137,7 +139,7 @@ void Gemma4Embedding::ensure_ple_dev() {
 }
 
 TensorPtr Gemma4Embedding::apply_per_layer(const TensorPtr& output,
-                                          const LayerExecutionContext& lctx) {
+                                           const LayerExecutionContext& lctx) {
     const auto& lw = lctx.weights;
     if (!lw.per_layer_inp_gate() || !lw.per_layer_proj() || !per_layer_input_cache_) {
         return output;
@@ -169,8 +171,7 @@ TensorPtr Gemma4Embedding::apply_per_layer(const TensorPtr& output,
         // path below, which uses `s` alone.
         cuda::launch_gelu_mul_per_layer(
             static_cast<const float*>(gate->data()), static_cast<const float*>(ple_dev_->data()),
-            static_cast<float*>(gated->data()), seq_len, n_per, n_layer, layer_idx, 0, nullptr,
-            0);
+            static_cast<float*>(gated->data()), seq_len, n_per, n_layer, layer_idx, 0, nullptr, 0);
 
         auto pe_out = ops::matmul_transB(gated, lw.per_layer_proj());
         if (lw.per_layer_post_norm()) {

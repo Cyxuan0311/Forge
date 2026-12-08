@@ -11,8 +11,8 @@
 #    include <cuda_runtime.h>
 #endif
 
-#include "forge/gguf_model.h"
 #include "forge/fp16_compat.h"
+#include "forge/gguf_model.h"
 #include "forge/logger.h"
 #include "forge/ninf_model.h"
 #include "forge/operator_matmul.h"
@@ -32,13 +32,14 @@ static TensorPtr dequant_norm_to_f32(const TensorPtr& t);
 // SenseNova-Loop: split a fused [out, A+B] quantized tensor into two FP32
 // matrices along the column (feature) dimension. Uses the row-wise dequantizer
 // so the split works regardless of the K-quant block layout.
-static bool split_fused_cols(const TensorPtr& fused, int split,
-                             TensorPtr& a, TensorPtr& b) {
-    if (!fused || fused->ndim() < 2) return false;
+static bool split_fused_cols(const TensorPtr& fused, int split, TensorPtr& a, TensorPtr& b) {
+    if (!fused || fused->ndim() < 2)
+        return false;
     // Tensor shape is the reversed GGUF shape: [out_total, in].
     const int64_t out_total = fused->shape()[0];
     const int64_t in = fused->shape()[1];
-    if (split <= 0 || split >= out_total) return false;
+    if (split <= 0 || split >= out_total)
+        return false;
     // Always bring the source to CPU before reading raw bytes (offload may put
     // the fused tensor on GPU, where data() is a device pointer).
     TensorPtr src = fused;
@@ -60,8 +61,8 @@ static bool split_fused_cols(const TensorPtr& fused, int split,
             const size_t row_bytes = compute_quantized_bytes(in, src->dtype());
             a = std::make_shared<Tensor>(src->dtype(), std::vector<int64_t>{split, in},
                                          DeviceType::CPU);
-            b = std::make_shared<Tensor>(src->dtype(),
-                                         std::vector<int64_t>{out_total - split, in}, DeviceType::CPU);
+            b = std::make_shared<Tensor>(src->dtype(), std::vector<int64_t>{out_total - split, in},
+                                         DeviceType::CPU);
             const uint8_t* s = static_cast<const uint8_t*>(src->data());
             std::memcpy(a->data(), s, static_cast<size_t>(split) * row_bytes);
             std::memcpy(b->data(), s + static_cast<size_t>(split) * row_bytes,
@@ -91,11 +92,13 @@ static bool split_fused_cols(const TensorPtr& fused, int split,
         } else {
             src = dequant_norm_to_f32(src);
         }
-        if (src->dtype() != DataType::FP32) return false;
+        if (src->dtype() != DataType::FP32)
+            return false;
     }
     // Output canonical [out_part, in] for matmul_transB (row = output).
     a = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{split, in}, DeviceType::CPU);
-    b = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{out_total - split, in}, DeviceType::CPU);
+    b = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{out_total - split, in},
+                                 DeviceType::CPU);
     const float* s = static_cast<const float*>(src->data());
     float* da = static_cast<float*>(a->data());
     float* db = static_cast<float*>(b->data());
@@ -134,8 +137,8 @@ static TensorPtr dequant_norm_to_f32(const TensorPtr& t) {
     }
     auto dequant_fn = get_dequant_row_fn(cpu_src->dtype());
     if (!dequant_fn) {
-        LOG_WARN("dequant_norm_to_f32: no dequant path for dtype '" +
-                 dtype_name(cpu_src->dtype()) + "', keeping source dtype");
+        LOG_WARN("dequant_norm_to_f32: no dequant path for dtype '" + dtype_name(cpu_src->dtype()) +
+                 "', keeping source dtype");
         return t;
     }
 
@@ -653,11 +656,12 @@ bool Model::load_from_loader(ModelLoader& loader, const std::vector<DeviceType>&
                     weight_store_.set("dflash_selector_next", sel_next);
                     weight_store_.set("dflash_selector_hidden", sel_hidden);
                     LOG_INFO("model load: DFlash2 selector loaded (rank=" +
-                             std::to_string(config_.dflash_selector_rank) + ", top_k=" +
-                             std::to_string(config_.dflash_selector_top_k) + ")");
+                             std::to_string(config_.dflash_selector_rank) +
+                             ", top_k=" + std::to_string(config_.dflash_selector_top_k) + ")");
                 } else {
-                    LOG_WARN("model load: DFlash2 metadata present but selector "
-                             "tensors missing; selector disabled");
+                    LOG_WARN(
+                        "model load: DFlash2 metadata present but selector "
+                        "tensors missing; selector disabled");
                 }
             }
 
@@ -673,8 +677,8 @@ bool Model::load_from_loader(ModelLoader& loader, const std::vector<DeviceType>&
                 weight_store_.set("markov_w1", mw1);
                 weight_store_.set("markov_w2", mw2);
                 LOG_INFO("model load: DSpark markov head loaded (" +
-                         std::to_string(mw1->shape()[0]) + "x" +
-                         std::to_string(mw1->shape()[1]) + ")");
+                         std::to_string(mw1->shape()[0]) + "x" + std::to_string(mw1->shape()[1]) +
+                         ")");
             } else {
                 LOG_WARN("model load: DSpark markov head (markov_w1/w2.weight) missing");
             }
@@ -707,8 +711,9 @@ bool Model::load_from_loader(ModelLoader& loader, const std::vector<DeviceType>&
             if (dflash_on) {
                 weight_store_.set("output_norm", dflash_on);
             } else {
-                LOG_WARN("model load: dflash 'output_norm.weight' missing -- the draft "
-                         "hidden state will not be normalized");
+                LOG_WARN(
+                    "model load: dflash 'output_norm.weight' missing -- the draft "
+                    "hidden state will not be normalized");
             }
         } else {
             auto te = load_tensor("token_embd.weight", emb_dev);
@@ -797,11 +802,14 @@ bool Model::load_from_loader(ModelLoader& loader, const std::vector<DeviceType>&
         // shared lm_head (see Qwen4ExpEngine::collapse_streams).
         if (config_.arch_type == "qwen4exp") {
             auto hcn = load_tensor("output_hc_norm.weight", last_layer_dev);
-            if (hcn) weight_store_.set("output_hc_norm", hcn);
+            if (hcn)
+                weight_store_.set("output_hc_norm", hcn);
             auto hcu = load_tensor("output_hc_up.weight", last_layer_dev);
-            if (hcu) weight_store_.set("output_hc_up", hcu);
+            if (hcu)
+                weight_store_.set("output_hc_up", hcu);
             auto hcd = load_tensor("output_hc_down.weight", last_layer_dev);
-            if (hcd) weight_store_.set("output_hc_down", hcd);
+            if (hcd)
+                weight_store_.set("output_hc_down", hcd);
 
             // PLE hashed n-gram table (lives in the second split file). Compact
             // Q8_0, ~21.8 GB: get_tensor returns a zero-copy view over the mmap,
@@ -813,8 +821,9 @@ bool Model::load_from_loader(ModelLoader& loader, const std::vector<DeviceType>&
                          std::to_string(ple_table->shape()[0]) +
                          " dim=" + std::to_string(ple_table->shape()[1]));
             } else {
-                LOG_WARN("qwen4exp: per_layer_token_embd.weight missing; PLE will be disabled "
-                         "(is the ngram split shard present?)");
+                LOG_WARN(
+                    "qwen4exp: per_layer_token_embd.weight missing; PLE will be disabled "
+                    "(is the ngram split shard present?)");
             }
         }
 
@@ -906,7 +915,7 @@ bool Model::load_from_loader(ModelLoader& loader, const std::vector<DeviceType>&
                 set_if(base + ".ffn_up_exps", blk + ".ffn_up_exps.weight");
                 set_if(base + ".ffn_down_exps", blk + ".ffn_down_exps.weight");
             } else if (config_.arch_type == "gemma4" || config_.arch_type == "gemma-embedding2" ||
-                config_.arch_type == "mellum" || config_.arch_type == "maple") {
+                       config_.arch_type == "mellum" || config_.arch_type == "maple") {
                 // Gemma4 attention weights with QK-norm
                 set_if(base + ".wq", blk + ".attn_q.weight");
                 set_if(base + ".wk", blk + ".attn_k.weight");
@@ -1089,8 +1098,7 @@ bool Model::load_from_loader(ModelLoader& loader, const std::vector<DeviceType>&
                         }
                         return out;
                     };
-                    const int64_t n_q =
-                        static_cast<int64_t>(config_.num_heads) * config_.head_dim;
+                    const int64_t n_q = static_cast<int64_t>(config_.num_heads) * config_.head_dim;
                     const int64_t n_kv =
                         static_cast<int64_t>(config_.num_kv_heads) * config_.head_dim;
                     if (qkv->shape()[0] == n_q + 2 * n_kv) {
@@ -1194,8 +1202,8 @@ bool Model::load_from_loader(ModelLoader& loader, const std::vector<DeviceType>&
                 // Raon-1 mini (KRAFTON): hybrid RDA (linear, head_count_kv[i]==0)
                 // + gated NoPE MLA (head_count_kv[i]==1). Every layer carries the
                 // Raon-mHC site weights (hc_attn_*/hc_ffn_*).
-                bool is_recurrent = (i < (int)config_.head_count_kv.size()) &&
-                                    config_.head_count_kv[i] == 0;
+                bool is_recurrent =
+                    (i < (int)config_.head_count_kv.size()) && config_.head_count_kv[i] == 0;
                 if (is_recurrent) {
                     // RDA: 3x causal conv1d + Q/K/V projections + low-rank decay
                     // gate (ssm_f_a->ssm_f_b) + decoupled erase/write (ssm_rda)
@@ -1251,8 +1259,8 @@ bool Model::load_from_loader(ModelLoader& loader, const std::vector<DeviceType>&
             } else if (config_.arch_type == "bailingmoe3") {
                 // Ling 3.0 hybrid: head_count_kv[i]==0 => GDN recurrent branch,
                 // >0 => absorbed MLA branch (per llama.cpp bailingmoe3.cpp).
-                bool is_recurrent = (i < (int)config_.head_count_kv.size()) &&
-                                    config_.head_count_kv[i] == 0;
+                bool is_recurrent =
+                    (i < (int)config_.head_count_kv.size()) && config_.head_count_kv[i] == 0;
                 if (is_recurrent) {
                     // GDN: 3x conv1d + QKV projections (all d_inner) + f/beta/a/dt/g_a + norm
                     set_if(base + ".ssm_conv1d_q", blk + ".ssm_conv1d_q.weight");
@@ -1295,8 +1303,8 @@ bool Model::load_from_loader(ModelLoader& loader, const std::vector<DeviceType>&
             } else if (config_.arch_type == "olala") {
                 // Olala 7A1B: per-layer type 'M' (Mamba3-MIMO) or 'V' (Diff-TPA-V2),
                 // each followed by a latent MoE. Geodesic scalars on every block.
-                const bool is_m = (i < (int)config_.layer_types.size()) &&
-                                  config_.layer_types[i] == 'M';
+                const bool is_m =
+                    (i < (int)config_.layer_types.size()) && config_.layer_types[i] == 'M';
                 // Geodesic residual scalars (every block).
                 set_if(base + ".geo_mixer_scale", blk + ".geo_mixer_scale");
                 set_if(base + ".geo_mixer_bias", blk + ".geo_mixer_bias");
@@ -1371,7 +1379,8 @@ bool Model::load_from_loader(ModelLoader& loader, const std::vector<DeviceType>&
                 set_if(base + ".wo", blk + ".attn_output.weight");
             } else if (is_inkling2) {
                 // Inkling-2-Mini: hybrid SWA/full attention + MoE + shortconv.
-                const bool is_swa = (i < (int)config_.swa_layers.size() && config_.swa_layers[i] == 1);
+                const bool is_swa =
+                    (i < (int)config_.swa_layers.size() && config_.swa_layers[i] == 1);
                 // Norms: SWA layers share one attn_norm; full layers have separate q/k/v norms.
                 if (is_swa) {
                     set_norm_if(base + ".attn_norm", blk + ".attn_norm.weight");
@@ -1401,7 +1410,8 @@ bool Model::load_from_loader(ModelLoader& loader, const std::vector<DeviceType>&
                     set_if(base + ".attn_v_conv_proj", blk + ".attn_v_conv_proj.weight");
                 }
                 // attention-residual / ffn-residual mix queries
-                if (stored > 0) set_if(base + ".attn_res_query", blk + ".attn_res_query.weight");
+                if (stored > 0)
+                    set_if(base + ".attn_res_query", blk + ".attn_res_query.weight");
                 set_if(base + ".ffn_res_query", blk + ".ffn_res_query.weight");
                 set_if(base + ".ffn_post_conv", blk + ".ffn_post_conv.weight");
                 // MoE
@@ -1672,15 +1682,15 @@ bool Model::load_from_loader(ModelLoader& loader, const std::vector<DeviceTarget
     if (!ok)
         return false;
 
-        // Set cudaSetDevice per layer block for CUDA allocations
-        // Note: this is a best-effort approach since the actual tensor loading
-        // happens inside load_from_loader(DeviceType). The per-layer loop in that
-        // function calls loader.get_tensor(name, layer_dev) which creates tensors
-        // on the target device type. For multi-GPU, we need to ensure the correct
-        // CUDA context is active during allocation. Since load_from_loader(DeviceType)
-        // iterates layers sequentially, and DeviceTarget preserves the per-layer
-        // device_id, we rely on the model loading being done with contiguous GPU
-        // assignments where cudaSetDevice before a block covers all layers in that block.
+    // Set cudaSetDevice per layer block for CUDA allocations
+    // Note: this is a best-effort approach since the actual tensor loading
+    // happens inside load_from_loader(DeviceType). The per-layer loop in that
+    // function calls loader.get_tensor(name, layer_dev) which creates tensors
+    // on the target device type. For multi-GPU, we need to ensure the correct
+    // CUDA context is active during allocation. Since load_from_loader(DeviceType)
+    // iterates layers sequentially, and DeviceTarget preserves the per-layer
+    // device_id, we rely on the model loading being done with contiguous GPU
+    // assignments where cudaSetDevice before a block covers all layers in that block.
 #ifdef USE_CUDA
     for (int i = 0; i < config_.num_layers && i < static_cast<int>(layer_devices.size()); ++i) {
         if (layer_devices[i].is_cuda()) {

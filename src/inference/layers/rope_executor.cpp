@@ -1,11 +1,10 @@
-#include "cpu/common/thread_pool.h"
 #include "forge/inference/layers/rope_executor.h"
 
 #include <cmath>
 
+#include "cpu/common/thread_pool.h"
 #include "forge/cuda_kernels.h"
 #include "forge/inference/tensor_device_utils.h"
-
 
 namespace forge {
 
@@ -130,7 +129,7 @@ static void apply_rope_mrope_cpu(const float* q_data, const float* k_data, float
                 k_dst[d] = k_src[d];
             }
         }
-        });
+    });
 }
 
 // Proportional RoPE: same as NeoX but with per-dimension frequency scaling factors.
@@ -170,7 +169,8 @@ static void apply_rope_proportional_cpu(const float* q_data, const float* k_data
 }
 
 const float* RopeExecutor::freq_factors_cpu() {
-    if (!rope_freqs_) return nullptr;
+    if (!rope_freqs_)
+        return nullptr;
     if (rope_freqs_->device() == DeviceType::CUDA) {
         rope_freqs_cpu_ =
             std::make_shared<Tensor>(DataType::FP32, rope_freqs_->shape(), DeviceType::CPU);
@@ -182,8 +182,8 @@ const float* RopeExecutor::freq_factors_cpu() {
 }
 
 RopeExecutor::Result RopeExecutor::apply(const TensorPtr& q, const TensorPtr& k,
-                                        const ModelConfig& cfg, int64_t start_pos, int seq_len,
-                                        DeviceType dev) {
+                                         const ModelConfig& cfg, int64_t start_pos, int seq_len,
+                                         DeviceType dev) {
     int num_heads = cfg.num_heads;
     int num_kv_heads = cfg.num_kv_heads;
     int head_dim = cfg.head_dim;
@@ -204,7 +204,8 @@ RopeExecutor::Result RopeExecutor::apply(const TensorPtr& q, const TensorPtr& k,
     // 回退 head_dim 会让位置编码错用全头维。qwen3vl 解析器保证该字段非零,
     // 其余架构为 0 时回退 head_dim, 行为不变。
     int n_rot = cfg.rope_dimension_count > 0 ? cfg.rope_dimension_count : head_dim;
-    if (n_rot <= 0) n_rot = head_dim;
+    if (n_rot <= 0)
+        n_rot = head_dim;
 
     if (dev == DeviceType::CUDA) {
 #ifdef USE_CUDA
@@ -215,17 +216,16 @@ RopeExecutor::Result RopeExecutor::apply(const TensorPtr& q, const TensorPtr& k,
 
         if (use_cpu_rope) {
             auto to_cpu = [](const TensorPtr& t) {
-                if (t->device() == DeviceType::CPU) return t;
+                if (t->device() == DeviceType::CPU)
+                    return t;
                 auto c = std::make_shared<Tensor>(DataType::FP32, t->shape(), DeviceType::CPU);
                 c->copy_from(*t);
                 return c;
             };
             auto q_cpu = to_cpu(q);
             auto k_cpu = to_cpu(k);
-            auto q_rope_cpu =
-                std::make_shared<Tensor>(DataType::FP32, q->shape(), DeviceType::CPU);
-            auto k_rope_cpu =
-                std::make_shared<Tensor>(DataType::FP32, k->shape(), DeviceType::CPU);
+            auto q_rope_cpu = std::make_shared<Tensor>(DataType::FP32, q->shape(), DeviceType::CPU);
+            auto k_rope_cpu = std::make_shared<Tensor>(DataType::FP32, k->shape(), DeviceType::CPU);
 
             if (rope_type == RopeType::MRoPE) {
                 apply_rope_mrope_cpu(static_cast<const float*>(q_cpu->data()),
@@ -240,12 +240,12 @@ RopeExecutor::Result RopeExecutor::apply(const TensorPtr& q, const TensorPtr& k,
                                     static_cast<float*>(k_rope_cpu->data()), seq_len, num_heads,
                                     num_kv_heads, head_dim, start_pos, cfg.rope_theta);
             } else if (rope_type == RopeType::Proportional) {
-                apply_rope_proportional_cpu(
-                    static_cast<const float*>(q_cpu->data()),
-                    static_cast<const float*>(k_cpu->data()),
-                    static_cast<float*>(q_rope_cpu->data()),
-                    static_cast<float*>(k_rope_cpu->data()), seq_len, num_heads, num_kv_heads,
-                    head_dim, start_pos, cfg.rope_theta, freq_factors_cpu());
+                apply_rope_proportional_cpu(static_cast<const float*>(q_cpu->data()),
+                                            static_cast<const float*>(k_cpu->data()),
+                                            static_cast<float*>(q_rope_cpu->data()),
+                                            static_cast<float*>(k_rope_cpu->data()), seq_len,
+                                            num_heads, num_kv_heads, head_dim, start_pos,
+                                            cfg.rope_theta, freq_factors_cpu());
             } else if (rope_type == RopeType::None) {
                 q_rope_cpu->copy_from(*q_cpu);
                 k_rope_cpu->copy_from(*k_cpu);
@@ -267,48 +267,43 @@ RopeExecutor::Result RopeExecutor::apply(const TensorPtr& q, const TensorPtr& k,
         }
 #else
         // CUDA not compiled — use CPU fallback
-        apply_rope_standard_cpu(static_cast<const float*>(q->data()),
-                                static_cast<const float*>(k->data()),
-                                static_cast<float*>(q_rope->data()),
-                                static_cast<float*>(k_rope->data()), seq_len, num_heads,
-                                num_kv_heads, head_dim, start_pos, cfg.rope_theta);
+        apply_rope_standard_cpu(
+            static_cast<const float*>(q->data()), static_cast<const float*>(k->data()),
+            static_cast<float*>(q_rope->data()), static_cast<float*>(k_rope->data()), seq_len,
+            num_heads, num_kv_heads, head_dim, start_pos, cfg.rope_theta);
 #endif
     } else {
         // CPU path
         switch (rope_type) {
-            case RopeType::None:
-                q_rope->copy_from(*q);
-                k_rope->copy_from(*k);
-                break;
-            case RopeType::NeoX:
-                apply_rope_neox_cpu(static_cast<const float*>(q->data()),
-                                    static_cast<const float*>(k->data()),
-                                    static_cast<float*>(q_rope->data()),
-                                    static_cast<float*>(k_rope->data()), seq_len, num_heads,
-                                    num_kv_heads, head_dim, start_pos, cfg.rope_theta);
-                break;
-            case RopeType::MRoPE:
-                apply_rope_mrope_cpu(static_cast<const float*>(q->data()),
-                                     static_cast<const float*>(k->data()),
-                                     static_cast<float*>(q_rope->data()),
-                                     static_cast<float*>(k_rope->data()), seq_len, num_heads,
-                                     num_kv_heads, head_dim, n_rot, start_pos, cfg.rope_theta);
-                break;
-            case RopeType::Proportional:
-                apply_rope_proportional_cpu(
-                    static_cast<const float*>(q->data()), static_cast<const float*>(k->data()),
-                    static_cast<float*>(q_rope->data()), static_cast<float*>(k_rope->data()),
-                    seq_len, num_heads, num_kv_heads, head_dim, start_pos, cfg.rope_theta,
-                    freq_factors_cpu());
-                break;
-            default:
-                // Standard, LinearScaling, NTK_Scaled all share the standard kernel
-                apply_rope_standard_cpu(static_cast<const float*>(q->data()),
-                                        static_cast<const float*>(k->data()),
-                                        static_cast<float*>(q_rope->data()),
-                                        static_cast<float*>(k_rope->data()), seq_len, num_heads,
-                                        num_kv_heads, head_dim, start_pos, cfg.rope_theta);
-                break;
+        case RopeType::None:
+            q_rope->copy_from(*q);
+            k_rope->copy_from(*k);
+            break;
+        case RopeType::NeoX:
+            apply_rope_neox_cpu(
+                static_cast<const float*>(q->data()), static_cast<const float*>(k->data()),
+                static_cast<float*>(q_rope->data()), static_cast<float*>(k_rope->data()), seq_len,
+                num_heads, num_kv_heads, head_dim, start_pos, cfg.rope_theta);
+            break;
+        case RopeType::MRoPE:
+            apply_rope_mrope_cpu(
+                static_cast<const float*>(q->data()), static_cast<const float*>(k->data()),
+                static_cast<float*>(q_rope->data()), static_cast<float*>(k_rope->data()), seq_len,
+                num_heads, num_kv_heads, head_dim, n_rot, start_pos, cfg.rope_theta);
+            break;
+        case RopeType::Proportional:
+            apply_rope_proportional_cpu(
+                static_cast<const float*>(q->data()), static_cast<const float*>(k->data()),
+                static_cast<float*>(q_rope->data()), static_cast<float*>(k_rope->data()), seq_len,
+                num_heads, num_kv_heads, head_dim, start_pos, cfg.rope_theta, freq_factors_cpu());
+            break;
+        default:
+            // Standard, LinearScaling, NTK_Scaled all share the standard kernel
+            apply_rope_standard_cpu(
+                static_cast<const float*>(q->data()), static_cast<const float*>(k->data()),
+                static_cast<float*>(q_rope->data()), static_cast<float*>(k_rope->data()), seq_len,
+                num_heads, num_kv_heads, head_dim, start_pos, cfg.rope_theta);
+            break;
         }
     }
 
@@ -334,9 +329,11 @@ RopeExecutor::Result RopeExecutor::apply(const TensorPtr& q, const TensorPtr& k,
         auto q_cpu = ensure_cpu(q_rope);
         int n = static_cast<int>(q_cpu->numel());
         float* data = static_cast<float*>(q_cpu->data());
-        for (int i = 0; i < n; ++i) data[i] *= scale;
+        for (int i = 0; i < n; ++i)
+            data[i] *= scale;
         if (was_cuda) {
-            auto q_back = std::make_shared<Tensor>(DataType::FP32, q_cpu->shape(), DeviceType::CUDA);
+            auto q_back =
+                std::make_shared<Tensor>(DataType::FP32, q_cpu->shape(), DeviceType::CUDA);
             q_back->copy_from(*q_cpu);
             q_rope = q_back;
         } else {
@@ -348,9 +345,9 @@ RopeExecutor::Result RopeExecutor::apply(const TensorPtr& q, const TensorPtr& k,
 }
 
 RopeExecutor::Result RopeExecutor::apply_standard(const TensorPtr& q, const TensorPtr& k,
-                                                 int num_heads, int num_kv_heads, int head_dim,
-                                                 int seq_len, int64_t start_pos, float theta,
-                                                 DeviceType dev) {
+                                                  int num_heads, int num_kv_heads, int head_dim,
+                                                  int seq_len, int64_t start_pos, float theta,
+                                                  DeviceType dev) {
     auto q_rope = std::make_shared<Tensor>(DataType::FP32, q->shape(), dev);
     auto k_rope = std::make_shared<Tensor>(DataType::FP32, k->shape(), dev);
 

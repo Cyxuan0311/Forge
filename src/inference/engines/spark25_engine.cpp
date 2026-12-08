@@ -4,18 +4,17 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <vector>
 
 #include "forge/cuda_kernels.h"
-#include "forge/inference_batch.h"
 #include "forge/inference/layers/attention_executor.h"
 #include "forge/inference/layers/ffn_executor.h"
 #include "forge/inference/layers/paged_decode_batch.h"
 #include "forge/inference/tensor_device_utils.h"
+#include "forge/inference_batch.h"
 #include "forge/logger.h"
 #include "forge/operators.h"
 #include "forge/perf_profiler.h"
-
-#include <vector>
 
 namespace forge {
 
@@ -69,8 +68,7 @@ void headwise_sigmoid_gate_mul_cpu(float* attn, const float* gate, int seq_len, 
 
 }  // namespace
 
-Spark25Engine::Spark25Engine(Model& model, InferenceContext& ctx)
-    : TransformerEngine(model, ctx) {
+Spark25Engine::Spark25Engine(Model& model, InferenceContext& ctx) : TransformerEngine(model, ctx) {
     if (!init_weights()) {
         throw std::runtime_error("Spark25Engine: failed to initialize weights");
     }
@@ -229,8 +227,7 @@ TensorPtr Spark25Engine::graph_attention_block(const TensorPtr& normed,
 
     // ---- Batch decode (paged KV): partial RoPE per-row + paged write/attend ----
 #ifdef USE_CUDA
-    const bool batch_decode =
-        lctx.request.batch && lctx.request.batch->is_decode();
+    const bool batch_decode = lctx.request.batch && lctx.request.batch->is_decode();
 #else
     const bool batch_decode = false;
 #endif
@@ -299,11 +296,10 @@ TensorPtr Spark25Engine::graph_attention_block(const TensorPtr& normed,
             k->device() == DeviceType::CUDA) {
             q_rope = std::make_shared<Tensor>(DataType::FP32, q->shape(), DeviceType::CUDA);
             k_rope = std::make_shared<Tensor>(DataType::FP32, k->shape(), DeviceType::CUDA);
-            cuda::launch_rope_partial_gqa(static_cast<const float*>(q->data()),
-                                          static_cast<const float*>(k->data()),
-                                          static_cast<float*>(q_rope->data()),
-                                          static_cast<float*>(k_rope->data()), num_heads,
-                                          num_kv_heads, head_dim, n_rot, seq_len, rope_pos, theta);
+            cuda::launch_rope_partial_gqa(
+                static_cast<const float*>(q->data()), static_cast<const float*>(k->data()),
+                static_cast<float*>(q_rope->data()), static_cast<float*>(k_rope->data()), num_heads,
+                num_kv_heads, head_dim, n_rot, seq_len, rope_pos, theta);
         } else
 #endif
         {
@@ -318,10 +314,10 @@ TensorPtr Spark25Engine::graph_attention_block(const TensorPtr& normed,
                              static_cast<float*>(k_rope->data()), seq_len, num_kv_heads, head_dim,
                              n_rot, rope_pos, theta);
             if (dev == DeviceType::CUDA) {
-                auto q_dev = std::make_shared<Tensor>(DataType::FP32, q_rope->shape(),
-                                                      DeviceType::CUDA);
-                auto k_dev = std::make_shared<Tensor>(DataType::FP32, k_rope->shape(),
-                                                      DeviceType::CUDA);
+                auto q_dev =
+                    std::make_shared<Tensor>(DataType::FP32, q_rope->shape(), DeviceType::CUDA);
+                auto k_dev =
+                    std::make_shared<Tensor>(DataType::FP32, k_rope->shape(), DeviceType::CUDA);
                 q_dev->copy_from(*q_rope);
                 k_dev->copy_from(*k_rope);
                 q_rope = q_dev;
@@ -337,12 +333,11 @@ TensorPtr Spark25Engine::graph_attention_block(const TensorPtr& normed,
         // by the storage's SlidingWindow policy (only the window's pages are
         // retained). Keeping the sequence on kv_memory_ even at bs=1 avoids
         // splitting its KV across two backends as concurrency shifts.
-        if (!kv_memory_->write_kv(layer_idx, lctx.seq_id(), lctx.start_pos(), seq_len, k_rope,
-                                  v)) {
-            throw std::runtime_error(
-                "Spark25: paged KV write failed at layer " + std::to_string(layer_idx) +
-                " seq=" + std::to_string(lctx.seq_id()) +
-                " start_pos=" + std::to_string(lctx.start_pos()));
+        if (!kv_memory_->write_kv(layer_idx, lctx.seq_id(), lctx.start_pos(), seq_len, k_rope, v)) {
+            throw std::runtime_error("Spark25: paged KV write failed at layer " +
+                                     std::to_string(layer_idx) +
+                                     " seq=" + std::to_string(lctx.seq_id()) +
+                                     " start_pos=" + std::to_string(lctx.start_pos()));
         }
         AttentionExecutor attn(kv_cache_);
         attn.set_storage(&kv_memory_->storage());
@@ -351,9 +346,8 @@ TensorPtr Spark25Engine::graph_attention_block(const TensorPtr& normed,
     } else {
         if (kv_cache_.update(layer_idx, lctx.seq_id(), lctx.start_pos(), k_rope, v, seq_len) < 0) {
             throw std::runtime_error(
-                "KV cache overflow at layer " + std::to_string(layer_idx) +
-                ": write_pos=" + std::to_string(lctx.start_pos()) +
-                " seq_len=" + std::to_string(seq_len) +
+                "KV cache overflow at layer " + std::to_string(layer_idx) + ": write_pos=" +
+                std::to_string(lctx.start_pos()) + " seq_len=" + std::to_string(seq_len) +
                 " exceeds max_seq_len=" + std::to_string(kv_cache_.max_seq_len()));
         }
         if (kv_cache_.use_ring_buffer(layer_idx)) {
@@ -381,9 +375,9 @@ TensorPtr Spark25Engine::graph_attention_block(const TensorPtr& normed,
                 v_c = v_cuda;
             }
 
-            attn_out = ops::scaled_dot_product_attention_2d_gqa(q_rope, k_c, v_c, seq_len, total_len,
-                                                                num_heads, num_kv_heads, head_dim,
-                                                                nullptr, true);
+            attn_out = ops::scaled_dot_product_attention_2d_gqa(q_rope, k_c, v_c, seq_len,
+                                                                total_len, num_heads, num_kv_heads,
+                                                                head_dim, nullptr, true);
         } else {
             // 非 ring 层走统一 M5 能力表 (AttentionExecutor::attend ->
             // choose_attention_path), 受 FORGE_ATTN_BACKEND 覆盖影响; Q4_K +
@@ -401,8 +395,8 @@ TensorPtr Spark25Engine::graph_attention_block(const TensorPtr& normed,
         if (dev == DeviceType::CUDA && attn_out->device() == DeviceType::CUDA &&
             gate->device() == DeviceType::CUDA) {
             cuda::launch_headwise_sigmoid_gate_mul(static_cast<float*>(attn_out->data()),
-                                                   static_cast<const float*>(gate->data()),
-                                                   seq_len, num_heads, head_dim);
+                                                   static_cast<const float*>(gate->data()), seq_len,
+                                                   num_heads, head_dim);
         } else
 #endif
         {

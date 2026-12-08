@@ -13,8 +13,8 @@
 // 阶段 8 将 Qwen3.5 的 recurrent state 所有权也收归 context: 同时需要 KV cache
 // 和 recurrent state 的架构使用 HybridMemory, 单纯 KV cache 的继续用 KvMemory。
 
-#include "forge/inference/layers/qwen35_recurrent_memory.h"
 #include "forge/inference/layers/bailingmoe3_recurrent_memory.h"
+#include "forge/inference/layers/qwen35_recurrent_memory.h"
 #include "forge/kv_cache.h"
 
 namespace forge {

@@ -5,14 +5,14 @@
 #include <string>
 #include <vector>
 
-#include "forge/tts/tts_engine.h"
-#include "forge/tts/s2pro/s2pro_config.h"
+#include "forge/gguf_model.h"
 #include "forge/tts/s2pro/s2pro_backbone.h"
 #include "forge/tts/s2pro/s2pro_backbone_gpu.h"
-#include "forge/tts/s2pro/s2pro_codec_gpu.h"
 #include "forge/tts/s2pro/s2pro_codec.h"
+#include "forge/tts/s2pro/s2pro_codec_gpu.h"
+#include "forge/tts/s2pro/s2pro_config.h"
 #include "forge/tts/s2pro/s2pro_tokenizer.h"
-#include "forge/gguf_model.h"
+#include "forge/tts/tts_engine.h"
 
 namespace forge {
 namespace tts {
@@ -28,7 +28,8 @@ public:
     TtsRunConfig default_config() const override;
     bool load(const TtsPaths& paths, const TtsRunConfig& cfg, std::string* err = nullptr) override;
     bool synthesize(const std::string& text, TtsResult* out, std::string* err = nullptr) override;
-    bool decode_codes_file(const std::string& path, TtsResult* out, std::string* err = nullptr) override;
+    bool decode_codes_file(const std::string& path, TtsResult* out,
+                           std::string* err = nullptr) override;
 
 private:
     int32_t sample(const float* logits, int n, bool greedy);

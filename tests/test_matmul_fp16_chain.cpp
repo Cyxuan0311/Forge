@@ -21,8 +21,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <limits>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -32,7 +32,6 @@
 #include "forge/operator_elementwise.h"
 #include "forge/operator_matmul.h"
 #include "forge/operator_norm.h"
-#include "forge/operator_matmul.h"
 #include "forge/tensor.h"
 #include "forge/types.h"
 
@@ -85,12 +84,12 @@ TensorPtr make_host_fp32(const std::vector<float>& h, int64_t r, int64_t c) {
 }
 
 int failures = 0;
-#define CHECK(cond)                                                       \
-    do {                                                                  \
-        if (!(cond)) {                                                    \
-            std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);   \
-            ++failures;                                                    \
-        }                                                                 \
+#define CHECK(cond)                                                     \
+    do {                                                                \
+        if (!(cond)) {                                                  \
+            std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+            ++failures;                                                 \
+        }                                                               \
     } while (0)
 
 void rand_fp16(int64_t n, float lo, float hi, std::mt19937& g, std::vector<uint16_t>& codes,
@@ -133,7 +132,8 @@ void check_chain(int M, int K, int N, std::mt19937& g) {
     CHECK(h->dtype() == DataType::FP16);
     CHECK(p->dtype() == DataType::FP16);
     CHECK(o->dtype() == DataType::FP16);
-    if (h->dtype() != DataType::FP16 || p->dtype() != DataType::FP16 || o->dtype() != DataType::FP16) {
+    if (h->dtype() != DataType::FP16 || p->dtype() != DataType::FP16 ||
+        o->dtype() != DataType::FP16) {
         std::printf("  FAIL chain M=%d: a stage was promoted away from FP16\n", M);
         return;
     }
@@ -191,7 +191,9 @@ int main() {
         return 0;
     }
 
-    std::printf("[6-A-5.3] Real native FP16 chain: RMSNorm -> Matmul -> SiLU (dtype invariant + correctness)\n");
+    std::printf(
+        "[6-A-5.3] Real native FP16 chain: RMSNorm -> Matmul -> SiLU (dtype invariant + "
+        "correctness)\n");
     std::mt19937 rng(0x6A53);
 
     // M=1 (decode GEMV), M=8 and M=32 (prefill rows) exercise both branches.

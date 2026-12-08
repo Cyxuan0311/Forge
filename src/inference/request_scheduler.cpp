@@ -10,8 +10,8 @@
 #include "forge/engine.h"
 #include "forge/engines/transformer_engine.h"
 #include "forge/kv_cache.h"
-#include "forge/kv_memory.h"
 #include "forge/kv_l3_backend.h"
+#include "forge/kv_memory.h"
 #include "forge/kv_policy.h"
 #include "forge/logger.h"
 
@@ -63,8 +63,7 @@ size_t RequestScheduler::hash_prompt(const std::vector<int32_t>& tokens) {
 // ---- Prefix cache: try to find a cached prompt ----
 
 bool RequestScheduler::try_prefix_cache(GenerateRequest& req) {
-    if (!prefix_cache_enabled_ ||
-        static_cast<int>(req.prompt_tokens.size()) < MIN_CACHE_PROMPT_LEN)
+    if (!prefix_cache_enabled_ || static_cast<int>(req.prompt_tokens.size()) < MIN_CACHE_PROMPT_LEN)
         return false;
 
     auto* engine = ctx_.engine();
@@ -168,8 +167,8 @@ bool RequestScheduler::try_prefix_cache_paged(GenerateRequest& req) {
 
     int prefix_len = 0;
     PrefixHitKind hit_kind = PrefixHitKind::Miss;
-    prefix_len = prefix_cache_->try_lookup(req.prompt_tokens, req.request_id, memory->storage(),
-                                          &hit_kind);
+    prefix_len =
+        prefix_cache_->try_lookup(req.prompt_tokens, req.request_id, memory->storage(), &hit_kind);
     if (prefix_len > 0 && hit_kind == PrefixHitKind::Host) {
         LOG_DEBUG("PrefixCache: HOST hit restored " + std::to_string(prefix_len) +
                   " tokens for req=" + std::to_string(req.request_id));
@@ -294,8 +293,8 @@ void RequestScheduler::init_from_context() {
     if (lpm_enabled_)
         LOG_INFO("RequestScheduler: LPM scheduling enabled (FORGE_SCHED_LPM)");
     if (prefill_step_budget_ > 0)
-        LOG_INFO("RequestScheduler: prefill step budget = " +
-                 std::to_string(prefill_step_budget_) + " tokens");
+        LOG_INFO("RequestScheduler: prefill step budget = " + std::to_string(prefill_step_budget_) +
+                 " tokens");
 
     // Hybrid architectures (lfm2 shortconv, qwen35/xing4/bailingmoe3 GDN/MLA
     // state) cannot answer prefix hits correctly: gate every cache path off.
@@ -506,7 +505,8 @@ bool RequestScheduler::step() {
             continue;
 
         auto& req = it->second;
-        if (req.status != SchedulerRequestStatus::Prefilling && req.status != SchedulerRequestStatus::Decoding)
+        if (req.status != SchedulerRequestStatus::Prefilling &&
+            req.status != SchedulerRequestStatus::Decoding)
             continue;
 
         // Roadmap 1.1: sequences whose pages were just swapped out skip this
@@ -774,7 +774,8 @@ bool RequestScheduler::step() {
             req.finish_reason = "length";
         }
 
-        if (req.status == SchedulerRequestStatus::Finished || req.status == SchedulerRequestStatus::Failed) {
+        if (req.status == SchedulerRequestStatus::Finished ||
+            req.status == SchedulerRequestStatus::Failed) {
             // WP1 2b-3 (R7): close the decode window if it was ever opened.
             if (req.decode_started_) {
                 const auto now = std::chrono::steady_clock::now();
@@ -895,7 +896,8 @@ std::vector<GenerateRequest> RequestScheduler::get_finished() {
     std::vector<int> to_remove;
 
     for (auto& [rid, req] : requests_) {
-        if (req.status == SchedulerRequestStatus::Finished || req.status == SchedulerRequestStatus::Failed) {
+        if (req.status == SchedulerRequestStatus::Finished ||
+            req.status == SchedulerRequestStatus::Failed) {
             finished.push_back(std::move(req));
             to_remove.push_back(rid);
         }
@@ -978,7 +980,8 @@ std::vector<int> RequestScheduler::try_swap_out() {
         if (it == requests_.end())
             continue;
         const auto& req = it->second;
-        if (req.status != SchedulerRequestStatus::Prefilling && req.status != SchedulerRequestStatus::Decoding)
+        if (req.status != SchedulerRequestStatus::Prefilling &&
+            req.status != SchedulerRequestStatus::Decoding)
             continue;
         candidates.push_back(rid);
     }
@@ -1061,7 +1064,8 @@ void RequestScheduler::reset() {
     std::lock_guard<std::mutex> lock(mutex_);
 
     for (auto& [rid, req] : requests_) {
-        if (req.status != SchedulerRequestStatus::Finished && req.status != SchedulerRequestStatus::Failed) {
+        if (req.status != SchedulerRequestStatus::Finished &&
+            req.status != SchedulerRequestStatus::Failed) {
             release_seq_kv(rid);
         }
     }

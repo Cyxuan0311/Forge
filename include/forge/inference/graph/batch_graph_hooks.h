@@ -20,7 +20,6 @@
 // (forward_request.h)定义, attention 侧的 attend_paged_decode_batch 按它消费。
 
 #include "forge/inference/graph/batch_graph_runner.h"
-
 #include "forge/kv_storage.h"
 
 namespace forge {
@@ -55,8 +54,7 @@ public:
     bool usable(const InferenceBatch& batch) override;
     bool stage(const InferenceBatch& batch, BatchGraphRunner& runner) override;
     void commit(const InferenceBatch& batch, BatchGraphRunner& runner) override;
-    void region(const InferenceBatch& batch, cudaStream_t s_out,
-                BatchGraphRunner& runner) override;
+    void region(const InferenceBatch& batch, cudaStream_t s_out, BatchGraphRunner& runner) override;
 
 private:
     TransformerEngine& eng_;

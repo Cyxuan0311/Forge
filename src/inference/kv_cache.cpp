@@ -57,7 +57,8 @@ static inline uint16_t fp32_to_fp16(float f) {
             if (m == 0x400u) {  // mantissa overflow bumped the exponent
                 m = 0;
                 ++e;
-                if (e >= 16) return static_cast<uint16_t>((sign << 15) | 0x7C00u);
+                if (e >= 16)
+                    return static_cast<uint16_t>((sign << 15) | 0x7C00u);
             }
         }
         return static_cast<uint16_t>((sign << 15) | (static_cast<uint32_t>(e + 15) << 10) | m);
@@ -77,7 +78,8 @@ static inline uint16_t fp32_to_fp16(float f) {
         uint32_t m = mant >> shift;
         const uint32_t rem = mant & ((1u << shift) - 1u);
         const uint32_t half = 1u << (shift - 1);
-        if (rem > half || (rem == half && (m & 1u))) ++m;
+        if (rem > half || (rem == half && (m & 1u)))
+            ++m;
         // m == 0x400 is exactly the encoding of 2^-14 (smallest NORMAL fp16),
         // so a rounding carry across the subnormal/normal boundary is correct.
         return static_cast<uint16_t>((sign << 15) | m);
@@ -106,8 +108,7 @@ static inline float fp16_to_fp32(uint16_t h) {
                 mant <<= 1;
                 ++shift;
             }
-            x = (sign << 31) | (static_cast<uint32_t>(113 - shift) << 23) |
-                ((mant & 0x3FF) << 13);
+            x = (sign << 31) | (static_cast<uint32_t>(113 - shift) << 23) | ((mant & 0x3FF) << 13);
         }
     } else if (exp == 0x1F) {
         x = (sign << 31) | (0xFF << 23) | (mant << 13);
@@ -422,8 +423,10 @@ static void quantize_q4_0_cpu(const float* data, uint8_t* q_data, int n) {
             // would also make the tail bytes differ from the CUDA writer's.
             float x0 = (idx0 < end) ? data[idx0] * id : 0.0f;
             float x1 = (idx1 < end) ? data[idx1] * id : 0.0f;
-            uint8_t v0 = static_cast<uint8_t>(std::min(15, std::max(0, static_cast<int>(x0 + 8.5f))));
-            uint8_t v1 = static_cast<uint8_t>(std::min(15, std::max(0, static_cast<int>(x1 + 8.5f))));
+            uint8_t v0 =
+                static_cast<uint8_t>(std::min(15, std::max(0, static_cast<int>(x0 + 8.5f))));
+            uint8_t v1 =
+                static_cast<uint8_t>(std::min(15, std::max(0, static_cast<int>(x1 + 8.5f))));
             qs[i] = (v0 & 0x0F) | ((v1 & 0x0F) << 4);
         }
     }
@@ -526,8 +529,7 @@ static void quantize_q4_k_cpu(const float* data, uint8_t* q_data, int n) {
         uint8_t* qs = block + 16;
         for (int g = 0; g < 4; ++g) {
             for (int l = 0; l < 32; ++l)
-                qs[g * 32 + l] = static_cast<uint8_t>(L[g * 64 + l] |
-                                                      (L[g * 64 + 32 + l] << 4));
+                qs[g * 32 + l] = static_cast<uint8_t>(L[g * 64 + l] | (L[g * 64 + 32 + l] << 4));
         }
     }
 }
@@ -1382,9 +1384,8 @@ int KVCache::update(int layer, const TensorPtr& new_key, const TensorPtr& new_va
     // `filled` stops tracking the logical position. pos must be the LOGICAL
     // position or logical_filled stalls at window+1 and cell ownership metadata
     // records stale positions.
-    int64_t start_pos = use_ring_buffer(layer)
-                            ? static_cast<int64_t>(layers_[layer].logical_filled)
-                            : static_cast<int64_t>(layers_[layer].filled);
+    int64_t start_pos = use_ring_buffer(layer) ? static_cast<int64_t>(layers_[layer].logical_filled)
+                                               : static_cast<int64_t>(layers_[layer].filled);
     return update(layer, 0, start_pos, new_key, new_value, seq_len);
 }
 
@@ -1392,8 +1393,7 @@ int KVCache::update(int layer, const TensorPtr& new_key, const TensorPtr& new_va
 // KVCache::update to split a ring write that crosses the window boundary.
 static TensorPtr slice_kv_rows(const TensorPtr& t, int64_t row0, int64_t rows) {
     const int64_t d = t->shape()[1];
-    auto out =
-        std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{rows, d}, t->device());
+    auto out = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{rows, d}, t->device());
     const size_t row_bytes = static_cast<size_t>(d) * sizeof(float);
     uint8_t* dst = static_cast<uint8_t*>(out->data());
     const uint8_t* src = static_cast<const uint8_t*>(t->data()) + row0 * row_bytes;
@@ -1603,9 +1603,9 @@ void KVCache::note_graph_write(int layer, int seq_id, int64_t pos, int seq_len) 
             return;
         }
     } else if (write_pos + seq_len > layer_rows_cap) {
-        LOG_ERROR("KVCache::note_graph_write: cache overflow, write_pos=" +
-                  std::to_string(write_pos) + " seq_len=" + std::to_string(seq_len) +
-                  " max=" + std::to_string(layer_rows_cap));
+        LOG_ERROR(
+            "KVCache::note_graph_write: cache overflow, write_pos=" + std::to_string(write_pos) +
+            " seq_len=" + std::to_string(seq_len) + " max=" + std::to_string(layer_rows_cap));
         return;
     }
 

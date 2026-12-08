@@ -56,17 +56,20 @@ int LlamaGraphBuilder::build_layer(const GraphBuildContext& bctx) {
     // Phase 11-B4: q/k/v 共享一次 x 量化（仅 decode / Q4_0|Q4_K / 无分发覆写时）。
     maybe_emit_shared_x_quant(bctx, normed_idx);
     std::vector<int> q_inputs = {ref(normed_idx), wq_idx};
-    if (lw.bq()) q_inputs.push_back(graph.add_input(lw.bq()));
+    if (lw.bq())
+        q_inputs.push_back(graph.add_input(lw.bq()));
     int q_idx = graph.add_node("q_proj", OpType::MUL_MAT_TRANSB, q_inputs, nullptr, dev);
 
     int wk_idx = graph.add_input(lw.wk());
     std::vector<int> k_inputs = {ref(normed_idx), wk_idx};
-    if (lw.bk()) k_inputs.push_back(graph.add_input(lw.bk()));
+    if (lw.bk())
+        k_inputs.push_back(graph.add_input(lw.bk()));
     int k_idx = graph.add_node("k_proj", OpType::MUL_MAT_TRANSB, k_inputs, nullptr, dev);
 
     int wv_idx = graph.add_input(lw.wv());
     std::vector<int> v_inputs = {ref(normed_idx), wv_idx};
-    if (lw.bv()) v_inputs.push_back(graph.add_input(lw.bv()));
+    if (lw.bv())
+        v_inputs.push_back(graph.add_input(lw.bv()));
     int v_idx = graph.add_node("v_proj", OpType::MUL_MAT_TRANSB, v_inputs, nullptr, dev);
 
     int q_rope_idx = emit_rope_node(bctx, q_idx, /*is_q=*/1, cfg.num_heads, kcfg);
@@ -92,29 +95,29 @@ int LlamaGraphBuilder::build_layer(const GraphBuildContext& bctx) {
                 auto wo_dtype = lw.wo()->dtype();
                 if (wo_dtype == DataType::Q4_0) {
                     return ops::matmul_transB_fused_attn_proj_residual_q4_0(inputs[0], lw.wo(),
-                                                                             inputs[1]);
+                                                                            inputs[1]);
                 } else if (wo_dtype == DataType::Q4_K) {
                     return ops::matmul_transB_fused_attn_proj_residual_q4_k(inputs[0], lw.wo(),
-                                                                             inputs[1]);
+                                                                            inputs[1]);
                 } else if (wo_dtype == DataType::Q5_K) {
                     return ops::matmul_transB_fused_attn_proj_residual_q5_k(inputs[0], lw.wo(),
-                                                                             inputs[1]);
+                                                                            inputs[1]);
                 } else if (wo_dtype == DataType::Q6_K) {
                     return ops::matmul_transB_fused_attn_proj_residual_q6_k(inputs[0], lw.wo(),
-                                                                             inputs[1]);
+                                                                            inputs[1]);
                 } else if (wo_dtype == DataType::Q2_K) {
                     return ops::matmul_transB_fused_attn_proj_residual_q2_k(inputs[0], lw.wo(),
-                                                                             inputs[1]);
+                                                                            inputs[1]);
                 } else if (wo_dtype == DataType::Q3_K) {
                     return ops::matmul_transB_fused_attn_proj_residual_q3_k(inputs[0], lw.wo(),
-                                                                             inputs[1]);
+                                                                            inputs[1]);
                 }
                 return ops::add(inputs[1], ops::matmul_transB(inputs[0], lw.wo()));
             },
             dev);
     } else {
-        int proj_idx = graph.add_node("out_proj", OpType::MUL_MAT_TRANSB,
-                                      {ref(attn_idx), wo_idx}, nullptr, dev);
+        int proj_idx = graph.add_node("out_proj", OpType::MUL_MAT_TRANSB, {ref(attn_idx), wo_idx},
+                                      nullptr, dev);
         after_attn_idx =
             graph.add_node("residual_add", OpType::ADD, {hidden_idx, ref(proj_idx)}, nullptr, dev);
     }
@@ -130,8 +133,8 @@ int LlamaGraphBuilder::build_output(ComputeGraph& graph, int hidden_idx,
     float out_eps = cfg.rms_norm_eps;
     int32_t out_eps_params[OP_PARAMS_MAX_SIZE / sizeof(int32_t)] = {};
     std::memcpy(out_eps_params, &out_eps, sizeof(float));
-    int norm_idx = graph.add_node("output_norm", OpType::RMS_NORM, {ref(hidden_idx), out_norm_w_idx},
-                                  out_eps_params, dev);
+    int norm_idx = graph.add_node("output_norm", OpType::RMS_NORM,
+                                  {ref(hidden_idx), out_norm_w_idx}, out_eps_params, dev);
 
     // Phase 11: typed OUTPUT_PROJ 节点。tie_embeddings 在构建期静态解析。
     auto output_weight = weights.output_weight;

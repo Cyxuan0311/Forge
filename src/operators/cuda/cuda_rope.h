@@ -25,25 +25,22 @@ void launch_rope_gqa_yarn(const float* q, const float* k, float* q_out, float* k
                           cudaStream_t stream = 0);
 
 void launch_rope_gemma4_gqa(const float* q, const float* k, float* q_out, float* k_out,
-                             int num_q_heads, int num_kv_heads, int head_dim,
-                             int seq_len, int64_t pos, float theta,
-                             const float* freq_factors, cudaStream_t stream = 0);
+                            int num_q_heads, int num_kv_heads, int head_dim, int seq_len,
+                            int64_t pos, float theta, const float* freq_factors,
+                            cudaStream_t stream = 0);
 
-void launch_rope_gemma4_q_only(const float* q, float* q_out,
-                                int num_heads, int head_dim,
-                                int seq_len, int64_t pos, float theta,
-                                const float* freq_factors, cudaStream_t stream = 0);
+void launch_rope_gemma4_q_only(const float* q, float* q_out, int num_heads, int head_dim,
+                               int seq_len, int64_t pos, float theta, const float* freq_factors,
+                               cudaStream_t stream = 0);
 
 // Single-tensor Gemma4-style RoPE with an EXPLICIT scale: sqrt(head_dim) for the
 // Q side, 1.0 for K. Graph path (ROPE_GEMMA4 dst kernel) ropes Q and K in two
 // separate nodes, so it needs one-sided launches that the paired gqa launcher
 // cannot express. dev_pos (device int64 = dev_dyn[0]) drives the position for
 // CUDA-graph capture replay; when null the baked `pos` is used.
-void launch_rope_gemma4_single(const float* x, float* x_out,
-                               int num_heads, int head_dim,
-                               int seq_len, int64_t pos, float theta,
-                               const float* freq_factors, float scale,
-                               cudaStream_t stream = 0,
+void launch_rope_gemma4_single(const float* x, float* x_out, int num_heads, int head_dim,
+                               int seq_len, int64_t pos, float theta, const float* freq_factors,
+                               float scale, cudaStream_t stream = 0,
                                const int64_t* dev_pos = nullptr);
 
 void launch_expand_kv(const float* kv, float* out, int seq_len, int num_heads, int num_kv_heads,

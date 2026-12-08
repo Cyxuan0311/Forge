@@ -118,8 +118,8 @@ ModelConfig parse_granite_config(ModelLoader& loader, const std::string& arch) {
     if (embedding_scale != 1.0f || residual_scale != 1.0f || logit_scale != 1.0f) {
         throw std::runtime_error(
             "granite: only identity embedding/residual/logit scales (=1) are supported; "
-            "this checkpoint has embedding_scale=" + std::to_string(embedding_scale) +
-            " residual_scale=" + std::to_string(residual_scale) +
+            "this checkpoint has embedding_scale=" +
+            std::to_string(embedding_scale) + " residual_scale=" + std::to_string(residual_scale) +
             " logit_scale=" + std::to_string(logit_scale));
     }
 
@@ -134,8 +134,7 @@ ModelConfig parse_granite_config(ModelLoader& loader, const std::string& arch) {
         // Q. The transform is exact for ANY attention_scale: the kq product
         // QK is linear in Q, so pre-scaling Q by attention_scale*sqrt(head_dim)
         // reproduces kq_scale == attention_scale with the untouched kernels.
-        cfg.rope_q_scale =
-            attention_scale * std::sqrt(static_cast<float>(cfg.head_dim));
+        cfg.rope_q_scale = attention_scale * std::sqrt(static_cast<float>(cfg.head_dim));
     }
 
     cfg.use_neox_rope = true;  // llama.cpp-converted weights: interleaved layout
@@ -187,8 +186,7 @@ ModelConfig parse_dflash_config(ModelLoader& loader, const std::string& arch) {
     // ---- DFlash2 metadata (llama.cpp PR #27342) ----
     // All five keys are optional; the model is treated as DFlash2 only when the
     // GGUF actually carries the selector weights (dflash_selector_top_k > 0).
-    cfg.dflash_block_size =
-        static_cast<int>(loader.get_metadata_int(arch + ".block_size", 0));
+    cfg.dflash_block_size = static_cast<int>(loader.get_metadata_int(arch + ".block_size", 0));
     cfg.dflash_conv_kernel_size =
         static_cast<int>(loader.get_metadata_int(arch + ".conv_kernel_size", 0));
     cfg.dflash_conv_group_size =
@@ -197,27 +195,24 @@ ModelConfig parse_dflash_config(ModelLoader& loader, const std::string& arch) {
         static_cast<int>(loader.get_metadata_int(arch + ".selector_rank", 0));
     cfg.dflash_selector_top_k =
         static_cast<int>(loader.get_metadata_int(arch + ".selector_top_k", 0));
-    cfg.sample_from_anchor =
-        loader.get_metadata_int(arch + ".sample_from_anchor", 0) != 0;
+    cfg.sample_from_anchor = loader.get_metadata_int(arch + ".sample_from_anchor", 0) != 0;
 
     // DSpark truncated candidate re-ranking (vLLM dspark_draft_topk / apply_bias_gathered).
     // When unset the checkpoint uses the full-vocab markov bias (topk == 0).
-    cfg.dspark_markov_top_k =
-        static_cast<int>(loader.get_metadata_int("dspark_draft_topk", 0));
+    cfg.dspark_markov_top_k = static_cast<int>(loader.get_metadata_int("dspark_draft_topk", 0));
     if (cfg.dspark_markov_top_k == 0)
         cfg.dspark_markov_top_k =
             static_cast<int>(loader.get_metadata_int(arch + ".draft_topk", 0));
     // Confidence-head adaptive draft truncation threshold (forge-side knob; the
     // checkpoint does not carry it, vLLM defaults to a fixed sigmoid + budget).
-    cfg.dspark_confidence_threshold = static_cast<float>(
-        loader.get_metadata_float(arch + ".confidence_threshold", 0.5));
+    cfg.dspark_confidence_threshold =
+        static_cast<float>(loader.get_metadata_float(arch + ".confidence_threshold", 0.5));
 
     // 部分 RoPE (partial rope): Qwen3 系 DFlash 转换器把旋转维度写成
     // rope.dimension_sections (mrope 四段布局, [64,0,0,0] = 仅旋转前 64 维,
     // 第 4 段为不旋转的透传维)。漏解析时 rot_dim 回退 head_dim=128, 位置编码
     // 与训练不符, 直接摧毁 drafter 接受率。
-    auto rope_sections =
-        loader.get_metadata_int_array(arch + ".rope.dimension_sections", {});
+    auto rope_sections = loader.get_metadata_int_array(arch + ".rope.dimension_sections", {});
     if (!rope_sections.empty()) {
         for (size_t i = 0; i < rope_sections.size() && i < 4; ++i) {
             cfg.rope_dimension_sections[i] = rope_sections[i];
@@ -232,8 +227,7 @@ ModelConfig parse_dflash_config(ModelLoader& loader, const std::string& arch) {
 
     // Target logits fed to the DFlash2 selector go through the target's output
     // transforms: logit_scale scaling + final_logit_softcapping tanh cap.
-    cfg.f_logit_scale =
-        static_cast<float>(loader.get_metadata_float(arch + ".logit_scale", 0.0));
+    cfg.f_logit_scale = static_cast<float>(loader.get_metadata_float(arch + ".logit_scale", 0.0));
     cfg.f_final_logit_softcapping =
         static_cast<float>(loader.get_metadata_float(arch + ".final_logit_softcapping", 0.0));
 
@@ -303,8 +297,8 @@ ModelConfig parse_qwen3tts_config(ModelLoader& loader, const std::string& arch) 
     cfg.ffn_type = FFNType::SiLUGated;
     cfg.tie_embeddings = false;  // output.weight present in the GGUF
 
-    cfg.rope_dimension_count = static_cast<int>(
-        loader.get_metadata_int(arch + ".rope.dimension_count", 0));
+    cfg.rope_dimension_count =
+        static_cast<int>(loader.get_metadata_int(arch + ".rope.dimension_count", 0));
     if (cfg.rope_dimension_count <= 0) {
         cfg.rope_dimension_count = cfg.head_dim;
     }
@@ -445,7 +439,7 @@ ModelConfig parse_qwen4exp_config(ModelLoader& loader, const std::string& arch) 
         for (int i = 0; i < cfg.num_layers; ++i) {
             cfg.recurrent_layers[i] =
                 (cfg.full_attention_interval > 0 && (i + 1) % cfg.full_attention_interval == 0) ? 0
-                                                                                               : 1;
+                                                                                                : 1;
         }
         for (int i = cfg.num_layers; i < n_layer_all; ++i)
             cfg.recurrent_layers[i] = 0;
@@ -467,8 +461,8 @@ ModelConfig parse_qwen4exp_config(ModelLoader& loader, const std::string& arch) 
     cfg.n_ff_exp =
         static_cast<int>(loader.get_metadata_int(arch + ".expert_feed_forward_length", 0));
     cfg.expert_feed_forward_length = cfg.n_ff_exp;
-    cfg.expert_shared_feed_forward_length = static_cast<int>(
-        loader.get_metadata_int(arch + ".expert_shared_feed_forward_length", 0));
+    cfg.expert_shared_feed_forward_length =
+        static_cast<int>(loader.get_metadata_int(arch + ".expert_shared_feed_forward_length", 0));
     if (cfg.expert_shared_feed_forward_length == 0)
         cfg.expert_shared_feed_forward_length = cfg.n_ff_exp;
     cfg.expert_shared_count = 1;
@@ -505,23 +499,21 @@ ModelConfig parse_qwen4exp_config(ModelLoader& loader, const std::string& arch) 
     // These are UINT64 arrays in the GGUF (values exceed int32: the multipliers
     // are ~2e13), so they need the int64 getter.
     if (auto* gguf = dynamic_cast<GgufModel*>(&loader)) {
-        cfg.ple_head_offsets =
-            gguf->get_metadata_int64_array(arch + ".ple.head_offsets", {});
+        cfg.ple_head_offsets = gguf->get_metadata_int64_array(arch + ".ple.head_offsets", {});
         cfg.ple_head_vocab_sizes =
             gguf->get_metadata_int64_array(arch + ".ple.head_vocab_sizes", {});
         cfg.ple_layer_multipliers =
             gguf->get_metadata_int64_array(arch + ".ple.layer_multipliers", {});
     }
 
-    LOG_INFO("qwen4exp: trunk=" + std::to_string(cfg.num_layers) +
-             " mtp=" + std::to_string(cfg.n_nextn_layers) +
-             " hidden=" + std::to_string(cfg.hidden_dim) +
-             " expert=" + std::to_string(cfg.n_expert) + "x" + std::to_string(cfg.n_ff_exp) +
-             " used=" + std::to_string(cfg.n_expert_used) +
-             " hc=" + std::to_string(cfg.hc_count) + "/" + std::to_string(cfg.hc_low_rank) +
-             " indexer=" + std::to_string(cfg.indexer_head_count) + "x" +
-             std::to_string(cfg.indexer_key_length) + "@" + std::to_string(cfg.indexer_top_k) +
-             " ple_layers=" + std::to_string(cfg.ple_layers.size()));
+    LOG_INFO(
+        "qwen4exp: trunk=" + std::to_string(cfg.num_layers) +
+        " mtp=" + std::to_string(cfg.n_nextn_layers) + " hidden=" + std::to_string(cfg.hidden_dim) +
+        " expert=" + std::to_string(cfg.n_expert) + "x" + std::to_string(cfg.n_ff_exp) +
+        " used=" + std::to_string(cfg.n_expert_used) + " hc=" + std::to_string(cfg.hc_count) + "/" +
+        std::to_string(cfg.hc_low_rank) + " indexer=" + std::to_string(cfg.indexer_head_count) +
+        "x" + std::to_string(cfg.indexer_key_length) + "@" + std::to_string(cfg.indexer_top_k) +
+        " ple_layers=" + std::to_string(cfg.ple_layers.size()));
     return cfg;
 }
 
@@ -542,7 +534,8 @@ ModelConfig parse_aion_config(ModelLoader& loader, const std::string& arch) {
 
     // Sliding window: pattern array marks which layers use SWA (1) vs full (0).
     cfg.n_swa = static_cast<int>(loader.get_metadata_int(arch + ".attention.sliding_window", 0));
-    auto swa_pattern = loader.get_metadata_int_array(arch + ".attention.sliding_window_pattern", {});
+    auto swa_pattern =
+        loader.get_metadata_int_array(arch + ".attention.sliding_window_pattern", {});
     cfg.swa_layers.assign(cfg.num_layers, 0);
     if (!swa_pattern.empty()) {
         for (size_t i = 0; i < swa_pattern.size() && i < (size_t)cfg.num_layers; ++i)
@@ -555,8 +548,8 @@ ModelConfig parse_aion_config(ModelLoader& loader, const std::string& arch) {
     cfg.head_dim_swa = cfg.head_dim;
     cfg.num_heads_swa = cfg.num_heads;
     cfg.num_kv_heads_swa = cfg.num_kv_heads;
-    cfg.rope_theta_swa = static_cast<float>(
-        loader.get_metadata_float(arch + ".rope.freq_base_swa", cfg.rope_theta));
+    cfg.rope_theta_swa =
+        static_cast<float>(loader.get_metadata_float(arch + ".rope.freq_base_swa", cfg.rope_theta));
     cfg.rope_dim_count = cfg.head_dim;
     cfg.rope_dim_count_swa = cfg.head_dim;
 
@@ -581,8 +574,8 @@ ModelConfig parse_aion_config(ModelLoader& loader, const std::string& arch) {
     }
 
     LOG_INFO("aion: layers=" + std::to_string(cfg.num_layers) + " hidden=" +
-             std::to_string(cfg.hidden_dim) + " heads=" + std::to_string(cfg.num_heads) +
-             "/" + std::to_string(cfg.num_kv_heads) + " n_swa=" + std::to_string(cfg.n_swa));
+             std::to_string(cfg.hidden_dim) + " heads=" + std::to_string(cfg.num_heads) + "/" +
+             std::to_string(cfg.num_kv_heads) + " n_swa=" + std::to_string(cfg.n_swa));
     return cfg;
 }
 
@@ -607,11 +600,12 @@ ModelConfig parse_sensenova_loop_config(ModelLoader& loader, const std::string& 
         cfg.n_nextn_layers = 0;
 
     // GDN / linear-attention dimensions.
-    cfg.ssm_group_count     = static_cast<int>(loader.get_metadata_int(arch + ".ssm.group_count", 0));
-    cfg.ssm_time_step_rank  = static_cast<int>(loader.get_metadata_int(arch + ".ssm.time_step_rank", 0));
-    cfg.ssm_inner_size      = static_cast<int>(loader.get_metadata_int(arch + ".ssm.inner_size", 0));
-    cfg.ssm_state_size      = static_cast<int>(loader.get_metadata_int(arch + ".ssm.state_size", 0));
-    cfg.ssm_conv_kernel     = static_cast<int>(loader.get_metadata_int(arch + ".ssm.conv_kernel", 0));
+    cfg.ssm_group_count = static_cast<int>(loader.get_metadata_int(arch + ".ssm.group_count", 0));
+    cfg.ssm_time_step_rank =
+        static_cast<int>(loader.get_metadata_int(arch + ".ssm.time_step_rank", 0));
+    cfg.ssm_inner_size = static_cast<int>(loader.get_metadata_int(arch + ".ssm.inner_size", 0));
+    cfg.ssm_state_size = static_cast<int>(loader.get_metadata_int(arch + ".ssm.state_size", 0));
+    cfg.ssm_conv_kernel = static_cast<int>(loader.get_metadata_int(arch + ".ssm.conv_kernel", 0));
     cfg.full_attention_interval =
         static_cast<int>(loader.get_metadata_int(arch + ".full_attention_interval", 4));
 
@@ -622,7 +616,8 @@ ModelConfig parse_sensenova_loop_config(ModelLoader& loader, const std::string& 
         cfg.recurrent_layers.assign(n_layer_all, 1);
         for (int i = 0; i < cfg.num_layers; ++i)
             cfg.recurrent_layers[i] =
-                (cfg.full_attention_interval > 0 && (i + 1) % cfg.full_attention_interval == 0) ? 0 : 1;
+                (cfg.full_attention_interval > 0 && (i + 1) % cfg.full_attention_interval == 0) ? 0
+                                                                                                : 1;
         for (int i = cfg.num_layers; i < n_layer_all; ++i)
             cfg.recurrent_layers[i] = 0;  // MTP block is full-attention
     }
@@ -661,7 +656,7 @@ ModelConfig parse_sensenova_loop_config(ModelLoader& loader, const std::string& 
 
     // Loop + mHC.
     cfg.loop_start = static_cast<int>(loader.get_metadata_int(arch + ".loop.start", 0));
-    cfg.loop_end   = static_cast<int>(loader.get_metadata_int(arch + ".loop.end", 0));
+    cfg.loop_end = static_cast<int>(loader.get_metadata_int(arch + ".loop.end", 0));
     cfg.loop_count = static_cast<int>(loader.get_metadata_int(arch + ".loop.count", 1));
     cfg.mhc_streams = static_cast<int>(loader.get_metadata_int(arch + ".mhc.streams", 0));
     cfg.mhc_iterations = static_cast<int>(loader.get_metadata_int(arch + ".mhc.iterations", 20));
@@ -669,13 +664,14 @@ ModelConfig parse_sensenova_loop_config(ModelLoader& loader, const std::string& 
     cfg.mhc_fixed_identity = loader.get_metadata_int(arch + ".mhc.fixed_identity", 0) != 0;
     cfg.mhc_layer_kinds = loader.get_metadata_int_array(arch + ".mhc.layer_kinds", {});
 
-    const int mhc_start = static_cast<int>(loader.get_metadata_int(arch + ".mhc.start", cfg.loop_start));
-    const int mhc_end   = static_cast<int>(loader.get_metadata_int(arch + ".mhc.end", cfg.loop_end));
+    const int mhc_start =
+        static_cast<int>(loader.get_metadata_int(arch + ".mhc.start", cfg.loop_start));
+    const int mhc_end = static_cast<int>(loader.get_metadata_int(arch + ".mhc.end", cfg.loop_end));
 
     // Derive loop shift: the block [loop_start, loop_end) is stored once and
     // re-entered `loop_count` times. The second visit begins at loop_start+shift.
-    cfg.loop_shift = (cfg.loop_count > 1 && cfg.loop_end > cfg.loop_start)
-                   ? (cfg.loop_end - cfg.loop_start) : 0;
+    cfg.loop_shift =
+        (cfg.loop_count > 1 && cfg.loop_end > cfg.loop_start) ? (cfg.loop_end - cfg.loop_start) : 0;
 
     // Derive mHC layer kinds exactly like the official converter
     // (conversion/sensenova.py execution_plan + mhc_kinds), keyed by *execution*
@@ -689,18 +685,22 @@ ModelConfig parse_sensenova_loop_config(ModelLoader& loader, const std::string& 
         if (cfg.loop_count > 1 && cfg.loop_end > cfg.loop_start)
             n_phys -= (cfg.loop_count - 1) * (cfg.loop_end - cfg.loop_start);
         std::vector<int> plan;
-        for (int i = 0; i < cfg.loop_start; ++i) plan.push_back(i);
+        for (int i = 0; i < cfg.loop_start; ++i)
+            plan.push_back(i);
         for (int c = 0; c < cfg.loop_count; ++c)
-            for (int i = cfg.loop_start; i < cfg.loop_end; ++i) plan.push_back(i);
-        for (int i = cfg.loop_end; i < n_phys; ++i) plan.push_back(i);
+            for (int i = cfg.loop_start; i < cfg.loop_end; ++i)
+                plan.push_back(i);
+        for (int i = cfg.loop_end; i < n_phys; ++i)
+            plan.push_back(i);
 
         auto inside = [&](int p) { return p >= mhc_start && p < mhc_end; };
         cfg.mhc_layer_kinds.assign(plan.size(), 0);
         for (size_t v = 0; v < plan.size(); ++v) {
             const int p = plan[v];
-            if (!inside(p)) continue;
-            const int prev_p = (v > 0) ? plan[v-1] : -1;
-            const int next_p = (v+1 < plan.size()) ? plan[v+1] : -1;
+            if (!inside(p))
+                continue;
+            const int prev_p = (v > 0) ? plan[v - 1] : -1;
+            const int next_p = (v + 1 < plan.size()) ? plan[v + 1] : -1;
             const bool enters = !inside(prev_p) || p <= prev_p;
             const bool leaves = !inside(next_p) || next_p <= p;
             cfg.mhc_layer_kinds[v] = (enters && leaves) ? 3 : enters ? 1 : leaves ? 2 : 4;
@@ -711,10 +711,9 @@ ModelConfig parse_sensenova_loop_config(ModelLoader& loader, const std::string& 
     }
 
     LOG_INFO("sensenova_loop: trunk=" + std::to_string(cfg.num_layers) +
-             " mtp=" + std::to_string(cfg.n_nextn_layers) +
-             " loop=[" + std::to_string(cfg.loop_start) + "," + std::to_string(cfg.loop_end) +
-             ")x" + std::to_string(cfg.loop_count) +
-             " shift=" + std::to_string(cfg.loop_shift) +
+             " mtp=" + std::to_string(cfg.n_nextn_layers) + " loop=[" +
+             std::to_string(cfg.loop_start) + "," + std::to_string(cfg.loop_end) + ")x" +
+             std::to_string(cfg.loop_count) + " shift=" + std::to_string(cfg.loop_shift) +
              " mhc_streams=" + std::to_string(cfg.mhc_streams));
     return cfg;
 }
@@ -742,7 +741,8 @@ ModelConfig parse_lfm2_config(ModelLoader& loader, const std::string& arch) {
     cfg.head_count_kv.assign(kv_heads.begin(), kv_heads.end());
     if (!cfg.head_count_kv.empty()) {
         int max_kv = 0;
-        for (int h : cfg.head_count_kv) max_kv = std::max(max_kv, h);
+        for (int h : cfg.head_count_kv)
+            max_kv = std::max(max_kv, h);
         cfg.num_kv_heads = max_kv > 0 ? max_kv : cfg.num_kv_heads;
     } else {
         // Scalar (or missing) KV heads: uniform model, treat all layers as
@@ -780,8 +780,8 @@ ModelConfig parse_lfm3_config(ModelLoader& loader, const std::string& arch) {
     for (size_t i = 0; i < swa_pattern.size() && i < (size_t)cfg.num_layers; ++i) {
         cfg.swa_layers[i] = static_cast<int>(swa_pattern[i]);
     }
-    cfg.rope_theta_swa = static_cast<float>(
-        loader.get_metadata_float(arch + ".rope.freq_base_swa", 10000.0));
+    cfg.rope_theta_swa =
+        static_cast<float>(loader.get_metadata_float(arch + ".rope.freq_base_swa", 10000.0));
     return cfg;
 }
 
@@ -809,10 +809,13 @@ ModelConfig parse_bailingmoe3_config(ModelLoader& loader, const std::string& arc
     cfg.use_ssm = true;
 
     // MLA low-rank dims
-    cfg.kv_lora_rank = static_cast<int>(loader.get_metadata_int(arch + ".attention.kv_lora_rank", 0));
+    cfg.kv_lora_rank =
+        static_cast<int>(loader.get_metadata_int(arch + ".attention.kv_lora_rank", 0));
     cfg.q_lora_rank = static_cast<int>(loader.get_metadata_int(arch + ".attention.q_lora_rank", 0));
-    cfg.mla_key_dim = static_cast<int>(loader.get_metadata_int(arch + ".attention.key_length_mla", 0));
-    cfg.mla_value_dim = static_cast<int>(loader.get_metadata_int(arch + ".attention.value_length_mla", 0));
+    cfg.mla_key_dim =
+        static_cast<int>(loader.get_metadata_int(arch + ".attention.key_length_mla", 0));
+    cfg.mla_value_dim =
+        static_cast<int>(loader.get_metadata_int(arch + ".attention.value_length_mla", 0));
     // RoPE dim of the MLA pe part (n_rot in llama.cpp terms)
     cfg.rope_dimension_count =
         static_cast<int>(loader.get_metadata_int(arch + ".rope.dimension_count", 0));
@@ -845,12 +848,12 @@ ModelConfig parse_bailingmoe3_config(ModelLoader& loader, const std::string& arc
         if (!arr.empty())
             cfg.expert_feed_forward_length = static_cast<int>(arr[0]);
     }
-    cfg.expert_shared_feed_forward_length = static_cast<int>(
-        loader.get_metadata_int(arch + ".expert_shared_feed_forward_length", 0));
+    cfg.expert_shared_feed_forward_length =
+        static_cast<int>(loader.get_metadata_int(arch + ".expert_shared_feed_forward_length", 0));
     if (cfg.expert_shared_feed_forward_length == 0) {
         cfg.expert_shared_feed_forward_length =
-            cfg.expert_feed_forward_length * std::max(1, static_cast<int>(
-                loader.get_metadata_int(arch + ".expert_shared_count", 1)));
+            cfg.expert_feed_forward_length * std::max(1, static_cast<int>(loader.get_metadata_int(
+                                                             arch + ".expert_shared_count", 1)));
     }
     cfg.expert_shared_count =
         static_cast<int>(loader.get_metadata_int(arch + ".expert_shared_count", 1));
@@ -894,18 +897,20 @@ ModelConfig parse_flint_config(ModelLoader& loader, const std::string& arch) {
         static_cast<int>(loader.get_metadata_int(arch + ".expert_feed_forward_length", 0));
     if (cfg.n_ff_exp == 0) {
         auto arr = loader.get_metadata_int_array(arch + ".expert_feed_forward_length", {});
-        if (!arr.empty()) cfg.n_ff_exp = static_cast<int>(arr[0]);
+        if (!arr.empty())
+            cfg.n_ff_exp = static_cast<int>(arr[0]);
     }
     cfg.moe_gating_func =
         static_cast<int>(loader.get_metadata_int(arch + ".expert_gating_func", 1));
     cfg.moe_weights_scale =
         static_cast<float>(loader.get_metadata_float(arch + ".expert_weights_scale", 0.0f));
     cfg.moe_weights_norm = loader.get_metadata_int(arch + ".expert_weights_norm", 0) != 0;
-    cfg.expert_shared_feed_forward_length = static_cast<int>(
-        loader.get_metadata_int(arch + ".expert_shared_feed_forward_length", 0));
+    cfg.expert_shared_feed_forward_length =
+        static_cast<int>(loader.get_metadata_int(arch + ".expert_shared_feed_forward_length", 0));
     if (cfg.expert_shared_feed_forward_length == 0) {
-        cfg.expert_shared_feed_forward_length = cfg.n_ff_exp * std::max(1, static_cast<int>(
-            loader.get_metadata_int(arch + ".expert_shared_count", 1)));
+        cfg.expert_shared_feed_forward_length =
+            cfg.n_ff_exp * std::max(1, static_cast<int>(loader.get_metadata_int(
+                                           arch + ".expert_shared_count", 1)));
     }
     cfg.expert_shared_count =
         static_cast<int>(loader.get_metadata_int(arch + ".expert_shared_count", 1));
@@ -943,12 +948,10 @@ ModelConfig parse_flint_config(ModelLoader& loader, const std::string& arch) {
             cfg.rope_pattern[i] = static_cast<int>(rope_pat[i]);
     }
 
-    LOG_INFO("flint: n_expert=" + std::to_string(cfg.n_expert) +
-             " n_expert_used=" + std::to_string(cfg.n_expert_used) +
-             " n_ff_exp=" + std::to_string(cfg.n_ff_exp) +
-             " shexp=" + std::to_string(cfg.expert_shared_feed_forward_length) +
-             " dense_lead=" + std::to_string(cfg.leading_dense_block_count) +
-             " n_swa=" + std::to_string(cfg.n_swa) +
+    LOG_INFO("flint: n_expert=" + std::to_string(cfg.n_expert) + " n_expert_used=" +
+             std::to_string(cfg.n_expert_used) + " n_ff_exp=" + std::to_string(cfg.n_ff_exp) +
+             " shexp=" + std::to_string(cfg.expert_shared_feed_forward_length) + " dense_lead=" +
+             std::to_string(cfg.leading_dense_block_count) + " n_swa=" + std::to_string(cfg.n_swa) +
              " sinks=" + (cfg.has_attn_sinks ? "yes" : "no"));
     return cfg;
 }
@@ -974,8 +977,8 @@ ModelConfig parse_minicpm5_moe_config(ModelLoader& loader, const std::string& ar
 
     cfg.n_expert = static_cast<int>(loader.get_metadata_int(arch + ".expert_count", 0));
     cfg.n_expert_used = static_cast<int>(loader.get_metadata_int(arch + ".expert_used_count", 1));
-    cfg.n_ff_exp = static_cast<int>(
-        loader.get_metadata_int(arch + ".expert_feed_forward_length", 512));
+    cfg.n_ff_exp =
+        static_cast<int>(loader.get_metadata_int(arch + ".expert_feed_forward_length", 512));
     cfg.moe_gating_func =
         static_cast<int>(loader.get_metadata_int(arch + ".expert_gating_func", 2));
     cfg.moe_weights_scale =
@@ -983,16 +986,14 @@ ModelConfig parse_minicpm5_moe_config(ModelLoader& loader, const std::string& ar
     cfg.moe_weights_norm = loader.get_metadata_int(arch + ".expert_weights_norm", 0) != 0;
     cfg.expert_shared_count =
         static_cast<int>(loader.get_metadata_int(arch + ".expert_shared_count", 1));
-    cfg.expert_shared_feed_forward_length =
-        static_cast<int>(loader.get_metadata_int(arch + ".expert_shared_feed_forward_length",
-                                                 cfg.n_ff_exp));
+    cfg.expert_shared_feed_forward_length = static_cast<int>(
+        loader.get_metadata_int(arch + ".expert_shared_feed_forward_length", cfg.n_ff_exp));
     cfg.leading_dense_block_count =
         static_cast<int>(loader.get_metadata_int(arch + ".leading_dense_block_count", 0));
     cfg.has_routing_bias = loader.has_tensor("blk.1.exp_probs_b.bias");
 
-    LOG_INFO("minicpm5_moe: n_expert=" + std::to_string(cfg.n_expert) +
-             " topk=" + std::to_string(cfg.n_expert_used) +
-             " n_ff_exp=" + std::to_string(cfg.n_ff_exp) +
+    LOG_INFO("minicpm5_moe: n_expert=" + std::to_string(cfg.n_expert) + " topk=" +
+             std::to_string(cfg.n_expert_used) + " n_ff_exp=" + std::to_string(cfg.n_ff_exp) +
              " scale=" + std::to_string(cfg.moe_weights_scale) +
              " dense_lead=" + std::to_string(cfg.leading_dense_block_count));
     return cfg;
@@ -1013,20 +1014,25 @@ ModelConfig parse_xing4_0_config(ModelLoader& loader, const std::string& arch) {
     cfg.use_ssm = false;
 
     // MLA low-rank dims (deepseek2 conventions)
-    cfg.kv_lora_rank = static_cast<int>(loader.get_metadata_int(arch + ".attention.kv_lora_rank", 0));
+    cfg.kv_lora_rank =
+        static_cast<int>(loader.get_metadata_int(arch + ".attention.kv_lora_rank", 0));
     cfg.q_lora_rank = static_cast<int>(loader.get_metadata_int(arch + ".attention.q_lora_rank", 0));
-    cfg.mla_key_dim = static_cast<int>(loader.get_metadata_int(arch + ".attention.key_length_mla", 0));
-    cfg.mla_value_dim = static_cast<int>(loader.get_metadata_int(arch + ".attention.value_length_mla", 0));
+    cfg.mla_key_dim =
+        static_cast<int>(loader.get_metadata_int(arch + ".attention.key_length_mla", 0));
+    cfg.mla_value_dim =
+        static_cast<int>(loader.get_metadata_int(arch + ".attention.value_length_mla", 0));
     cfg.rope_dimension_count =
         static_cast<int>(loader.get_metadata_int(arch + ".rope.dimension_count", 0));
 
     // MoE routing / expert dims (sigmoid gating + shared expert)
     cfg.n_expert = static_cast<int>(loader.get_metadata_int(arch + ".expert_count", 0));
     cfg.n_expert_used = static_cast<int>(loader.get_metadata_int(arch + ".expert_used_count", 0));
-    cfg.moe_group_count = static_cast<int>(loader.get_metadata_int(arch + ".expert_group_count", 0));
+    cfg.moe_group_count =
+        static_cast<int>(loader.get_metadata_int(arch + ".expert_group_count", 0));
     cfg.moe_group_used_count =
         static_cast<int>(loader.get_metadata_int(arch + ".expert_group_used_count", 0));
-    cfg.moe_gating_func = static_cast<int>(loader.get_metadata_int(arch + ".expert_gating_func", 2));
+    cfg.moe_gating_func =
+        static_cast<int>(loader.get_metadata_int(arch + ".expert_gating_func", 2));
     cfg.moe_weights_scale =
         static_cast<float>(loader.get_metadata_float(arch + ".expert_weights_scale", 0.0f));
     cfg.moe_weights_norm = loader.get_metadata_int(arch + ".expert_weights_norm", 0) != 0;
@@ -1034,8 +1040,8 @@ ModelConfig parse_xing4_0_config(ModelLoader& loader, const std::string& arch) {
         static_cast<int>(loader.get_metadata_int(arch + ".expert_feed_forward_length", 0));
     cfg.expert_shared_count =
         static_cast<int>(loader.get_metadata_int(arch + ".expert_shared_count", 1));
-    cfg.expert_shared_feed_forward_length = static_cast<int>(
-        loader.get_metadata_int(arch + ".expert_shared_feed_forward_length", 0));
+    cfg.expert_shared_feed_forward_length =
+        static_cast<int>(loader.get_metadata_int(arch + ".expert_shared_feed_forward_length", 0));
     if (cfg.expert_shared_feed_forward_length == 0)
         cfg.expert_shared_feed_forward_length = cfg.expert_feed_forward_length;
     cfg.leading_dense_block_count =
@@ -1045,8 +1051,8 @@ ModelConfig parse_xing4_0_config(ModelLoader& loader, const std::string& arch) {
     cfg.hc_count = static_cast<int>(loader.get_metadata_int(arch + ".hyper_connection.count", 0));
     cfg.hc_sinkhorn_iters = static_cast<int>(
         loader.get_metadata_int(arch + ".hyper_connection.sinkhorn_iterations", 20));
-    cfg.hc_epsilon = static_cast<float>(
-        loader.get_metadata_float(arch + ".hyper_connection.epsilon", 1e-6f));
+    cfg.hc_epsilon =
+        static_cast<float>(loader.get_metadata_float(arch + ".hyper_connection.epsilon", 1e-6f));
     if (cfg.hc_count != 0 && cfg.hc_count != 4)
         throw std::runtime_error("xing4_0: only hyper_connection.count == 4 is supported");
 
@@ -1066,14 +1072,14 @@ ModelConfig parse_xing4_0_config(ModelLoader& loader, const std::string& arch) {
         cfg.rope_yarn_freq_scale = 1.0f / factor;
         cfg.rope_yarn_orig_ctx = static_cast<int>(
             loader.get_metadata_int(arch + ".rope.scaling.original_context_length", 0));
-        cfg.rope_yarn_beta_fast =
-            static_cast<float>(loader.get_metadata_float(arch + ".rope.scaling.yarn_beta_fast", 32.0));
-        cfg.rope_yarn_beta_slow =
-            static_cast<float>(loader.get_metadata_float(arch + ".rope.scaling.yarn_beta_slow", 1.0));
+        cfg.rope_yarn_beta_fast = static_cast<float>(
+            loader.get_metadata_float(arch + ".rope.scaling.yarn_beta_fast", 32.0));
+        cfg.rope_yarn_beta_slow = static_cast<float>(
+            loader.get_metadata_float(arch + ".rope.scaling.yarn_beta_slow", 1.0));
         // The converter writes mscale_all_dim pre-multiplied by 0.1; llama.cpp
         // cancels that in the xing4_0 loader (rope_yarn_log_mul /= 0.1f).
-        cfg.rope_yarn_log_mul = static_cast<float>(
-                                    loader.get_metadata_float(arch + ".rope.scaling.yarn_log_multiplier", 0.0)) /
+        cfg.rope_yarn_log_mul = static_cast<float>(loader.get_metadata_float(
+                                    arch + ".rope.scaling.yarn_log_multiplier", 0.0)) /
                                 0.1f;
         // llama-context.cpp: yarn_ext_factor defaults to 1.0 for LLAMA_ROPE_SCALING_TYPE_YARN
         cfg.rope_yarn_ext_factor = 1.0f;
@@ -1095,12 +1101,12 @@ ModelConfig parse_xing4_0_config(ModelLoader& loader, const std::string& arch) {
         // rope.scaling.attn_factor is absent in this GGUF -> hparams value 1.0
         cfg.rope_yarn_attn_factor = attn;
 
-        LOG_INFO("xing4_0: YaRN enabled (factor " + std::to_string(factor) +
-                 ", freq_scale " + std::to_string(cfg.rope_yarn_freq_scale) +
-                 ", orig_ctx " + std::to_string(cfg.rope_yarn_orig_ctx) +
-                 ", ext_factor " + std::to_string(cfg.rope_yarn_ext_factor) +
-                 ", attn_factor " + std::to_string(cfg.rope_yarn_attn_factor) +
-                 ", log_mul " + std::to_string(cfg.rope_yarn_log_mul) + ")");
+        LOG_INFO("xing4_0: YaRN enabled (factor " + std::to_string(factor) + ", freq_scale " +
+                 std::to_string(cfg.rope_yarn_freq_scale) + ", orig_ctx " +
+                 std::to_string(cfg.rope_yarn_orig_ctx) + ", ext_factor " +
+                 std::to_string(cfg.rope_yarn_ext_factor) + ", attn_factor " +
+                 std::to_string(cfg.rope_yarn_attn_factor) + ", log_mul " +
+                 std::to_string(cfg.rope_yarn_log_mul) + ")");
     }
     return cfg;
 }
@@ -1116,12 +1122,10 @@ ModelConfig parse_deepseek2_config(ModelLoader& loader, const std::string& arch)
     cfg.ffn_activation = ActivationType::SiLU_GELU;
     // output.weight absent in this GGUF -> tie to token embedding.
     cfg.tie_embeddings = !loader.has_tensor("output.weight");
-    LOG_INFO("deepseek2: kv_lora=" + std::to_string(cfg.kv_lora_rank) +
-             " mla_k=" + std::to_string(cfg.mla_key_dim) +
-             " mla_v=" + std::to_string(cfg.mla_value_dim) +
-             " q_lora=" + std::to_string(cfg.q_lora_rank) +
-             " experts=" + std::to_string(cfg.n_expert) +
-             " topk=" + std::to_string(cfg.n_expert_used) +
+    LOG_INFO("deepseek2: kv_lora=" + std::to_string(cfg.kv_lora_rank) + " mla_k=" +
+             std::to_string(cfg.mla_key_dim) + " mla_v=" + std::to_string(cfg.mla_value_dim) +
+             " q_lora=" + std::to_string(cfg.q_lora_rank) + " experts=" +
+             std::to_string(cfg.n_expert) + " topk=" + std::to_string(cfg.n_expert_used) +
              " dense_layers=" + std::to_string(cfg.leading_dense_block_count) +
              " tie_emb=" + std::to_string(cfg.tie_embeddings));
     return cfg;
@@ -1453,13 +1457,12 @@ ModelConfig parse_muse_glimmer_config(ModelLoader& loader, const std::string& ar
     cfg.num_kv_heads_swa = cfg.num_kv_heads;
     cfg.rope_theta_swa = cfg.rope_theta;
 
-    LOG_INFO("muse-glimmer: layers=" + std::to_string(cfg.num_layers) +
-             " hidden=" + std::to_string(cfg.hidden_dim) +
-             " heads=" + std::to_string(cfg.num_heads) + " kv_heads=" +
-             std::to_string(cfg.num_kv_heads) + " head_dim=" + std::to_string(cfg.head_dim) +
-             " n_swa=" + std::to_string(cfg.n_swa) + " logit_scale=" +
-             std::to_string(cfg.f_output_logit_scale) + " softcap=" +
-             std::to_string(cfg.f_final_logit_softcapping));
+    LOG_INFO("muse-glimmer: layers=" + std::to_string(cfg.num_layers) + " hidden=" +
+             std::to_string(cfg.hidden_dim) + " heads=" + std::to_string(cfg.num_heads) +
+             " kv_heads=" + std::to_string(cfg.num_kv_heads) +
+             " head_dim=" + std::to_string(cfg.head_dim) + " n_swa=" + std::to_string(cfg.n_swa) +
+             " logit_scale=" + std::to_string(cfg.f_output_logit_scale) +
+             " softcap=" + std::to_string(cfg.f_final_logit_softcapping));
     return cfg;
 }
 
@@ -1483,10 +1486,9 @@ ModelConfig parse_maple_config(ModelLoader& loader, const std::string& arch) {
 
     cfg.moe_gating_func =
         static_cast<int>(loader.get_metadata_int(arch + ".expert_gating_func", 1));
-    cfg.moe_weights_norm =
-        loader.get_metadata_int(arch + ".expert_weights_norm", 1) != 0;
-    cfg.moe_weights_scale = static_cast<float>(
-        loader.get_metadata_float(arch + ".expert_weights_scale", 1.0));
+    cfg.moe_weights_norm = loader.get_metadata_int(arch + ".expert_weights_norm", 1) != 0;
+    cfg.moe_weights_scale =
+        static_cast<float>(loader.get_metadata_float(arch + ".expert_weights_scale", 1.0));
 
     // Reference clamps the MoE SwiGLU gate/up at 7.0 (one value per layer).
     auto clamps = loader.get_metadata_float_array(arch + ".swiglu_clamp_exp", {});
@@ -1520,9 +1522,8 @@ ModelConfig parse_maple_config(ModelLoader& loader, const std::string& arch) {
     cfg.rope_dim_count = rope_dim;
     cfg.rope_dim_count_swa = rope_dim;
 
-    LOG_INFO("maple: MoE n_expert=" + std::to_string(cfg.n_expert) +
-             " n_expert_used=" + std::to_string(cfg.n_expert_used) +
-             " n_ff_exp=" + std::to_string(cfg.n_ff_exp) +
+    LOG_INFO("maple: MoE n_expert=" + std::to_string(cfg.n_expert) + " n_expert_used=" +
+             std::to_string(cfg.n_expert_used) + " n_ff_exp=" + std::to_string(cfg.n_ff_exp) +
              " rope_dim=" + std::to_string(cfg.rope_dimension_count) +
              " swiglu_clamp=" + std::to_string(cfg.swiglu_clamp_exp));
     return cfg;
@@ -1542,17 +1543,15 @@ ModelConfig parse_gemma_embedding2_config(ModelLoader& loader, const std::string
     cfg.rope_type = RopeType::Standard;  // Half-split format → standard RoPE pairing
     cfg.tie_embeddings = false;          // real output projection to n_embd_out
     cfg.ffn_activation = ActivationType::GeGLU;
-    cfg.ffn_type = FFNType::GeGLU;       // exact-erf gelu(gate)*up
+    cfg.ffn_type = FFNType::GeGLU;  // exact-erf gelu(gate)*up
     cfg.use_qk_norm = true;
     cfg.non_causal_attention = true;
-    cfg.pooling_type =
-        static_cast<int>(loader.get_metadata_int(arch + ".pooling_type", 1));
+    cfg.pooling_type = static_cast<int>(loader.get_metadata_int(arch + ".pooling_type", 1));
 
     // Per-layer embeddings (projection only; no per-layer token embd in this arch)
     cfg.n_embd_per_layer =
         static_cast<int>(loader.get_metadata_int(arch + ".embedding_length_per_layer_input", 0));
-    cfg.n_embd_out =
-        static_cast<int>(loader.get_metadata_int(arch + ".embedding_length_out", 0));
+    cfg.n_embd_out = static_cast<int>(loader.get_metadata_int(arch + ".embedding_length_out", 0));
 
     // Sliding Window Attention (symmetric: mask when |i-j| > n_swa/2)
     cfg.n_swa = static_cast<int>(loader.get_metadata_int(arch + ".attention.sliding_window", 0));
@@ -1585,15 +1584,16 @@ ModelConfig parse_gemma_embedding2_config(ModelLoader& loader, const std::string
     auto kv_heads_arr = loader.get_metadata_int_array(arch + ".attention.head_count_kv", {});
     if (!kv_heads_arr.empty()) {
         int global_kv = -1, swa_kv = -1;
-        for (size_t i = 0;
-             i < kv_heads_arr.size() && i < (size_t)cfg.num_layers; ++i) {
+        for (size_t i = 0; i < kv_heads_arr.size() && i < (size_t)cfg.num_layers; ++i) {
             if (cfg.swa_layers[i] == 1) {
-                if (swa_kv < 0) swa_kv = static_cast<int>(kv_heads_arr[i]);
+                if (swa_kv < 0)
+                    swa_kv = static_cast<int>(kv_heads_arr[i]);
             } else if (global_kv < 0) {
                 global_kv = static_cast<int>(kv_heads_arr[i]);
             }
         }
-        if (global_kv > 0) cfg.num_kv_heads = global_kv;
+        if (global_kv > 0)
+            cfg.num_kv_heads = global_kv;
         if (swa_kv > 0) {
             cfg.num_kv_heads_swa = swa_kv;
         } else {
@@ -1633,7 +1633,7 @@ ModelConfig parse_spark25_config(ModelLoader& loader, const std::string& arch) {
     cfg.rope_type = RopeType::NeoX;
     cfg.tie_embeddings = true;
     cfg.ffn_activation = ActivationType::GeGLU;
-    cfg.ffn_type = FFNType::GeGLU;       // gelu(gate)*up (exact GELU, not tanh)
+    cfg.ffn_type = FFNType::GeGLU;  // gelu(gate)*up (exact GELU, not tanh)
 
     // Sliding window attention
     cfg.n_swa = static_cast<int>(loader.get_metadata_int(arch + ".attention.sliding_window", 0));
@@ -1696,7 +1696,8 @@ ModelConfig parse_raon1_config(ModelLoader& loader, const std::string& arch) {
     }
 
     // MLA low-rank dims
-    cfg.kv_lora_rank = static_cast<int>(loader.get_metadata_int(arch + ".attention.kv_lora_rank", 0));
+    cfg.kv_lora_rank =
+        static_cast<int>(loader.get_metadata_int(arch + ".attention.kv_lora_rank", 0));
     cfg.q_lora_rank = static_cast<int>(loader.get_metadata_int(arch + ".attention.q_lora_rank", 0));
     cfg.mla_key_dim =
         static_cast<int>(loader.get_metadata_int(arch + ".attention.key_length_mla", 0));
@@ -1714,8 +1715,8 @@ ModelConfig parse_raon1_config(ModelLoader& loader, const std::string& arch) {
         static_cast<int>(loader.get_metadata_int(arch + ".ssm.time_step_rank", 128));
     cfg.kda_head_dim = static_cast<int>(loader.get_metadata_int(arch + ".kda.head_dim", 128));
     cfg.kda_value_dim = cfg.kda_head_dim;
-    cfg.kda_gate_lower_bound = static_cast<float>(
-        loader.get_metadata_float(arch + ".kda.gate_lower_bound", -5.0f));
+    cfg.kda_gate_lower_bound =
+        static_cast<float>(loader.get_metadata_float(arch + ".kda.gate_lower_bound", -5.0f));
 
     // MoE routing / expert dims
     cfg.n_expert = static_cast<int>(loader.get_metadata_int(arch + ".expert_count", 0));
@@ -1732,8 +1733,8 @@ ModelConfig parse_raon1_config(ModelLoader& loader, const std::string& arch) {
         if (!arr.empty())
             cfg.expert_feed_forward_length = static_cast<int>(arr[0]);
     }
-    cfg.expert_shared_feed_forward_length = static_cast<int>(
-        loader.get_metadata_int(arch + ".expert_shared_feed_forward_length", 0));
+    cfg.expert_shared_feed_forward_length =
+        static_cast<int>(loader.get_metadata_int(arch + ".expert_shared_feed_forward_length", 0));
     if (cfg.expert_shared_feed_forward_length == 0) {
         cfg.expert_shared_count =
             static_cast<int>(loader.get_metadata_int(arch + ".expert_shared_count", 1));
@@ -1749,29 +1750,25 @@ ModelConfig parse_raon1_config(ModelLoader& loader, const std::string& arch) {
         static_cast<int>(loader.get_metadata_int(arch + ".leading_dense_block_count", 0));
 
     // Raon-mHC: 4 streams, eps denominator, post gate magnitude, no sinkhorn.
-    cfg.hc_count =
-        static_cast<int>(loader.get_metadata_int(arch + ".hyper_connection.count", 4));
-    cfg.hc_epsilon = static_cast<float>(
-        loader.get_metadata_float(arch + ".hyper_connection.epsilon", 1e-5f));
-    cfg.hc_magnitude = static_cast<float>(
-        loader.get_metadata_float(arch + ".hyper_connection.magnitude", 2.0f));
+    cfg.hc_count = static_cast<int>(loader.get_metadata_int(arch + ".hyper_connection.count", 4));
+    cfg.hc_epsilon =
+        static_cast<float>(loader.get_metadata_float(arch + ".hyper_connection.epsilon", 1e-5f));
+    cfg.hc_magnitude =
+        static_cast<float>(loader.get_metadata_float(arch + ".hyper_connection.magnitude", 2.0f));
 
     // SiTU-GLU activation
     cfg.situ_beta =
         static_cast<float>(loader.get_metadata_float(arch + ".activation.situ_beta", 4.0f));
-    cfg.situ_linear_beta = static_cast<float>(
-        loader.get_metadata_float(arch + ".activation.situ_linear_beta", 25.0f));
+    cfg.situ_linear_beta =
+        static_cast<float>(loader.get_metadata_float(arch + ".activation.situ_linear_beta", 25.0f));
 
-    LOG_INFO("raon1: layers=" + std::to_string(cfg.num_layers) +
-             " rda=" + std::to_string(std::count(cfg.head_count_kv.begin(),
-                                                  cfg.head_count_kv.end(), 0)) +
-             " mla=" + std::to_string(std::count(cfg.head_count_kv.begin(),
-                                                  cfg.head_count_kv.end(), 1)) +
-             " experts=" + std::to_string(cfg.n_expert) + "/" +
-             std::to_string(cfg.n_expert_used) +
-             " hc=" + std::to_string(cfg.hc_count) +
-             " situ=(" + std::to_string(cfg.situ_beta) + ", " +
-             std::to_string(cfg.situ_linear_beta) + ")");
+    LOG_INFO("raon1: layers=" + std::to_string(cfg.num_layers) + " rda=" +
+             std::to_string(std::count(cfg.head_count_kv.begin(), cfg.head_count_kv.end(), 0)) +
+             " mla=" +
+             std::to_string(std::count(cfg.head_count_kv.begin(), cfg.head_count_kv.end(), 1)) +
+             " experts=" + std::to_string(cfg.n_expert) + "/" + std::to_string(cfg.n_expert_used) +
+             " hc=" + std::to_string(cfg.hc_count) + " situ=(" + std::to_string(cfg.situ_beta) +
+             ", " + std::to_string(cfg.situ_linear_beta) + ")");
     return cfg;
 }
 
@@ -1820,25 +1817,34 @@ ModelConfig parse_inkling2_config(ModelLoader& loader, const std::string& arch) 
     cfg.loop_count = static_cast<int>(loader.get_metadata_int(arch + ".num_loops", 1));
     cfg.loop_gate_rank = static_cast<int>(loader.get_metadata_int(arch + ".loop.gate_rank", 0));
     if (cfg.loop_count > 1 && cfg.loop_end > cfg.loop_start) {
-        cfg.loop_phys_layers = cfg.num_layers - (cfg.loop_count - 1) * (cfg.loop_end - cfg.loop_start);
+        cfg.loop_phys_layers =
+            cfg.num_layers - (cfg.loop_count - 1) * (cfg.loop_end - cfg.loop_start);
     }
 
-    cfg.attn_res_block_size = static_cast<int>(loader.get_metadata_int(arch + ".attn_res.block_size", 6));
+    cfg.attn_res_block_size =
+        static_cast<int>(loader.get_metadata_int(arch + ".attn_res.block_size", 6));
     cfg.qk_clip = static_cast<float>(loader.get_metadata_float(arch + ".attention.qk_clip", 0.0));
-    cfg.relative_clip = static_cast<float>(loader.get_metadata_float(arch + ".attention.relative_clip", 0.0));
-    cfg.relative_length = static_cast<int>(loader.get_metadata_int(arch + ".attention.relative_length", 0));
-    cfg.relative_extent = static_cast<int>(loader.get_metadata_int(arch + ".attention.relative_extent", 0));
-    cfg.log_scale_alpha = static_cast<float>(loader.get_metadata_float(arch + ".attention.log_scale_alpha", 0.0));
-    cfg.log_scale_floor = static_cast<float>(loader.get_metadata_float(arch + ".attention.log_scale_floor", 0.0));
+    cfg.relative_clip =
+        static_cast<float>(loader.get_metadata_float(arch + ".attention.relative_clip", 0.0));
+    cfg.relative_length =
+        static_cast<int>(loader.get_metadata_int(arch + ".attention.relative_length", 0));
+    cfg.relative_extent =
+        static_cast<int>(loader.get_metadata_int(arch + ".attention.relative_extent", 0));
+    cfg.log_scale_alpha =
+        static_cast<float>(loader.get_metadata_float(arch + ".attention.log_scale_alpha", 0.0));
+    cfg.log_scale_floor =
+        static_cast<float>(loader.get_metadata_float(arch + ".attention.log_scale_floor", 0.0));
     cfg.n_swa = static_cast<int>(loader.get_metadata_int(arch + ".attention.sliding_window", 0));
 
     auto pattern = loader.get_metadata_int_array(arch + ".attention.sliding_window_pattern", {});
-    if (!pattern.empty()) cfg.swa_layers = pattern;
+    if (!pattern.empty())
+        cfg.swa_layers = pattern;
 
     // head counts are per-layer arrays in this GGUF; get_metadata_int cannot read arrays.
     auto head_arr = loader.get_metadata_int_array(arch + ".attention.head_count", {});
     auto kv_arr = loader.get_metadata_int_array(arch + ".attention.head_count_kv", {});
-    if (!head_arr.empty()) cfg.num_heads = head_arr[0];
+    if (!head_arr.empty())
+        cfg.num_heads = head_arr[0];
     if (!kv_arr.empty()) {
         cfg.num_kv_heads = kv_arr[0];
         cfg.num_kv_heads_per_layer.assign(kv_arr.begin(), kv_arr.end());
@@ -1846,14 +1852,20 @@ ModelConfig parse_inkling2_config(ModelLoader& loader, const std::string& arch) 
 
     cfg.n_expert = static_cast<int>(loader.get_metadata_int(arch + ".expert_count", 128));
     cfg.n_expert_used = static_cast<int>(loader.get_metadata_int(arch + ".expert_used_count", 8));
-    cfg.expert_feed_forward_length = static_cast<int>(loader.get_metadata_int(arch + ".expert_feed_forward_length", 1152));
-    cfg.moe_weights_scale = static_cast<float>(loader.get_metadata_float(arch + ".expert_weights_scale", 8.0));
+    cfg.expert_feed_forward_length =
+        static_cast<int>(loader.get_metadata_int(arch + ".expert_feed_forward_length", 1152));
+    cfg.moe_weights_scale =
+        static_cast<float>(loader.get_metadata_float(arch + ".expert_weights_scale", 8.0));
     cfg.moe_gating_func = 2;  // SIGMOID
 
-    cfg.situ_beta = static_cast<float>(loader.get_metadata_float(arch + ".activation.situ_beta", 4.0));
-    cfg.situ_linear_beta = static_cast<float>(loader.get_metadata_float(arch + ".activation.situ_linear_beta", 25.0));
-    cfg.shortconv_l_cache = static_cast<int>(loader.get_metadata_int(arch + ".shortconv.l_cache", 4));
-    cfg.f_final_logit_softcapping = static_cast<float>(loader.get_metadata_float(arch + ".final_logit_softcapping", 30.0));
+    cfg.situ_beta =
+        static_cast<float>(loader.get_metadata_float(arch + ".activation.situ_beta", 4.0));
+    cfg.situ_linear_beta =
+        static_cast<float>(loader.get_metadata_float(arch + ".activation.situ_linear_beta", 25.0));
+    cfg.shortconv_l_cache =
+        static_cast<int>(loader.get_metadata_int(arch + ".shortconv.l_cache", 4));
+    cfg.f_final_logit_softcapping =
+        static_cast<float>(loader.get_metadata_float(arch + ".final_logit_softcapping", 30.0));
 
     return cfg;
 }
@@ -1868,54 +1880,41 @@ ModelConfig parse_olala_config(ModelLoader& loader, const std::string& arch) {
     cfg.rope_type = RopeType::NeoX;  // Mamba3 rotary on q/k pairs; V uses no standard rope
 
     cfg.layer_types = loader.get_metadata_str(arch + ".layer_types", "");
-    cfg.ssm_inner_size =
-        static_cast<int>(loader.get_metadata_int(arch + ".ssm.inner_size", 3072));
-    cfg.ssm_state_size =
-        static_cast<int>(loader.get_metadata_int(arch + ".ssm.state_size", 128));
-    cfg.ssm_group_count =
-        static_cast<int>(loader.get_metadata_int(arch + ".ssm.group_count", 1));
+    cfg.ssm_inner_size = static_cast<int>(loader.get_metadata_int(arch + ".ssm.inner_size", 3072));
+    cfg.ssm_state_size = static_cast<int>(loader.get_metadata_int(arch + ".ssm.state_size", 128));
+    cfg.ssm_group_count = static_cast<int>(loader.get_metadata_int(arch + ".ssm.group_count", 1));
     cfg.ssm_time_step_rank =
         static_cast<int>(loader.get_metadata_int(arch + ".ssm.time_step_rank", 64));
-    cfg.mamba_mimo_dim =
-        static_cast<int>(loader.get_metadata_int(arch + ".mamba_mimo_dim", 4));
-    cfg.mamba_headdim =
-        static_cast<int>(loader.get_metadata_int(arch + ".mamba_headdim", 64));
+    cfg.mamba_mimo_dim = static_cast<int>(loader.get_metadata_int(arch + ".mamba_mimo_dim", 4));
+    cfg.mamba_headdim = static_cast<int>(loader.get_metadata_int(arch + ".mamba_headdim", 64));
     cfg.num_signal_heads =
         static_cast<int>(loader.get_metadata_int(arch + ".num_signal_heads", 36));
-    cfg.num_noise_heads =
-        static_cast<int>(loader.get_metadata_int(arch + ".num_noise_heads", 12));
-    cfg.num_rope_angles =
-        static_cast<int>(loader.get_metadata_int(arch + ".num_rope_angles", 32));
+    cfg.num_noise_heads = static_cast<int>(loader.get_metadata_int(arch + ".num_noise_heads", 12));
+    cfg.num_rope_angles = static_cast<int>(loader.get_metadata_int(arch + ".num_rope_angles", 32));
     cfg.tpa_rank = static_cast<int>(loader.get_metadata_int(arch + ".tpa_rank", 4));
-    cfg.moe_latent_size =
-        static_cast<int>(loader.get_metadata_int(arch + ".moe_latent_size", 384));
-    cfg.attn_logit_softcapping = static_cast<float>(
-        loader.get_metadata_float(arch + ".attn_logit_softcapping", 150.0f));
-    cfg.gate_bias =
-        static_cast<float>(loader.get_metadata_float(arch + ".gate_bias", 1.15f));
-    cfg.zero_centered_gamma =
-        loader.get_metadata_int(arch + ".zero_centered_gamma", 0) != 0;
+    cfg.moe_latent_size = static_cast<int>(loader.get_metadata_int(arch + ".moe_latent_size", 384));
+    cfg.attn_logit_softcapping =
+        static_cast<float>(loader.get_metadata_float(arch + ".attn_logit_softcapping", 150.0f));
+    cfg.gate_bias = static_cast<float>(loader.get_metadata_float(arch + ".gate_bias", 1.15f));
+    cfg.zero_centered_gamma = loader.get_metadata_int(arch + ".zero_centered_gamma", 0) != 0;
 
     // MoE routing / expert dims (reuse existing MoE config fields)
     cfg.n_expert = static_cast<int>(loader.get_metadata_int(arch + ".expert_count", 256));
-    cfg.n_expert_used =
-        static_cast<int>(loader.get_metadata_int(arch + ".expert_used_count", 6));
+    cfg.n_expert_used = static_cast<int>(loader.get_metadata_int(arch + ".expert_used_count", 6));
     cfg.moe_gating_func =
         static_cast<int>(loader.get_metadata_int(arch + ".expert_gating_func", 2));
-    cfg.moe_weights_scale = static_cast<float>(
-        loader.get_metadata_float(arch + ".expert_weights_scale", 2.45f));
-    cfg.expert_feed_forward_length = static_cast<int>(
-        loader.get_metadata_int(arch + ".expert_feed_forward_length", 768));
+    cfg.moe_weights_scale =
+        static_cast<float>(loader.get_metadata_float(arch + ".expert_weights_scale", 2.45f));
+    cfg.expert_feed_forward_length =
+        static_cast<int>(loader.get_metadata_int(arch + ".expert_feed_forward_length", 768));
     cfg.expert_shared_feed_forward_length = static_cast<int>(
         loader.get_metadata_int(arch + ".expert_shared_feed_forward_length", 1536));
     cfg.expert_shared_count =
         static_cast<int>(loader.get_metadata_int(arch + ".expert_shared_count", 1));
 
-    LOG_INFO("olala: layers=" + std::to_string(cfg.num_layers) +
-             " M/V layer_types='" + cfg.layer_types + "'" +
-             " experts=" + std::to_string(cfg.n_expert) + "/" +
-             std::to_string(cfg.n_expert_used) +
-             " latent=" + std::to_string(cfg.moe_latent_size) +
+    LOG_INFO("olala: layers=" + std::to_string(cfg.num_layers) + " M/V layer_types='" +
+             cfg.layer_types + "'" + " experts=" + std::to_string(cfg.n_expert) + "/" +
+             std::to_string(cfg.n_expert_used) + " latent=" + std::to_string(cfg.moe_latent_size) +
              " mimo_R=" + std::to_string(cfg.mamba_mimo_dim));
     return cfg;
 }
@@ -1963,11 +1962,11 @@ ModelConfig parse_muse_spark_config(ModelLoader& loader, const std::string& arch
     // attention.sliding_window == context_length and the pattern is all ones:
     // every layer is effectively full attention, so n_swa stays 0 (base KV cache).
 
-    LOG_INFO("muse-spark: layers=" + std::to_string(cfg.num_layers) +
-             " hidden=" + std::to_string(cfg.hidden_dim) + " heads=" +
-             std::to_string(cfg.num_heads) + "/" + std::to_string(cfg.num_kv_heads) +
-             " head_dim=" + std::to_string(cfg.head_dim) + " latent=" +
-             std::to_string(cfg.moe_latent_size) + " n_ff_exp=" + std::to_string(cfg.n_ff_exp));
+    LOG_INFO("muse-spark: layers=" + std::to_string(cfg.num_layers) + " hidden=" +
+             std::to_string(cfg.hidden_dim) + " heads=" + std::to_string(cfg.num_heads) + "/" +
+             std::to_string(cfg.num_kv_heads) + " head_dim=" + std::to_string(cfg.head_dim) +
+             " latent=" + std::to_string(cfg.moe_latent_size) +
+             " n_ff_exp=" + std::to_string(cfg.n_ff_exp));
     return cfg;
 }
 

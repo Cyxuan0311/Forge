@@ -8,9 +8,9 @@
 
 #include "forge/engines/transformer_engine.h"
 #include "forge/inference/layers/attention_executor.h"
+#include "forge/inference/layers/attn_rot_executor.h"
 #include "forge/inference/layers/ffn_executor.h"
 #include "forge/inference/layers/norm_executor.h"
-#include "forge/inference/layers/attn_rot_executor.h"
 #include "forge/inference/layers/rope_executor.h"
 
 namespace forge {
@@ -39,8 +39,7 @@ protected:
 
     // 批式图路径差异点: rope 旋转等捕获安全 gate + head(logit 后处理)。
     bool batch_graph_extra_gates(const InferenceBatch& batch) const override;
-    TensorPtr batch_graph_head(TensorPtr h, const ModelConfig& cfg,
-                               bool set_last_hidden) override;
+    TensorPtr batch_graph_head(TensorPtr h, const ModelConfig& cfg, bool set_last_hidden) override;
 
 private:
     RopeExecutor rope_executor_;

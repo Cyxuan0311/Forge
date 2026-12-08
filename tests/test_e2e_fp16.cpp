@@ -526,8 +526,7 @@ void check_e2e(const GraphSpec& s, const ModelValues& mv, std::mt19937& g) {
     runner.set_enabled(true);
 
     // C: capture the whole graph on the capture stream.
-    bool captured = runner.try_replay_or_capture(
-        *g16, [&]() { g16->execute(cs); }, cs);
+    bool captured = runner.try_replay_or_capture(*g16, [&]() { g16->execute(cs); }, cs);
     cudaStreamSynchronize(cs);
     CHECK(captured);
     CHECK(to_host_u16(g16->last_output()) == codesA);
@@ -535,8 +534,7 @@ void check_e2e(const GraphSpec& s, const ModelValues& mv, std::mt19937& g) {
     // D: replay x N -- bitwise stable every time, buffer address/size stable.
     constexpr int kReplays = 3;
     for (int i = 0; i < kReplays; ++i) {
-        bool replayed = runner.try_replay_or_capture(
-            *g16, [&]() { g16->execute(cs); }, cs);
+        bool replayed = runner.try_replay_or_capture(*g16, [&]() { g16->execute(cs); }, cs);
         cudaStreamSynchronize(cs);
         CHECK(replayed);
         CHECK(to_host_u16(g16->last_output()) == codesA);

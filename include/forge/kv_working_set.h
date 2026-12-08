@@ -81,7 +81,7 @@ struct KVemConfig {
     int gen_reserve = 0;
     std::string retrieval = "recent";
     int num_kv_heads = 0;  // KV heads; with head_dim sizes the Mean-K vector
-    int head_dim = 0;       // per-head KV dim; kv_dim = num_kv_heads * head_dim
+    int head_dim = 0;      // per-head KV dim; kv_dim = num_kv_heads * head_dim
 
     // Normalized budget: at least the sink, at least a page.
     int budget(int page_size, int pool_tokens) const {
@@ -274,7 +274,7 @@ public:
     void inject_archive_for_test(const std::vector<std::vector<int32_t>>& chunks,
                                  const std::vector<std::vector<float>>& mean_ks);
 
-// Fold the tokens produced by decode back into the logical history.
+    // Fold the tokens produced by decode back into the logical history.
     //
     // Decode writes them into seq 0 starting at the window slot just past
     // new_window_len, i.e. contiguous with the Tail segment, and the next turn's
@@ -372,9 +372,9 @@ private:
         int64_t slot_len = 0;
         std::vector<int32_t> tokens;
         std::vector<int32_t> uniq_sorted;  // cached sorted-unique tokens (scoring)
-        std::vector<float> mean_k;          // captured Mean-K of this page (kv_dim)
-        double mean_k_inv_norm = 0.0;       // cached 1/|mean_k| (0 => no semantic signal)
-        double lrfu_h = 0.0;                // LRFU accumulated relevance
+        std::vector<float> mean_k;         // captured Mean-K of this page (kv_dim)
+        double mean_k_inv_norm = 0.0;      // cached 1/|mean_k| (0 => no semantic signal)
+        double lrfu_h = 0.0;               // LRFU accumulated relevance
     };
     // Archived pages, in archive order. Kept in step with the storage's own
     // archived_pages list so a page can be scored without touching its KV.
@@ -387,7 +387,7 @@ private:
     // override; otherwise recall_pages derives it from the resident window KV.
     int kv_dim_ = 0;
     double semantic_recall_min_score_ = 0.0;  // cosine gate for semantic recall
-    std::vector<float> query_mean_k_;          // explicit query embedding override
+    std::vector<float> query_mean_k_;         // explicit query embedding override
     // A/B only: when true, force the lexical TF-IDF scorer even though Mean-K is
     // available. Capture, room, restore and LRFU are unchanged, so toggling this
     // isolates exactly one variable (the retrieval signal). Set via

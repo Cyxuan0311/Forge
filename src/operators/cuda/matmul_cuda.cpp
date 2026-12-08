@@ -5,12 +5,13 @@
 // Originally moved out of src/operators/cpu/matmul.cpp (commit 1: pure move).
 
 #include "matmul_cuda.h"
-#include "forge/perf_profiler.h"
 
-#include "forge/perf_profiler.h"
 #include "forge/cuda_stream_route.h"  // CUDA Graph capture stream routing
+#include "forge/perf_profiler.h"
 
 #ifdef USE_CUDA
+
+#    include <cuda_runtime.h>
 
 #    include <algorithm>
 #    include <atomic>
@@ -22,21 +23,19 @@
 #    include <stdexcept>
 #    include <vector>
 
-#    include <cuda_runtime.h>
-
-#    include "forge/cuda_kernels.h"
 #    include "cuda_gemv.h"
+#    include "forge/cuda_kernels.h"
 #    include "forge/cuda_mem_pool.h"
 #    include "forge/dtype_contract.h"
+#    include "forge/fp8_gemm.h"
+#    include "forge/fp8_gemv.h"
+#    include "forge/fp8_scale_debug.h"
 #    include "forge/kernel_selector.h"
 #    include "forge/logger.h"
 #    include "forge/operator_elementwise.h"
 #    include "forge/operator_matmul.h"
 #    include "forge/quant_traits.h"
 #    include "matmul_dispatch.h"
-#    include "forge/fp8_gemm.h"
-#    include "forge/fp8_gemv.h"
-#    include "forge/fp8_scale_debug.h"
 
 namespace forge {
 namespace ops {
@@ -52,9 +51,9 @@ using internal::lookup_mmq;
 // Phase 4 hard rule: when CUDA cannot handle the request, report a capability failure
 // with the reason. Never silently fall back to the host (no D2H/H2D staging).
 [[noreturn]] void capability_failure(const char* op, DataType dt, int M, int K, int N) {
-    std::string msg = std::string("CUDA capability failure in ") + op + ": dtype=" +
-                      dtype_name(dt) + " M=" + std::to_string(M) + " K=" + std::to_string(K) +
-                      " N=" + std::to_string(N) +
+    std::string msg = std::string("CUDA capability failure in ") + op +
+                      ": dtype=" + dtype_name(dt) + " M=" + std::to_string(M) +
+                      " K=" + std::to_string(K) + " N=" + std::to_string(N) +
                       " has no CUDA kernel (no GEMV, no batched GEMV, no device dequant). "
                       "Cross-device fallback to CPU is disabled.";
     LOG_ERROR(msg);
@@ -140,8 +139,8 @@ static const float* fp8_scale_device_of(const TensorPtr& t, bool* ok) {
     return nullptr;
 }
 
-static void fp8_w8a8_matmul(const TensorPtr& a, const TensorPtr& b, float* o_data, int M,
-                            int K, int N) {
+static void fp8_w8a8_matmul(const TensorPtr& a, const TensorPtr& b, float* o_data, int M, int K,
+                            int N) {
     const uint8_t* a_fp8 = static_cast<const uint8_t*>(a->data());
     const uint8_t* b_fp8 = static_cast<const uint8_t*>(b->data());
     bool ok_a = false, ok_b = false;
@@ -214,8 +213,8 @@ void gemv_dispatch_row(const TensorPtr& a, const TensorPtr& b, float* o_row, int
     // VRAM; a full model repack (+900 MB) would not. Opt-in via
     // FORGE_ATTN_REPACK.
     if (dt == DataType::TQ1_0) {
-        if (const void* packed = cuda::tq1_0_2bit_get(
-                b->data(), static_cast<int64_t>(b->numel()), K, stream)) {
+        if (const void* packed =
+                cuda::tq1_0_2bit_get(b->data(), static_cast<int64_t>(b->numel()), K, stream)) {
             cuda::launch_gemv_tq1_0_2bit(a_data, packed, o_row, 1, K, N_cols, stream);
             return;
         }
@@ -253,8 +252,8 @@ void gemv_dispatch_row(const TensorPtr& a, const TensorPtr& b, float* o_row, int
         return;
     case KernelVariant::GEMV_FP32_CUBLAS:
         // FP32: use cuBLAS for large N (output_proj), custom GEMV for small N.
-        cuda::launch_cublas_sgemm(a_data, static_cast<const float*>(b->data()), o_row, 1, K,
-                                  N_cols, true, stream);
+        cuda::launch_cublas_sgemm(a_data, static_cast<const float*>(b->data()), o_row, 1, K, N_cols,
+                                  true, stream);
         return;
     case KernelVariant::MATMUL_FP8_E4M3_GEMV:
         // 6-C-4.2/4.3: W8A8 FP8 E4M3 decode GEMV (M == 1). Hand-written, no CUTLASS.
@@ -348,10 +347,12 @@ KernelVariant autotune_prefill(const KernelProblem& problem, const float* a_data
 static void tc_numeric_selfcheck(DataType dt, const float* a_data, const void* b_data,
                                  const float* o_tc, int M, int K, int N) {
     auto mmq = lookup_mmq(dt);
-    if (!mmq) return;
+    if (!mmq)
+        return;
     const size_t bytes = (size_t)M * N * sizeof(float);
     float* ref = nullptr;
-    if (cudaMalloc(&ref, bytes) != cudaSuccess) return;
+    if (cudaMalloc(&ref, bytes) != cudaSuccess)
+        return;
     mmq(a_data, b_data, ref, M, K, N, 0);
     float* h_tc = static_cast<float*>(malloc(bytes));
     float* h_ref = static_cast<float*>(malloc(bytes));
@@ -367,15 +368,19 @@ static void tc_numeric_selfcheck(DataType dt, const float* a_data, const void* b
     const size_t n = (size_t)M * N;
     for (size_t i = 0; i < n; ++i) {
         float d = h_tc[i] - h_ref[i];
-        if (d < 0.0f) d = -d;
-        if (d > maxerr) maxerr = d;
+        if (d < 0.0f)
+            d = -d;
+        if (d > maxerr)
+            maxerr = d;
         float r = h_ref[i];
-        if (r < 0.0f) r = -r;
-        if (r > maxref) maxref = r;
+        if (r < 0.0f)
+            r = -r;
+        if (r > maxref)
+            maxref = r;
     }
-    fprintf(stderr,
-            "[tc-check] %s M=%d N=%d K=%d max|tc-mmq|=%.4e max|mmq|=%.4e rel=%.4e\n",
-            dtype_name(dt).c_str(), M, N, K, maxerr, maxref, maxref > 0.0f ? maxerr / maxref : 0.0f);
+    fprintf(stderr, "[tc-check] %s M=%d N=%d K=%d max|tc-mmq|=%.4e max|mmq|=%.4e rel=%.4e\n",
+            dtype_name(dt).c_str(), M, N, K, maxerr, maxref,
+            maxref > 0.0f ? maxerr / maxref : 0.0f);
     free(h_tc);
     free(h_ref);
     cudaFree(ref);
@@ -558,8 +563,8 @@ void cuda_matmul_transB(const TensorPtr& a, const TensorPtr& b, const TensorPtr&
     if (b->dtype() == DataType::BF16 && a->dtype() == DataType::FP32 &&
         out->dtype() == DataType::FP32) {
         cuda::launch_cublas_gemm_bf16_fp32(static_cast<const float*>(a->data()), b->data(),
-                                          static_cast<float*>(out->data()), M, K, N,
-                                          /*transB=*/true, stream);
+                                           static_cast<float*>(out->data()), M, K, N,
+                                           /*transB=*/true, stream);
         return;
     }
 
@@ -570,8 +575,8 @@ void cuda_matmul_transB(const TensorPtr& a, const TensorPtr& b, const TensorPtr&
     if (b->dtype() == DataType::FP16 && a->dtype() == DataType::FP32 &&
         out->dtype() == DataType::FP32) {
         cuda::launch_cublas_gemm_fp16_fp32(static_cast<const float*>(a->data()), b->data(),
-                                          static_cast<float*>(out->data()), M, K, N,
-                                          /*transB=*/true, stream);
+                                           static_cast<float*>(out->data()), M, K, N,
+                                           /*transB=*/true, stream);
         return;
     }
 
@@ -665,7 +670,6 @@ void cuda_matmul_transB_dual(const TensorPtr& a, const TensorPtr& b1, const Tens
 TensorPtr cuda_ffn_up_fused(const TensorPtr& input, const TensorPtr& w1, const TensorPtr& w3,
                             const TensorPtr& out, int M, int K, int intermediate_dim,
                             cudaStream_t stream) {
-
     auto separate_path = [&]() {
         auto gate = ops::matmul_transB(input, w1);
         auto up = ops::matmul_transB(input, w3);
@@ -675,10 +679,9 @@ TensorPtr cuda_ffn_up_fused(const TensorPtr& input, const TensorPtr& w1, const T
     if (w1->dtype() == DataType::Q4_0 && w3->dtype() == DataType::Q4_0) {
         if (M == 1) {
             // Decode: single-token fused GEMV kernel (Q8_1 + dp4a)
-            cuda::launch_ffn_up_fused_q4_0_q8_1(static_cast<const float*>(input->data()),
-                                                w1->data(), w3->data(),
-                                                static_cast<float*>(out->data()), K,
-                                                intermediate_dim, stream);
+            cuda::launch_ffn_up_fused_q4_0_q8_1(
+                static_cast<const float*>(input->data()), w1->data(), w3->data(),
+                static_cast<float*>(out->data()), K, intermediate_dim, stream);
         } else {
             // M > 1: MMQ-backed matmuls (sub-linear in M) + silu_multiply.
             // The old fused batched-GEMV re-read every weight row per
@@ -688,10 +691,9 @@ TensorPtr cuda_ffn_up_fused(const TensorPtr& input, const TensorPtr& w1, const T
     } else if (w1->dtype() == DataType::Q4_K && w3->dtype() == DataType::Q4_K) {
         if (M == 1) {
             // Decode: single-token fused GEMV kernel with Q8_1 + dp4a acceleration
-            cuda::launch_ffn_up_fused_q4_k_q8_1(static_cast<const float*>(input->data()),
-                                                 w1->data(), w3->data(),
-                                                 static_cast<float*>(out->data()), K,
-                                                 intermediate_dim, stream);
+            cuda::launch_ffn_up_fused_q4_k_q8_1(
+                static_cast<const float*>(input->data()), w1->data(), w3->data(),
+                static_cast<float*>(out->data()), K, intermediate_dim, stream);
         } else {
             // M > 1: MMQ-backed matmuls (sub-linear in M) + silu_multiply
             return separate_path();
@@ -707,19 +709,17 @@ TensorPtr cuda_ffn_up_fused(const TensorPtr& input, const TensorPtr& w1, const T
     } else if (w1->dtype() == DataType::IQ4_XS && w3->dtype() == DataType::IQ4_XS) {
         if (M == 1) {
             // Decode: IQ4_XS gate + up fused with shared Q8_1 quantization
-            cuda::launch_ffn_up_fused_iq4_xs_q8_1(static_cast<const float*>(input->data()),
-                                                 w1->data(), w3->data(),
-                                                 static_cast<float*>(out->data()), K,
-                                                 intermediate_dim, stream);
+            cuda::launch_ffn_up_fused_iq4_xs_q8_1(
+                static_cast<const float*>(input->data()), w1->data(), w3->data(),
+                static_cast<float*>(out->data()), K, intermediate_dim, stream);
         } else {
             return separate_path();
         }
     } else if (w1->dtype() == DataType::PTQ1_0 && w3->dtype() == DataType::PTQ1_0) {
         if (M == 1) {
             // Decode: one WHT + Q8_1 transform shared by gate and up.
-            cuda::launch_ffn_up_fused_ptq1_0(static_cast<const float*>(input->data()),
-                                             w1->data(), w3->data(),
-                                             static_cast<float*>(out->data()), K,
+            cuda::launch_ffn_up_fused_ptq1_0(static_cast<const float*>(input->data()), w1->data(),
+                                             w3->data(), static_cast<float*>(out->data()), K,
                                              intermediate_dim, stream);
         } else {
             return separate_path();
@@ -728,8 +728,8 @@ TensorPtr cuda_ffn_up_fused(const TensorPtr& input, const TensorPtr& w1, const T
         if (M == 1) {
             // Decode: Q3_K gate + Q3_K up fused with shared Q8_1 quantization
             cuda::launch_ffn_up_fused_q3k_q3k(static_cast<const float*>(input->data()), w1->data(),
-                                               w3->data(), static_cast<float*>(out->data()), K,
-                                               intermediate_dim, stream);
+                                              w3->data(), static_cast<float*>(out->data()), K,
+                                              intermediate_dim, stream);
         } else {
             return separate_path();
         }
@@ -737,8 +737,8 @@ TensorPtr cuda_ffn_up_fused(const TensorPtr& input, const TensorPtr& w1, const T
         if (M == 1) {
             // Decode: Q3_K gate + Q4_K up fused with shared Q8_1 quantization
             cuda::launch_ffn_up_fused_q3k_q4k(static_cast<const float*>(input->data()), w1->data(),
-                                               w3->data(), static_cast<float*>(out->data()), K,
-                                               intermediate_dim, stream);
+                                              w3->data(), static_cast<float*>(out->data()), K,
+                                              intermediate_dim, stream);
         } else {
             return separate_path();
         }
@@ -746,8 +746,8 @@ TensorPtr cuda_ffn_up_fused(const TensorPtr& input, const TensorPtr& w1, const T
         if (M == 1) {
             // Decode: Q2_K gate + Q2_K up fused with shared Q8_1 quantization
             cuda::launch_ffn_up_fused_q2k_q2k(static_cast<const float*>(input->data()), w1->data(),
-                                               w3->data(), static_cast<float*>(out->data()), K,
-                                               intermediate_dim, stream);
+                                              w3->data(), static_cast<float*>(out->data()), K,
+                                              intermediate_dim, stream);
         } else {
             return separate_path();
         }

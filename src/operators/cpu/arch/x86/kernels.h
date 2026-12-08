@@ -8,6 +8,10 @@
 #    include <immintrin.h>
 #endif
 
+// clang-format off
+// Include order is load-bearing: vec/vec_dot/scales/gemv/gemm must precede
+// cpu_gemv.h and fused.h, which use their inline helpers without including
+// them directly.
 #include "vec.h"
 #include "vec_dot.h"
 #include "scales.h"
@@ -24,3 +28,4 @@
 #include "attn_kernels.h"
 #include "sampling_kernels.h"
 #include "kv_kernels.h"
+// clang-format on

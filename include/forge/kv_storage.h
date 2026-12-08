@@ -329,7 +329,10 @@ public:
     // they erase/insert in the middle of page_ids and would corrupt an ordinary
     // paged request. attach_working_set() is the only thing that arms it, and
     // only a manager that owns the slot layout should call it.
-    virtual void attach_working_set(int seq_id, bool active) { (void)seq_id; (void)active; }
+    virtual void attach_working_set(int seq_id, bool active) {
+        (void)seq_id;
+        (void)active;
+    }
     virtual int64_t seq_window_archive_page(int seq_id, int layer, int idx) {
         (void)seq_id;
         (void)layer;
@@ -355,8 +358,8 @@ public:
     // Archive a window page AND return its dequantized per-token Mean-K (length
     // kv_dim), averaged over the page's tokens. Returns the tokens moved, or <0 on
     // error. Default: unsupported (non-paged storage). PagedKVStorage overrides.
-    virtual int64_t seq_window_archive_page_mean_k(int seq_id, int layer, int idx,
-                                                  int kv_dim, std::vector<float>* mean_k) {
+    virtual int64_t seq_window_archive_page_mean_k(int seq_id, int layer, int idx, int kv_dim,
+                                                   std::vector<float>* mean_k) {
         (void)seq_id;
         (void)layer;
         (void)idx;
@@ -389,8 +392,7 @@ public:
     }
     // Accessor for the archived page ids (chronological) — used by the manager
     // to drive retrieval. Returns false when windowing is inactive.
-    virtual bool seq_archived_page_ids(int seq_id, int layer,
-                                       std::vector<int32_t>* out) const {
+    virtual bool seq_archived_page_ids(int seq_id, int layer, std::vector<int32_t>* out) const {
         (void)seq_id;
         (void)layer;
         (void)out;
@@ -566,10 +568,10 @@ struct SequencePageTable {
     // page_ids[slot] is -1 while the page is archived; recall allocates a
     // fresh physical page and copies the host blob into its slab slice.
     struct ArchivedPage {
-        int32_t page_id;   // physical page that held the data at archive time
-        int32_t swap_key;  // negative KVBlockSwapper key of the host copy
-        int32_t tokens;    // filled rows at archive time
-        int32_t row_bytes; // K row bytes at archive time (Mean-K dequant)
+        int32_t page_id;    // physical page that held the data at archive time
+        int32_t swap_key;   // negative KVBlockSwapper key of the host copy
+        int32_t tokens;     // filled rows at archive time
+        int32_t row_bytes;  // K row bytes at archive time (Mean-K dequant)
     };
     bool window_active = false;
     std::vector<ArchivedPage> archived_pages;
@@ -719,7 +721,7 @@ public:
     int64_t seq_window_restore_page(int seq_id, int layer, int archive_idx,
                                     int insert_idx) override;
     int64_t seq_window_archive_page_mean_k(int seq_id, int layer, int idx, int kv_dim,
-                                          std::vector<float>* mean_k) override;
+                                           std::vector<float>* mean_k) override;
     bool get_window_mean_k(int seq_id, int kv_dim, std::vector<float>* out) override;
     int64_t seq_window_tokens(int seq_id, int layer) const override;
     int64_t seq_archived_tokens(int seq_id, int layer) const override;

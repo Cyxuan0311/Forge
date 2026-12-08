@@ -17,13 +17,15 @@ namespace forge {
 namespace ops {
 
 TensorPtr flatten_rows(const TensorPtr& t) {
-    if (!t) return nullptr;
+    if (!t)
+        return nullptr;
     const auto& sh = t->shape();
     if (sh.size() <= 1)
         return t;  // already flat
     int64_t a = sh[0];
     int64_t rest = 1;
-    for (size_t i = 1; i < sh.size(); ++i) rest *= sh[i];
+    for (size_t i = 1; i < sh.size(); ++i)
+        rest *= sh[i];
     // Reshape preserving dtype + storage (no copy). The source may be quantized;
     // reinterpreting its packed bytes as fp32 would read past the buffer (heap
     // corruption) — matmul_transB dequantizes quantized inputs itself.
@@ -39,7 +41,8 @@ TensorPtr flatten_rows(const TensorPtr& t) {
 // Note Forge stores tensor shapes outermost-first (i.e. reversed vs. the GGUF
 // ne[] array), so this is shape[0] == n_expert, e.g. [128, 512, 1536].
 TensorPtr extract_expert(const TensorPtr& t, int e, int n_expert) {
-    if (!t) return nullptr;
+    if (!t)
+        return nullptr;
     auto cpu = ensure_cpu(t);
     const auto& sh = cpu->shape();
     if (sh.size() < 3 || (n_expert > 0 && sh[0] != n_expert)) {
@@ -47,13 +50,13 @@ TensorPtr extract_expert(const TensorPtr& t, int e, int n_expert) {
         // into [n_expert, rows*cols] and the per-expert shape is lost.
         return nullptr;
     }
-    if (e < 0 || e >= sh[0]) return nullptr;
+    if (e < 0 || e >= sh[0])
+        return nullptr;
     const int64_t rows = sh[1];
     const int64_t cols = sh[2];
 
-    auto out = std::make_shared<Tensor>(DataType::FP32,
-                                        std::vector<int64_t>{rows, cols},
-                                        DeviceType::CPU);
+    auto out =
+        std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{rows, cols}, DeviceType::CPU);
     float* od = static_cast<float*>(out->data());
 
     // Never reinterpret a quantized weight's bytes as float*: expert tensors are
@@ -61,7 +64,8 @@ TensorPtr extract_expert(const TensorPtr& t, int e, int n_expert) {
     // expert's rows (experts are stored contiguously) into FP32.
     const DataType dt = cpu->dtype();
     if (dt == DataType::FP32) {
-        const float* p = static_cast<const float*>(cpu->data()) + static_cast<int64_t>(e) * rows * cols;
+        const float* p =
+            static_cast<const float*>(cpu->data()) + static_cast<int64_t>(e) * rows * cols;
         std::memcpy(od, p, static_cast<size_t>(rows) * cols * sizeof(float));
         return out;
     }
@@ -82,14 +86,16 @@ TensorPtr extract_expert(const TensorPtr& t, int e, int n_expert) {
 }
 
 TensorPtr expert_quant_view(const TensorPtr& t, int e, int n_expert) {
-    if (!t) return nullptr;
+    if (!t)
+        return nullptr;
     // 与 flatten_rows 同理: 视图必须留在权重的原设备上, 否则 CUDA 激活 + CPU
     // 权重视图会被 matmul_transB 的 CUDA 分支当成设备指针 (illegal access)。
     const auto& sh = t->shape();
     if (sh.size() < 3 || (n_expert > 0 && sh[0] != n_expert)) {
         return nullptr;
     }
-    if (e < 0 || e >= sh[0]) return nullptr;
+    if (e < 0 || e >= sh[0])
+        return nullptr;
     const int64_t rows = sh[1];
     const int64_t cols = sh[2];
 
@@ -98,16 +104,17 @@ TensorPtr expert_quant_view(const TensorPtr& t, int e, int n_expert) {
     if (is_quantized_type(dt)) {
         const int64_t block_el = dtype_block_elements(dt);
         const int64_t block_sz = dtype_block_size(dt);
-        if (block_el <= 0 || block_sz <= 0) return nullptr;
+        if (block_el <= 0 || block_sz <= 0)
+            return nullptr;
         row_bytes = ((cols + block_el - 1) / block_el) * block_sz;
     } else {
         const size_t esz = dtype_size(dt);
-        if (esz == 0) return nullptr;
+        if (esz == 0)
+            return nullptr;
         row_bytes = cols * static_cast<int64_t>(esz);
     }
 
-    uint8_t* base = static_cast<uint8_t*>(t->data()) +
-                    static_cast<int64_t>(e) * rows * row_bytes;
+    uint8_t* base = static_cast<uint8_t*>(t->data()) + static_cast<int64_t>(e) * rows * row_bytes;
     // Borrowed: storage belongs to the layer weights, which outlive this view.
     Tensor view = Tensor::from_buffer(base, dt, {rows, cols}, t->device(), false);
     return std::make_shared<Tensor>(std::move(view));
@@ -131,8 +138,7 @@ void apply_rope_interleaved(float* vec, int dim, int64_t pos, float theta) {
     }
 }
 
-void apply_rope_yarn(float* vec, int dim, int64_t pos, float theta,
-                     const MlaRopeYarn& y) {
+void apply_rope_yarn(float* vec, int dim, int64_t pos, float theta, const MlaRopeYarn& y) {
     if (!y.enabled) {
         apply_rope_interleaved(vec, dim, pos, theta);
         return;
@@ -184,12 +190,12 @@ void sigmoid_inplace(const TensorPtr& x) {
     auto cpu = ensure_cpu(x);
     float* p = static_cast<float*>(cpu->data());
     const int64_t n = cpu->numel();
-    for (int64_t i = 0; i < n; ++i) p[i] = 1.0f / (1.0f + std::exp(-p[i]));
+    for (int64_t i = 0; i < n; ++i)
+        p[i] = 1.0f / (1.0f + std::exp(-p[i]));
 }
 
-void build_decay_gate(const TensorPtr& logits, const TensorPtr& ssm_dt_bias,
-                      const TensorPtr& ssm_a, int seq_len, int num_heads, int head_dim,
-                      float gate_lower_bound) {
+void build_decay_gate(const TensorPtr& logits, const TensorPtr& ssm_dt_bias, const TensorPtr& ssm_a,
+                      int seq_len, int num_heads, int head_dim, float gate_lower_bound) {
     if (!logits)
         return;
     auto lc = ensure_cpu(logits);
@@ -199,12 +205,14 @@ void build_decay_gate(const TensorPtr& logits, const TensorPtr& ssm_dt_bias,
     std::vector<float> bias(d_inner, 0.0f);
     if (ssm_dt_bias) {
         const float* b = static_cast<const float*>(ensure_cpu(ssm_dt_bias)->data());
-        for (int64_t i = 0; i < d_inner; ++i) bias[i] = b[i];
+        for (int64_t i = 0; i < d_inner; ++i)
+            bias[i] = b[i];
     }
     std::vector<float> a(num_heads, 1.0f);
     if (ssm_a) {
         const float* av = static_cast<const float*>(ensure_cpu(ssm_a)->data());
-        for (int h = 0; h < num_heads; ++h) a[h] = av[h];
+        for (int h = 0; h < num_heads; ++h)
+            a[h] = av[h];
     }
 
     for (int t = 0; t < seq_len; ++t) {
@@ -236,8 +244,8 @@ static void l2_norm_heads(float* x, int seq_len, int num_heads, int head_dim, fl
 }
 
 TensorPtr gdn_recurrence(const TensorPtr& q, const TensorPtr& k, const TensorPtr& v,
-                         const TensorPtr& decay, const TensorPtr& beta, float* state,
-                         int seq_len, int num_heads, int head_dim, float eps) {
+                         const TensorPtr& decay, const TensorPtr& beta, float* state, int seq_len,
+                         int num_heads, int head_dim, float eps) {
     if (!q || !k || !v || !decay || !beta || !state)
         return nullptr;
     auto qc = ensure_cpu(q);
@@ -256,8 +264,7 @@ TensorPtr gdn_recurrence(const TensorPtr& q, const TensorPtr& k, const TensorPtr
     l2_norm_heads(qd, seq_len, num_heads, head_dim, eps);
     l2_norm_heads(kd, seq_len, num_heads, head_dim, eps);
 
-    auto out = std::make_shared<Tensor>(DataType::FP32,
-                                        std::vector<int64_t>{seq_len, d_inner},
+    auto out = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{seq_len, d_inner},
                                         DeviceType::CPU);
     float* od = static_cast<float*>(out->data());
 
@@ -280,7 +287,8 @@ TensorPtr gdn_recurrence(const TensorPtr& q, const TensorPtr& k, const TensorPtr
             const float bt = b[static_cast<int64_t>(t) * num_heads + h];
 
             // 1) S[i][j] *= exp(decay[i])  (per-column diagonal scaling)
-            for (int i = 0; i < head_dim; ++i) exp_decay[i] = std::exp(gt[i]);
+            for (int i = 0; i < head_dim; ++i)
+                exp_decay[i] = std::exp(gt[i]);
             for (int j = 0; j < head_dim; ++j) {
                 float* Sj = S + static_cast<int64_t>(j) * head_dim;
                 forge::cpu::mul_vec_f32(Sj, exp_decay.data(), head_dim);
@@ -310,8 +318,8 @@ TensorPtr gdn_recurrence(const TensorPtr& q, const TensorPtr& k, const TensorPtr
 }
 
 TensorPtr gdn_output_gate(const TensorPtr& core_out, const TensorPtr& out_gate_logits,
-                          const TensorPtr& ssm_norm, int seq_len, int num_heads,
-                          int head_dim, float eps) {
+                          const TensorPtr& ssm_norm, int seq_len, int num_heads, int head_dim,
+                          float eps) {
     if (!core_out || !out_gate_logits)
         return nullptr;
     auto cc = ensure_cpu(core_out);
@@ -321,13 +329,13 @@ TensorPtr gdn_output_gate(const TensorPtr& core_out, const TensorPtr& out_gate_l
     std::vector<float> nw(head_dim, 1.0f);
     if (ssm_norm) {
         const float* w = static_cast<const float*>(ensure_cpu(ssm_norm)->data());
-        for (int d = 0; d < head_dim; ++d) nw[d] = w[d];
+        for (int d = 0; d < head_dim; ++d)
+            nw[d] = w[d];
     }
 
     const float* cd = static_cast<const float*>(cc->data());
     const float* gd = static_cast<const float*>(gc->data());
-    auto out = std::make_shared<Tensor>(DataType::FP32,
-                                        std::vector<int64_t>{seq_len, d_inner},
+    auto out = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{seq_len, d_inner},
                                         DeviceType::CPU);
     float* od = static_cast<float*>(out->data());
 
@@ -340,10 +348,9 @@ TensorPtr gdn_output_gate(const TensorPtr& core_out, const TensorPtr& out_gate_l
             const float* gp = gt + static_cast<int64_t>(h) * head_dim;
             float* op = ot + static_cast<int64_t>(h) * head_dim;
             // RMSNorm over the head's own head_dim entries (shared ssm_norm weight).
-            const float inv =
-                1.0f / std::sqrt(forge::cpu::dot_f32(cp, cp, head_dim) /
-                                     static_cast<float>(head_dim) +
-                                 eps);
+            const float inv = 1.0f / std::sqrt(forge::cpu::dot_f32(cp, cp, head_dim) /
+                                                   static_cast<float>(head_dim) +
+                                               eps);
             for (int d = 0; d < head_dim; ++d)
                 op[d] = cp[d] * inv * nw[d] / (1.0f + std::exp(-gp[d]));
         }
@@ -354,15 +361,12 @@ TensorPtr gdn_output_gate(const TensorPtr& core_out, const TensorPtr& out_gate_l
 // ============================================================================
 // Absorbed MLA attention (bailingmoe3)
 // ============================================================================
-TensorPtr bailingmoe3_mla_attention(const TensorPtr& q_flat,
-                                    const TensorPtr& c_nope_norm,
-                                    const TensorPtr& k_pe_rot,
-                                    const TensorPtr& kb, const TensorPtr& v_all,
-                                    const TensorPtr& gate, int start_pos,
-                                    int seq_len, int total, int n_head,
-                                    int kv_lora, int qk_nope_dim, int rope_dim,
-                                    int v_dim, float theta, float scale,
-                                    const MlaRopeYarn* yarn) {
+TensorPtr bailingmoe3_mla_attention(const TensorPtr& q_flat, const TensorPtr& c_nope_norm,
+                                    const TensorPtr& k_pe_rot, const TensorPtr& kb,
+                                    const TensorPtr& v_all, const TensorPtr& gate, int start_pos,
+                                    int seq_len, int total, int n_head, int kv_lora,
+                                    int qk_nope_dim, int rope_dim, int v_dim, float theta,
+                                    float scale, const MlaRopeYarn* yarn) {
     const int qk_head_dim = qk_nope_dim + rope_dim;
     const int v_stride = n_head * v_dim;
     const int q_stride = n_head * qk_head_dim;
@@ -383,8 +387,7 @@ TensorPtr bailingmoe3_mla_attention(const TensorPtr& q_flat,
     const float* va_d = static_cast<const float*>(vad->data());
     const float* gptr = gc ? static_cast<const float*>(gc->data()) : nullptr;
 
-    auto out = std::make_shared<Tensor>(DataType::FP32,
-                                        std::vector<int64_t>{seq_len, v_stride},
+    auto out = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{seq_len, v_stride},
                                         DeviceType::CPU);
     float* odata = static_cast<float*>(out->data());
 
@@ -401,8 +404,7 @@ TensorPtr bailingmoe3_mla_attention(const TensorPtr& q_flat,
         for (int h = 0; h < n_head; ++h) {
             const float* q_nope = q_heads + static_cast<int64_t>(h) * qk_head_dim;
             const float* kbh = kb_d + static_cast<int64_t>(h) * kv_lora * qk_nope_dim;
-            float* qah = q_abs_full.data() +
-                         (static_cast<int64_t>(s) * n_head + h) * kv_lora;
+            float* qah = q_abs_full.data() + (static_cast<int64_t>(s) * n_head + h) * kv_lora;
             for (int dout = 0; dout < kv_lora; ++dout)
                 qah[dout] = forge::cpu::dot_f32(kbh + static_cast<int64_t>(dout) * qk_nope_dim,
                                                 q_nope, qk_nope_dim);
@@ -415,8 +417,8 @@ TensorPtr bailingmoe3_mla_attention(const TensorPtr& q_flat,
                 apply_rope_yarn(q_rope_rot.data(), rope_dim, qi, theta, *yarn);
             else
                 apply_rope_interleaved(q_rope_rot.data(), rope_dim, qi, theta);
-            const float* q_abs = q_abs_full.data() +
-                                 (static_cast<int64_t>(s) * n_head + h) * kv_lora;
+            const float* q_abs =
+                q_abs_full.data() + (static_cast<int64_t>(s) * n_head + h) * kv_lora;
             const float* vV_h = va_d + static_cast<int64_t>(h) * v_dim;
 
             float max_score = -std::numeric_limits<float>::infinity();

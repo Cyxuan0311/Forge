@@ -1,9 +1,8 @@
 #pragma once
 
-#include "forge/inference/graph/layer_graph_builder.h"
-
 #include <vector>
 
+#include "forge/inference/graph/layer_graph_builder.h"
 #include "forge/tensor.h"
 
 namespace forge {

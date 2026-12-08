@@ -7,13 +7,13 @@
 #include <cstring>
 #include <numeric>
 
+#include "cpu/common/thread_pool.h"
 #include "forge/logger.h"
 #include "forge/model.h"
 #include "forge/operators.h"
 #include "forge/perf_profiler.h"
-#include "forge/vit_shared.h"
 #include "forge/vision_registry.h"
-#include "cpu/common/thread_pool.h"
+#include "forge/vit_shared.h"
 
 namespace forge {
 
@@ -356,7 +356,8 @@ TensorPtr SiglipViTEncoder::merge_tokens(const TensorPtr& hidden, DeviceType dev
         forge::cpu::parallel_for_chunks(num_patches, 1, [&](int i0, int i1) {
             for (int i = i0; i < i1; ++i) {
                 int dst = window_idx[i];
-                std::memcpy(ar_data + dst * num_heads * head_dim, ao_data + i * num_heads * head_dim,
+                std::memcpy(ar_data + dst * num_heads * head_dim,
+                            ao_data + i * num_heads * head_dim,
                             num_heads * head_dim * sizeof(float));
             }
         });

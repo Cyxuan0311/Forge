@@ -60,7 +60,8 @@ void dbg_stats(const char* tag, const float* p, size_t n, int cols = 0) {
         const char* e = getenv("FORGE_TTS_CODEC_DEBUG");
         return e && e[0] == '1';
     }();
-    if (n == 0) return;
+    if (n == 0)
+        return;
     if (on) {
         float mx = 0.f;
         double sum = 0;
@@ -68,14 +69,15 @@ void dbg_stats(const char* tag, const float* p, size_t n, int cols = 0) {
             mx = std::max(mx, std::fabs(p[i]));
             sum += (double)p[i] * p[i];
         }
-        LOG_DEBUG(std::string("codec[") + tag + "] rms=" +
-                  std::to_string(std::sqrt(sum / n)) + " max=" + std::to_string(mx));
+        LOG_DEBUG(std::string("codec[") + tag + "] rms=" + std::to_string(std::sqrt(sum / n)) +
+                  " max=" + std::to_string(mx));
     }
     if (const char* dir = getenv("FORGE_TTS_DUMP_DIR")) {
         char path[512];
         snprintf(path, sizeof(path), "%s/%s.bin", dir, tag);
         FILE* f = fopen(path, "wb");
-        if (!f) return;
+        if (!f)
+            return;
         const int64_t T = cols > 0 ? (int64_t)(n / (size_t)cols) : (int64_t)n;
         const int64_t ne[2] = {T, cols};
         fwrite(ne, sizeof(ne), 1, f);
@@ -218,11 +220,13 @@ static std::vector<float> load_vec(const ModelLoader& L, const std::string& name
 }
 
 static Mat load_mat_2d_opt(const ModelLoader& L, const std::string& name) {
-    if (!L.has_tensor(name)) return Mat{};
+    if (!L.has_tensor(name))
+        return Mat{};
     return load_mat_2d(L, name);
 }
 static std::vector<float> load_vec_opt(const ModelLoader& L, const std::string& name) {
-    if (!L.has_tensor(name)) return {};
+    if (!L.has_tensor(name))
+        return {};
     return load_vec(L, name);
 }
 
@@ -327,7 +331,8 @@ static Mat16 load_mat_2d_16(const ModelLoader& L, const std::string& name) {
     }
     std::vector<float> f(m.numel());
     read_fp32(L, name, m.numel(), f.data());
-    for (size_t i = 0; i < f.size(); ++i) m.data[i] = f32_to_bf16(f[i]);
+    for (size_t i = 0; i < f.size(); ++i)
+        m.data[i] = f32_to_bf16(f[i]);
     return m;
 }
 
@@ -350,7 +355,8 @@ static Mat16 load_grouped_16(const ModelLoader& L, const std::string& name) {
     }
     std::vector<float> f(m.numel());
     read_fp32(L, name, m.numel(), f.data());
-    for (size_t i = 0; i < f.size(); ++i) m.data[i] = f32_to_bf16(f[i]);
+    for (size_t i = 0; i < f.size(); ++i)
+        m.data[i] = f32_to_bf16(f[i]);
     return m;
 }
 
@@ -358,16 +364,13 @@ static Mat16 load_grouped_16(const ModelLoader& L, const std::string& name) {
 // Math helpers.
 // ---------------------------------------------------------------------------
 
-static TensorPtr wrap_buf(void* p, std::vector<int64_t> shape,
-                          DataType dt = DataType::FP32) {
-    return std::make_shared<Tensor>(
-        Tensor::from_buffer(p, dt, std::move(shape), DeviceType::CPU,
-                            /*own=*/false));
+static TensorPtr wrap_buf(void* p, std::vector<int64_t> shape, DataType dt = DataType::FP32) {
+    return std::make_shared<Tensor>(Tensor::from_buffer(p, dt, std::move(shape), DeviceType::CPU,
+                                                        /*own=*/false));
 }
 
 // out[t][o] = sum_i x[t][i] * W[o][i]  (+ bias[o]); W: {out, in} row-major.
-static void linear(const float* x, int T, int in_dim, const Mat& W, const float* bias,
-                   float* out) {
+static void linear(const float* x, int T, int in_dim, const Mat& W, const float* bias, float* out) {
     auto a = wrap_buf((void*)x, {(int64_t)T, (int64_t)in_dim});
     auto b = wrap_buf((void*)W.data.data(), {(int64_t)W.rows, (int64_t)W.cols});
     auto y = ops::matmul_transB(a, b, nullptr);
@@ -377,7 +380,8 @@ static void linear(const float* x, int T, int in_dim, const Mat& W, const float*
 #pragma omp parallel for
         for (int t = 0; t < T; ++t) {
             float* r = out + (size_t)t * OC;
-            for (int o = 0; o < OC; ++o) r[o] += bias[o];
+            for (int o = 0; o < OC; ++o)
+                r[o] += bias[o];
         }
     }
 }
@@ -394,9 +398,11 @@ static void linear16(const float* x, int T, int in_dim, const Mat16& W, int row_
 
 static void rms_norm_row(const float* x, const float* w, int dim, float eps, float* out) {
     float ss = 0.f;
-    for (int i = 0; i < dim; ++i) ss += x[i] * x[i];
+    for (int i = 0; i < dim; ++i)
+        ss += x[i] * x[i];
     const float s = 1.f / std::sqrt(ss / dim + eps);
-    for (int i = 0; i < dim; ++i) out[i] = x[i] * s * w[i];
+    for (int i = 0; i < dim; ++i)
+        out[i] = x[i] * s * w[i];
 }
 
 // Per-head RMSNorm: x [n_head, d_head] rows normalized over d_head, scaled by w.
@@ -405,9 +411,11 @@ static void rms_norm_heads(float* x, const float* w, int n_head, int d_head, flo
     for (int h = 0; h < n_head; ++h) {
         float* r = x + (size_t)h * d_head;
         float ss = 0.f;
-        for (int i = 0; i < d_head; ++i) ss += r[i] * r[i];
+        for (int i = 0; i < d_head; ++i)
+            ss += r[i] * r[i];
         const float s = 1.f / std::sqrt(ss / d_head + eps);
-        for (int i = 0; i < d_head; ++i) r[i] = r[i] * s * w[i];
+        for (int i = 0; i < d_head; ++i)
+            r[i] = r[i] * s * w[i];
     }
 }
 
@@ -428,7 +436,9 @@ static void rope_neox(float* x, int n_tok, int n_head, int d_head, int pos, floa
     }
 }
 
-inline float silu(float x) { return x / (1.f + std::exp(-x)); }
+inline float silu(float x) {
+    return x / (1.f + std::exp(-x));
+}
 inline float gelu_exact(float x) {
     return 0.5f * x * (1.f + std::erff(x * 0.70710678118654752f));
 }
@@ -456,13 +466,15 @@ static void conv1d_gemm(const float* x_full, int T_full, int IC, const Mat& W, i
             auto y = ops::matmul_transB(a, b, nullptr);
             const float* yp = (const float*)y->data();
 #pragma omp parallel for
-            for (int i = 0; i < n * OC; ++i) acc[i] += yp[i];
+            for (int i = 0; i < n * OC; ++i)
+                acc[i] += yp[i];
         }
 #pragma omp parallel for
         for (int t = 0; t < n; ++t) {
             float* r = out + (size_t)(c0 + t) * OC;
             const float* a = acc.data() + (size_t)t * OC;
-            for (int o = 0; o < OC; ++o) r[o] = a[o] + (bias ? bias[o] : 0.f);
+            for (int o = 0; o < OC; ++o)
+                r[o] = a[o] + (bias ? bias[o] : 0.f);
         }
     }
 }
@@ -483,7 +495,8 @@ static void convT_gemm(const float* x, int T, int IC, const Mat& W, int K, int O
         for (int t = 0; t < T; ++t) {
             float* r = y_full + (size_t)(t * stride + k) * OC;
             const float* yr = yp + (size_t)t * OC;
-            for (int o = 0; o < OC; ++o) r[o] += yr[o];
+            for (int o = 0; o < OC; ++o)
+                r[o] += yr[o];
         }
     }
 }
@@ -501,7 +514,8 @@ static void dwconv1d_causal(const float* x_full, int T_full, int C, const Mat& W
             const float* xc = xr + c;
             const float* wr = W.row(c);
             float s = 0.f;
-            for (int k = 0; k < K; ++k) s += xc[(size_t)k * C] * wr[k];
+            for (int k = 0; k < K; ++k)
+                s += xc[(size_t)k * C] * wr[k];
             o[c] = s + bias[c];
         }
     }
@@ -520,7 +534,8 @@ static int sample_code(const float* logits, int n_vocab, int top_k, float top_p,
                           [&](int a, int b) { return logits[a] > logits[b]; });
         cand.resize(top_k);
         kept_logits.resize(top_k);
-        for (int i = 0; i < top_k; ++i) kept_logits[i] = logits[cand[i]];
+        for (int i = 0; i < top_k; ++i)
+            kept_logits[i] = logits[cand[i]];
     } else {
         kept_logits.assign(logits, logits + n_vocab);
     }
@@ -567,13 +582,16 @@ static int sample_code(const float* logits, int n_vocab, int top_k, float top_p,
 
     // no top-p: softmax over all kept, draw from CDF
     float mx = kept_logits[0];
-    for (int i = 1; i < n; ++i) mx = std::max(mx, kept_logits[i]);
+    for (int i = 1; i < n; ++i)
+        mx = std::max(mx, kept_logits[i]);
     float denom = 0.f;
-    for (int i = 0; i < n; ++i) denom += std::exp(kept_logits[i] - mx);
+    for (int i = 0; i < n; ++i)
+        denom += std::exp(kept_logits[i] - mx);
     double acc = 0.0;
     for (int i = 0; i < n; ++i) {
         acc += (double)std::exp(kept_logits[i] - mx) / (double)denom;
-        if (acc >= u) return cand.empty() ? i : cand[i];
+        if (acc >= u)
+            return cand.empty() ? i : cand[i];
     }
     return cand.empty() ? n - 1 : cand[n - 1];
 }
@@ -585,10 +603,10 @@ static int sample_code(const float* logits, int n_vocab, int top_k, float top_p,
 // ---------------------------------------------------------------------------
 struct TtsCodec::Impl {
     // ---- code predictor ----
-    Mat embd_w;       // {n_acoustic*codebook, code_dim}
-    Mat out_embd_w;   // {codebook, code_dim} code0 table
+    Mat embd_w;      // {n_acoustic*codebook, code_dim}
+    Mat out_embd_w;  // {codebook, code_dim} code0 table
     std::vector<float> norm_w;
-    Mat16 head_w;     // {n_acoustic*codebook, code_dim}
+    Mat16 head_w;  // {n_acoustic*codebook, code_dim}
     struct PredLayer {
         std::vector<float> ln1_w;
         Mat16 q_w, k_w, v_w, o_w;
@@ -614,9 +632,12 @@ struct TtsCodec::Impl {
     int wav_dim = 512;
 
     // ---- wav transformer ----
-    Mat pre_conv_w;  std::vector<float> pre_conv_b;  // conv1d k3: 512 -> 1024
-    Mat tfm_in_w;    std::vector<float> tfm_in_b;    // 1024 -> 512
-    Mat tfm_out_w;   std::vector<float> tfm_out_b;   // 512 -> 1024
+    Mat pre_conv_w;
+    std::vector<float> pre_conv_b;  // conv1d k3: 512 -> 1024
+    Mat tfm_in_w;
+    std::vector<float> tfm_in_b;  // 1024 -> 512
+    Mat tfm_out_w;
+    std::vector<float> tfm_out_b;  // 512 -> 1024
     std::vector<float> tfm_norm_w;
     struct TfmLayer {
         Mat q_w, k_w, v_w, o_w;
@@ -627,47 +648,55 @@ struct TtsCodec::Impl {
     std::vector<TfmLayer> tfm_layers;
     int tfm_n_head = 16, tfm_n_head_kv = 16, tfm_d_head = 32, tfm_kv_dim = 512;
     float tfm_eps = 1e-5f, tfm_theta = 1e4f;
-    int window = 72;   // SWA size (frames)
-    int prefix = 71;   // window - 1; persistent KV rows
+    int window = 72;  // SWA size (frames)
+    int prefix = 71;  // window - 1; persistent KV rows
 
     // ---- upsampler (ConvNeXt blocks) ----
     struct UpBlock {
-        Mat conv_w;  std::vector<float> conv_b;     // convT k=s=2
-        Mat dwconv_w; std::vector<float> dwconv_b;  // [C, K_dw]
+        Mat conv_w;
+        std::vector<float> conv_b;  // convT k=s=2
+        Mat dwconv_w;
+        std::vector<float> dwconv_b;  // [C, K_dw]
         std::vector<float> norm_w, norm_b, gamma;
-        Mat pw1_w, pw2_w; std::vector<float> pw1_b, pw2_b;
+        Mat pw1_w, pw2_w;
+        std::vector<float> pw1_b, pw2_b;
         int C = 0, K_dw = 0;
     };
     std::vector<UpBlock> up_blocks;
 
     // ---- dac ----
-    Mat dac_entry_w; std::vector<float> dac_entry_b;  // conv1d k7: 1024 -> OC
+    Mat dac_entry_w;
+    std::vector<float> dac_entry_b;  // conv1d k7: 1024 -> OC
     struct DacRes {
         int c = 0;
         std::vector<float> a1, b1, a2, b2;
-        Mat c1_w; std::vector<float> c1_b;  // conv1d k7, dilation {1,3,9}
-        Mat c2_w; std::vector<float> c2_b;  // conv1d k1
+        Mat c1_w;
+        std::vector<float> c1_b;  // conv1d k7, dilation {1,3,9}
+        Mat c2_w;
+        std::vector<float> c2_b;  // conv1d k1
         // persistent left context of conv1: [(k1-1)*dil, c]
         std::vector<float> state;
     };
     struct DacBlock {
         int stride = 0, ic = 0, oc = 0;
         std::vector<float> snake_a, snake_b;
-        Mat conv_w; std::vector<float> conv_b;  // convT k=2*stride
+        Mat conv_w;
+        std::vector<float> conv_b;  // convT k=2*stride
         std::vector<DacRes> res;
     };
     std::vector<DacBlock> dac_blocks;
     std::vector<float> post_a, post_b;
-    Mat post_conv_w; std::vector<float> post_conv_b;  // conv1d: C -> 1
+    Mat post_conv_w;
+    std::vector<float> post_conv_b;  // conv1d: C -> 1
 
     // ---- persistent wav decode state ----
-    int tfm_pos = 0;                      // frames decoded so far (= RoPE base)
-    std::vector<float> tfm_k, tfm_v;      // [layers][prefix][tfm_kv_dim]
-    std::vector<float> pre_conv_state;    // [2, 512]
+    int tfm_pos = 0;                              // frames decoded so far (= RoPE base)
+    std::vector<float> tfm_k, tfm_v;              // [layers][prefix][tfm_kv_dim]
+    std::vector<float> pre_conv_state;            // [2, 512]
     std::vector<std::vector<float>> up_dw_state;  // [block][K_dw-1, C]
-    std::vector<float> dac_entry_state;   // [6, IC_entry]
+    std::vector<float> dac_entry_state;           // [6, IC_entry]
     std::vector<std::vector<float>> dac_tail;     // [block][stride, OC]
-    std::vector<float> post_conv_state;   // [K-1, IC_post]
+    std::vector<float> post_conv_state;           // [K-1, IC_post]
     std::vector<TtsFrame> codes_buf;
     TtsFrame last_codes{};
 
@@ -762,7 +791,8 @@ TensorPtr dev_new1(int64_t n) {
 
 TensorPtr upload_f32(const void* p, int64_t rows, int64_t cols) {
     auto t = dev_new(rows, cols);
-    if (rows * cols > 0) t->copy_from(*wrap_buf(const_cast<void*>(p), {rows, cols}));
+    if (rows * cols > 0)
+        t->copy_from(*wrap_buf(const_cast<void*>(p), {rows, cols}));
     return t;
 }
 TensorPtr upload_mat(const Mat& m) {
@@ -775,24 +805,32 @@ TensorPtr upload_mat(const Mat& m) {
 // GEMV. Q8_0 was measured slower here: its 34-byte blocks land unaligned, so
 // the dp4a GEMV reads more sectors than the compressed size saves.
 TensorPtr upload_mat16(const Mat16& m) {
-    if (!m.ok()) return nullptr;
+    if (!m.ok())
+        return nullptr;
     auto t = std::make_shared<Tensor>(DataType::BF16, std::vector<int64_t>{m.rows, m.cols},
                                       DeviceType::CUDA);
-    t->copy_from(*wrap_buf((void*)m.data.data(), {(int64_t)m.rows, (int64_t)m.cols},
-                           DataType::BF16));
+    t->copy_from(
+        *wrap_buf((void*)m.data.data(), {(int64_t)m.rows, (int64_t)m.cols}, DataType::BF16));
     return t;
 }
 TensorPtr upload_vec(const std::vector<float>& v) {
-    if (v.empty()) return nullptr;
+    if (v.empty())
+        return nullptr;
     auto t = dev_new1((int64_t)v.size());
     t->copy_from(*wrap_buf(const_cast<float*>(v.data()), {(int64_t)v.size()}));
     return t;
 }
 
-inline const float* dp(const TensorPtr& t) { return t ? static_cast<const float*>(t->data()) : nullptr; }
-inline float* dpm(const TensorPtr& t) { return static_cast<float*>(t->data()); }
+inline const float* dp(const TensorPtr& t) {
+    return t ? static_cast<const float*>(t->data()) : nullptr;
+}
+inline float* dpm(const TensorPtr& t) {
+    return static_cast<float*>(t->data());
+}
 
-inline void dcopy(void* dst, const void* src, size_t bytes) { cuda::device_copy(dst, src, bytes); }
+inline void dcopy(void* dst, const void* src, size_t bytes) {
+    cuda::device_copy(dst, src, bytes);
+}
 inline void h2d(void* dst, const void* src, size_t bytes) {
     cuda::host_to_device_copy(dst, src, bytes);
 }
@@ -831,7 +869,8 @@ TensorPtr conv1d_dev(const TensorPtr& x_full, int T_full, int IC, const TensorPt
             cuda::launch_add_inplace(dpm(out), dp(y), T_out * OC);
         }
     }
-    if (bias) cuda::launch_add_bias_rows(dpm(out), dp(bias), T_out, OC);
+    if (bias)
+        cuda::launch_add_bias_rows(dpm(out), dp(bias), T_out, OC);
     return out;
 }
 
@@ -886,10 +925,10 @@ void TtsCodec::Impl::pred_layer_forward(int il, float* cur_io, int pos) {
         float scores[32];
         float mx = -1e30f;
         for (int p = 0; p < kv_len; ++p) {
-            const float* kh =
-                pk_cache[il].data() + (size_t)p * kv_dim + (size_t)kvh * d_head;
+            const float* kh = pk_cache[il].data() + (size_t)p * kv_dim + (size_t)kvh * d_head;
             float s = 0.f;
-            for (int i = 0; i < d_head; ++i) s += qh[i] * kh[i];
+            for (int i = 0; i < d_head; ++i)
+                s += qh[i] * kh[i];
             s *= scale;
             scores[p] = s;
             mx = std::max(mx, s);
@@ -902,23 +941,26 @@ void TtsCodec::Impl::pred_layer_forward(int il, float* cur_io, int pos) {
         float* oh = attn.data() + (size_t)h_ * d_head;
         for (int p = 0; p < kv_len; ++p) {
             const float w = scores[p] / denom;
-            const float* vh =
-                pv_cache[il].data() + (size_t)p * kv_dim + (size_t)kvh * d_head;
-            for (int i = 0; i < d_head; ++i) oh[i] += w * vh[i];
+            const float* vh = pv_cache[il].data() + (size_t)p * kv_dim + (size_t)kvh * d_head;
+            for (int i = 0; i < d_head; ++i)
+                oh[i] += w * vh[i];
         }
     }
 
     std::vector<float> o(dim);
     linear16(attn.data(), 1, n_head * d_head, L.o_w, 0, L.o_w.rows, o.data());
-    for (int i = 0; i < dim; ++i) cur_io[i] += o[i];
+    for (int i = 0; i < dim; ++i)
+        cur_io[i] += o[i];
 
     std::vector<float> h2(dim), g(3072), u(3072), d(dim);
     rms_norm_row(cur_io, L.ln2_w.data(), dim, eps, h2.data());
     linear16(h2.data(), 1, dim, L.gate_w, 0, L.gate_w.rows, g.data());
     linear16(h2.data(), 1, dim, L.up_w, 0, L.up_w.rows, u.data());
-    for (int i = 0; i < 3072; ++i) g[i] = silu(g[i]) * u[i];
+    for (int i = 0; i < 3072; ++i)
+        g[i] = silu(g[i]) * u[i];
     linear16(g.data(), 1, 3072, L.down_w, 0, L.down_w.rows, d.data());
-    for (int i = 0; i < dim; ++i) cur_io[i] += d[i];
+    for (int i = 0; i < dim; ++i)
+        cur_io[i] += d[i];
 }
 
 // all layers at `pos`, then final norm + lm_head[head_g] -> logits[codebook].
@@ -970,7 +1012,8 @@ void TtsCodec::Impl::decode_window(int N, std::vector<float>& wav_out) {
         float* out = hidden.data() + (size_t)t * wav_dim;
         linear(sem.data(), 1, cb_dim, q_first_out, nullptr, out);
         linear(ac.data(), 1, cb_dim, q_rest_out, nullptr, ac_out.data());
-        for (int i = 0; i < wav_dim; ++i) out[i] += ac_out[i];
+        for (int i = 0; i < wav_dim; ++i)
+            out[i] += ac_out[i];
         if (t == 0) {  // debug
             char path[512];
             if (const char* dd = getenv("FORGE_TTS_DUMP_DIR")) {
@@ -991,7 +1034,8 @@ void TtsCodec::Impl::decode_window(int N, std::vector<float>& wav_out) {
                     fclose(fq);
                 }
                 fprintf(stderr, "[tts_codec] frame0 codes:");
-                for (int g = 0; g < 16; ++g) fprintf(stderr, " %d", f.codes[g]);
+                for (int g = 0; g < 16; ++g)
+                    fprintf(stderr, " %d", f.codes[g]);
                 fprintf(stderr, "\n");
             }
         }
@@ -1035,8 +1079,7 @@ void TtsCodec::Impl::decode_window(int N, std::vector<float>& wav_out) {
             rms_norm_row(cur.data() + (size_t)t * wav_dim, L.ln1_w.data(), wav_dim, tfm_eps,
                          h.data() + (size_t)t * wav_dim);
         }
-        std::vector<float> q((size_t)N * tfm_qd), k((size_t)N * tfm_kvd),
-            v((size_t)N * tfm_kvd);
+        std::vector<float> q((size_t)N * tfm_qd), k((size_t)N * tfm_kvd), v((size_t)N * tfm_kvd);
         linear(h.data(), N, wav_dim, L.q_w, nullptr, q.data());
         linear(h.data(), N, wav_dim, L.k_w, nullptr, k.data());
         linear(h.data(), N, wav_dim, L.v_w, nullptr, v.data());
@@ -1044,10 +1087,8 @@ void TtsCodec::Impl::decode_window(int N, std::vector<float>& wav_out) {
         rope_neox(k.data(), N, tfm_n_head_kv, tfm_d_head, tfm_pos, tfm_theta);
 
         const size_t layer_off = il * (size_t)prefix * tfm_kv_dim;
-        memcpy(kwin.data(), tfm_k.data() + layer_off,
-               (size_t)prefix * tfm_kv_dim * sizeof(float));
-        memcpy(vwin.data(), tfm_v.data() + layer_off,
-               (size_t)prefix * tfm_kv_dim * sizeof(float));
+        memcpy(kwin.data(), tfm_k.data() + layer_off, (size_t)prefix * tfm_kv_dim * sizeof(float));
+        memcpy(vwin.data(), tfm_v.data() + layer_off, (size_t)prefix * tfm_kv_dim * sizeof(float));
         memcpy(kwin.data() + (size_t)prefix * tfm_kv_dim, k.data(),
                (size_t)N * tfm_kv_dim * sizeof(float));
         memcpy(vwin.data() + (size_t)prefix * tfm_kv_dim, v.data(),
@@ -1068,8 +1109,7 @@ void TtsCodec::Impl::decode_window(int N, std::vector<float>& wav_out) {
             std::vector<float> scores(nkeys);
             for (int h_ = 0; h_ < tfm_n_head; ++h_) {
                 const int kvh = h_ / (tfm_n_head / tfm_n_head_kv);
-                const float* qh =
-                    q.data() + (size_t)i * tfm_qd + (size_t)h_ * tfm_d_head;
+                const float* qh = q.data() + (size_t)i * tfm_qd + (size_t)h_ * tfm_d_head;
                 float mx = -1e30f;
                 for (int j = 0; j < nkeys; ++j) {
                     bool valid;
@@ -1086,7 +1126,8 @@ void TtsCodec::Impl::decode_window(int N, std::vector<float>& wav_out) {
                     const float* kh =
                         kwin.data() + (size_t)j * tfm_kv_dim + (size_t)kvh * tfm_d_head;
                     float s = 0.f;
-                    for (int d = 0; d < tfm_d_head; ++d) s += qh[d] * kh[d];
+                    for (int d = 0; d < tfm_d_head; ++d)
+                        s += qh[d] * kh[d];
                     s *= scale;
                     scores[j] = s;
                     mx = std::max(mx, s);
@@ -1099,11 +1140,13 @@ void TtsCodec::Impl::decode_window(int N, std::vector<float>& wav_out) {
                 // head-major per token: 16 heads * d_head(64) = tfm_qd(1024) values
                 float* oh = attn.data() + (size_t)i * tfm_qd + (size_t)h_ * tfm_d_head;
                 for (int j = 0; j < nkeys; ++j) {
-                    if (scores[j] == 0.f) continue;
+                    if (scores[j] == 0.f)
+                        continue;
                     const float w = scores[j] / denom;
                     const float* vh =
                         vwin.data() + (size_t)j * tfm_kv_dim + (size_t)kvh * tfm_d_head;
-                    for (int d = 0; d < tfm_d_head; ++d) oh[d] += w * vh[d];
+                    for (int d = 0; d < tfm_d_head; ++d)
+                        oh[d] += w * vh[d];
                 }
             }
         }
@@ -1121,8 +1164,8 @@ void TtsCodec::Impl::decode_window(int N, std::vector<float>& wav_out) {
 
         // ffn
         const int ffn_d = L.gate_w.rows;
-        std::vector<float> h2((size_t)N * wav_dim), g((size_t)N * ffn_d),
-            u((size_t)N * ffn_d), d2((size_t)N * wav_dim);
+        std::vector<float> h2((size_t)N * wav_dim), g((size_t)N * ffn_d), u((size_t)N * ffn_d),
+            d2((size_t)N * wav_dim);
 #pragma omp parallel for
         for (int t = 0; t < N; ++t) {
             rms_norm_row(cur.data() + (size_t)t * wav_dim, L.ln2_w.data(), wav_dim, tfm_eps,
@@ -1131,7 +1174,8 @@ void TtsCodec::Impl::decode_window(int N, std::vector<float>& wav_out) {
         linear(h2.data(), N, wav_dim, L.gate_w, nullptr, g.data());
         linear(h2.data(), N, wav_dim, L.up_w, nullptr, u.data());
 #pragma omp parallel for
-        for (size_t i = 0; i < g.size(); ++i) g[i] = silu(g[i]) * u[i];
+        for (size_t i = 0; i < g.size(); ++i)
+            g[i] = silu(g[i]) * u[i];
         linear(g.data(), N, ffn_d, L.down_w, nullptr, d2.data());
 #pragma omp parallel for
         for (int t = 0; t < N; ++t) {
@@ -1148,11 +1192,9 @@ void TtsCodec::Impl::decode_window(int N, std::vector<float>& wav_out) {
             float* vd = tfm_v.data() + layer_off;
             const int from = N;  // raon: view offset N, rows [N, N+prefix)
             for (int r = 0; r < prefix; ++r) {
-                memcpy(kd + (size_t)r * tfm_kv_dim,
-                       kwin.data() + (size_t)(from + r) * tfm_kv_dim,
+                memcpy(kd + (size_t)r * tfm_kv_dim, kwin.data() + (size_t)(from + r) * tfm_kv_dim,
                        tfm_kv_dim * sizeof(float));
-                memcpy(vd + (size_t)r * tfm_kv_dim,
-                       vwin.data() + (size_t)(from + r) * tfm_kv_dim,
+                memcpy(vd + (size_t)r * tfm_kv_dim, vwin.data() + (size_t)(from + r) * tfm_kv_dim,
                        tfm_kv_dim * sizeof(float));
             }
         }
@@ -1183,7 +1225,8 @@ void TtsCodec::Impl::decode_window(int N, std::vector<float>& wav_out) {
 #pragma omp parallel for
         for (int t = 0; t < T_in * 2; ++t) {
             float* r = y.data() + (size_t)t * OC;
-            for (int c = 0; c < OC; ++c) r[c] += U.conv_b[c];
+            for (int c = 0; c < OC; ++c)
+                r[c] += U.conv_b[c];
         }
 
         const int T = T_in * 2;
@@ -1200,19 +1243,23 @@ void TtsCodec::Impl::decode_window(int N, std::vector<float>& wav_out) {
         for (int t = 0; t < T; ++t) {
             const float* r = dw.data() + (size_t)t * OC;
             float mean = 0.f;
-            for (int c = 0; c < OC; ++c) mean += r[c];
+            for (int c = 0; c < OC; ++c)
+                mean += r[c];
             mean /= OC;
             float var = 0.f;
-            for (int c = 0; c < OC; ++c) var += (r[c] - mean) * (r[c] - mean);
+            for (int c = 0; c < OC; ++c)
+                var += (r[c] - mean) * (r[c] - mean);
             var /= OC;
             const float s = 1.f / std::sqrt(var + 1e-6f);
             float* o = nrm2.data() + (size_t)t * OC;
-            for (int c = 0; c < OC; ++c) o[c] = (r[c] - mean) * s * U.norm_w[c] + U.norm_b[c];
+            for (int c = 0; c < OC; ++c)
+                o[c] = (r[c] - mean) * s * U.norm_w[c] + U.norm_b[c];
         }
         std::vector<float> p1((size_t)T * U.pw1_w.rows);
         linear(nrm2.data(), T, OC, U.pw1_w, U.pw1_b.data(), p1.data());
 #pragma omp parallel for
-        for (size_t i = 0; i < p1.size(); ++i) p1[i] = gelu_exact(p1[i]);
+        for (size_t i = 0; i < p1.size(); ++i)
+            p1[i] = gelu_exact(p1[i]);
         std::vector<float> p2((size_t)T * OC);
         linear(p1.data(), T, U.pw1_w.rows, U.pw2_w, U.pw2_b.data(), p2.data());
 #pragma omp parallel for
@@ -1252,7 +1299,8 @@ void TtsCodec::Impl::decode_window(int N, std::vector<float>& wav_out) {
 #pragma omp parallel for
         for (int t = 0; t < T_in; ++t) {
             float* r = dac_x.data() + (size_t)t * B.ic;
-            for (int c = 0; c < B.ic; ++c) r[c] = snake(r[c], B.snake_a[c], B.snake_b[c]);
+            for (int c = 0; c < B.ic; ++c)
+                r[c] = snake(r[c], B.snake_a[c], B.snake_b[c]);
         }
         const int K = 2 * B.stride;
         const int ylen = (T_in - 1) * B.stride + K;
@@ -1270,15 +1318,15 @@ void TtsCodec::Impl::decode_window(int N, std::vector<float>& wav_out) {
         }
 #pragma omp parallel for
         for (int r = trim; r < emit; ++r) {
-            memcpy(xx.data() + (size_t)r * B.oc, y.data() + (size_t)r * B.oc,
-                   B.oc * sizeof(float));
+            memcpy(xx.data() + (size_t)r * B.oc, y.data() + (size_t)r * B.oc, B.oc * sizeof(float));
         }
         memcpy(dac_tail[bi].data(), y.data() + (size_t)emit * B.oc,
                (size_t)trim * B.oc * sizeof(float));
 #pragma omp parallel for
         for (int r = 0; r < emit; ++r) {
             float* rr = xx.data() + (size_t)r * B.oc;
-            for (int c = 0; c < B.oc; ++c) rr[c] += B.conv_b[c];
+            for (int c = 0; c < B.oc; ++c)
+                rr[c] += B.conv_b[c];
         }
 
         const int T = emit;
@@ -1288,7 +1336,8 @@ void TtsCodec::Impl::decode_window(int N, std::vector<float>& wav_out) {
 #pragma omp parallel for
             for (int t = 0; t < T; ++t) {
                 float* r = xx.data() + (size_t)t * R.c;
-                for (int c = 0; c < R.c; ++c) r[c] = snake(r[c], R.a1[c], R.b1[c]);
+                for (int c = 0; c < R.c; ++c)
+                    r[c] = snake(r[c], R.a1[c], R.b1[c]);
             }
             // causal conv k7, dilation {1, 3, 9} per res index (raon layout)
             {
@@ -1298,8 +1347,7 @@ void TtsCodec::Impl::decode_window(int N, std::vector<float>& wav_out) {
                 const int pad = (KK - 1) * dil;
                 std::vector<float> xfull((size_t)(pad + T) * IC);
                 memcpy(xfull.data(), R.state.data(), (size_t)pad * IC * sizeof(float));
-                memcpy(xfull.data() + (size_t)pad * IC, xx.data(),
-                       (size_t)T * IC * sizeof(float));
+                memcpy(xfull.data() + (size_t)pad * IC, xx.data(), (size_t)T * IC * sizeof(float));
                 memcpy(R.state.data(), xfull.data() + (size_t)T * IC,
                        (size_t)pad * IC * sizeof(float));
                 xx.resize((size_t)T * R.c);
@@ -1309,7 +1357,8 @@ void TtsCodec::Impl::decode_window(int N, std::vector<float>& wav_out) {
 #pragma omp parallel for
             for (int t = 0; t < T; ++t) {
                 float* r = xx.data() + (size_t)t * R.c;
-                for (int c = 0; c < R.c; ++c) r[c] = snake(r[c], R.a2[c], R.b2[c]);
+                for (int c = 0; c < R.c; ++c)
+                    r[c] = snake(r[c], R.a2[c], R.b2[c]);
             }
             // conv k1 (no state)
             {
@@ -1319,7 +1368,8 @@ void TtsCodec::Impl::decode_window(int N, std::vector<float>& wav_out) {
                 xx = std::move(o2);
             }
 #pragma omp parallel for
-            for (int i = 0; i < T * R.c; ++i) xx[i] += res_in[i];
+            for (int i = 0; i < T * R.c; ++i)
+                xx[i] += res_in[i];
         }
         dac_x = std::move(xx);
         char tag[32];
@@ -1335,12 +1385,12 @@ void TtsCodec::Impl::decode_window(int N, std::vector<float>& wav_out) {
 #pragma omp parallel for
         for (int t = 0; t < T; ++t) {
             float* r = dac_x.data() + (size_t)t * IC;
-            for (int c = 0; c < IC; ++c) r[c] = snake(r[c], post_a[c], post_b[c]);
+            for (int c = 0; c < IC; ++c)
+                r[c] = snake(r[c], post_a[c], post_b[c]);
         }
         std::vector<float> xfull((size_t)(K - 1 + T) * IC);
         memcpy(xfull.data(), post_conv_state.data(), (size_t)(K - 1) * IC * sizeof(float));
-        memcpy(xfull.data() + (size_t)(K - 1) * IC, dac_x.data(),
-               (size_t)T * IC * sizeof(float));
+        memcpy(xfull.data() + (size_t)(K - 1) * IC, dac_x.data(), (size_t)T * IC * sizeof(float));
         memcpy(post_conv_state.data(), xfull.data() + (size_t)T * IC,
                (size_t)(K - 1) * IC * sizeof(float));
         std::vector<float> mono((size_t)T);
@@ -1361,7 +1411,8 @@ void TtsCodec::Impl::decode_window(int N, std::vector<float>& wav_out) {
 
 float* TtsCodec::Impl::stage_host(size_t n_floats) {
     const size_t bytes = n_floats * sizeof(float);
-    if (h_stage_cap >= bytes) return h_stage;
+    if (h_stage_cap >= bytes)
+        return h_stage;
     free_stage();
     if (cudaHostAlloc((void**)&h_stage, bytes, cudaHostAllocDefault) != cudaSuccess) {
         h_stage = nullptr;
@@ -1373,7 +1424,8 @@ float* TtsCodec::Impl::stage_host(size_t n_floats) {
 }
 
 void TtsCodec::Impl::free_stage() {
-    if (h_stage) cudaFreeHost(h_stage);
+    if (h_stage)
+        cudaFreeHost(h_stage);
     h_stage = nullptr;
     h_stage_cap = 0;
 }
@@ -1490,8 +1542,9 @@ void TtsCodec::Impl::upload_device() {
     cudaDeviceSynchronize();
 
     gpu = true;
-    const double ms = std::chrono::duration<double, std::milli>(
-                          std::chrono::steady_clock::now() - t_begin).count();
+    const double ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_begin)
+            .count();
     LOG_INFO("TtsCodec: GPU path enabled (device weights uploaded in " +
              std::to_string((long long)ms) + " ms)");
 }
@@ -1500,8 +1553,10 @@ void TtsCodec::Impl::upload_device() {
 // and the code embeddings cross the bus).
 void TtsCodec::Impl::gen_codes_gpu(const float* h_state, int code0, int* codes_out,
                                    float* out_embd_out) {
-    for (auto& t : d_pk) cuda::device_zero(t->data(), (size_t)pred_max_pos * kv_dim * sizeof(float));
-    for (auto& t : d_pv) cuda::device_zero(t->data(), (size_t)pred_max_pos * kv_dim * sizeof(float));
+    for (auto& t : d_pk)
+        cuda::device_zero(t->data(), (size_t)pred_max_pos * kv_dim * sizeof(float));
+    for (auto& t : d_pv)
+        cuda::device_zero(t->data(), (size_t)pred_max_pos * kv_dim * sizeof(float));
 
     const int ffn = layers.empty() ? 0 : (int)layers[0].gate_w.rows;
     auto d_cur = dev_new(1, dim);
@@ -1527,7 +1582,8 @@ void TtsCodec::Impl::gen_codes_gpu(const float* h_state, int code0, int* codes_o
             auto q = gm(d_h, D.q);
             auto k = gm(d_h, D.k);
             auto v = gm(d_h, D.v);
-            if (prof) acc(t_mm, tm);
+            if (prof)
+                acc(t_mm, tm);
             cuda::launch_rmsnorm_rows_inplace(dpm(q), dp(D.qn), n_head, d_head, eps);
             cuda::launch_rmsnorm_rows_inplace(dpm(k), dp(D.kn), n_head_kv, d_head, eps);
             cuda::launch_rope_neox(dpm(q), 1, n_head, d_head, pos, rope_theta);
@@ -1541,7 +1597,8 @@ void TtsCodec::Impl::gen_codes_gpu(const float* h_state, int code0, int* codes_o
                                      n_head_kv, d_head, attn_scale);
             tm = now();
             auto o = gm(attn, D.o);
-            if (prof) acc(t_mm, tm);
+            if (prof)
+                acc(t_mm, tm);
             cuda::launch_add_inplace(dpm(d_cur), dp(o), dim);
 
             dcopy(d_h->data(), d_cur->data(), (size_t)dim * sizeof(float));
@@ -1551,22 +1608,26 @@ void TtsCodec::Impl::gen_codes_gpu(const float* h_state, int code0, int* codes_o
             auto u = gm(d_h, D.up);
             cuda::launch_silu_mul_inplace(dpm(g), dp(u), ffn);
             auto d = gm(g, D.down);
-            if (prof) acc(t_mm, tm);
+            if (prof)
+                acc(t_mm, tm);
             cuda::launch_add_inplace(dpm(d_cur), dp(d), dim);
         }
-        if (!logits_out) return;
+        if (!logits_out)
+            return;
         auto nrm = dev_new(1, dim);
         dcopy(nrm->data(), d_cur->data(), (size_t)dim * sizeof(float));
         cuda::launch_rmsnorm_rows_inplace(dpm(nrm), dp(d_norm_w), 1, dim, eps);
         auto hw = vslice(d_head_w, (int64_t)head_g * codebook, (int64_t)(head_g + 1) * codebook);
         auto tm = now();
         auto lg = gm(nrm, hw);
-        if (prof) acc(t_mm, tm);
+        if (prof)
+            acc(t_mm, tm);
         auto host = stage_host((size_t)codebook);
         tm = now();
         cuda::device_to_host_copy(host, lg->data(), (size_t)codebook * sizeof(float));
         cudaStreamSynchronize(0);
-        if (prof) acc(t_kern, tm);
+        if (prof)
+            acc(t_kern, tm);
         memcpy(logits_out, host, (size_t)codebook * sizeof(float));
     };
 
@@ -1590,15 +1651,17 @@ void TtsCodec::Impl::gen_codes_gpu(const float* h_state, int code0, int* codes_o
     memcpy(out_embd_out, code0_embd, (size_t)dim * sizeof(float));
     for (int g = 1; g <= n_acoustic; ++g) {
         const float* e = embd_plane(g - 1) + (size_t)codes_out[g] * dim;
-        for (int i = 0; i < dim; ++i) out_embd_out[i] += e[i];
+        for (int i = 0; i < dim; ++i)
+            out_embd_out[i] += e[i];
     }
     const cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
-        throw std::runtime_error(std::string("tts_codec gpu predictor: ") + cudaGetErrorString(err));
+        throw std::runtime_error(std::string("tts_codec gpu predictor: ") +
+                                 cudaGetErrorString(err));
     }
     if (prof) {
-        LOG_INFO("pred prof: gemm=" + std::to_string((long long)t_mm) + "ms d2h=" +
-                 std::to_string((long long)t_kern) + "ms");
+        LOG_INFO("pred prof: gemm=" + std::to_string((long long)t_mm) +
+                 "ms d2h=" + std::to_string((long long)t_kern) + "ms");
     }
 }
 
@@ -1616,7 +1679,8 @@ void TtsCodec::Impl::decode_window_gpu(int N, std::vector<float>& wav_out) {
         std::fill(ac.begin(), ac.end(), 0.f);
         for (int g = 1; g <= n_acoustic; ++g) {
             const float* r = q_rest_cb.row((size_t)(g - 1) * codebook + f.codes[g]);
-            for (int i = 0; i < cb_dim; ++i) ac[i] += r[i];
+            for (int i = 0; i < cb_dim; ++i)
+                ac[i] += r[i];
         }
         memcpy(hac.data() + (size_t)t * cb_dim, ac.data(), (size_t)cb_dim * sizeof(float));
     }
@@ -1635,13 +1699,14 @@ void TtsCodec::Impl::decode_window_gpu(int N, std::vector<float>& wav_out) {
     TensorPtr d_pre;
     {
         auto xfull = dev_new(pre_K - 1 + N, pre_ic);
-        dcopy(xfull->data(), V.pre_conv_state->data(), (size_t)(pre_K - 1) * pre_ic * sizeof(float));
+        dcopy(xfull->data(), V.pre_conv_state->data(),
+              (size_t)(pre_K - 1) * pre_ic * sizeof(float));
         dcopy((char*)xfull->data() + (size_t)(pre_K - 1) * pre_ic * sizeof(float), d_hidden->data(),
               (size_t)N * pre_ic * sizeof(float));
         dcopy(V.pre_conv_state->data(), (char*)xfull->data() + (size_t)N * pre_ic * sizeof(float),
               (size_t)(pre_K - 1) * pre_ic * sizeof(float));
-        d_pre = conv1d_dev(xfull, pre_K - 1 + N, pre_ic, V.pre_conv_w, pre_K, pre_oc, 1,
-                           V.pre_conv_b);
+        d_pre =
+            conv1d_dev(xfull, pre_K - 1 + N, pre_ic, V.pre_conv_w, pre_K, pre_oc, 1, V.pre_conv_b);
     }
 
     // 3) in_proj
@@ -1817,7 +1882,8 @@ void TtsCodec::Impl::decode_window_gpu(int N, std::vector<float>& wav_out) {
         cuda::device_to_host_copy(const_cast<float*>(p), mono->data(), (size_t)T * sizeof(float));
         cudaStreamSynchronize(0);
         wav_out.reserve(wav_out.size() + T);
-        for (int t = 0; t < T; ++t) wav_out.push_back(std::min(1.f, std::max(-1.f, p[t])));
+        for (int t = 0; t < T; ++t)
+            wav_out.push_back(std::min(1.f, std::max(-1.f, p[t])));
     }
     const cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
@@ -1834,7 +1900,6 @@ void TtsCodec::Impl::decode_window_gpu(int N, std::vector<float>& wav_out) {
 // The GGUF stores SnakeBeta parameters already folded (alpha = exp(raw_alpha),
 // beta = 1/exp(raw_beta)); the graph only needs mul/sin/sqr/mul/add, so the
 // values are consumed as-is.
-
 
 bool TtsCodec::load(ModelLoader& loader, std::string* err) {
     try {
@@ -1982,8 +2047,7 @@ bool TtsCodec::load(ModelLoader& loader, std::string* err) {
             U.gamma = load_vec(loader, b + "gamma");
             U.C = U.dwconv_w.rows;
             U.K_dw = U.dwconv_w.cols;
-            I.up_dw_state.push_back(
-                std::vector<float>((size_t)(U.K_dw - 1) * U.C, 0.f));
+            I.up_dw_state.push_back(std::vector<float>((size_t)(U.K_dw - 1) * U.C, 0.f));
             I.up_blocks.push_back(std::move(U));
         }
 
@@ -2042,7 +2106,8 @@ bool TtsCodec::load(ModelLoader& loader, std::string* err) {
         {
             const char* e = getenv("FORGE_TTS_CODEC_CPU");
             I.gpu = !(e && e[0] == '1');
-            if (I.gpu) I.upload_device();
+            if (I.gpu)
+                I.upload_device();
         }
 #endif
         cfg_.n_acoustic = I.n_acoustic;
@@ -2054,7 +2119,8 @@ bool TtsCodec::load(ModelLoader& loader, std::string* err) {
         cfg_.window_frames = I.window;
         return true;
     } catch (const std::exception& e) {
-        if (err) *err = e.what();
+        if (err)
+            *err = e.what();
         LOG_ERROR("TtsCodec load failed: " + std::string(e.what()));
         delete impl_;
         impl_ = nullptr;
@@ -2070,8 +2136,9 @@ void TtsCodec::gen_codes(const float* h_state, int code0, int* codes_out, float*
     Impl& I = *impl_;
     const auto t0 = std::chrono::steady_clock::now();
     auto lap = [&] {
-        I.t_pred_ms += std::chrono::duration<double, std::milli>(
-                           std::chrono::steady_clock::now() - t0).count();
+        I.t_pred_ms +=
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
+                .count();
         ++I.n_pred;
     };
 #ifdef USE_CUDA
@@ -2082,8 +2149,10 @@ void TtsCodec::gen_codes(const float* h_state, int code0, int* codes_out, float*
     }
 #endif
     // fresh per-frame predictor state
-    for (auto& c : I.pk_cache) std::fill(c.begin(), c.end(), 0.f);
-    for (auto& c : I.pv_cache) std::fill(c.begin(), c.end(), 0.f);
+    for (auto& c : I.pk_cache)
+        std::fill(c.begin(), c.end(), 0.f);
+    for (auto& c : I.pv_cache)
+        std::fill(c.begin(), c.end(), 0.f);
 
     std::vector<float> logits(I.codebook);
     auto draw = [&]() {
@@ -2111,7 +2180,8 @@ void TtsCodec::gen_codes(const float* h_state, int code0, int* codes_out, float*
     memcpy(out_embd_out, code0_embd, I.dim * sizeof(float));
     for (int g = 1; g <= I.n_acoustic; ++g) {
         const float* e = I.embd_plane(g - 1) + (size_t)codes_out[g] * I.dim;
-        for (int i = 0; i < I.dim; ++i) out_embd_out[i] += e[i];
+        for (int i = 0; i < I.dim; ++i)
+            out_embd_out[i] += e[i];
     }
     lap();
 }
@@ -2125,8 +2195,9 @@ bool TtsCodec::push_frame(const int* codes16, std::vector<float>& wav_out) {
     if ((int)I.codes_buf.size() >= I.window) {
         const auto t0 = std::chrono::steady_clock::now();
         I.decode_window(I.window, wav_out);
-        I.t_voc_ms += std::chrono::duration<double, std::milli>(
-                          std::chrono::steady_clock::now() - t0).count();
+        I.t_voc_ms +=
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
+                .count();
         ++I.n_voc;
         I.codes_buf.clear();
         return true;
@@ -2136,11 +2207,12 @@ bool TtsCodec::push_frame(const int* codes16, std::vector<float>& wav_out) {
 
 void TtsCodec::flush(std::vector<float>& wav_out) {
     Impl& I = *impl_;
-    if (I.codes_buf.empty()) return;
+    if (I.codes_buf.empty())
+        return;
     const auto t0 = std::chrono::steady_clock::now();
     I.decode_window((int)I.codes_buf.size(), wav_out);
-    I.t_voc_ms += std::chrono::duration<double, std::milli>(
-                      std::chrono::steady_clock::now() - t0).count();
+    I.t_voc_ms +=
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     ++I.n_voc;
     I.codes_buf.clear();
 #ifdef USE_CUDA

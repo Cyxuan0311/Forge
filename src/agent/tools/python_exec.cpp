@@ -16,8 +16,6 @@
  * scope for an in-process tool.
  */
 
-#include "forge/agent/tool_registry.h"
-
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
@@ -29,15 +27,17 @@
 #include <string>
 #include <vector>
 
+#include "forge/agent/tool_registry.h"
+
 #if !defined(_WIN32)
-#include <fcntl.h>
-#include <poll.h>
-#include <signal.h>
-#include <sys/resource.h>
-#include <sys/time.h>
-#include <sys/types.h>
-#include <sys/wait.h>
-#include <unistd.h>
+#    include <fcntl.h>
+#    include <poll.h>
+#    include <signal.h>
+#    include <sys/resource.h>
+#    include <sys/time.h>
+#    include <sys/types.h>
+#    include <sys/wait.h>
+#    include <unistd.h>
 #endif
 
 namespace forge {
@@ -179,8 +179,10 @@ ExecOutcome run_python_child(const std::string& code, const std::filesystem::pat
 
     const pid_t pid = fork();
     if (pid < 0) {
-        close(out_pipe[0]); close(out_pipe[1]);
-        close(err_pipe[0]); close(err_pipe[1]);
+        close(out_pipe[0]);
+        close(out_pipe[1]);
+        close(err_pipe[0]);
+        close(err_pipe[1]);
         out.spawn_failed = true;
         out.output = std::string("fork() failed: ") + std::strerror(errno);
         return out;
@@ -194,8 +196,10 @@ ExecOutcome run_python_child(const std::string& code, const std::filesystem::pat
 
         dup2(out_pipe[1], STDOUT_FILENO);
         dup2(err_pipe[1], STDERR_FILENO);
-        close(out_pipe[0]); close(out_pipe[1]);
-        close(err_pipe[0]); close(err_pipe[1]);
+        close(out_pipe[0]);
+        close(out_pipe[1]);
+        close(err_pipe[0]);
+        close(err_pipe[1]);
 
         // stdin from /dev/null: a script that reads input gets EOF, not a hang.
         const int devnull = open("/dev/null", O_RDONLY);
@@ -323,7 +327,9 @@ namespace {
 int g_code_exec_override = -1;
 }  // namespace
 
-void set_code_exec_enabled(bool enabled) { g_code_exec_override = enabled ? 1 : 0; }
+void set_code_exec_enabled(bool enabled) {
+    g_code_exec_override = enabled ? 1 : 0;
+}
 
 bool code_exec_enabled() {
     static const bool from_env = [] {

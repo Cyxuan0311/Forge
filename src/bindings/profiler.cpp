@@ -10,20 +10,21 @@ void register_profiler(py::module_& m) {
         .def("enabled", &PerfProfiler::enabled)
         .def("reset", &PerfProfiler::reset)
         .def("print_summary", &PerfProfiler::print_summary)
-        .def("summary", [](PerfProfiler& p) {
-            py::dict result;
-            for (const auto& [name, rec] : p.summary()) {
-                py::dict entry;
-                entry["count"] = rec.count;
-                entry["total_ms"] = rec.total_ms;
-                entry["avg_ms"] = rec.count > 0 ? rec.total_ms / rec.count : 0.0;
-                entry["min_ms"] = rec.min_ms;
-                entry["max_ms"] = rec.max_ms;
-                entry["last_ms"] = rec.last_ms;
-                result[name.c_str()] = entry;
-            }
-            return result;
-        })
+        .def("summary",
+             [](PerfProfiler& p) {
+                 py::dict result;
+                 for (const auto& [name, rec] : p.summary()) {
+                     py::dict entry;
+                     entry["count"] = rec.count;
+                     entry["total_ms"] = rec.total_ms;
+                     entry["avg_ms"] = rec.count > 0 ? rec.total_ms / rec.count : 0.0;
+                     entry["min_ms"] = rec.min_ms;
+                     entry["max_ms"] = rec.max_ms;
+                     entry["last_ms"] = rec.last_ms;
+                     result[name.c_str()] = entry;
+                 }
+                 return result;
+             })
         .def("set_trace_enabled", &PerfProfiler::set_trace_enabled)
         .def("trace_enabled", &PerfProfiler::trace_enabled)
         .def("trace_to_json", [](PerfProfiler& p) { return p.trace_to_json(); })
@@ -70,7 +71,8 @@ void register_profiler(py::module_& m) {
         return result;
     });
     m.def("profiler_print", []() { PerfProfiler::instance().print_summary(); });
-    m.def("profiler_set_trace_enabled", [](bool v) { PerfProfiler::instance().set_trace_enabled(v); });
+    m.def("profiler_set_trace_enabled",
+          [](bool v) { PerfProfiler::instance().set_trace_enabled(v); });
     m.def("profiler_trace_enabled", []() { return PerfProfiler::instance().trace_enabled(); });
     m.def("profiler_trace_to_json", []() { return PerfProfiler::instance().trace_to_json(); });
     m.def("profiler_trace_overflow", []() { return PerfProfiler::instance().trace_overflow(); });

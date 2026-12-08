@@ -2,8 +2,8 @@
 
 #include <cstring>
 
-#include "forge/logger.h"
 #include "forge/inference/tensor_device_utils.h"
+#include "forge/logger.h"
 
 namespace forge {
 

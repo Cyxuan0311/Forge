@@ -4,7 +4,7 @@
 // attention (both decode and prefill paths).
 
 #ifdef USE_VSX
-#include <altivec.h>
+#    include <altivec.h>
 #endif
 
 namespace forge {
@@ -14,7 +14,10 @@ namespace cpu {
 
 // Horizontal sum of a __vector float (delegates to hsum_f32x4 in vec.h).
 static inline float hsum_f32(__vector float v) {
-    union { __vector float vf; float f[4]; } u;
+    union {
+        __vector float vf;
+        float f[4];
+    } u;
     u.vf = v;
     return u.f[0] + u.f[1] + u.f[2] + u.f[3];
 }
@@ -133,12 +136,13 @@ static inline void simd_gemm(float* C, const float* A, const float* B, int M, in
         for (int kk = 0; kk < K; ++kk) {
             float av = a_row[kk];
             const float* b_row = B + (size_t)kk * N;
-            for (int n = 0; n < N; ++n) c_row[n] += av * b_row[n];
+            for (int n = 0; n < N; ++n)
+                c_row[n] += av * b_row[n];
         }
     }
 }
 
-#endif // USE_VSX
+#endif  // USE_VSX
 
 }  // namespace cpu
 }  // namespace forge

@@ -22,6 +22,7 @@
 
 #ifdef USE_CUDA
 #    include <cuda_runtime.h>
+
 #    include <stdexcept>
 #    include <string>
 
@@ -37,7 +38,8 @@ int g_failures = 0;
 
 void check(bool ok, const char* what) {
     std::printf("  %s: %s\n", ok ? "ok  " : "FAIL", what);
-    if (!ok) ++g_failures;
+    if (!ok)
+        ++g_failures;
 }
 
 bool near(float a, float b, float tol = 1e-5f) {
@@ -96,14 +98,13 @@ void test_two_token_sequence() {
 
     std::vector<float> state(num_heads * head_dim * head_dim, 0.0f);
 
-    auto out = ops::gdn_recurrence(make_tensor(q, {seq_len, d_inner}),
-                                   make_tensor(k, {seq_len, d_inner}),
-                                   make_tensor(v, {seq_len, d_inner}),
-                                   make_tensor(decay, {seq_len, d_inner}),
-                                   make_tensor(beta, {seq_len, num_heads}),
-                                   state.data(), seq_len, num_heads, head_dim, 0.0f);
+    auto out = ops::gdn_recurrence(
+        make_tensor(q, {seq_len, d_inner}), make_tensor(k, {seq_len, d_inner}),
+        make_tensor(v, {seq_len, d_inner}), make_tensor(decay, {seq_len, d_inner}),
+        make_tensor(beta, {seq_len, num_heads}), state.data(), seq_len, num_heads, head_dim, 0.0f);
     check(out != nullptr, "gdn_recurrence returns a tensor");
-    if (!out) return;
+    if (!out)
+        return;
     check(out->numel() == (int64_t)(seq_len * d_inner), "output size == seq_len*d_inner");
 
     auto got = flatten2(out);
@@ -113,20 +114,24 @@ void test_two_token_sequence() {
 
     bool ok0 = true, ok1 = true;
     for (int j = 0; j < head_dim; ++j) {
-        if (!near(got[j], want0[j])) ok0 = false;
-        if (!near(got[d_inner + j], want1[j])) ok1 = false;
+        if (!near(got[j], want0[j]))
+            ok0 = false;
+        if (!near(got[d_inner + j], want1[j]))
+            ok1 = false;
     }
     check(ok0, "token 0 matches hand-computed [0.125 0.25 0.375 0.5]");
     check(ok1, "token 1 matches hand-computed [0.28125 0.5625 0.84375 1.125]");
 
     if (!ok0) {
         std::printf("      got t0:");
-        for (int j = 0; j < head_dim; ++j) std::printf(" %.6f", got[j]);
+        for (int j = 0; j < head_dim; ++j)
+            std::printf(" %.6f", got[j]);
         std::printf("\n");
     }
     if (!ok1) {
         std::printf("      got t1:");
-        for (int j = 0; j < head_dim; ++j) std::printf(" %.6f", got[d_inner + j]);
+        for (int j = 0; j < head_dim; ++j)
+            std::printf(" %.6f", got[d_inner + j]);
         std::printf("\n");
     }
 }
@@ -152,40 +157,41 @@ void test_state_carry_across_calls() {
 
     std::vector<float> state(num_heads * head_dim * head_dim, 0.0f);
 
-    auto o1 = ops::gdn_recurrence(make_tensor(q1, {1, d_inner}),
-                                  make_tensor(k1, {1, d_inner}),
-                                  make_tensor(v1, {1, d_inner}),
-                                  make_tensor(d1, {1, d_inner}),
-                                  make_tensor(b1, {1, num_heads}), state.data(), 1,
-                                  num_heads, head_dim, 0.0f);
+    auto o1 = ops::gdn_recurrence(make_tensor(q1, {1, d_inner}), make_tensor(k1, {1, d_inner}),
+                                  make_tensor(v1, {1, d_inner}), make_tensor(d1, {1, d_inner}),
+                                  make_tensor(b1, {1, num_heads}), state.data(), 1, num_heads,
+                                  head_dim, 0.0f);
     check(o1 != nullptr, "first decode step returns a tensor");
-    if (!o1) return;
+    if (!o1)
+        return;
     auto g1 = flatten2(o1);
 
     const std::vector<float> want0 = {0.125f, 0.25f, 0.375f, 0.5f};
     bool ok0 = true;
     for (int j = 0; j < head_dim; ++j)
-        if (!near(g1[j], want0[j])) ok0 = false;
+        if (!near(g1[j], want0[j]))
+            ok0 = false;
     check(ok0, "step 1 == batched token 0");
 
-    auto o2 = ops::gdn_recurrence(make_tensor(q2, {1, d_inner}),
-                                  make_tensor(k2, {1, d_inner}),
-                                  make_tensor(v2, {1, d_inner}),
-                                  make_tensor(d2, {1, d_inner}),
-                                  make_tensor(b2, {1, num_heads}), state.data(), 1,
-                                  num_heads, head_dim, 0.0f);
+    auto o2 = ops::gdn_recurrence(make_tensor(q2, {1, d_inner}), make_tensor(k2, {1, d_inner}),
+                                  make_tensor(v2, {1, d_inner}), make_tensor(d2, {1, d_inner}),
+                                  make_tensor(b2, {1, num_heads}), state.data(), 1, num_heads,
+                                  head_dim, 0.0f);
     check(o2 != nullptr, "second decode step returns a tensor");
-    if (!o2) return;
+    if (!o2)
+        return;
     auto g2 = flatten2(o2);
 
     const std::vector<float> want1 = {0.28125f, 0.5625f, 0.84375f, 1.125f};
     bool ok1 = true;
     for (int j = 0; j < head_dim; ++j)
-        if (!near(g2[j], want1[j])) ok1 = false;
+        if (!near(g2[j], want1[j]))
+            ok1 = false;
     check(ok1, "step 2 == batched token 1 (state carried across calls)");
     if (!ok1) {
         std::printf("      got:");
-        for (int j = 0; j < head_dim; ++j) std::printf(" %.6f", g2[j]);
+        for (int j = 0; j < head_dim; ++j)
+            std::printf(" %.6f", g2[j]);
         std::printf("\n");
     }
 }

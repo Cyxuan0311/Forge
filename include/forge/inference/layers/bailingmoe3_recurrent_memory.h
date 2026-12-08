@@ -20,9 +20,9 @@
 namespace forge {
 
 struct Bailingmoe3SsmDims {
-    int kd = 0;        // per-head key/query dim  (GGUF kda.head_dim, e.g. 128)
-    int vd = 0;        // per-head value dim      (== kd for BailingMoE3 KDA)
-    int d_conv = 0;    // conv kernel size        (ssm.conv_kernel)
+    int kd = 0;      // per-head key/query dim  (GGUF kda.head_dim, e.g. 128)
+    int vd = 0;      // per-head value dim      (== kd for BailingMoE3 KDA)
+    int d_conv = 0;  // conv kernel size        (ssm.conv_kernel)
     int num_k_heads = 1;
     int num_v_heads = 1;
 
@@ -72,9 +72,9 @@ public:
 
 private:
     struct CpuState {
-        std::vector<float> conv_q;  // [(d_conv-1) * d_inner]
-        std::vector<float> conv_k;  // [(d_conv-1) * d_inner]
-        std::vector<float> conv_v;  // [(d_conv-1) * d_inner]
+        std::vector<float> conv_q;     // [(d_conv-1) * d_inner]
+        std::vector<float> conv_k;     // [(d_conv-1) * d_inner]
+        std::vector<float> conv_v;     // [(d_conv-1) * d_inner]
         std::vector<float> ssm_state;  // [num_v_heads * vd * kd]
     };
     // GPU 后端: 所有缓冲都是设备指针 (cudaMalloc), 不含可分页内存。

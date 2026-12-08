@@ -44,14 +44,14 @@ static int g_checks = 0;
     } while (0)
 
 #ifdef USE_CUDA
-#include "forge/cuda_kernels.h"
+#    include "forge/cuda_kernels.h"
 
 // CPU reference: dequantize both rows, then plain scaled-dot-product attention
 // for one query head. Mirrors what the kernel computes, independently written.
 static std::vector<float> reference_attend(const std::vector<float>& q,
-                                            const std::vector<std::vector<float>>& k_rows,
-                                            const std::vector<std::vector<float>>& v_rows,
-                                            int num_kv_heads, int head_dim) {
+                                           const std::vector<std::vector<float>>& k_rows,
+                                           const std::vector<std::vector<float>>& v_rows,
+                                           int num_kv_heads, int head_dim) {
     const int kv_len = static_cast<int>(k_rows.size());
     const int num_heads = static_cast<int>(q.size()) / head_dim;
     const int groups = num_heads / num_kv_heads;
@@ -65,7 +65,8 @@ static std::vector<float> reference_attend(const std::vector<float>& q,
         for (int j = 0; j < kv_len; ++j) {
             const float* krow = k_rows[j].data() + static_cast<size_t>(kvh) * head_dim;
             float d = 0.0f;
-            for (int i = 0; i < head_dim; ++i) d += q[h * head_dim + i] * krow[i];
+            for (int i = 0; i < head_dim; ++i)
+                d += q[h * head_dim + i] * krow[i];
             logits[j] = d * scale;
             mx = std::max(mx, logits[j]);
         }
@@ -74,11 +75,13 @@ static std::vector<float> reference_attend(const std::vector<float>& q,
             logits[j] = std::exp(logits[j] - mx);
             sum += logits[j];
         }
-        for (int j = 0; j < kv_len; ++j) logits[j] /= sum;
+        for (int j = 0; j < kv_len; ++j)
+            logits[j] /= sum;
         for (int j = 0; j < kv_len; ++j) {
             const float* vrow = v_rows[j].data() + static_cast<size_t>(kvh) * head_dim;
             const float p = logits[j];
-            for (int i = 0; i < head_dim; ++i) out[h * head_dim + i] += p * vrow[i];
+            for (int i = 0; i < head_dim; ++i)
+                out[h * head_dim + i] += p * vrow[i];
         }
     }
     return out;
@@ -96,7 +99,7 @@ struct Rng {
 
 // Write a row exactly as the CUDA KV cache write path does.
 static void quantize_row_engine(KVCacheDType dt, const float* src, uint8_t* dst, int n) {
-#ifdef USE_CUDA
+#    ifdef USE_CUDA
     switch (dt) {
     case KVCacheDType::F16:
         cuda::launch_quantize_f16_matrix(src, dst, 1, n, 0);
@@ -110,7 +113,7 @@ static void quantize_row_engine(KVCacheDType dt, const float* src, uint8_t* dst,
     default:
         break;
     }
-#endif
+#    endif
     KVCache::quantize_row(dt, src, dst, n);
 }
 
@@ -157,8 +160,10 @@ static void dequantize_as_engine_reads(KVCacheDType dt, const uint8_t* src, floa
             const int start = b * 32, end = std::min(start + 32, n);
             for (int i = 0; i < 16; ++i) {
                 const int i0 = start + i, i1 = start + i + 16;
-                if (i0 < end) out[i0] = static_cast<float>((qs[i] & 0x0F) - 8) * d;
-                if (i1 < end) out[i1] = static_cast<float>((qs[i] >> 4) - 8) * d;
+                if (i0 < end)
+                    out[i0] = static_cast<float>((qs[i] & 0x0F) - 8) * d;
+                if (i1 < end)
+                    out[i1] = static_cast<float>((qs[i] >> 4) - 8) * d;
             }
         }
         return;
@@ -166,8 +171,8 @@ static void dequantize_as_engine_reads(KVCacheDType dt, const uint8_t* src, floa
     KVCache::dequantize_row(dt, src, out, n);
 }
 
-static bool run_pair(KVCacheDType tk, KVCacheDType tv, int head_dim, int num_kv_heads, int num_heads,
-                     int kv_len, bool* launched, float* max_err) {
+static bool run_pair(KVCacheDType tk, KVCacheDType tv, int head_dim, int num_kv_heads,
+                     int num_heads, int kv_len, bool* launched, float* max_err) {
     const int kv_dim = num_kv_heads * head_dim;
     const int blocks = num_kv_heads * kv_len;  // rows
 
@@ -176,8 +181,10 @@ static bool run_pair(KVCacheDType tk, KVCacheDType tv, int head_dim, int num_kv_
     Rng rng(0x5eed1234u ^ static_cast<uint32_t>(tk) ^ (static_cast<uint32_t>(tv) << 8));
     std::vector<float> kf(static_cast<size_t>(blocks) * kv_dim);
     std::vector<float> vf(static_cast<size_t>(blocks) * kv_dim);
-    for (auto& x : kf) x = rng.next();
-    for (auto& x : vf) x = rng.next();
+    for (auto& x : kf)
+        x = rng.next();
+    for (auto& x : vf)
+        x = rng.next();
 
     // Size the quantized buffers from block_nbytes, NOT from the float source.
     // q8_0 is *larger* than fp32 for the tail of each 32-element group: 256
@@ -219,7 +226,8 @@ static bool run_pair(KVCacheDType tk, KVCacheDType tv, int head_dim, int num_kv_
     }
 
     std::vector<float> q(static_cast<size_t>(num_heads) * head_dim);
-    for (auto& x : q) x = rng.next();
+    for (auto& x : q)
+        x = rng.next();
 
     const size_t k_row_size = k_stride;
     const size_t v_row_size = v_stride;
@@ -238,10 +246,14 @@ static bool run_pair(KVCacheDType tk, KVCacheDType tv, int head_dim, int num_kv_
 
     const auto fmt = [](KVCacheDType d) {
         switch (d) {
-        case KVCacheDType::Q8_0: return 0;
-        case KVCacheDType::Q4_0: return 1;
-        case KVCacheDType::F16:  return 2;
-        default: return -1;
+        case KVCacheDType::Q8_0:
+            return 0;
+        case KVCacheDType::Q4_0:
+            return 1;
+        case KVCacheDType::F16:
+            return 2;
+        default:
+            return -1;
         }
     };
     const bool ok = cuda::launch_fused_flash_attention_gqa_decode_mixed(
@@ -249,18 +261,25 @@ static bool run_pair(KVCacheDType tk, KVCacheDType tv, int head_dim, int num_kv_
         fmt(tk), fmt(tv), nullptr, 0);
     *launched = ok;
     if (!ok) {
-        cudaFree(d_k); cudaFree(d_v); cudaFree(d_q); cudaFree(d_o);
+        cudaFree(d_k);
+        cudaFree(d_v);
+        cudaFree(d_q);
+        cudaFree(d_o);
         return false;
     }
     cudaDeviceSynchronize();
 
     std::vector<float> got(static_cast<size_t>(num_heads) * head_dim);
     cudaMemcpy(got.data(), d_o, got.size() * sizeof(float), cudaMemcpyDeviceToHost);
-    cudaFree(d_k); cudaFree(d_v); cudaFree(d_q); cudaFree(d_o);
+    cudaFree(d_k);
+    cudaFree(d_v);
+    cudaFree(d_q);
+    cudaFree(d_o);
 
     const std::vector<float> ref = reference_attend(q, k_rows, v_rows, num_kv_heads, head_dim);
     float worst = 0.0f;
-    for (size_t i = 0; i < ref.size(); ++i) worst = std::max(worst, std::fabs(got[i] - ref[i]));
+    for (size_t i = 0; i < ref.size(); ++i)
+        worst = std::max(worst, std::fabs(got[i] - ref[i]));
     *max_err = worst;
     return true;
 }
@@ -274,27 +293,30 @@ static bool run_monomorphic(KVCacheDType dt, int head_dim, int num_kv_heads, int
     Rng rng(0xabcd0000u ^ static_cast<uint32_t>(dt));
     std::vector<float> kf(static_cast<size_t>(blocks) * kv_dim);
     std::vector<float> vf(static_cast<size_t>(blocks) * kv_dim);
-    for (auto& x : kf) x = rng.next();
-    for (auto& x : vf) x = rng.next();
+    for (auto& x : kf)
+        x = rng.next();
+    for (auto& x : vf)
+        x = rng.next();
     const size_t stride = KVCache::block_nbytes(dt, kv_dim);
     std::vector<uint8_t> kq(blocks * stride), vq(blocks * stride);
     std::vector<std::vector<float>> k_rows(kv_len), v_rows(kv_len);
     for (int r = 0; r < blocks; ++r) {
         quantize_row_engine(dt, kf.data() + static_cast<size_t>(r) * kv_dim,
-                              kq.data() + static_cast<size_t>(r) * stride, kv_dim);
+                            kq.data() + static_cast<size_t>(r) * stride, kv_dim);
         quantize_row_engine(dt, vf.data() + static_cast<size_t>(r) * kv_dim,
-                              vq.data() + static_cast<size_t>(r) * stride, kv_dim);
+                            vq.data() + static_cast<size_t>(r) * stride, kv_dim);
     }
     for (int j = 0; j < kv_len; ++j) {
         k_rows[j].resize(kv_dim);
         v_rows[j].resize(kv_dim);
-        dequantize_as_engine_reads(dt, kq.data() + static_cast<size_t>(j) * stride, k_rows[j].data(),
-                                kv_dim);
-        dequantize_as_engine_reads(dt, vq.data() + static_cast<size_t>(j) * stride, v_rows[j].data(),
-                                kv_dim);
+        dequantize_as_engine_reads(dt, kq.data() + static_cast<size_t>(j) * stride,
+                                   k_rows[j].data(), kv_dim);
+        dequantize_as_engine_reads(dt, vq.data() + static_cast<size_t>(j) * stride,
+                                   v_rows[j].data(), kv_dim);
     }
     std::vector<float> q(static_cast<size_t>(num_heads) * head_dim);
-    for (auto& x : q) x = rng.next();
+    for (auto& x : q)
+        x = rng.next();
 
     float *d_k = nullptr, *d_v = nullptr, *d_q = nullptr, *d_o = nullptr;
     cudaMalloc(&d_k, kq.size());
@@ -308,10 +330,17 @@ static bool run_monomorphic(KVCacheDType dt, int head_dim, int num_kv_heads, int
 
     const auto L = [&](auto fn) {
         switch (dt) {
-        case KVCacheDType::Q8_0: fn(cuda::launch_fused_flash_attention_gqa_decode_q8_0); break;
-        case KVCacheDType::Q4_0: fn(cuda::launch_fused_flash_attention_gqa_decode_q4_0); break;
-        case KVCacheDType::F16:  fn(cuda::launch_fused_flash_attention_gqa_decode_f16); break;
-        default: break;
+        case KVCacheDType::Q8_0:
+            fn(cuda::launch_fused_flash_attention_gqa_decode_q8_0);
+            break;
+        case KVCacheDType::Q4_0:
+            fn(cuda::launch_fused_flash_attention_gqa_decode_q4_0);
+            break;
+        case KVCacheDType::F16:
+            fn(cuda::launch_fused_flash_attention_gqa_decode_f16);
+            break;
+        default:
+            break;
         }
     };
     *launched = true;
@@ -322,10 +351,14 @@ static bool run_monomorphic(KVCacheDType dt, int head_dim, int num_kv_heads, int
     cudaDeviceSynchronize();
     std::vector<float> got(static_cast<size_t>(num_heads) * head_dim);
     cudaMemcpy(got.data(), d_o, got.size() * sizeof(float), cudaMemcpyDeviceToHost);
-    cudaFree(d_k); cudaFree(d_v); cudaFree(d_q); cudaFree(d_o);
+    cudaFree(d_k);
+    cudaFree(d_v);
+    cudaFree(d_q);
+    cudaFree(d_o);
     const std::vector<float> ref = reference_attend(q, k_rows, v_rows, num_kv_heads, head_dim);
     float worst = 0.0f;
-    for (size_t i = 0; i < ref.size(); ++i) worst = std::max(worst, std::fabs(got[i] - ref[i]));
+    for (size_t i = 0; i < ref.size(); ++i)
+        worst = std::max(worst, std::fabs(got[i] - ref[i]));
     *max_err = worst;
     return true;
 }
@@ -346,7 +379,8 @@ static void test_pair(const char* name, KVCacheDType tk, KVCacheDType tv, int he
         std::snprintf(msg, sizeof(msg), "%s head_dim=%d heads=%d kv_heads=%d runs", name, head_dim,
                       nh, nkv);
         CHECK(ran && launched, msg);
-        if (!ran || !launched) continue;
+        if (!ran || !launched)
+            continue;
         const bool ok = err < 2e-2f;
         std::snprintf(msg, sizeof(msg), "%s head_dim=%d heads=%d kv_heads=%d matches CPU (%.2e)",
                       name, head_dim, nh, nkv, err);
@@ -361,7 +395,8 @@ static void test_pair_old(const char* name, KVCacheDType tk, KVCacheDType tv, in
     char msg[128];
     std::snprintf(msg, sizeof(msg), "%s head_dim=%d runs", name, head_dim);
     CHECK(ran && launched, msg);
-    if (!ran || !launched) return;
+    if (!ran || !launched)
+        return;
     // Tolerance is set by the coarse format: q4_0 has 16 levels, so a single
     // dequantised element can be off by up to scale/2 and that propagates
     // through the weighted sum. 2e-2 catches a wrong stride or a transposed
@@ -387,7 +422,10 @@ int main() {
     // table without this test noticing.
     const KVCacheDType types[] = {KVCacheDType::Q8_0, KVCacheDType::Q4_0, KVCacheDType::F16};
     const char* names[] = {"q8_0", "q4_0", "f16"};
-    struct { const char* n; KVCacheDType k, v; } pairs[9];
+    struct {
+        const char* n;
+        KVCacheDType k, v;
+    } pairs[9];
     int np = 0;
     for (int a = 0; a < 3; ++a) {
         for (int b = 0; b < 3; ++b) {
@@ -402,7 +440,8 @@ int main() {
     CHECK(np == 9, "all 9 dtype pairs enumerated");
 
     for (const auto& p : pairs) {
-        for (int hd : {64, 96, 128}) test_pair(p.n, p.k, p.v, hd);
+        for (int hd : {64, 96, 128})
+            test_pair(p.n, p.k, p.v, hd);
     }
 
     // The pre-existing monomorphic kernels, against the same reference. They are
@@ -412,7 +451,10 @@ int main() {
     // fluent, so only a numeric comparison against the dequantized rows catches
     // it. Keep these checks so it cannot come back.
     std::printf("\n--- pre-existing monomorphic kernels vs the same reference ---\n");
-    struct Mono { const char* n; KVCacheDType d; };
+    struct Mono {
+        const char* n;
+        KVCacheDType d;
+    };
     const Mono monos[] = {
         {"q8_0/q8_0", KVCacheDType::Q8_0},
         {"q4_0/q4_0", KVCacheDType::Q4_0},
@@ -422,7 +464,8 @@ int main() {
         for (int hd : {64, 96, 128}) {
             bool launched = false;
             float err = 0.0f;
-            if (!run_monomorphic(m.d, hd, 2, 16, 37, &launched, &err)) continue;
+            if (!run_monomorphic(m.d, hd, 2, 16, 37, &launched, &err))
+                continue;
             char msg[128];
             std::snprintf(msg, sizeof(msg), "monomorphic %s head_dim=%d matches reference (%.2e)",
                           m.n, hd, err);
@@ -433,8 +476,8 @@ int main() {
     {
         bool launched = false;
         float err = 0.0f;
-        const bool ran = run_pair(KVCacheDType::Q8_0, KVCacheDType::Q4_0, 256, 2, 16, 8, &launched,
-                                  &err);
+        const bool ran =
+            run_pair(KVCacheDType::Q8_0, KVCacheDType::Q4_0, 256, 2, 16, 8, &launched, &err);
         CHECK(!ran || !launched, "head_dim 256 is refused, not silently wrong");
     }
 #else

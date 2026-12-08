@@ -15,8 +15,8 @@
 // with a cosine/relative-error gate rather than bit equality. Skips gracefully
 // when no CUDA device is available.
 
-#include <cuda_runtime.h>
 #include <cuda_fp16.h>
+#include <cuda_runtime.h>
 
 #include <cmath>
 #include <cstdint>
@@ -38,16 +38,17 @@ using namespace forge;
 
 static bool device_ok() {
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    if (cudaGetDevice(&dev) != cudaSuccess)
+        return false;
     cudaDeviceProp p;
-    if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) return false;
+    if (cudaGetDeviceProperties(&p, dev) != cudaSuccess)
+        return false;
     return p.major > 8 || (p.major == 8 && p.minor >= 9);
 }
 
 // Random IQ1_S rows with a tame fp16 scale, so random qh bytes never blow the
 // golden up into inf/NaN while still exercising every scale/delta/grid branch.
-static void fill_iq1s(std::vector<uint8_t>& buf, int blocks_per_row, int N,
-                      std::mt19937& rng) {
+static void fill_iq1s(std::vector<uint8_t>& buf, int blocks_per_row, int N, std::mt19937& rng) {
     std::uniform_int_distribution<int> u8(0, 255);
     std::uniform_int_distribution<int> dsel(0, 7);
     static const uint16_t d_bits[8] = {0x1C00, 0x2400, 0x2800, 0x2C00,
@@ -56,7 +57,8 @@ static void fill_iq1s(std::vector<uint8_t>& buf, int blocks_per_row, int N,
         uint8_t* row = buf.data() + (size_t)r * blocks_per_row * 50;
         for (int b = 0; b < blocks_per_row; ++b) {
             uint8_t* blk = row + b * 50;
-            for (int j = 0; j < 50; ++j) blk[j] = (uint8_t)u8(rng);
+            for (int j = 0; j < 50; ++j)
+                blk[j] = (uint8_t)u8(rng);
             const uint16_t d = d_bits[dsel(rng)];
             blk[0] = (uint8_t)(d & 0xFF);
             blk[1] = (uint8_t)(d >> 8);
@@ -70,7 +72,8 @@ static double dot_golden(const std::vector<uint8_t>& w, int K, int row,
     std::vector<float> wd((size_t)K);
     ops::dequantize_iq1_s_row(w.data(), wd.data(), K, row);
     double acc = 0.0;
-    for (int k = 0; k < K; ++k) acc += (double)wd[k] * (double)x[k];
+    for (int k = 0; k < K; ++k)
+        acc += (double)wd[k] * (double)x[k];
     return acc;
 }
 
@@ -82,13 +85,15 @@ static int run_case(int K, int N, int M) {
 
     std::vector<float> x((size_t)M * K);
     std::normal_distribution<float> nd(0.0f, 1.0f);
-    for (auto& v : x) v = nd(rng);
+    for (auto& v : x)
+        v = nd(rng);
 
     // Golden for every (row, token) pair.
     std::vector<double> gold((size_t)M * N);
     for (int m = 0; m < M; ++m) {
         std::vector<float> xm(x.begin() + (size_t)m * K, x.begin() + (size_t)(m + 1) * K);
-        for (int n = 0; n < N; ++n) gold[(size_t)m * N + n] = dot_golden(w, K, n, xm);
+        for (int n = 0; n < N; ++n)
+            gold[(size_t)m * N + n] = dot_golden(w, K, n, xm);
     }
 
     void* d_w = nullptr;
@@ -108,15 +113,18 @@ static int run_case(int K, int N, int M) {
     }
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
-        std::printf("  [FAIL] K=%d N=%d M=%d kernel error: %s\n", K, N, M,
-                    cudaGetErrorString(err));
-        cudaFree(d_w); cudaFree(d_x); cudaFree(d_out);
+        std::printf("  [FAIL] K=%d N=%d M=%d kernel error: %s\n", K, N, M, cudaGetErrorString(err));
+        cudaFree(d_w);
+        cudaFree(d_x);
+        cudaFree(d_out);
         return 1;
     }
 
     std::vector<float> out((size_t)M * N);
     cudaMemcpy(out.data(), d_out, out.size() * sizeof(float), cudaMemcpyDeviceToHost);
-    cudaFree(d_w); cudaFree(d_x); cudaFree(d_out);
+    cudaFree(d_w);
+    cudaFree(d_x);
+    cudaFree(d_out);
 
     // Cosine + max normalized error. A layout/index bug shows up as cosine far
     // below 1; Q8_1 activation quantization costs ~1e-3.
@@ -133,8 +141,10 @@ static int run_case(int K, int N, int M) {
         }
         double cos = (gnorm2 > 0 && onorm2 > 0) ? gdot / std::sqrt(gnorm2 * onorm2) : 0.0;
         double rel = std::sqrt(diff2 / (gnorm2 > 0 ? gnorm2 : 1.0));
-        if (cos < worst_cos) worst_cos = cos;
-        if (rel > worst_rel) worst_rel = rel;
+        if (cos < worst_cos)
+            worst_cos = cos;
+        if (rel > worst_rel)
+            worst_rel = rel;
     }
     const bool ok = worst_cos > 0.999 && worst_rel < 2e-2;
     std::printf("  [%s] K=%d N=%d M=%d cos=%.6f rel=%.2e\n", ok ? " OK " : "FAIL", K, N, M,
@@ -153,7 +163,9 @@ int main() {
     fails += run_case(2048, 512, 1);  // flint expert FFN width
     fails += run_case(2048, 64, 5);   // prefill / batch M>1
     fails += run_case(1024, 128, 3);  // non-multiple-of-256 tail handled
-    if (fails == 0) std::printf("PASS\n");
-    else std::printf("FAILED (%d case(s))\n", fails);
+    if (fails == 0)
+        std::printf("PASS\n");
+    else
+        std::printf("FAILED (%d case(s))\n", fails);
     return fails == 0 ? 0 : 1;
 }

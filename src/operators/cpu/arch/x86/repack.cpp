@@ -1,3 +1,5 @@
+#include "repack.h"
+
 #include <cstdint>
 #include <cstring>
 #include <mutex>
@@ -6,7 +8,6 @@
 
 #include "cpu/common/thread_pool.h"
 #include "forge/perf_profiler.h"
-#include "repack.h"
 #include "gemm_microkernel.h"  // forge::cpu::repack_q4_0_weights
 
 #ifdef USE_AVX2
@@ -18,7 +19,7 @@ struct RepackEntry {
     size_t size = 0;
     int64_t K = 0;
     int64_t N = 0;
-    int kind = 0;         // 0 = Q4_0, 1 = Q4_K, 2 = Q6_K, 3 = Q4_0 8x8
+    int kind = 0;  // 0 = Q4_0, 1 = Q4_K, 2 = Q6_K, 3 = Q4_0 8x8
     uint64_t fingerprint = 0;
 };
 
@@ -65,8 +66,8 @@ static uint64_t repack_fingerprint(const void* data, size_t bytes) {
 }
 
 static const RepackEntry* cache_lookup(const std::unordered_map<const void*, RepackEntry>& cache,
-                                       const void* orig_data, int64_t K, int64_t N,
-                                       int kind, uint64_t fp) {
+                                       const void* orig_data, int64_t K, int64_t N, int kind,
+                                       uint64_t fp) {
     auto it = cache.find(orig_data);
     if (it == cache.end())
         return nullptr;
@@ -83,8 +84,8 @@ static void cache_invalidate(std::unordered_map<const void*, RepackEntry>& cache
     }
 }
 
-static RepackEntry make_entry(uint8_t* data, size_t size, int64_t K, int64_t N,
-                              int kind, uint64_t fp) {
+static RepackEntry make_entry(uint8_t* data, size_t size, int64_t K, int64_t N, int kind,
+                              uint64_t fp) {
     RepackEntry e;
     e.data = data;
     e.size = size;
@@ -128,11 +129,14 @@ static void repack_tq1_0_block(const uint8_t* blk, uint8_t* out) {
         return static_cast<int8_t>(static_cast<int>((static_cast<uint16_t>(q) * 3u) >> 8) - 1);
     };
     for (int n = 0; n < 5; ++n)
-        for (int m = 0; m < 32; ++m) t[n * 32 + m] = trit(blk[m], n);
+        for (int m = 0; m < 32; ++m)
+            t[n * 32 + m] = trit(blk[m], n);
     for (int n = 0; n < 5; ++n)
-        for (int m = 0; m < 16; ++m) t[160 + n * 16 + m] = trit(blk[32 + m], n);
+        for (int m = 0; m < 16; ++m)
+            t[160 + n * 16 + m] = trit(blk[32 + m], n);
     for (int n = 0; n < 4; ++n)
-        for (int j = 0; j < 4; ++j) t[240 + n * 4 + j] = trit(blk[48 + j], n);
+        for (int j = 0; j < 4; ++j)
+            t[240 + n * 4 + j] = trit(blk[48 + j], n);
     for (int q = 0; q < 64; ++q) {
         const int b0 = t[4 * q] + 1, b1 = t[4 * q + 1] + 1;
         const int b2 = t[4 * q + 2] + 1, b3 = t[4 * q + 3] + 1;
@@ -141,14 +145,15 @@ static void repack_tq1_0_block(const uint8_t* blk, uint8_t* out) {
     std::memcpy(out + 64, blk + 52, 2);
 }
 
-static uint8_t* repack_tq1_0_build(const uint8_t* src, int64_t K, int64_t N,
-                                   size_t* out_bytes, bool parallel) {
+static uint8_t* repack_tq1_0_build(const uint8_t* src, int64_t K, int64_t N, size_t* out_bytes,
+                                   bool parallel) {
     PERF_SCOPE("repack/tq1_0_build");
     constexpr int64_t BE = 256, BS = 54, RB = 66;
     const int64_t bpr = K / BE;
     const size_t bytes = static_cast<size_t>(N) * bpr * RB;
     uint8_t* dst = new (std::nothrow) uint8_t[bytes];
-    if (!dst) return nullptr;
+    if (!dst)
+        return nullptr;
     auto row_range = [&](int n0, int n1) {
         for (int n = n0; n < n1; ++n) {
             const uint8_t* srow = src + static_cast<size_t>(n) * bpr * BS;
@@ -171,10 +176,11 @@ namespace forge {
 namespace ops {
 
 const uint8_t* get_repacked_q4_0(const void* orig_data, int64_t K, int64_t N) {
-    if (N < 4) return nullptr;  // too small for RM=4 tile
+    if (N < 4)
+        return nullptr;  // too small for RM=4 tile
     constexpr int64_t BE = 32, BS = 18;
-    const uint64_t fp = repack_fingerprint(
-        orig_data, static_cast<size_t>(N) * ((K + BE - 1) / BE) * BS);
+    const uint64_t fp =
+        repack_fingerprint(orig_data, static_cast<size_t>(N) * ((K + BE - 1) / BE) * BS);
 
     std::lock_guard<std::mutex> lock(repack_mutex());
     auto& cache = repack_cache();
@@ -183,23 +189,24 @@ const uint8_t* get_repacked_q4_0(const void* orig_data, int64_t K, int64_t N) {
     cache_invalidate(cache, orig_data);
 
     // Repack — forge::cpu::repack_q4_0_weights is in gemm_microkernel.h
-    auto result = forge::cpu::repack_q4_0_weights(
-        static_cast<const uint8_t*>(orig_data), K, N);
-    if (!result.first) return nullptr;
+    auto result = forge::cpu::repack_q4_0_weights(static_cast<const uint8_t*>(orig_data), K, N);
+    if (!result.first)
+        return nullptr;
 
     cache[orig_data] = make_entry(result.first, result.second, K, N, 0, fp);
     return result.first;
 }
 
 const uint8_t* get_repacked_q4_K(const void* orig_data, int64_t K, int64_t N) {
-    if (N % 8 != 0 || K % 256 != 0) return nullptr;  // must fit 8x8 tile
+    if (N % 8 != 0 || K % 256 != 0)
+        return nullptr;  // must fit 8x8 tile
     constexpr int64_t BE = 256, BS = 144;
     // MoE decode hits this once per (expert, projection) per token -- ~1300
     // lookups/token for a top-16 MoE. The 8 KB head+tail hash alone costs
     // ~15-40 us per call there, so use the 256-byte variant (same trade-off
     // already taken for TQ1_0 above).
-    const uint64_t fp = repack_fingerprint_small(
-        orig_data, static_cast<size_t>(N) * ((K + BE - 1) / BE) * BS);
+    const uint64_t fp =
+        repack_fingerprint_small(orig_data, static_cast<size_t>(N) * ((K + BE - 1) / BE) * BS);
 
     std::lock_guard<std::mutex> lock(repack_mutex());
     auto& cache = repack_cache();
@@ -208,20 +215,21 @@ const uint8_t* get_repacked_q4_K(const void* orig_data, int64_t K, int64_t N) {
     cache_invalidate(cache, orig_data);
 
     // Repack — forge::cpu::repack_q4_K_weights is in gemm_microkernel.h
-    auto result = forge::cpu::repack_q4_K_weights(
-        static_cast<const uint8_t*>(orig_data), K, N);
-    if (!result.first) return nullptr;
+    auto result = forge::cpu::repack_q4_K_weights(static_cast<const uint8_t*>(orig_data), K, N);
+    if (!result.first)
+        return nullptr;
 
     cache[orig_data] = make_entry(result.first, result.second, K, N, 1, fp);
     return result.first;
 }
 
 const uint8_t* get_repacked_q6_K(const void* orig_data, int64_t K, int64_t N) {
-    if (N % 8 != 0 || K % 256 != 0) return nullptr;  // must fit 8x8 tile
+    if (N % 8 != 0 || K % 256 != 0)
+        return nullptr;  // must fit 8x8 tile
     constexpr int64_t BE = 256, BS = 210;
     // Same per-token lookup cost as Q4_K above.
-    const uint64_t fp = repack_fingerprint_small(
-        orig_data, static_cast<size_t>(N) * ((K + BE - 1) / BE) * BS);
+    const uint64_t fp =
+        repack_fingerprint_small(orig_data, static_cast<size_t>(N) * ((K + BE - 1) / BE) * BS);
 
     std::lock_guard<std::mutex> lock(repack_mutex());
     auto& cache = repack_cache();
@@ -230,19 +238,20 @@ const uint8_t* get_repacked_q6_K(const void* orig_data, int64_t K, int64_t N) {
     cache_invalidate(cache, orig_data);
 
     // Repack — forge::cpu::repack_q6_K_weights is in gemm_microkernel.h
-    auto result = forge::cpu::repack_q6_K_weights(
-        static_cast<const uint8_t*>(orig_data), K, N);
-    if (!result.first) return nullptr;
+    auto result = forge::cpu::repack_q6_K_weights(static_cast<const uint8_t*>(orig_data), K, N);
+    if (!result.first)
+        return nullptr;
 
     cache[orig_data] = make_entry(result.first, result.second, K, N, 2, fp);
     return result.first;
 }
 
 const uint8_t* get_repacked_q4_0_8x8(const void* orig_data, int64_t K, int64_t N) {
-    if (N % 8 != 0 || K % 32 != 0) return nullptr;  // must fit 8x8 tile
+    if (N % 8 != 0 || K % 32 != 0)
+        return nullptr;  // must fit 8x8 tile
     constexpr int64_t BE = 32, BS = 18;
-    const uint64_t fp = repack_fingerprint(
-        orig_data, static_cast<size_t>(N) * ((K + BE - 1) / BE) * BS);
+    const uint64_t fp =
+        repack_fingerprint(orig_data, static_cast<size_t>(N) * ((K + BE - 1) / BE) * BS);
 
     std::lock_guard<std::mutex> lock(repack_mutex());
     auto& cache = repack_cache_8x8();
@@ -251,9 +260,9 @@ const uint8_t* get_repacked_q4_0_8x8(const void* orig_data, int64_t K, int64_t N
     cache_invalidate(cache, orig_data);
 
     // Repack — forge::cpu::repack_q4_0_weights_8x8 is in gemm_microkernel.h
-    auto result = forge::cpu::repack_q4_0_weights_8x8(
-        static_cast<const uint8_t*>(orig_data), K, N);
-    if (!result.first) return nullptr;
+    auto result = forge::cpu::repack_q4_0_weights_8x8(static_cast<const uint8_t*>(orig_data), K, N);
+    if (!result.first)
+        return nullptr;
 
     cache[orig_data] = make_entry(result.first, result.second, K, N, 3, fp);
     return result.first;
@@ -261,7 +270,8 @@ const uint8_t* get_repacked_q4_0_8x8(const void* orig_data, int64_t K, int64_t N
 
 static const uint8_t* get_repacked_tq1_0_impl(const void* orig_data, int64_t K, int64_t N,
                                               bool parallel) {
-    if (K % 256 != 0 || N <= 0) return nullptr;
+    if (K % 256 != 0 || N <= 0)
+        return nullptr;
     constexpr int64_t BE = 256, BS = 54;
     const size_t src_bytes = static_cast<size_t>(N) * (K / BE) * BS;
     const uint64_t fp = repack_fingerprint_small(orig_data, src_bytes);
@@ -273,9 +283,10 @@ static const uint8_t* get_repacked_tq1_0_impl(const void* orig_data, int64_t K, 
     }
     // Build outside the lock so load-time prewarm can repack experts in parallel.
     size_t bytes = 0;
-    uint8_t* data = repack_tq1_0_build(static_cast<const uint8_t*>(orig_data), K, N, &bytes,
-                                       parallel);
-    if (!data) return nullptr;
+    uint8_t* data =
+        repack_tq1_0_build(static_cast<const uint8_t*>(orig_data), K, N, &bytes, parallel);
+    if (!data)
+        return nullptr;
 
     std::lock_guard<std::mutex> lock(repack_mutex());
     auto& cache = repack_cache_tq1_0();

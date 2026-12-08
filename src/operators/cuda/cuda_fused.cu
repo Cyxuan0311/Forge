@@ -3,8 +3,8 @@
 #include "cuda_common.h"
 #include "cuda_elementwise.h"
 #include "cuda_fused.h"
-#include "cuda_gemv_tmpl.cuh"
 #include "cuda_gemv_common.cuh"
+#include "cuda_gemv_tmpl.cuh"
 #include "cuda_quant.h"
 #include "forge/cuda_stream_route.h"  // CUDA Graph capture stream routing
 
@@ -800,7 +800,7 @@ void launch_ffn_up_fused_q4_k(const float* x, const void* q_w1, const void* q_w3
 #define FUSED_QI8_1 8
 
 struct block_q8_1_fused {
-    float2 ds;       // ds.x = d (fp32 scale, CPU block_q8_K semantics), ds.y unused
+    float2 ds;  // ds.x = d (fp32 scale, CPU block_q8_K semantics), ds.y unused
     int8_t qs[32];
 };
 
@@ -875,13 +875,15 @@ static __device__ __forceinline__ float vec_dot_q4_k_q8_1_fused(
     // and the j>=2 half selects the nibble-packed excess bits via the hi mask.
     // Same fix as vec_dot_q4_K_q8_1 in cuda_gemv_common.cuh.
     {
-        const int  jm = j & 1;
+        const int jm = j & 1;
         const uint32_t s0 = scales[jm + 0];
         const uint32_t s2 = scales[jm + 2];
         const uint32_t s4 = scales[jm + 4];
-        const uint32_t hi = (uint32_t) - (int32_t)(j >= 2);
-        aux[0] = (uint16_t)(((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
-        aux[1] = (uint16_t)(((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
+        const uint32_t hi = (uint32_t)-(int32_t)(j >= 2);
+        aux[0] = (uint16_t)(((s0 & 0x3f3f) & ~hi) |
+                            ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
+        aux[1] = (uint16_t)(((s2 & 0x3f3f) & ~hi) |
+                            ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
     }
     const uint8_t* sc = (const uint8_t*)aux;
     const uint8_t* m = sc + 2;
@@ -1173,9 +1175,9 @@ void launch_ffn_up_fused_q4_k_q8_1(const float* x, const void* q_w1, const void*
 // ============================================================================
 
 __global__ void ffn_up_fused_q8_0_kernel(const block_q8_1_fused* __restrict__ x_q8,
-                                          const uint8_t* __restrict__ q_w1,
-                                          const uint8_t* __restrict__ q_w3, float* __restrict__ out,
-                                          int K, int N) {
+                                         const uint8_t* __restrict__ q_w1,
+                                         const uint8_t* __restrict__ q_w3, float* __restrict__ out,
+                                         int K, int N) {
     const int Q8_0_BLOCK_SIZE = 34;  // d(f16,2B) + qs[32](int8)
     int num_blocks_row = (K + 31) / 32;
 
@@ -1220,8 +1222,8 @@ __global__ void ffn_up_fused_q8_0_kernel(const block_q8_1_fused* __restrict__ x_
     }
 }
 
-void launch_ffn_up_fused_q8_0(const float* x, const void* q_w1, const void* q_w3, float* out,
-                              int K, int intermediate_dim, cudaStream_t stream) {
+void launch_ffn_up_fused_q8_0(const float* x, const void* q_w1, const void* q_w3, float* out, int K,
+                              int intermediate_dim, cudaStream_t stream) {
     stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     // Step 1: Quantize x to Q8_1 format (mirrors Q4_K Q8_1 up fused).
     int num_q8_blocks = (K + 31) / 32;
@@ -1899,13 +1901,11 @@ void launch_ffn_down_fused_q4_k_q8_1(const float* ffn_mid, const void* q_w2, con
     int num_warps = (hidden_dim + ROWS_PER_WARP - 1) / ROWS_PER_WARP;
     int blocks = (num_warps + warps_per_block - 1) / warps_per_block;
     if (ffn_old_down_map())
-        ffn_down_fused_q4_k_q8_1_tiled_kernel<ROWS_PER_WARP, false>
-            <<<blocks, threads, 0, stream>>>(ffn_mid_q8, static_cast<const uint8_t*>(q_w2),
-                                             residual, out, K, hidden_dim);
+        ffn_down_fused_q4_k_q8_1_tiled_kernel<ROWS_PER_WARP, false><<<blocks, threads, 0, stream>>>(
+            ffn_mid_q8, static_cast<const uint8_t*>(q_w2), residual, out, K, hidden_dim);
     else
-        ffn_down_fused_q4_k_q8_1_tiled_kernel<ROWS_PER_WARP, true>
-            <<<blocks, threads, 0, stream>>>(ffn_mid_q8, static_cast<const uint8_t*>(q_w2),
-                                             residual, out, K, hidden_dim);
+        ffn_down_fused_q4_k_q8_1_tiled_kernel<ROWS_PER_WARP, true><<<blocks, threads, 0, stream>>>(
+            ffn_mid_q8, static_cast<const uint8_t*>(q_w2), residual, out, K, hidden_dim);
 }
 
 // ============================================================================
@@ -1916,9 +1916,10 @@ void launch_ffn_down_fused_q4_k_q8_1(const float* ffn_mid, const void* q_w2, con
 // ============================================================================
 
 template <int ROWS_PER_WARP>
-__global__ void ffn_down_fused_q8_0_tiled_kernel(
-    const block_q8_1_fused* __restrict__ ffn_mid_q8, const uint8_t* __restrict__ q_w2,
-    const float* __restrict__ residual, float* __restrict__ out, int K, int N) {
+__global__ void ffn_down_fused_q8_0_tiled_kernel(const block_q8_1_fused* __restrict__ ffn_mid_q8,
+                                                 const uint8_t* __restrict__ q_w2,
+                                                 const float* __restrict__ residual,
+                                                 float* __restrict__ out, int K, int N) {
     const int Q8_0_BLOCK_SIZE = 34;
     int num_blocks_row = (K + 31) / 32;
     int global_warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
@@ -2383,8 +2384,7 @@ __global__ void ffn_down_postnorm_kernel(const float* __restrict__ residual,
 
 void launch_ffn_down_fused_q6_k_postnorm(const float* ffn_mid, const void* q_w2,
                                          const float* residual, const float* gamma, float eps,
-                                         float* out, int K, int hidden_dim,
-                                         cudaStream_t stream) {
+                                         float* out, int K, int hidden_dim, cudaStream_t stream) {
     const int ROWS_PER_WARP = 4;
     int warps_per_block = 8;
     int threads = warps_per_block * 32;

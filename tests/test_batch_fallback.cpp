@@ -18,9 +18,8 @@
 
 #include <cstdio>
 #include <cstring>
-#include <string>
-
 #include <nlohmann/json.hpp>
+#include <string>
 
 #include "forge/batch_fallback.h"
 #include "forge/dashboard.h"
@@ -35,27 +34,34 @@ static int g_checks = 0;
 
 // Accept either a C string or a std::string (several messages are built with
 // std::to_string), so normalize once here instead of sprinkling .c_str().
-#define CHECK(cond, msg)                                                         \
-    do {                                                                         \
-        const std::string check_msg_(msg);                                        \
-        ++g_checks;                                                              \
-        if (!(cond)) {                                                           \
+#define CHECK(cond, msg)                                                             \
+    do {                                                                             \
+        const std::string check_msg_(msg);                                           \
+        ++g_checks;                                                                  \
+        if (!(cond)) {                                                               \
             std::printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, check_msg_.c_str()); \
-            ++g_fail;                                                            \
-        } else {                                                                 \
-            std::printf("ok   %s\n", check_msg_.c_str());                         \
-        }                                                                        \
+            ++g_fail;                                                                \
+        } else {                                                                     \
+            std::printf("ok   %s\n", check_msg_.c_str());                            \
+        }                                                                            \
     } while (0)
 
 // Build a request-state snapshot that trips exactly one gate.
 static BatchSupportFlags trip(BatchFallbackReason r) {
     BatchSupportFlags f = BatchSupportFlags::eligible();
     switch (r) {
-        case BatchFallbackReason::SchedulerNotReady: f.scheduler_ready = false; break;
-        case BatchFallbackReason::KvNotPaged:        f.kv_paged = false;        break;
-        case BatchFallbackReason::TieredKvActive:    f.tiered_kv_active = true; break;
-        case BatchFallbackReason::None:
-        case BatchFallbackReason::Count: break;
+    case BatchFallbackReason::SchedulerNotReady:
+        f.scheduler_ready = false;
+        break;
+    case BatchFallbackReason::KvNotPaged:
+        f.kv_paged = false;
+        break;
+    case BatchFallbackReason::TieredKvActive:
+        f.tiered_kv_active = true;
+        break;
+    case BatchFallbackReason::None:
+    case BatchFallbackReason::Count:
+        break;
     }
     return f;
 }
@@ -63,7 +69,8 @@ static BatchSupportFlags trip(BatchFallbackReason r) {
 static void test_classifier() {
     std::printf("\n--- remaining fallback reasons ---\n");
     const BatchFallbackReason reasons[] = {
-        BatchFallbackReason::SchedulerNotReady, BatchFallbackReason::KvNotPaged,
+        BatchFallbackReason::SchedulerNotReady,
+        BatchFallbackReason::KvNotPaged,
         BatchFallbackReason::TieredKvActive,
     };
     for (auto r : reasons) {
@@ -219,10 +226,11 @@ static void test_embedding_chunk_slicing() {
     // a synthetic [N, H] matrix.
     std::printf("\n--- WP1 ②-a: multimodal embedding chunk slicing ---\n");
     const int N = 17, H = 4;
-    auto emb = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{N, H},
-                                        DeviceType::CPU);
+    auto emb =
+        std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{N, H}, DeviceType::CPU);
     float* d = static_cast<float*>(emb->data());
-    for (int i = 0; i < N * H; ++i) d[i] = static_cast<float>(i);
+    for (int i = 0; i < N * H; ++i)
+        d[i] = static_cast<float>(i);
 
     const int chunk_sizes[] = {1, 3, 5, 8, 16, 64};  // 64 > N => single chunk
     for (int cs : chunk_sizes) {
@@ -230,7 +238,8 @@ static void test_embedding_chunk_slicing() {
         int begin = 0;
         while (begin < N) {
             int len = N - begin;
-            if (cs > 0) len = std::min(len, cs);
+            if (cs > 0)
+                len = std::min(len, cs);
             TensorPtr slice = std::make_shared<Tensor>(emb->slice(0, begin, begin + len));
             const float* s = static_cast<const float*>(slice->data());
             std::memcpy(recon.data() + static_cast<size_t>(begin) * H, s,
@@ -239,7 +248,8 @@ static void test_embedding_chunk_slicing() {
         }
         int mism = 0;
         for (int i = 0; i < N * H; ++i)
-            if (recon[i] != d[i]) ++mism;
+            if (recon[i] != d[i])
+                ++mism;
         char msg[128];
         std::snprintf(msg, sizeof(msg), "chunk=%d tiles [0,%d) in order", cs, N);
         CHECK(mism == 0, msg);

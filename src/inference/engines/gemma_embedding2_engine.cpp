@@ -110,10 +110,12 @@ TensorPtr GemmaEmbedding2Engine::forward_request(const ForwardRequest& req_in) {
     std::memset(dst, 0, n_out * sizeof(float));
     for (int s = 0; s < n_tok; ++s) {
         const float* row = src + static_cast<size_t>(s) * n_out;
-        for (int d = 0; d < n_out; ++d) dst[d] += row[d];
+        for (int d = 0; d < n_out; ++d)
+            dst[d] += row[d];
     }
     float inv = 1.0f / static_cast<float>(n_tok);
-    for (int d = 0; d < n_out; ++d) dst[d] *= inv;
+    for (int d = 0; d < n_out; ++d)
+        dst[d] *= inv;
     return pooled;
 }
 
@@ -133,11 +135,12 @@ TensorPtr GemmaEmbedding2Engine::forward_batch(const InferenceBatch& batch) {
     for (int i = 0; i < n_seq; ++i) {
         const auto& item = batch.items[i];
         int seq_len = static_cast<int>(item.tokens.size());
-        auto input_ids = std::make_shared<Tensor>(DataType::INT32,
-                                                  std::vector<int64_t>{seq_len}, DeviceType::CPU);
+        auto input_ids = std::make_shared<Tensor>(DataType::INT32, std::vector<int64_t>{seq_len},
+                                                  DeviceType::CPU);
         std::memcpy(input_ids->data(), item.tokens.data(), seq_len * sizeof(int32_t));
 
-        auto embd = forward_request(ForwardRequest::from_ids(input_ids, item.start_pos, item.seq_id));
+        auto embd =
+            forward_request(ForwardRequest::from_ids(input_ids, item.start_pos, item.seq_id));
         if (!embd)
             continue;
 
@@ -150,8 +153,8 @@ TensorPtr GemmaEmbedding2Engine::forward_batch(const InferenceBatch& batch) {
     if (results.empty() || n_out <= 0)
         return nullptr;
 
-    auto result = std::make_shared<Tensor>(DataType::FP32,
-                                           std::vector<int64_t>{n_seq, n_out}, DeviceType::CPU);
+    auto result = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{n_seq, n_out},
+                                           DeviceType::CPU);
     float* dst = static_cast<float*>(result->data());
     std::memset(dst, 0, static_cast<size_t>(n_seq) * n_out * sizeof(float));
     for (auto& r : results) {
@@ -283,8 +286,8 @@ TensorPtr GemmaEmbedding2Engine::forward_layer(const TensorPtr& hidden,
     if (is_swa_layer && cfg.n_swa > 0 && seq_len > 1) {
         PERF_SCOPE("layer/swa_mask");
         const int half = cfg.n_swa / 2;
-        mask = std::make_shared<Tensor>(DataType::FP32,
-                                        std::vector<int64_t>{seq_len, seq_len}, DeviceType::CPU);
+        mask = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{seq_len, seq_len},
+                                        DeviceType::CPU);
         float* m = static_cast<float*>(mask->data());
         for (int i = 0; i < seq_len; ++i) {
             for (int j = 0; j < seq_len; ++j) {
@@ -292,9 +295,8 @@ TensorPtr GemmaEmbedding2Engine::forward_layer(const TensorPtr& hidden,
             }
         }
         if (dev == DeviceType::CUDA) {
-            auto mask_dev = std::make_shared<Tensor>(DataType::FP32,
-                                                     std::vector<int64_t>{seq_len, seq_len},
-                                                     DeviceType::CUDA);
+            auto mask_dev = std::make_shared<Tensor>(
+                DataType::FP32, std::vector<int64_t>{seq_len, seq_len}, DeviceType::CUDA);
             mask_dev->copy_from(*mask);
             mask = mask_dev;
         }

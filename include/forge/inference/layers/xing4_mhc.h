@@ -33,8 +33,8 @@ public:
     // 返回 x_in [nt, hidden]；post/comb 为出参，交给同层的 post() 使用。
     // 缺张量时记日志并返回 nullptr。
     TensorPtr pre(const TensorPtr& x4, const TensorPtr& fn, const TensorPtr& scale,
-                  const TensorPtr& base, TensorPtr& post, TensorPtr& comb,
-                  DeviceType dev, int layer_idx);
+                  const TensorPtr& base, TensorPtr& post, TensorPtr& comb, DeviceType dev,
+                  int layer_idx);
 
     TensorPtr post(const TensorPtr& x, const TensorPtr& res4, const TensorPtr& post,
                    const TensorPtr& comb, DeviceType dev);

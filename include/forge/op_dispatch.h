@@ -70,8 +70,8 @@ public:
     // Phase 4: capability query. Decides whether the backend described by `caps` can run
     // `op` with the given inputs/dst. On failure the reason is returned so the caller can
     // report it instead of silently switching device.
-    CapabilityResult supports(OpType op, const std::vector<TensorPtr>& inputs,
-                              const TensorPtr& dst, const BackendCapabilities& caps) const;
+    CapabilityResult supports(OpType op, const std::vector<TensorPtr>& inputs, const TensorPtr& dst,
+                              const BackendCapabilities& caps) const;
 
     // Convenience overload: builds caps from the registered backend for `dev`.
     CapabilityResult supports(OpType op, DeviceType dev, const std::vector<TensorPtr>& inputs,
@@ -87,9 +87,8 @@ public:
     // If a dst kernel is registered, calls it directly (no allocation, no memcpy).
     // If only legacy kernel is registered, calls legacy kernel and copies result into dst.
     // 6-A-6.4: same stream default as execute().
-    void execute_dst(OpType op, DeviceType dev, const std::vector<TensorPtr>& inputs,
-                     TensorPtr dst, const int32_t* params = nullptr,
-                     cudaStream_t stream = 0) const;
+    void execute_dst(OpType op, DeviceType dev, const std::vector<TensorPtr>& inputs, TensorPtr dst,
+                     const int32_t* params = nullptr, cudaStream_t stream = 0) const;
 
     // Check if an op can be done in-place (output can reuse one input's memory)
     bool can_inplace(OpType op) const;
@@ -129,8 +128,8 @@ struct OpKernelAutoRegisterDst {
                                                                      ::forge::DeviceType::dev, fn)
 
 // Register a dst-injection kernel
-#define FORGE_REGISTER_OP_KERNEL_DST(op, dev, fn)                                        \
-    static ::forge::OpKernelAutoRegisterDst _op_kernel_dst_reg_##op##_##dev(             \
+#define FORGE_REGISTER_OP_KERNEL_DST(op, dev, fn)                            \
+    static ::forge::OpKernelAutoRegisterDst _op_kernel_dst_reg_##op##_##dev( \
         ::forge::OpType::op, ::forge::DeviceType::dev, fn)
 
 // Explicit registration of built-in op kernels.

@@ -112,15 +112,14 @@ ArchFamily family_for_arch(const std::string& arch) {
         const char* arch;
         ArchFamily family;
     } kTable[] = {
-        {"llama", ArchFamily::Gqa},     {"mistral", ArchFamily::Gqa},
-        {"yi", ArchFamily::Gqa},        {"qwen", ArchFamily::Gqa},
-        {"qwen2", ArchFamily::Gqa},     {"qwen3vl", ArchFamily::Gqa},
-        {"phi3", ArchFamily::Gqa},      {"falcon", ArchFamily::Gqa},
-        {"gemma", ArchFamily::Gemma},   {"gemma2", ArchFamily::Gemma},
-        {"deepseek", ArchFamily::Mla},  {"deepseek_v2", ArchFamily::Mla},
-        {"deepseek_v3", ArchFamily::Mla},
-        {"phimoe", ArchFamily::Moe},    {"gemma4", ArchFamily::Moe},
-        {"qwen35", ArchFamily::Hybrid},
+        {"llama", ArchFamily::Gqa},       {"mistral", ArchFamily::Gqa},
+        {"yi", ArchFamily::Gqa},          {"qwen", ArchFamily::Gqa},
+        {"qwen2", ArchFamily::Gqa},       {"qwen3vl", ArchFamily::Gqa},
+        {"phi3", ArchFamily::Gqa},        {"falcon", ArchFamily::Gqa},
+        {"gemma", ArchFamily::Gemma},     {"gemma2", ArchFamily::Gemma},
+        {"deepseek", ArchFamily::Mla},    {"deepseek_v2", ArchFamily::Mla},
+        {"deepseek_v3", ArchFamily::Mla}, {"phimoe", ArchFamily::Moe},
+        {"gemma4", ArchFamily::Moe},      {"qwen35", ArchFamily::Hybrid},
         {"qwen4exp", ArchFamily::Hybrid},
     };
     for (const auto& e : kTable) {
@@ -132,12 +131,18 @@ ArchFamily family_for_arch(const std::string& arch) {
 
 const char* family_name(ArchFamily f) {
     switch (f) {
-    case ArchFamily::Gqa: return "gqa";
-    case ArchFamily::Gemma: return "gemma";
-    case ArchFamily::Mla: return "mla";
-    case ArchFamily::Moe: return "moe";
-    case ArchFamily::Hybrid: return "hybrid";
-    case ArchFamily::Unknown: break;
+    case ArchFamily::Gqa:
+        return "gqa";
+    case ArchFamily::Gemma:
+        return "gemma";
+    case ArchFamily::Mla:
+        return "mla";
+    case ArchFamily::Moe:
+        return "moe";
+    case ArchFamily::Hybrid:
+        return "hybrid";
+    case ArchFamily::Unknown:
+        break;
     }
     return "";
 }

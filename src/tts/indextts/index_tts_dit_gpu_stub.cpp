@@ -10,8 +10,8 @@ bool IndexTtsDiTGpu::init(const std::unordered_map<std::string, std::vector<floa
                           const std::unordered_map<std::string, std::vector<float>>&, GpuGemm*) {
     return false;
 }
-bool IndexTtsDiTGpu::forward(const float*, const float*, int, float,
-                             const float*, const float*, float*) {
+bool IndexTtsDiTGpu::forward(const float*, const float*, int, float, const float*, const float*,
+                             float*) {
     return false;
 }
 

@@ -28,7 +28,7 @@
 #include "forge/tensor.h"
 
 #ifdef USE_AVX2
-#include "src/operators/cpu/arch/x86/gemv.h"
+#    include "src/operators/cpu/arch/x86/gemv.h"
 #endif
 
 using namespace forge;
@@ -66,7 +66,10 @@ static float f16_to_f32_ref(uint16_t h) {
         } else {
             int e = -1;
             uint32_t m = man;
-            do { ++e; m <<= 1; } while ((m & 0x400u) == 0);
+            do {
+                ++e;
+                m <<= 1;
+            } while ((m & 0x400u) == 0);
             bits = sign | (static_cast<uint32_t>(127 - 15 - e) << 23) | ((m & 0x3FFu) << 13);
         }
     } else if (exp == 31) {
@@ -95,12 +98,15 @@ static float f32_to_f16_ref(float f) {
     if (((x >> 23) & 0xFFu) == 0xFFu) {  // inf / nan
         return f;
     }
-    if (e < -14) return 0.0f;  // flush subnormals to zero
-    if (e > 15) return sign ? -65504.0f : 65504.0f;  // saturate
+    if (e < -14)
+        return 0.0f;  // flush subnormals to zero
+    if (e > 15)
+        return sign ? -65504.0f : 65504.0f;  // saturate
     uint32_t h = (sign << 15) | (static_cast<uint32_t>(e + 15) << 10) | (man >> 13);
     // round to nearest even on the 13 dropped mantissa bits
     const uint32_t rem = man & 0x1FFFu;
-    if (rem > 0x1000u || (rem == 0x1000u && (h & 1u))) ++h;
+    if (rem > 0x1000u || (rem == 0x1000u && (h & 1u)))
+        ++h;
     return f16_to_f32_ref(static_cast<uint16_t>(h));
 }
 
@@ -129,7 +135,8 @@ int main() {
         bool all = true;
         for (float v : exact) {
             // bf16 keeps 8 mantissa bits, so these must round-trip exactly.
-            if (f32_to_bf16_ref(v) != v) all = false;
+            if (f32_to_bf16_ref(v) != v)
+                all = false;
         }
         check(all, "bf16 round-trip is exact for exactly-representable values");
 
@@ -153,12 +160,15 @@ int main() {
         for (int K : {64, 128, 130, 257, 2048, 2053}) {
             for (int M : {1, 4}) {
                 std::vector<float> a(static_cast<size_t>(M) * K);
-                for (auto& x : a) x = rng.next();
+                for (auto& x : a)
+                    x = rng.next();
 
                 std::vector<uint16_t> w16(static_cast<size_t>(N) * K);
-                for (auto& x : w16) x = static_cast<uint16_t>(rng.next());
+                for (auto& x : w16)
+                    x = static_cast<uint16_t>(rng.next());
                 std::vector<uint16_t> w16b = w16;
-                for (auto& x : w16b) x = static_cast<uint16_t>(x ^ 0x8000u);  // different bit pattern
+                for (auto& x : w16b)
+                    x = static_cast<uint16_t>(x ^ 0x8000u);  // different bit pattern
 
                 for (int mode = 0; mode < 2; ++mode) {  // 0 = fp16, 1 = bf16
                     const bool is_bf16 = (mode == 1);
@@ -170,8 +180,9 @@ int main() {
                         for (int n = 0; n < N; ++n) {
                             double acc = 0;
                             for (int k = 0; k < K; ++k) {
-                                const float wv = is_bf16 ? bf16_to_f32_ref(w[static_cast<size_t>(n) * K + k])
-                                                          : f16_to_f32_ref(w[static_cast<size_t>(n) * K + k]);
+                                const float wv =
+                                    is_bf16 ? bf16_to_f32_ref(w[static_cast<size_t>(n) * K + k])
+                                            : f16_to_f32_ref(w[static_cast<size_t>(n) * K + k]);
                                 acc += static_cast<double>(a[static_cast<size_t>(m) * K + k]) * wv;
                             }
                             ref[static_cast<size_t>(m) * N + n] = static_cast<float>(acc);
@@ -209,11 +220,14 @@ int main() {
     {
         const int N = 33, K = 1027, M = 1;
         std::vector<float> a(K);
-        for (auto& x : a) x = rng.next();
+        for (auto& x : a)
+            x = rng.next();
         std::vector<uint16_t> w(static_cast<size_t>(N) * K);
-        for (auto& x : w) x = static_cast<uint16_t>(rng.next());
+        for (auto& x : w)
+            x = static_cast<uint16_t>(rng.next());
         std::vector<float> wf(static_cast<size_t>(N) * K);
-        for (size_t i = 0; i < w.size(); ++i) wf[i] = f16_to_f32_ref(w[i]);
+        for (size_t i = 0; i < w.size(); ++i)
+            wf[i] = f16_to_f32_ref(w[i]);
 
         std::vector<float> got(N, 0.0f), got32(N, 0.0f);
         cpu::gemv_fp16_transB_avx2(a.data(), w.data(), got.data(), M, K, N);
@@ -233,7 +247,8 @@ int main() {
         const int N = 8, K = 512, M = 1;
         std::vector<float> a(K, 0.5f);
         std::vector<uint16_t> w(static_cast<size_t>(N) * K);
-        for (size_t i = 0; i < w.size(); ++i) w[i] = static_cast<uint16_t>(0x3C00 + (i % 97));  // ~1.0 fp16
+        for (size_t i = 0; i < w.size(); ++i)
+            w[i] = static_cast<uint16_t>(0x3C00 + (i % 97));  // ~1.0 fp16
         std::vector<float> as_f16(N, 0.0f), as_bf16(N, 0.0f);
         cpu::gemv_fp16_transB_avx2(a.data(), w.data(), as_f16.data(), M, K, N);
         cpu::gemv_bf16_transB_avx2(a.data(), w.data(), as_bf16.data(), M, K, N);

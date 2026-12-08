@@ -19,6 +19,9 @@
 #    include <arm_neon.h>
 #endif
 
+// clang-format off
+// Include order is load-bearing: vec/vec_dot must precede gemv, which uses
+// their inline helpers without including them directly.
 #include "elementwise_kernels.h"
 #include "norm_kernels.h"
 #include "attn_kernels.h"
@@ -31,6 +34,7 @@
 #include "gemv.h"
 #include "gemm.h"
 #include "quants.h"
+// clang-format on
 
 // Future: more quantized kernels
 // #include "gemm_microkernel.h"

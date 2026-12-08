@@ -1,7 +1,8 @@
-#include "cpu/common/thread_pool.h"
 #include "forge/inference/layers/qwen35_rope.h"
 
 #include <cmath>
+
+#include "cpu/common/thread_pool.h"
 
 namespace forge {
 
@@ -67,13 +68,13 @@ void Qwen35Rope::apply_cpu(const float* q_data, const float* k_data, float* q_ou
                 k_dst[d] = k_src[d];
             }
         }
-        });
+    });
 }
 
 void Qwen35Rope::apply_yarn_cpu(const float* q_data, const float* k_data, float* q_out,
-                               float* k_out, int seq_len, int num_heads, int num_kv_heads,
-                               int head_dim, int n_rot, int64_t start_pos, float theta,
-                               const float* pair_scale, float mscale) {
+                                float* k_out, int seq_len, int num_heads, int num_kv_heads,
+                                int head_dim, int n_rot, int64_t start_pos, float theta,
+                                const float* pair_scale, float mscale) {
     const int half_rot = n_rot / 2;
     const float theta_scale = 1.0f / theta;
     const int q_stride = num_heads * head_dim;
@@ -92,7 +93,8 @@ void Qwen35Rope::apply_yarn_cpu(const float* q_data, const float* k_data, float*
                 qd[d] = x0 * c - x1 * sn;
                 qd[d + half_rot] = x0 * sn + x1 * c;
             }
-            for (int d = n_rot; d < head_dim; ++d) qd[d] = qs[d];
+            for (int d = n_rot; d < head_dim; ++d)
+                qd[d] = qs[d];
         }
         for (int h = 0; h < num_kv_heads; ++h) {
             const float* ks = k_data + s * k_stride + h * head_dim;
@@ -105,7 +107,8 @@ void Qwen35Rope::apply_yarn_cpu(const float* q_data, const float* k_data, float*
                 kd[d] = x0 * c - x1 * sn;
                 kd[d + half_rot] = x0 * sn + x1 * c;
             }
-            for (int d = n_rot; d < head_dim; ++d) kd[d] = ks[d];
+            for (int d = n_rot; d < head_dim; ++d)
+                kd[d] = ks[d];
         }
     });
 }

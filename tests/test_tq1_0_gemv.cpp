@@ -27,8 +27,8 @@
 #include "forge/tensor.h"
 
 #ifdef USE_AVX2
-#include "src/operators/cpu/arch/x86/gemv.h"
-#include "src/operators/cpu/arch/x86/repack.h"
+#    include "src/operators/cpu/arch/x86/gemv.h"
+#    include "src/operators/cpu/arch/x86/repack.h"
 #endif
 
 namespace {
@@ -64,7 +64,8 @@ float fp16_to_fp32_ref(uint16_t bits) {
     const uint32_t exponent = (bits >> 10) & 0x1F;
     const uint32_t mantissa = bits & 0x3FF;
     if (exponent == 0) {
-        if (mantissa == 0) return 0.0f;
+        if (mantissa == 0)
+            return 0.0f;
         const float v = std::ldexp(static_cast<float>(mantissa) / 1024.0f, -14);
         return sign ? -v : v;
     }
@@ -114,7 +115,8 @@ std::vector<uint8_t> make_weights(int N, int K) {
         uint8_t* row = w.data() + static_cast<size_t>(n) * blocks_per_row * BS;
         for (int bi = 0; bi < blocks_per_row; ++bi) {
             uint8_t* blk = row + bi * BS;
-            for (int j = 0; j < 52; ++j) blk[j] = next_byte();
+            for (int j = 0; j < 52; ++j)
+                blk[j] = next_byte();
             // Normal fp16 with exponent 7..12 (2^-8 .. 2^-3): keeps the dot
             // magnitude reasonable without any inf/nan scale surprises.
             const uint16_t d_bits = static_cast<uint16_t>(0x1C00u | (next_byte() & 0x3FFu));
@@ -130,8 +132,10 @@ bool close_enough(double got, double ref) {
 
 // Reference trit for element j of a native 54-byte block (level-major layout).
 int ref_trit_at(const uint8_t* b, int j) {
-    if (j < 160) return static_cast<int>(ref_trit(b[j % 32], j / 32));
-    if (j < 240) return static_cast<int>(ref_trit(b[32 + (j - 160) % 16], (j - 160) / 16));
+    if (j < 160)
+        return static_cast<int>(ref_trit(b[j % 32], j / 32));
+    if (j < 240)
+        return static_cast<int>(ref_trit(b[32 + (j - 160) % 16], (j - 160) / 16));
     return static_cast<int>(ref_trit(b[48 + (j - 240) % 4], (j - 240) / 4));
 }
 
@@ -150,7 +154,8 @@ double ref_row_dot_q8(const uint8_t* row, const float* x, int K) {
         const double d = fp16_to_fp32_ref(d_bits);
         const float* xb = x + bi * BE;
         float amax = 0.0f;
-        for (int j = 0; j < BE; ++j) amax = std::max(amax, std::fabs(xb[j]));
+        for (int j = 0; j < BE; ++j)
+            amax = std::max(amax, std::fabs(xb[j]));
         const float s = amax > 0.0f ? amax / 127.0f : 0.0f;
         const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
         for (int j = 0; j < BE; ++j) {
@@ -159,7 +164,8 @@ double ref_row_dot_q8(const uint8_t* row, const float* x, int K) {
             q[j] = v;
         }
         double block = 0.0;
-        for (int j = 0; j < BE; ++j) block += static_cast<double>(ref_trit_at(b, j)) * q[j];
+        for (int j = 0; j < BE; ++j)
+            block += static_cast<double>(ref_trit_at(b, j)) * q[j];
         sum += d * static_cast<double>(s) * block;
     }
     return sum;
@@ -180,7 +186,8 @@ int main() {
             for (int M : {1, 3}) {
                 const std::vector<uint8_t> w = make_weights(N, K);
                 std::vector<float> a(static_cast<size_t>(M) * K);
-                for (auto& v : a) v = next_float();
+                for (auto& v : a)
+                    v = next_float();
 
                 std::vector<float> out(static_cast<size_t>(M) * N, 0.0f);
                 forge::cpu::gemv_tq1_0_transB_avx2(a.data(), w.data(), out.data(), M, K, N);
@@ -190,10 +197,11 @@ int main() {
                 double worst = 0.0;
                 for (int m = 0; m < M; ++m)
                     for (int n = 0; n < N; ++n) {
-                        const double ref = ref_row_dot(
-                            w.data() + static_cast<size_t>(n) * blocks_per_row * BS,
-                            a.data() + static_cast<size_t>(m) * K, K);
-                        worst = std::max(worst, std::fabs(out[static_cast<size_t>(m) * N + n] - ref));
+                        const double ref =
+                            ref_row_dot(w.data() + static_cast<size_t>(n) * blocks_per_row * BS,
+                                        a.data() + static_cast<size_t>(m) * K, K);
+                        worst =
+                            std::max(worst, std::fabs(out[static_cast<size_t>(m) * N + n] - ref));
                     }
                 char buf[160];
                 std::snprintf(buf, sizeof(buf),
@@ -221,12 +229,14 @@ int main() {
                     const uint8_t* blk = rep + static_cast<size_t>(n * bpr + bi) * 66;
                     for (int j = 0; j < 256; ++j) {
                         const int code = static_cast<int>((blk[j >> 2] >> (2 * (j & 3))) & 3);
-                        if (code != ref_trit_at(src, j) + 1) ++bad;
+                        if (code != ref_trit_at(src, j) + 1)
+                            ++bad;
                     }
                     uint16_t d_rep, d_src;
                     std::memcpy(&d_rep, blk + 64, sizeof(d_rep));
                     std::memcpy(&d_src, src + 52, sizeof(d_src));
-                    if (d_rep != d_src) ++bad;
+                    if (d_rep != d_src)
+                        ++bad;
                 }
             char buf[128];
             std::snprintf(buf, sizeof(buf), "repack codes match reference trits (%ld mismatches)",
@@ -246,7 +256,8 @@ int main() {
                 continue;
             }
             std::vector<float> a(static_cast<size_t>(M) * K);
-            for (auto& v : a) v = next_float();
+            for (auto& v : a)
+                v = next_float();
             std::vector<float> out(static_cast<size_t>(M) * N, 0.0f);
             forge::cpu::gemv_tq1_0_2bit_transB_avx2(a.data(), rep, out.data(), M, K, N);
 
@@ -254,9 +265,8 @@ int main() {
             double worst = 0.0;
             for (int m = 0; m < M; ++m)
                 for (int n = 0; n < N; ++n) {
-                    const double ref = ref_row_dot_q8(
-                        w.data() + static_cast<size_t>(n) * bpr * 54,
-                        a.data() + static_cast<size_t>(m) * K, K);
+                    const double ref = ref_row_dot_q8(w.data() + static_cast<size_t>(n) * bpr * 54,
+                                                      a.data() + static_cast<size_t>(m) * K, K);
                     worst = std::max(worst, std::fabs(out[static_cast<size_t>(m) * N + n] - ref));
                 }
             char buf[160];
@@ -270,17 +280,19 @@ int main() {
     // ---- 4. matmul_transB dispatch parity (and the env fallbacks) ----
     const bool repack_active = std::getenv("FORGE_NO_TQ1_REPACK") == nullptr &&
                                std::getenv("FORGE_NO_TQ1_FUSED") == nullptr;
-    std::printf("  dispatch path: %s\n", repack_active ? "2-bit repack + int8" : "FP32 fused/generic");
+    std::printf("  dispatch path: %s\n",
+                repack_active ? "2-bit repack + int8" : "FP32 fused/generic");
     for (int M : {1, 4}) {
         constexpr int N = 7, K = 2048;
         const std::vector<uint8_t> w = make_weights(N, K);
         std::vector<float> a(static_cast<size_t>(M) * K);
-        for (auto& v : a) v = next_float();
+        for (auto& v : a)
+            v = next_float();
 
-        auto w_t = std::make_shared<forge::Tensor>(forge::DataType::TQ1_0,
-                                                   std::vector<int64_t>{N, K}, forge::DeviceType::CPU);
-        auto a_t = std::make_shared<forge::Tensor>(forge::DataType::FP32,
-                                                   std::vector<int64_t>{M, K}, forge::DeviceType::CPU);
+        auto w_t = std::make_shared<forge::Tensor>(
+            forge::DataType::TQ1_0, std::vector<int64_t>{N, K}, forge::DeviceType::CPU);
+        auto a_t = std::make_shared<forge::Tensor>(
+            forge::DataType::FP32, std::vector<int64_t>{M, K}, forge::DeviceType::CPU);
         std::memcpy(w_t->data(), w.data(), w.size());
         std::memcpy(a_t->data(), a.data(), a.size() * sizeof(float));
 
@@ -299,9 +311,8 @@ int main() {
                 worst = std::max(worst, std::fabs(out[static_cast<size_t>(m) * N + n] - ref));
             }
         char buf[176];
-        std::snprintf(buf, sizeof(buf),
-                      "matmul_transB M=%d matches %s reference (max |err| %.2e)", M,
-                      repack_active ? "q8" : "fp32", worst);
+        std::snprintf(buf, sizeof(buf), "matmul_transB M=%d matches %s reference (max |err| %.2e)",
+                      M, repack_active ? "q8" : "fp32", worst);
         check(worst < 1e-4, buf);
     }
 

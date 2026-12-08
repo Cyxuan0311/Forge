@@ -259,8 +259,7 @@ void check_cuda_graph_bf16_capture(int M, int K, int N, std::mt19937& g) {
     forge::CudaGraphRunner runner;
     runner.set_enabled(true);
     // C: capture the full chain on the capture stream.
-    bool captured = runner.try_replay_or_capture(
-        *graph, [&]() { graph->execute(cs); }, cs);
+    bool captured = runner.try_replay_or_capture(*graph, [&]() { graph->execute(cs); }, cs);
     cudaStreamSynchronize(cs);
     size_t allocs_after = forge::cuda_mem::alloc_count();
     size_t hits_after = forge::cuda_mem::hit_count();
@@ -272,8 +271,7 @@ void check_cuda_graph_bf16_capture(int M, int K, int N, std::mt19937& g) {
     CHECK(codesC == codesA);
 
     // D: replay on the same stream — must match capture bitwise.
-    bool replayed = runner.try_replay_or_capture(
-        *graph, [&]() { graph->execute(cs); }, cs);
+    bool replayed = runner.try_replay_or_capture(*graph, [&]() { graph->execute(cs); }, cs);
     cudaStreamSynchronize(cs);
     CHECK(replayed);
     auto codesD = to_host_u16(graph->last_output());

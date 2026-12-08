@@ -35,7 +35,8 @@ Zonos3Config Zonos3Config::from(GgufModel& gguf) {
     c.expert_used_count = i("expert_used_count", c.expert_used_count);
     c.expert_ff_length = i("expert_feed_forward_length", c.expert_ff_length);
     c.moe_latent_size = i("moe_latent_size", c.moe_latent_size);
-    if (c.full_attn_interval <= 0) c.full_attn_interval = 4;
+    if (c.full_attn_interval <= 0)
+        c.full_attn_interval = 4;
     return c;
 }
 

@@ -12,7 +12,9 @@ namespace forge {
 // SpeculativeStats
 // =========================================================================
 
-void SpeculativeStats::reset() { *this = SpeculativeStats{}; }
+void SpeculativeStats::reset() {
+    *this = SpeculativeStats{};
+}
 
 double SpeculativeStats::acceptance_rate() const {
     return n_draft_tokens > 0
@@ -27,7 +29,8 @@ double SpeculativeStats::tokens_per_step() const {
 }
 
 void SpeculativeStats::record_truth_rank(int rank, double prob) {
-    if (!probe_ranks || rank < 0) return;
+    if (!probe_ranks || rank < 0)
+        return;
     const int b = rank >= 5 ? 5 : rank;
     ++n_rank_hist[b];
     rank_prob_sum += prob;
@@ -35,7 +38,8 @@ void SpeculativeStats::record_truth_rank(int rank, double prob) {
 }
 
 double SpeculativeStats::acceptance_at(int pos) const {
-    if (pos < 0 || pos >= kMaxTrackedPos || n_proposed[pos] == 0) return -1.0;
+    if (pos < 0 || pos >= kMaxTrackedPos || n_proposed[pos] == 0)
+        return -1.0;
     return static_cast<double>(n_accepted_at[pos]) / static_cast<double>(n_proposed[pos]);
 }
 
@@ -79,27 +83,34 @@ std::vector<int32_t> NgramDraftProvider::draft(int32_t last_token, int n_draft) 
     (void)last_token;
     std::vector<int32_t> result;
     const int len = static_cast<int>(history_.size());
-    if (len < ngram_min_ || n_draft <= 0) return result;
+    if (len < ngram_min_ || n_draft <= 0)
+        return result;
 
     const int max_L = std::min(ngram_n_, len);
     for (int L = max_L; L >= ngram_min_; --L) {
         uint64_t h = hash_window(history_.data() + len - L, L);
         auto it = index_.find(h);
-        if (it == index_.end()) continue;
+        if (it == index_.end())
+            continue;
         // Verify hash hit to guard against rare collision
         const auto& positions = it->second;
         for (auto p = positions.rbegin(); p != positions.rend(); ++p) {
             const int s = *p;
-            if (s + L > len - 1) continue;
+            if (s + L > len - 1)
+                continue;
             // Collision check: full memcmp on candidate key
             bool eq = true;
             const int32_t* cand = history_.data() + s;
             const int32_t* suffix = history_.data() + len - L;
-            for (int k = 0; k < L; ++k) if (cand[k] != suffix[k]) { eq = false; break; }
-            if (!eq) continue;
+            for (int k = 0; k < L; ++k)
+                if (cand[k] != suffix[k]) {
+                    eq = false;
+                    break;
+                }
+            if (!eq)
+                continue;
             const int avail = std::min(n_draft, len - s - L);
-            result.assign(history_.begin() + s + L,
-                          history_.begin() + s + L + avail);
+            result.assign(history_.begin() + s + L, history_.begin() + s + L + avail);
             return result;
         }
     }
@@ -108,7 +119,8 @@ std::vector<int32_t> NgramDraftProvider::draft(int32_t last_token, int n_draft) 
 }
 
 void NgramDraftProvider::accept(const std::vector<int32_t>& tokens) {
-    if (tokens.empty()) return;
+    if (tokens.empty())
+        return;
     const int old_len = static_cast<int>(history_.size());
     history_.insert(history_.end(), tokens.begin(), tokens.end());
     index_range(old_len, static_cast<int>(history_.size()));
@@ -172,7 +184,8 @@ void NgramModProvider::begin(const std::vector<int32_t>& prompt) {
     for (; i_last_ < limit; ++i_last_) {
         uint64_t h = lcg_hash(history_.data() + i_last_, n_match_) % pool.table.size();
         int32_t nxt = history_[i_last_ + n_match_];
-        if (pool.table[h] == -1) ++pool.used;
+        if (pool.table[h] == -1)
+            ++pool.used;
         pool.table[h] = nxt;
     }
 }
@@ -191,15 +204,17 @@ std::vector<int32_t> NgramModProvider::draft(int32_t last_token, int n_draft) {
             // (history_.size() is confirmed only, so safe)
             uint64_t h = lcg_hash(history_.data() + i_last_, n_match_) % pool.table.size();
             int32_t nxt = history_[i_last_ + n_match_];
-            if (pool.table[h] == -1) ++pool.used;
+            if (pool.table[h] == -1)
+                ++pool.used;
             pool.table[h] = nxt;
         }
     }
 
     const int len = static_cast<int>(history_.size());
-    if (len < n_match_ || n_draft <= 0) return {};
+    if (len < n_match_ || n_draft <= 0)
+        return {};
 
-    int want = std::min({n_draft, n_max_, static_cast<int>(history_.size())}); // bounded
+    int want = std::min({n_draft, n_max_, static_cast<int>(history_.size())});  // bounded
     // Iteratively pull from pool
     std::vector<int32_t> result;
     result.reserve(want);
@@ -216,7 +231,8 @@ std::vector<int32_t> NgramModProvider::draft(int32_t last_token, int n_draft) {
             std::lock_guard<std::mutex> lk(pool.mutex);
             h = lcg_hash(work.data() + work.size() - n_match_, n_match_) % pool.table.size();
             int32_t nxt = pool.table[h];
-            if (nxt == -1) break;
+            if (nxt == -1)
+                break;
             result.push_back(nxt);
             work.push_back(nxt);
         }
@@ -229,17 +245,21 @@ std::vector<int32_t> NgramModProvider::draft(int32_t last_token, int n_draft) {
 }
 
 void NgramModProvider::accept(const std::vector<int32_t>& tokens) {
-    if (tokens.empty()) return;
+    if (tokens.empty())
+        return;
     // Update low-accept heuristic: f = n_accepted / n_draft_last
     // llama.cpp triggers reset after 5 consecutive <0.25 rounds (shared pool!)
     if (n_draft_last_ > 0) {
         double f = static_cast<double>(tokens.size()) / static_cast<double>(n_draft_last_);
         // For mod, tokens == accepted+resampled/bonus (up to n_draft_last+1)
         // Approximate acceptance as min(tokens.size(), n_draft_last)/n_draft_last
-        double acc = std::min(static_cast<int>(tokens.size()), n_draft_last_) / static_cast<double>(n_draft_last_);
+        double acc = std::min(static_cast<int>(tokens.size()), n_draft_last_) /
+                     static_cast<double>(n_draft_last_);
         (void)f;
-        if (acc < 0.25) ++n_low_streak_;
-        else n_low_streak_ = 0;
+        if (acc < 0.25)
+            ++n_low_streak_;
+        else
+            n_low_streak_ = 0;
         if (n_low_streak_ >= 5) {
             auto& pool = shared_pool();
             std::lock_guard<std::mutex> lk(pool.mutex);
@@ -263,10 +283,9 @@ void NgramModProvider::reset() {
 // verify_draft_tokens -- resample-consistency verification
 // =========================================================================
 
-SpecVerifyResult verify_draft_tokens(
-    const float* logits_all, int vocab_size,
-    const std::vector<int32_t>& draft_tokens,
-    Sampler& sampler, const SpeculativeConfig& config) {
+SpecVerifyResult verify_draft_tokens(const float* logits_all, int vocab_size,
+                                     const std::vector<int32_t>& draft_tokens, Sampler& sampler,
+                                     const SpeculativeConfig& config) {
     (void)config;
 
     SpecVerifyResult result;
@@ -294,20 +313,23 @@ SpecVerifyResult verify_draft_tokens(
     // mass at it. Diagnostic only; skipped unless the caller asked (env-gated at
     // the call site) so the normal path keeps no extra work.
     auto rank_and_prob = [&](int row, int32_t tok) {
-        if (tok < 0 || tok >= vocab_size) return;
+        if (tok < 0 || tok >= vocab_size)
+            return;
         const float* row_logits =
             logits_all + static_cast<size_t>(row) * static_cast<size_t>(vocab_size);
         int rank = 0;
         float max_l = row_logits[0], t_l = row_logits[tok];
         for (int v = 0; v < vocab_size; ++v) {
             max_l = std::max(max_l, row_logits[v]);
-            if (row_logits[v] > t_l) ++rank;
+            if (row_logits[v] > t_l)
+                ++rank;
         }
         double sum = 0.0, hit = 0.0;
         for (int v = 0; v < vocab_size; ++v) {
             const double e = std::exp(static_cast<double>(row_logits[v]) - max_l);
             sum += e;
-            if (v == tok) hit = e;
+            if (v == tok)
+                hit = e;
         }
         draft_rank_probe_ = rank;
         draft_prob_probe_ = sum > 0.0 ? hit / sum : 0.0;

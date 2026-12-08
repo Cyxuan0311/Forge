@@ -59,8 +59,7 @@ std::unique_ptr<InferenceContext> make_context(Model& model, const ContextParams
         // 全量分配毫无意义: 27B 目标场景实测 3GB 匿名内存挤占权重页缓存,
         // 整机 swap 颠簸。上限 8192 (约 328MB @fp32) 覆盖绝大多数 CLI 场景;
         // 超长上下文场景需另行放宽。
-        transformer->set_kv_cache_max_seq_len(
-            std::min(8192, model.config().max_seq_len));
+        transformer->set_kv_cache_max_seq_len(std::min(8192, model.config().max_seq_len));
     }
     ctx->set_engine(std::move(engine));
     return ctx;
@@ -125,8 +124,8 @@ struct DFlashDraftProvider::Impl {
 
     // DSpark tuning (vLLM apply_bias_gathered + adaptive verification). Defaults
     // come from the drafter GGUF (ModelConfig); the CLI overrides when >= 0.
-    int dspark_top_k_ = 0;                 // 0 = full-vocab markov bias
-    float dspark_conf_threshold_ = 0.5f;   // confidence truncation threshold
+    int dspark_top_k_ = 0;                // 0 = full-vocab markov bias
+    float dspark_conf_threshold_ = 0.5f;  // confidence truncation threshold
 
     int64_t committed_len = 0;
     std::vector<int32_t> committed_ids;
@@ -212,10 +211,11 @@ struct DFlashDraftProvider::Impl {
                 }
             }
             if (host_bytes > kNegligibleBytes) {
-                LOG_WARN("DFlashDraftProvider: drafter '" + model_path + "' has weight volume "
-                         "in host memory: " + std::to_string(host_bytes / (1024 * 1024)) +
-                         " MB across " + std::to_string(on_host) + " of " +
-                         std::to_string(on_host + on_device) +
+                LOG_WARN("DFlashDraftProvider: drafter '" + model_path +
+                         "' has weight volume "
+                         "in host memory: " +
+                         std::to_string(host_bytes / (1024 * 1024)) + " MB across " +
+                         std::to_string(on_host) + " of " + std::to_string(on_host + on_device) +
                          " tensors. Those are re-read every draft round, so this costs PCIe "
                          "bandwidth. Pass --spec-draft-ngl to place them on the GPU.");
             }
@@ -224,8 +224,8 @@ struct DFlashDraftProvider::Impl {
         // DSpark tuning: the CLI flags (SpeculativeConfig) override the GGUF-derived
         // defaults parsed into ModelConfig. "<0 = not set" is what makes an
         // explicit 0 meaningful (0 top-k = full vocab, 0 conf = truncation off).
-        dspark_top_k_ = spec.dspark_top_k >= 0 ? spec.dspark_top_k
-                                              : model.config().dspark_markov_top_k;
+        dspark_top_k_ =
+            spec.dspark_top_k >= 0 ? spec.dspark_top_k : model.config().dspark_markov_top_k;
         // Neither the CLI nor the checkpoint asked for a top-k, so default to a
         // truncated one instead of the full vocabulary.
         //
@@ -246,17 +246,16 @@ struct DFlashDraftProvider::Impl {
         // Pass --spec-dspark-topk 0 to force the full-vocabulary path.
         if (spec.dspark_top_k < 0 && dspark_top_k_ <= 0)
             dspark_top_k_ = kDefaultDSParkTopK;
-        dspark_conf_threshold_ =
-            spec.dspark_conf_threshold >= 0.0f ? spec.dspark_conf_threshold
-                                              : model.config().dspark_confidence_threshold;
+        dspark_conf_threshold_ = spec.dspark_conf_threshold >= 0.0f
+                                     ? spec.dspark_conf_threshold
+                                     : model.config().dspark_confidence_threshold;
 
         // Encoder input layers: the drafter's own target_layers, overridden by
         // --spec-draft-target-layers. The executor reads this list to know which
         // target layers to capture during the verify forward.
         capture_layers = model.config().target_layers;
         if (!spec.draft_target_layers.empty()) {
-            capture_layers.assign(spec.draft_target_layers.begin(),
-                                  spec.draft_target_layers.end());
+            capture_layers.assign(spec.draft_target_layers.begin(), spec.draft_target_layers.end());
         }
 
         // MASK token id resolution chain (mirrors vLLM get_parallel_drafting_token_id):
@@ -329,9 +328,10 @@ struct DFlashDraftProvider::Impl {
         // row math was sized for the wrong layout, and draft() read past the
         // returned logits. Follow the checkpoint and warn on the disagreement.
         if (model.config().sample_from_anchor && !is_dspark) {
-            LOG_WARN("DFlashDraftProvider: drafter sets sample_from_anchor but "
-                     "--spec-draft-arch said dflash; using the checkpoint's DSpark "
-                     "layout (pass --spec-draft-arch dspark to silence this)");
+            LOG_WARN(
+                "DFlashDraftProvider: drafter sets sample_from_anchor but "
+                "--spec-draft-arch said dflash; using the checkpoint's DSpark "
+                "layout (pass --spec-draft-arch dspark to silence this)");
             is_dspark = true;
         }
         if (is_dspark) {
@@ -351,9 +351,10 @@ struct DFlashDraftProvider::Impl {
         LOG_INFO(std::string("DFlashDraftProvider: ready (") + (is_dspark ? "dspark" : "dflash") +
                  ") n_spec=" + std::to_string(n_spec) + " (incremental context KV)");
         if (capture_layers.empty()) {
-            LOG_WARN("DFlashDraftProvider: no encoder target_layers resolved from the drafter "
-                     "GGUF; the target will be re-forwarded every round to extract hiddens. "
-                     "Pass --spec-draft-target-layers LIST to avoid it.");
+            LOG_WARN(
+                "DFlashDraftProvider: no encoder target_layers resolved from the drafter "
+                "GGUF; the target will be re-forwarded every round to extract hiddens. "
+                "Pass --spec-draft-target-layers LIST to avoid it.");
         } else {
             std::string joined;
             for (int l : capture_layers) {
@@ -361,8 +362,10 @@ struct DFlashDraftProvider::Impl {
                     joined += ",";
                 joined += std::to_string(l);
             }
-            LOG_INFO("DFlashDraftProvider: reusing target hidden states from the verify "
-                     "forward (target_layers=" + joined + ")");
+            LOG_INFO(
+                "DFlashDraftProvider: reusing target hidden states from the verify "
+                "forward (target_layers=" +
+                joined + ")");
         }
     }
 
@@ -384,8 +387,7 @@ struct DFlashDraftProvider::Impl {
 
 DFlashDraftProvider::DFlashDraftProvider(const SpeculativeConfig& spec, InferenceContext& ctx,
                                          InferenceEngine& target, int target_vocab)
-    : impl_(nullptr),
-      is_dspark_(spec.draft_arch == "dspark") {
+    : impl_(nullptr), is_dspark_(spec.draft_arch == "dspark") {
     impl_ = std::make_unique<Impl>(spec, ctx, target, target_vocab);
 }
 
@@ -473,8 +475,8 @@ std::vector<int32_t> DFlashDraftProvider::draft(int32_t last_token, int n_draft)
     //     stale MASK rows visible (see the rollback note in DflashEngine::decode),
     //     and a wider one is not what the weights saw.
     if (query_len < 2) {
-        LOG_WARN("DFlashDraftProvider: computed query block width " +
-                 std::to_string(query_len) + " < 2; skipping draft");
+        LOG_WARN("DFlashDraftProvider: computed query block width " + std::to_string(query_len) +
+                 " < 2; skipping draft");
         return result;
     }
 
@@ -512,8 +514,9 @@ std::vector<int32_t> DFlashDraftProvider::draft(int32_t last_token, int n_draft)
             }
             if (!impl_->saw_handoff_ && !impl_->warned_replay_) {
                 impl_->warned_replay_ = true;
-                LOG_WARN("DFlashDraftProvider: target hidden handoff unavailable -- falling back "
-                         "to re-forwarding the delta through the target (much slower).");
+                LOG_WARN(
+                    "DFlashDraftProvider: target hidden handoff unavailable -- falling back "
+                    "to re-forwarding the delta through the target (much slower).");
             }
             impl_->clear_verify_hiddens();
         }
@@ -559,10 +562,10 @@ std::vector<int32_t> DFlashDraftProvider::draft(int32_t last_token, int n_draft)
         TensorPtr lattice = impl_->engine->dflash2_lattice();
         if (!lattice || lattice->ndim() < 2)
             return result;  // block too short / lattice unavailable → no draft
-        result = dflash2_lattice_walk(static_cast<const float*>(lattice->data()),
-                                      lattice->shape()[1],
-                                      impl_->model.config().dflash_selector_top_k,
-                                      static_cast<int>(lattice->shape()[0]), impl_->p_min);
+        result =
+            dflash2_lattice_walk(static_cast<const float*>(lattice->data()), lattice->shape()[1],
+                                 impl_->model.config().dflash_selector_top_k,
+                                 static_cast<int>(lattice->shape()[0]), impl_->p_min);
         if (static_cast<int>(result.size()) > n)
             result.resize(n);
         return result;
@@ -610,16 +613,18 @@ std::vector<int32_t> DFlashDraftProvider::draft(int32_t last_token, int n_draft)
                     hidden_rows.push_back(hidden_data + static_cast<int64_t>(j + 1) * hidden_dim);
             }
         }
-        TensorPtr cw = impl_->engine->has_confidence_head() ? impl_->engine->conf_proj_weight() : nullptr;
-        TensorPtr cb = impl_->engine->has_confidence_head() ? impl_->engine->conf_proj_bias() : nullptr;
+        TensorPtr cw =
+            impl_->engine->has_confidence_head() ? impl_->engine->conf_proj_weight() : nullptr;
+        TensorPtr cb =
+            impl_->engine->has_confidence_head() ? impl_->engine->conf_proj_bias() : nullptr;
         const float* cwp = cw ? static_cast<const float*>(cw->data()) : nullptr;
         const float* cbp = cb ? static_cast<const float*>(cb->data()) : nullptr;
         {
             PERF_SCOPE("dspark/markov_sample");
-            result = dspark_sequential_sample(
-                rows, vocab, hidden_rows, hidden_dim, mep, md, mbp, idp, last_token,
-                static_cast<int>(rows.size()), impl_->dspark_top_k_, cwp, cbp,
-                impl_->dspark_conf_threshold_);
+            result = dspark_sequential_sample(rows, vocab, hidden_rows, hidden_dim, mep, md, mbp,
+                                              idp, last_token, static_cast<int>(rows.size()),
+                                              impl_->dspark_top_k_, cwp, cbp,
+                                              impl_->dspark_conf_threshold_);
         }
         // p_min confidence gate still applies: drop the tail if the first markov
         // position is below threshold (rare for DSPark, kept for parity).

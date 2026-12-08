@@ -24,8 +24,9 @@ enum class OpType : uint32_t {
     SILU,
     GELU,
     GELU_TANH,
-    GELU_MUL,     // out[i] = gelu(gate[i]) * up[i] (exact-erf); contiguous up
-    GELU_MUL_PER_LAYER,  // out[s][d] = gelu(gate[s][d]) * ple[(ro+s)*n_per*n_layer + layer*d + d]; Gemma4 per-layer emb gate (strided ple, device row-offset)
+    GELU_MUL,            // out[i] = gelu(gate[i]) * up[i] (exact-erf); contiguous up
+    GELU_MUL_PER_LAYER,  // out[s][d] = gelu(gate[s][d]) * ple[(ro+s)*n_per*n_layer + layer*d + d];
+                         // Gemma4 per-layer emb gate (strided ple, device row-offset)
     RELU,
     NEG,
     SQR,
@@ -65,16 +66,16 @@ enum class OpType : uint32_t {
 
     // Position encoding
     ROPE,
-    ROPE_MROPE,  // multi-segment MRoPE (Qwen3-VL): head_dim split into t/h/w sections
-    ROPE_LFM3,   // LFM3 proportional RoPE: Gemma4 kernel math (q_scale 1.0) with an
-                 // optional per-dim freq-factor divisor (rope_freqs); nullptr => full
-                 // rotation (used by SWA layers with rope_theta_swa).
-    ROPE_GEMMA4, // Gemma4 proportional RoPE: same kernel math as ROPE_LFM3 but the
-                 // Q side gets the sqrt(head_dim) prescale (K side 1.0), which LFM3
-                 // deliberately does not apply. Single-sided (is_q in params[0]).
-    ROPE_PARTIAL, // Spark-X2.5 split-half partial RoPE: rotate dims [0,n_rot) as
-                  // split-half pairs, pass [n_rot,head_dim); n_rot/theta baked per
-                  // layer; single-sided (num_heads in params[0] selects q or k).
+    ROPE_MROPE,    // multi-segment MRoPE (Qwen3-VL): head_dim split into t/h/w sections
+    ROPE_LFM3,     // LFM3 proportional RoPE: Gemma4 kernel math (q_scale 1.0) with an
+                   // optional per-dim freq-factor divisor (rope_freqs); nullptr => full
+                   // rotation (used by SWA layers with rope_theta_swa).
+    ROPE_GEMMA4,   // Gemma4 proportional RoPE: same kernel math as ROPE_LFM3 but the
+                   // Q side gets the sqrt(head_dim) prescale (K side 1.0), which LFM3
+                   // deliberately does not apply. Single-sided (is_q in params[0]).
+    ROPE_PARTIAL,  // Spark-X2.5 split-half partial RoPE: rotate dims [0,n_rot) as
+                   // split-half pairs, pass [n_rot,head_dim); n_rot/theta baked per
+                   // layer; single-sided (num_heads in params[0] selects q or k).
 
     // Embedding
     EMBEDDING,
@@ -92,7 +93,7 @@ enum class OpType : uint32_t {
     CPY_V,
     GET_K,
     GET_V,
-    RING_GATHER,   // ring-buffer store -> logical order [window, kv_dim] (SWA)
+    RING_GATHER,  // ring-buffer store -> logical order [window, kv_dim] (SWA)
 
     // Shared-x GEMV quantization (effect-only node: fills the SharedXSlot the
     // following q/k/v GEMVs consume via gemv_take_x_q8; dst is unused)
@@ -105,10 +106,10 @@ enum class OpType : uint32_t {
 
     // Qwen3.5 full-attention primitives (typed alternatives to the monolithic
     // full_attn closure so decode graphs stay capture-eligible)
-    SPLIT_Q,       // inputs{q_full [M, 2*q_dim]} -> q [M, q_dim] (per-head first half)
-    SPLIT_Q_GATE,  // inputs{q_full [M, 2*q_dim]} -> gate [M, q_dim] (per-head second half)
-    QK_NORM,       // inputs{x [M*heads, head_dim], w} -> per-head RMS norm, shape preserved
-    SIGMOID_MUL,   // inputs{gate, x} -> x * sigmoid(gate), shape of x (element-wise)
+    SPLIT_Q,           // inputs{q_full [M, 2*q_dim]} -> q [M, q_dim] (per-head first half)
+    SPLIT_Q_GATE,      // inputs{q_full [M, 2*q_dim]} -> gate [M, q_dim] (per-head second half)
+    QK_NORM,           // inputs{x [M*heads, head_dim], w} -> per-head RMS norm, shape preserved
+    SIGMOID_MUL,       // inputs{gate, x} -> x * sigmoid(gate), shape of x (element-wise)
     SIGMOID_MUL_HEAD,  // LFM3 per-head gate: inputs{gate [M,n_head], x [M,n_head*head_dim]}
                        // -> x[s,h*head_dim+d] *= sigmoid(gate[s,h]); shape of x.
 

@@ -59,7 +59,7 @@ public:
     // For prefill, each sequence's last-token logits are extracted.
     // Returns one token per sequence that requested logits.
     std::vector<BatchSampleResult> sample_batch(const TensorPtr& logits_batch,
-                                                 const InferenceBatch& batch);
+                                                const InferenceBatch& batch);
 
     void set_config(const SamplerConfig& config);
     const SamplerConfig& config() const;

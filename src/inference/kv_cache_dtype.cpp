@@ -27,7 +27,8 @@ constexpr std::array<DTypeEntry, 7> kEntries = {{
 
 const DTypeEntry* find(KVCacheDType dt) {
     for (const auto& e : kEntries) {
-        if (e.dt == dt) return &e;
+        if (e.dt == dt)
+            return &e;
     }
     return nullptr;
 }
@@ -42,26 +43,37 @@ bool is_quantized(KVCacheDType dt) {
 // for those, storing K and V at different widths is meaningless, and llama.cpp
 // rejects the combination outright (llama-context.cpp:3754-3757).
 bool v_shares_k_tensor(const std::string& arch) {
-    return arch == "minicpm" || arch == "deepseek2" || arch == "deepseek3" ||
-           arch == "deepseek4" || arch == "kimi" || arch == "gemma4" || arch == "gemma3";
+    return arch == "minicpm" || arch == "deepseek2" || arch == "deepseek3" || arch == "deepseek4" ||
+           arch == "kimi" || arch == "gemma4" || arch == "gemma3";
 }
 
 }  // namespace
 
-int kv_cache_dtype_block_size(KVCacheDType dt) { return find(dt) ? find(dt)->block : 1; }
+int kv_cache_dtype_block_size(KVCacheDType dt) {
+    return find(dt) ? find(dt)->block : 1;
+}
 
 size_t kv_cache_dtype_block_nbytes(KVCacheDType dt, int64_t n) {
     const int b = kv_cache_dtype_block_size(dt);
-    if (b <= 1) return static_cast<size_t>(n) * (dt == KVCacheDType::FP32 ? 4 : 2);
+    if (b <= 1)
+        return static_cast<size_t>(n) * (dt == KVCacheDType::FP32 ? 4 : 2);
     const int64_t blocks = (n + b - 1) / b;
     // Per-block payload: q8_0 = 4-byte scale + 32 bytes; q4_0 = 4 + 16;
     // q4_k = 144 for 256 elements. Matches KVCache::block_nbytes.
     size_t per_block = 0;
     switch (dt) {
-    case KVCacheDType::Q8_0: per_block = 34; break;
-    case KVCacheDType::Q4_0: per_block = 18; break;
-    case KVCacheDType::Q4_K: per_block = 144; break;
-    default: per_block = 0; break;
+    case KVCacheDType::Q8_0:
+        per_block = 34;
+        break;
+    case KVCacheDType::Q4_0:
+        per_block = 18;
+        break;
+    case KVCacheDType::Q4_K:
+        per_block = 144;
+        break;
+    default:
+        per_block = 0;
+        break;
     }
     return static_cast<size_t>(blocks) * per_block;
 }
@@ -74,7 +86,8 @@ const char* kv_cache_dtype_name(KVCacheDType dt) {
 std::string kv_cache_dtype_allowed_values() {
     std::string s;
     for (size_t i = 0; i < kEntries.size(); ++i) {
-        if (i) s += ", ";
+        if (i)
+            s += ", ";
         s += kEntries[i].name;
     }
     return s;
@@ -83,26 +96,27 @@ std::string kv_cache_dtype_allowed_values() {
 bool parse_kv_cache_dtype(const std::string& name, KVCacheDType* out, std::string* err) {
     for (const auto& e : kEntries) {
         if (name == e.name) {
-            if (out) *out = e.dt;
+            if (out)
+                *out = e.dt;
             return true;
         }
     }
     if (err) {
-        *err = "unsupported KV cache type '" + name + "'; supported: " +
-               kv_cache_dtype_allowed_values();
+        *err = "unsupported KV cache type '" + name +
+               "'; supported: " + kv_cache_dtype_allowed_values();
     }
     return false;
 }
 
 KVCacheTypeValidation validate_kv_cache_types(const KVCacheTypeConfig& cfg, int head_dim_k,
-                                             int head_dim_v, const std::string& arch) {
+                                              int head_dim_v, const std::string& arch) {
     KVCacheTypeValidation r;
 
     if (cfg.type_k != cfg.type_v && v_shares_k_tensor(arch)) {
         r.ok = false;
         r.error = std::string(arch) +
-                 " stores V inside the K tensor, so K and V cache types must match (got " +
-                 kv_cache_dtype_name(cfg.type_k) + " / " + kv_cache_dtype_name(cfg.type_v) + ")";
+                  " stores V inside the K tensor, so K and V cache types must match (got " +
+                  kv_cache_dtype_name(cfg.type_k) + " / " + kv_cache_dtype_name(cfg.type_v) + ")";
         return r;
     }
 
@@ -112,7 +126,8 @@ KVCacheTypeValidation validate_kv_cache_types(const KVCacheTypeConfig& cfg, int 
     // index per head (cuda_fused_attn.cu: head_byte_offset = kv_h * blocks_per_head).
     const auto check = [&](KVCacheDType dt, int head_dim, const char* which) {
         const int b = kv_cache_dtype_block_size(dt);
-        if (b <= 1) return;
+        if (b <= 1)
+            return;
         if (head_dim > 0 && head_dim % b != 0) {
             r.ok = false;
             r.error = std::string("KV cache type ") + kv_cache_dtype_name(dt) + " for " + which +
@@ -121,9 +136,11 @@ KVCacheTypeValidation validate_kv_cache_types(const KVCacheTypeConfig& cfg, int 
         }
     };
     check(cfg.type_k, head_dim_k, "K");
-    if (r.ok) check(cfg.type_v, head_dim_v, "V");
+    if (r.ok)
+        check(cfg.type_v, head_dim_v, "V");
 
-    if (!r.ok) return r;
+    if (!r.ok)
+        return r;
 
     // Policy note, not an error. At equal bit width, quantising K costs more
     // quality than quantising V: K feeds softmax(Q.K/sqrt(d)) where the error is

@@ -18,8 +18,7 @@ constexpr float kNegInf = -std::numeric_limits<float>::infinity();
 
 }  // namespace
 
-IndexTtsSampler::IndexTtsSampler(const IndexTtsSamplerParams& params)
-    : p_(params) {
+IndexTtsSampler::IndexTtsSampler(const IndexTtsSamplerParams& params) : p_(params) {
     std::mt19937_64 rng(p_.seed);
     rng_state_ = rng();
 }
@@ -35,15 +34,16 @@ float IndexTtsSampler::next_uniform() {
 }
 
 void IndexTtsSampler::repetition_penalty(std::vector<float>& scores,
-                                         const std::vector<int64_t>& history,
-                                         float p) {
-    if (p == 1.0f) return;
+                                         const std::vector<int64_t>& history, float p) {
+    if (p == 1.0f)
+        return;
     // Dedupe: the reference gathers per-occurrence then scatters, so each
     // unique id is penalized exactly once even if it repeats in history.
     std::vector<char> seen(scores.size(), 0);
     for (int64_t id : history) {
         const size_t u = static_cast<size_t>(id);
-        if (seen[u]) continue;
+        if (seen[u])
+            continue;
         seen[u] = 1;
         float& s = scores[u];
         s = s < 0.0f ? s * p : s / p;
@@ -61,7 +61,8 @@ void IndexTtsSampler::typical_filter(std::vector<float>& scores, float mass) {
         denom += std::exp(logp[i]);
     }
     const float log_denom = std::log(denom);
-    for (int64_t i = 0; i < n; ++i) logp[i] -= log_denom;
+    for (int64_t i = 0; i < n; ++i)
+        logp[i] -= log_denom;
     float ent = 0.0f;
     std::vector<float> p(n);
     for (int64_t i = 0; i < n; ++i) {
@@ -81,46 +82,53 @@ void IndexTtsSampler::typical_filter(std::vector<float>& scores, float mass) {
     int64_t count = 0;
     for (int64_t j = 0; j < n; ++j) {
         cum += std::exp(scores[shifted[j].second] - maxv) / denom;
-        if (cum < mass) ++count;
+        if (cum < mass)
+            ++count;
     }
-    const float thr =
-        shifted[static_cast<size_t>(std::min<int64_t>(count, n - 1))].first;
+    const float thr = shifted[static_cast<size_t>(std::min<int64_t>(count, n - 1))].first;
     for (int64_t i = 0; i < n; ++i) {
         const float sh = std::fabs(-logp[i] - ent);
-        if (sh > thr) scores[i] = kNegInf;
+        if (sh > thr)
+            scores[i] = kNegInf;
     }
 }
 
 void IndexTtsSampler::temperature_warp(std::vector<float>& scores, float t) {
-    if (t == 1.0f) return;
-    for (auto& s : scores) s /= t;
+    if (t == 1.0f)
+        return;
+    for (auto& s : scores)
+        s /= t;
 }
 
 void IndexTtsSampler::top_k_filter(std::vector<float>& scores, int k) {
-    if (k <= 0) return;
+    if (k <= 0)
+        return;
     const int64_t n = static_cast<int64_t>(scores.size());
     k = std::min<int64_t>(k, n);
     // k-th largest value (ties kept: strict < comparison, matching
     // logits < topk(...)[..., -1, None])
     std::vector<float> copy(scores);
-    std::nth_element(copy.begin(), copy.begin() + (k - 1), copy.end(),
-                     std::greater<float>());
+    std::nth_element(copy.begin(), copy.begin() + (k - 1), copy.end(), std::greater<float>());
     const float thr = copy[k - 1];
     for (auto& s : scores)
-        if (s < thr) s = kNegInf;
+        if (s < thr)
+            s = kNegInf;
 }
 
 void IndexTtsSampler::top_p_filter(std::vector<float>& scores, float p) {
-    if (p >= 1.0f) return;
+    if (p >= 1.0f)
+        return;
     const int64_t n = static_cast<int64_t>(scores.size());
     // softmax of the original scores
     float maxv = *std::max_element(scores.begin(), scores.end());
     float denom = 0.0f;
-    for (auto s : scores) denom += std::exp(s - maxv);
+    for (auto s : scores)
+        denom += std::exp(s - maxv);
     // ascending sort by value; remove tokens with cumulative prob <= 1-p,
     // keeping the last (highest-value) token
     std::vector<std::pair<float, int64_t>> sorted(n);
-    for (int64_t i = 0; i < n; ++i) sorted[i] = {scores[i], i};
+    for (int64_t i = 0; i < n; ++i)
+        sorted[i] = {scores[i], i};
     std::sort(sorted.begin(), sorted.end());
     float cum = 0.0f;
     std::vector<char> remove(n, 0);
@@ -130,7 +138,8 @@ void IndexTtsSampler::top_p_filter(std::vector<float>& scores, float p) {
     }
     remove[sorted[n - 1].second] = 0;  // keep the last token
     for (int64_t i = 0; i < n; ++i)
-        if (remove[i]) scores[i] = kNegInf;
+        if (remove[i])
+            scores[i] = kNegInf;
 }
 
 void IndexTtsSampler::softmax_inplace(std::vector<float>& scores) {
@@ -140,13 +149,15 @@ void IndexTtsSampler::softmax_inplace(std::vector<float>& scores) {
         s = std::exp(s - maxv);
         denom += s;
     }
-    for (auto& s : scores) s /= denom;
+    for (auto& s : scores)
+        s /= denom;
 }
 
 void IndexTtsSampler::apply_pipeline(std::vector<float>& scores,
                                      const std::vector<int64_t>& history) {
     repetition_penalty(scores, history, p_.repetition_penalty);
-    if (p_.typical_sampling) typical_filter(scores, p_.typical_mass);
+    if (p_.typical_sampling)
+        typical_filter(scores, p_.typical_mass);
     if (p_.do_sample) {
         temperature_warp(scores, p_.temperature);
         top_k_filter(scores, p_.top_k);
@@ -165,7 +176,8 @@ int64_t IndexTtsSampler::sample(const float* scores, int64_t vocab,
         // greedy argmax, first maximal index
         int64_t best = 0;
         for (int64_t i = 1; i < vocab; ++i)
-            if (s[i] > s[best]) best = i;
+            if (s[i] > s[best])
+                best = i;
         return best;
     }
     // multinomial over last_probs_: uniform -> CDF walk
@@ -173,7 +185,8 @@ int64_t IndexTtsSampler::sample(const float* scores, int64_t vocab,
     float cum = 0.0f;
     for (int64_t i = 0; i < vocab; ++i) {
         cum += last_probs_[i];
-        if (u <= cum) return i;
+        if (u <= cum)
+            return i;
     }
     return vocab - 1;
 }

@@ -18,8 +18,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <limits>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -98,12 +98,12 @@ void rand_fp16_matrix(int64_t r, int64_t c, std::mt19937& g, std::vector<uint16_
 }
 
 int failures = 0;
-#define CHECK(cond)                                                       \
-    do {                                                                  \
-        if (!(cond)) {                                                    \
-            std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);   \
-            ++failures;                                                    \
-        }                                                                 \
+#define CHECK(cond)                                                     \
+    do {                                                                \
+        if (!(cond)) {                                                  \
+            std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+            ++failures;                                                 \
+        }                                                               \
     } while (0)
 
 // Compare a native FP16 result (decoded) to the FP32 reference; the only
@@ -139,8 +139,8 @@ void check_native_launch(int M, int K, int N, std::mt19937& g) {
 
     auto c_dev = std::make_shared<Tensor>(DataType::FP16, shape2(M, N), DeviceType::CUDA);
     launch_cublas_gemm_fp16(static_cast<const __half*>(a_dev->data()),
-                                  static_cast<const __half*>(b_dev->data()),
-                                  static_cast<__half*>(c_dev->data()), M, K, N, /*transB=*/true, 0);
+                            static_cast<const __half*>(b_dev->data()),
+                            static_cast<__half*>(c_dev->data()), M, K, N, /*transB=*/true, 0);
 
     auto c_host = std::make_shared<Tensor>(DataType::FP16, shape2(M, N), DeviceType::CPU);
     c_host->copy_from(*c_dev);
@@ -226,11 +226,11 @@ void bench_matmul(int M, int K, int N, int iters) {
 
     for (int i = 0; i < 3; ++i) {
         launch_cublas_gemm_fp16(static_cast<const __half*>(a16->data()),
-                                      static_cast<const __half*>(b16->data()),
-                                      static_cast<__half*>(c16->data()), M, K, N, true);
+                                static_cast<const __half*>(b16->data()),
+                                static_cast<__half*>(c16->data()), M, K, N, true);
         launch_cublas_sgemm(static_cast<const float*>(a32->data()),
-                                  static_cast<const float*>(b32->data()),
-                                  static_cast<float*>(c32->data()), M, K, N, true);
+                            static_cast<const float*>(b32->data()),
+                            static_cast<float*>(c32->data()), M, K, N, true);
     }
     cudaDeviceSynchronize();
 
@@ -241,16 +241,16 @@ void bench_matmul(int M, int K, int N, int iters) {
     cudaEventRecord(es);
     for (int i = 0; i < iters; ++i)
         launch_cublas_gemm_fp16(static_cast<const __half*>(a16->data()),
-                                      static_cast<const __half*>(b16->data()),
-                                      static_cast<__half*>(c16->data()), M, K, N, true);
+                                static_cast<const __half*>(b16->data()),
+                                static_cast<__half*>(c16->data()), M, K, N, true);
     cudaEventRecord(ee);
     cudaEventSynchronize(ee);
     cudaEventElapsedTime(&ms16, es, ee);
     cudaEventRecord(es);
     for (int i = 0; i < iters; ++i)
         launch_cublas_sgemm(static_cast<const float*>(a32->data()),
-                                  static_cast<const float*>(b32->data()),
-                                  static_cast<float*>(c32->data()), M, K, N, true);
+                            static_cast<const float*>(b32->data()),
+                            static_cast<float*>(c32->data()), M, K, N, true);
     cudaEventRecord(ee);
     cudaEventSynchronize(ee);
     cudaEventElapsedTime(&ms32, es, ee);
@@ -260,9 +260,11 @@ void bench_matmul(int M, int K, int N, int iters) {
     // Traffic: A,B read + C written. FP16 => 3 * 2B/elt; FP32 => 3 * 4B/elt.
     const double bytes16 = static_cast<double>(M) * (K + K + N) * 2.0;
     const double bytes32 = static_cast<double>(M) * (K + K + N) * 4.0;
-    std::printf("bench M=%4d K=%d N=%d iters=%d : FP16 %.5f ms/iter %.1f GB/s | FP32 %.5f ms/iter %.1f GB/s\n",
-                M, K, N, iters, ms16 / iters, bytes16 / (ms16 / 1000.0 / iters) / 1e9, ms32 / iters,
-                bytes32 / (ms32 / 1000.0 / iters) / 1e9);
+    std::printf(
+        "bench M=%4d K=%d N=%d iters=%d : FP16 %.5f ms/iter %.1f GB/s | FP32 %.5f ms/iter %.1f "
+        "GB/s\n",
+        M, K, N, iters, ms16 / iters, bytes16 / (ms16 / 1000.0 / iters) / 1e9, ms32 / iters,
+        bytes32 / (ms32 / 1000.0 / iters) / 1e9);
 }
 
 }  // namespace

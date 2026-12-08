@@ -2,17 +2,17 @@
 // Cross-platform portability helpers
 
 #ifdef _WIN32
-#define NOMINMAX
-#include <BaseTsd.h>
-#include <fcntl.h>
-#include <io.h>
-#include <sys/stat.h>
-#include <windows.h>
+#    define NOMINMAX
+#    include <BaseTsd.h>
+#    include <fcntl.h>
+#    include <io.h>
+#    include <sys/stat.h>
+#    include <windows.h>
 
 typedef SSIZE_T ssize_t;
-#define PROT_READ 0
-#define MAP_PRIVATE 0
-#define FORGE_MAP_FAILED ((void*)-1)
+#    define PROT_READ 0
+#    define MAP_PRIVATE 0
+#    define FORGE_MAP_FAILED ((void*)-1)
 
 // POSIX compat wrappers (avoid macro conflicts with class method names)
 static inline int forge_open(const char* path, int flags) {
@@ -45,8 +45,8 @@ static inline void* forge_mmap(void*, size_t length, int, int, int fd, long long
     // size as high/low DWORD parts; a plain cast to DWORD truncates to 4GB).
     ULARGE_INTEGER sz;
     sz.QuadPart = static_cast<ULONGLONG>(length);
-    HANDLE hMap = CreateFileMappingA(hFile, nullptr, PAGE_READONLY, sz.HighPart,
-                                     sz.LowPart, nullptr);
+    HANDLE hMap =
+        CreateFileMappingA(hFile, nullptr, PAGE_READONLY, sz.HighPart, sz.LowPart, nullptr);
     if (!hMap)
         return (void*)-1;
     void* ptr = MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, 0);
@@ -61,10 +61,10 @@ static inline int forge_munmap(void* addr, size_t) {
 // Eagerly pull the mapped range into memory (cold-cache readahead). No-op on
 // Windows versions without PrefetchVirtualMemory (Win8+).
 static inline void forge_prefetch(void* addr, size_t length) {
-#if _WIN32_WINNT >= 0x0602
+#    if _WIN32_WINNT >= 0x0602
     WIN32_MEMORY_RANGE_ENTRY entry{addr, length};
     PrefetchVirtualMemory(GetCurrentProcess(), 1, &entry, 0);
-#endif
+#    endif
 }
 
 // Lock the mapped range into physical RAM (prevent paging). Returns 0 on success.
@@ -84,10 +84,10 @@ static inline void forge_release_pages(void* addr, size_t length, int fd, long l
 }
 
 #else
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
+#    include <fcntl.h>
+#    include <sys/mman.h>
+#    include <sys/stat.h>
+#    include <unistd.h>
 
 typedef struct stat forge_stat_t;
 static inline int forge_fstat(int fd, forge_stat_t* st) {
@@ -119,7 +119,7 @@ static inline void forge_release_pages(void* addr, size_t length, int fd, long l
         posix_fadvise(fd, static_cast<off_t>(file_offset), static_cast<off_t>(length),
                       POSIX_FADV_DONTNEED);
 }
-#define FORGE_MAP_FAILED MAP_FAILED
+#    define FORGE_MAP_FAILED MAP_FAILED
 static inline int forge_open(const char* path, int flags) {
     return open(path, flags);
 }

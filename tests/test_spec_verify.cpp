@@ -23,6 +23,7 @@
 #include <string>
 #include <vector>
 
+#include "forge/arch_registry.h"
 #include "forge/context.h"
 #include "forge/engine.h"
 #include "forge/engines/transformer_engine.h"
@@ -35,7 +36,6 @@
 #include "forge/sampler.h"
 #include "forge/speculative.h"
 #include "forge/speculative_executor.h"
-#include "forge/arch_registry.h"
 
 using namespace forge;
 
@@ -45,16 +45,15 @@ using namespace forge;
 static void register_forge_runtime() {
     force_link_arch_registrations();
     auto& reg = ModelLoaderRegistry::instance();
-    reg.register_loader("gguf",
-                        []() -> std::unique_ptr<ModelLoader> { return std::make_unique<GgufModel>(); });
-    reg.register_loader("ninf",
-                        []() -> std::unique_ptr<ModelLoader> { return std::make_unique<NinfModel>(); });
+    reg.register_loader(
+        "gguf", []() -> std::unique_ptr<ModelLoader> { return std::make_unique<GgufModel>(); });
+    reg.register_loader(
+        "ninf", []() -> std::unique_ptr<ModelLoader> { return std::make_unique<NinfModel>(); });
 }
 
 // Mirror PyModel::create_context (src/bindings/common.h): build a context and
 // attach the registry-created engine for the model's architecture.
-static std::unique_ptr<InferenceContext> make_context(Model& model,
-                                                      const ContextParams& params) {
+static std::unique_ptr<InferenceContext> make_context(Model& model, const ContextParams& params) {
     auto ctx = std::make_unique<InferenceContext>(model, params);
     auto engine = EngineRegistry::instance().create(model.config().arch_type, model, *ctx);
     if (!engine)
@@ -70,15 +69,15 @@ static std::unique_ptr<InferenceContext> make_context(Model& model,
 static int g_failures = 0;
 static int g_checks = 0;
 
-#define CHECK(cond, msg)                                                    \
-    do {                                                                    \
-        ++g_checks;                                                         \
-        if (!(cond)) {                                                      \
-            std::printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, msg);       \
-            ++g_failures;                                                   \
-        } else {                                                            \
-            std::printf("ok   %s\n", msg);                                  \
-        }                                                                   \
+#define CHECK(cond, msg)                                              \
+    do {                                                              \
+        ++g_checks;                                                   \
+        if (!(cond)) {                                                \
+            std::printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, msg); \
+            ++g_failures;                                             \
+        } else {                                                      \
+            std::printf("ok   %s\n", msg);                            \
+        }                                                             \
     } while (0)
 
 static bool file_exists(const std::string& path) {
@@ -165,8 +164,7 @@ static void run_verify_unit_tests() {
         rows.insert(rows.end(), s1.begin(), s1.end());
         rows.insert(rows.end(), s2b.begin(), s2b.end());
         auto vr = verify_draft_tokens(rows.data(), V, {3, 5}, s, spec_cfg);
-        CHECK(vr.n_accepted == 2 && vr.bonus == 9,
-              "sampling temp~0: matches greedy behavior");
+        CHECK(vr.n_accepted == 2 && vr.bonus == 9, "sampling temp~0: matches greedy behavior");
 
         // top_k=1 at temperature=1 -> deterministic argmax through the full
         // filter chain.
@@ -184,7 +182,7 @@ static void run_verify_unit_tests() {
     {
         SamplerConfig sc;
         sc.do_sample = false;
-        sc.repeat_penalty = 2.0f;   // positive logit 30 -> 15 after penalty
+        sc.repeat_penalty = 2.0f;  // positive logit 30 -> 15 after penalty
         sc.repeat_last_n = 64;
         Sampler s(sc);
         s.add_token_to_history(3);  // penalize token 3
@@ -206,18 +204,18 @@ static void run_verify_unit_tests() {
 
 // Brute-force reference with the same LATEST-match selection as the indexed
 // provider: longest suffix first, most recent occurrence with >=1 continuation.
-static std::vector<int32_t> ngram_brute_reference(const std::vector<int32_t>& hist,
-                                                  int ngram_n, int ngram_min, int n_draft) {
+static std::vector<int32_t> ngram_brute_reference(const std::vector<int32_t>& hist, int ngram_n,
+                                                  int ngram_min, int n_draft) {
     const int len = static_cast<int>(hist.size());
     const int max_L = std::min(ngram_n, len);
     for (int L = max_L; L >= ngram_min; --L) {
         const int32_t* pat = hist.data() + len - L;
         for (int i = len - L; i >= 0; --i) {  // descending -> latest first
-            if (i + L > len - 1) continue;
+            if (i + L > len - 1)
+                continue;
             if (std::memcmp(hist.data() + i, pat, sizeof(int32_t) * L) == 0) {
                 int avail = std::min(n_draft, len - i - L);
-                return std::vector<int32_t>(hist.begin() + i + L,
-                                            hist.begin() + i + L + avail);
+                return std::vector<int32_t>(hist.begin() + i + L, hist.begin() + i + L + avail);
             }
         }
     }
@@ -230,11 +228,9 @@ static void run_ngram_index_tests() {
     // Pseudo-random stream with planted local repetitions.
     std::mt19937 rng(1234);
     auto clustered = [&rng]() {
-        return static_cast<int32_t>(rng() % 5);   // small alphabet -> repeats
+        return static_cast<int32_t>(rng() % 5);  // small alphabet -> repeats
     };
-    auto spread = [&rng]() {
-        return static_cast<int32_t>(1000 + rng() % 9000);
-    };
+    auto spread = [&rng]() { return static_cast<int32_t>(1000 + rng() % 9000); };
 
     constexpr int kN = 5, kMin = 2;
     NgramDraftProvider incremental(kN, kMin);
@@ -245,8 +241,10 @@ static void run_ngram_index_tests() {
         // State must agree BEFORE appending the next token.
         auto got = incremental.draft(0, 4);
         auto want = ngram_brute_reference(hist, kN, kMin, 4);
-        if (got != want) ++mismatches;
-        if (!want.empty()) ++nonempty;
+        if (got != want)
+            ++mismatches;
+        if (!want.empty())
+            ++nonempty;
 
         // Mix chunk sizes: single tokens exercise straddling-window indexing,
         // bursts mirror multi-token speculative rounds.
@@ -281,7 +279,8 @@ static void run_ngram_index_tests() {
 // (keeps CI usable when the large local model is absent).
 static std::string pick_test_model() {
     if (const char* env = std::getenv("FORGE_TEST_MODEL")) {
-        if (file_exists(env)) return env;
+        if (file_exists(env))
+            return env;
         std::printf("NOTE: FORGE_TEST_MODEL='%s' not found, falling back\n", env);
     }
     const char* candidates[] = {
@@ -289,23 +288,24 @@ static std::string pick_test_model() {
         "models/tinyllama-1.1b-chat-v1.0.Q4_0.gguf",
     };
     for (const char* c : candidates)
-        if (file_exists(c)) return c;
+        if (file_exists(c))
+            return c;
     return "";
 }
 
 // One forward over `tokens` starting at KV position `pos`. Returns flat
 // [n_tokens, vocab] host logits.
-static std::vector<float> forward_rows(InferenceEngine* engine,
-                                       const std::vector<int32_t>& tokens, int64_t pos) {
-    auto ids =
-        std::make_shared<Tensor>(DataType::INT32, std::vector<int64_t>{(int64_t)tokens.size()},
-                                 DeviceType::CPU);
+static std::vector<float> forward_rows(InferenceEngine* engine, const std::vector<int32_t>& tokens,
+                                       int64_t pos) {
+    auto ids = std::make_shared<Tensor>(
+        DataType::INT32, std::vector<int64_t>{(int64_t)tokens.size()}, DeviceType::CPU);
     std::memcpy(ids->data(), tokens.data(), tokens.size() * sizeof(int32_t));
     // Mirror SpeculativeExecutor::verify: this helper needs every row.
     auto req = ForwardRequest::from_ids(ids, pos);
     req.return_all_logits = true;
     auto logits = engine->forward_request(req);
-    if (!logits || logits->ndim() < 2) return {};
+    if (!logits || logits->ndim() < 2)
+        return {};
     logits->to_device(DeviceType::CPU);
     int vocab = static_cast<int>(logits->shape()[1]);
     size_t want = tokens.size() * static_cast<size_t>(vocab);
@@ -351,7 +351,8 @@ static void run_batch_consistency_test(InferenceContext& ctx, int vocab) {
         CHECK(false, "batch consistency: forward_batch shape must be [n_probe, vocab]");
         return;
     }
-    if (lb->device() != DeviceType::CPU) lb->to_device(DeviceType::CPU);
+    if (lb->device() != DeviceType::CPU)
+        lb->to_device(DeviceType::CPU);
     const float* bdata = static_cast<const float*>(lb->data());
 
     // ---- Hard reference: ONE fused full-sequence forward -----------------
@@ -375,18 +376,20 @@ static void run_batch_consistency_test(InferenceContext& ctx, int vocab) {
         double max_abs = 0.0, max_diff = 0.0;
         for (int t = 0; t < vocab; ++t) {
             max_abs = std::max(max_abs, static_cast<double>(std::fabs(brow[t])));
-            max_diff = std::max(max_diff,
-                                static_cast<double>(std::fabs(brow[t] - rrow[t])));
-            if (brow[t] > brow[b_best]) b_best = t;
-            if (rrow[t] > rrow[r_best]) r_best = t;
+            max_diff = std::max(max_diff, static_cast<double>(std::fabs(brow[t] - rrow[t])));
+            if (brow[t] > brow[b_best])
+                b_best = t;
+            if (rrow[t] > rrow[r_best])
+                r_best = t;
         }
         double rel = max_abs > 0 ? max_diff / max_abs : max_diff;
         worst_rel_fused = std::max(worst_rel_fused, rel);
         if (b_best != r_best) {
             argmax_ok = false;
-            std::printf("     row %zu argmax mismatch vs fused ref: batch=%d ref=%d "
-                        "(rel %.2e)\n",
-                        j, b_best, r_best, rel);
+            std::printf(
+                "     row %zu argmax mismatch vs fused ref: batch=%d ref=%d "
+                "(rel %.2e)\n",
+                j, b_best, r_best, rel);
         }
     }
     CHECK(argmax_ok, "batch consistency: argmax identical to fused full-sequence pass");
@@ -404,20 +407,22 @@ static void run_batch_consistency_test(InferenceContext& ctx, int vocab) {
     double worst_rel_decode = 0.0;
     for (size_t j = 0; j < stream.size(); ++j) {
         auto seq = forward_rows(engine, {stream[j]}, pos0 + static_cast<int64_t>(j));
-        if (seq.size() != static_cast<size_t>(vocab)) break;
+        if (seq.size() != static_cast<size_t>(vocab))
+            break;
         const float* brow = bdata + j * vocab;
         int b_best = 0, s_best = 0;
         double max_abs = 0.0, max_diff = 0.0;
         for (int t = 0; t < vocab; ++t) {
             max_abs = std::max(max_abs, static_cast<double>(std::fabs(brow[t])));
-            max_diff = std::max(
-                max_diff, static_cast<double>(std::fabs(brow[t] - seq[t])));
-            if (brow[t] > brow[b_best]) b_best = t;
-            if (seq[t] > seq[s_best]) s_best = t;
+            max_diff = std::max(max_diff, static_cast<double>(std::fabs(brow[t] - seq[t])));
+            if (brow[t] > brow[b_best])
+                b_best = t;
+            if (seq[t] > seq[s_best])
+                s_best = t;
         }
-        worst_rel_decode =
-            std::max(worst_rel_decode, max_abs > 0 ? max_diff / max_abs : max_diff);
-        if (b_best != s_best) ++flips;
+        worst_rel_decode = std::max(worst_rel_decode, max_abs > 0 ? max_diff / max_abs : max_diff);
+        if (b_best != s_best)
+            ++flips;
     }
     std::printf("     decode-vs-batch drift: %.3e (%d/%zu near-tie argmax flips)\n",
                 worst_rel_decode, flips, stream.size());
@@ -462,8 +467,8 @@ static void run_end_to_end_parity_test(const std::string& model_path) {
 
     CHECK(r_on.token_ids == r_off.token_ids,
           "parity: greedy output identical with speculation enabled");
-    std::printf("     generated %zu tokens (spec off) vs %zu (spec on)\n",
-                r_off.token_ids.size(), r_on.token_ids.size());
+    std::printf("     generated %zu tokens (spec off) vs %zu (spec on)\n", r_off.token_ids.size(),
+                r_on.token_ids.size());
 
     const SpeculativeStats* st = gen_on.spec_stats();
     if (!st) {
@@ -473,11 +478,9 @@ static void run_end_to_end_parity_test(const std::string& model_path) {
     std::printf(
         "     stats: steps=%lld fallback=%lld drafted=%lld accepted=%lld "
         "(rate %.1f%%)\n",
-        (long long)st->n_spec_steps, (long long)st->n_fallback_steps,
-        (long long)st->n_draft_tokens, (long long)st->n_accepted_tokens,
-        st->acceptance_rate() * 100.0);
-    CHECK(st->n_spec_steps > 0 || st->n_fallback_steps > 0,
-          "parity: speculation executor engaged");
+        (long long)st->n_spec_steps, (long long)st->n_fallback_steps, (long long)st->n_draft_tokens,
+        (long long)st->n_accepted_tokens, st->acceptance_rate() * 100.0);
+    CHECK(st->n_spec_steps > 0 || st->n_fallback_steps > 0, "parity: speculation executor engaged");
     if (st->n_accepted_tokens == 0) {
         std::printf(
             "     NOTE: zero accepted drafts (prompt/model dependent, not a "
@@ -498,7 +501,8 @@ static void run_model_draft_smoke_test(Model& target_model, const ContextParams&
     spec.draft_gpu_layers = 0;
     ModelDraftProvider provider(spec, target_params, target_model.config().vocab_size);
     CHECK(provider.valid(), "model draft: draft model loaded and vocabulary matches");
-    if (!provider.valid()) return;
+    if (!provider.valid())
+        return;
 
     const std::vector<int32_t> prompt = {1, 42, 43, 42, 43};
     provider.begin(prompt);

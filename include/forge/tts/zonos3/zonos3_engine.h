@@ -41,10 +41,8 @@ public:
     const char* name() const override { return "zonos3"; }
     TtsRunConfig default_config() const override;
 
-    bool load(const TtsPaths& paths, const TtsRunConfig& cfg,
-              std::string* err = nullptr) override;
-    bool synthesize(const std::string& text, TtsResult* out,
-                    std::string* err = nullptr) override;
+    bool load(const TtsPaths& paths, const TtsRunConfig& cfg, std::string* err = nullptr) override;
+    bool synthesize(const std::string& text, TtsResult* out, std::string* err = nullptr) override;
 
     // Decode a raw [T,10] int32 code file with the golden-verified codec.
     bool decode_codes_file(const std::string& path, TtsResult* out,
@@ -60,15 +58,15 @@ private:
     GgufModel bb_gguf_;
     Zonos3Backbone backbone_;
     Tokenizer tokenizer_;
-    std::vector<float> tok_embd_;   // [n_token, dim] FP32
+    std::vector<float> tok_embd_;  // [n_token, dim] FP32
     int dim_ = 1024;
 
     GgufModel mm_gguf_;
     ZacCodec codec_;
-    std::vector<float> head_w_;     // [40980, dim] code head
-    std::vector<float> out_embd_;   // [40980, dim] code embeddings
-    std::vector<float> voice_;      // [dim] selected built-in voice
-    std::vector<float> pad_embd_;   // [dim] sum of the 10 pad-code embeddings
+    std::vector<float> head_w_;    // [40980, dim] code head
+    std::vector<float> out_embd_;  // [40980, dim] code embeddings
+    std::vector<float> voice_;     // [dim] selected built-in voice
+    std::vector<float> pad_embd_;  // [dim] sum of the 10 pad-code embeddings
     int cond_ids_[3] = {0, 0, 0};
 
     // sampling settings (reference defaults unless overridden)

@@ -47,19 +47,19 @@ struct PerfRecord {
 
 // Phase 4: 结构化上下文。forward 入口设置，layers 读取，不再拼字符串。
 struct PerfContext {
-    int64_t request_id = -1;   // -1 表示未设置
-    const char* phase = "";     // "prefill" / "decode" / "sampler" / "layer"
-    int layer = -1;             // 层索引，-1 表示未设置
-    const char* device = "";    // "cpu" / "cuda"
-    int tokens = 0;             // 当前 token 数
+    int64_t request_id = -1;  // -1 表示未设置
+    const char* phase = "";   // "prefill" / "decode" / "sampler" / "layer"
+    int layer = -1;           // 层索引，-1 表示未设置
+    const char* device = "";  // "cpu" / "cuda"
+    int tokens = 0;           // 当前 token 数
 };
 
 // Phase 4: Trace 事件。固定大小，无堆分配。
 struct PerfTraceEvent {
     PerfEventId id;
-    int64_t timestamp_us;   // 开始时间（微秒）
-    int32_t duration_us;    // 持续时长（微秒），-1 表示未完成
-    PerfContext ctx;        // 结构化上下文快照
+    int64_t timestamp_us;  // 开始时间（微秒）
+    int32_t duration_us;   // 持续时长（微秒），-1 表示未完成
+    PerfContext ctx;       // 结构化上下文快照
 };
 
 // Phase 4: Thread-local 上下文设置/读取。
@@ -154,7 +154,8 @@ public:
     std::string to_json(const std::unordered_map<PerfEventId, std::string>& id_to_name) const {
         std::string json = "[";
         bool first = true;
-        size_t end = std::min(static_cast<size_t>(write_pos_.load(std::memory_order_relaxed)), kCapacity);
+        size_t end =
+            std::min(static_cast<size_t>(write_pos_.load(std::memory_order_relaxed)), kCapacity);
         for (size_t i = 0; i < end; ++i) {
             const auto& ev = buffer_[i];
             if (!first)
@@ -204,9 +205,7 @@ public:
 
     void enable() { enabled_.store(true, std::memory_order_relaxed); }
     void disable() { enabled_.store(false, std::memory_order_relaxed); }
-    bool enabled() const {
-        return enabled_.load(std::memory_order_relaxed);
-    }
+    bool enabled() const { return enabled_.load(std::memory_order_relaxed); }
 
     // Trace 开启/关闭
     void set_trace_enabled(bool v) { trace_.set_enabled(v); }
@@ -233,14 +232,10 @@ public:
     void set_use_cuda_events(bool use_cuda) {
         use_cuda_events_.store(use_cuda, std::memory_order_relaxed);
     }
-    bool use_cuda_events() const {
-        return use_cuda_events_.load(std::memory_order_relaxed);
-    }
+    bool use_cuda_events() const { return use_cuda_events_.load(std::memory_order_relaxed); }
 #else
     void set_use_cuda_events(bool) {}
-    bool use_cuda_events() const {
-        return false;
-    }
+    bool use_cuda_events() const { return false; }
 #endif
 
     // 全局名字 -> id 注册表。线程安全，同一 name 多次调用返回同一 id。
@@ -579,9 +574,7 @@ private:
 
 public:
     // 注册名字并返回 id；线程安全，同一 name 多次调用返回同一 id。
-    PerfEventId intern_name(const char* name) {
-        return intern_name_with_reverse(name);
-    }
+    PerfEventId intern_name(const char* name) { return intern_name_with_reverse(name); }
 
 #ifdef USE_CUDA
     // 供 PerfScopeTimer 访问当前线程的 CUDA event 池。
@@ -673,9 +666,8 @@ public:
         if (reference) {
             auto it = totals_.find(reference);
             if (it != totals_.end())
-                printf("%-34s %7s %12.2f   residual=%.2f ms (%.1f%%)\n", reference, "",
-                       it->second, it->second - sum,
-                       100.0 * (it->second - sum) / std::max(1e-9, it->second));
+                printf("%-34s %7s %12.2f   residual=%.2f ms (%.1f%%)\n", reference, "", it->second,
+                       it->second - sum, 100.0 * (it->second - sum) / std::max(1e-9, it->second));
         }
         printf("=====================================\n\n");
     }
@@ -828,36 +820,34 @@ private:
 #    define FORGE_PERF_CONCAT_(a, b) a##b
 #    define FORGE_PERF_CONCAT(a, b) FORGE_PERF_CONCAT_(a, b)
 
-#    define PERF_SCOPE(name)                                                       \
-        static ::forge::PerfEventId FORGE_PERF_CONCAT(_eid_, __LINE__) =           \
-            ::forge::PerfProfiler::instance().intern_name(name);                   \
-        ::forge::PerfScopeTimer FORGE_PERF_CONCAT(_perf_timer_, __LINE__)(         \
-            FORGE_PERF_CONCAT(_eid_, __LINE__))
+#    define PERF_SCOPE(name)                                             \
+        static ::forge::PerfEventId FORGE_PERF_CONCAT(_eid_, __LINE__) = \
+            ::forge::PerfProfiler::instance().intern_name(name);         \
+        ::forge::PerfScopeTimer FORGE_PERF_CONCAT(_perf_timer_,          \
+                                                  __LINE__)(FORGE_PERF_CONCAT(_eid_, __LINE__))
 
-#    define PERF_RECORD(name, ms)                                                  \
-        do {                                                                       \
-            static ::forge::PerfEventId FORGE_PERF_CONCAT(_eid_, __LINE__) =       \
-                ::forge::PerfProfiler::instance().intern_name(name);               \
-            ::forge::PerfProfiler::instance().record(                              \
-                FORGE_PERF_CONCAT(_eid_, __LINE__), ms);                           \
+#    define PERF_RECORD(name, ms)                                                             \
+        do {                                                                                  \
+            static ::forge::PerfEventId FORGE_PERF_CONCAT(_eid_, __LINE__) =                  \
+                ::forge::PerfProfiler::instance().intern_name(name);                          \
+            ::forge::PerfProfiler::instance().record(FORGE_PERF_CONCAT(_eid_, __LINE__), ms); \
         } while (0)
 
-#    define PERF_SCOPE_FMT(fmt, ...)                                               \
-            char FORGE_PERF_CONCAT(_perf_name_buf_, __LINE__)[256];                \
-            std::snprintf(FORGE_PERF_CONCAT(_perf_name_buf_, __LINE__),            \
-                          sizeof(FORGE_PERF_CONCAT(_perf_name_buf_, __LINE__)),    \
-                          fmt, __VA_ARGS__);                                       \
-            /* NOT static: the formatted name changes per call (e.g. the           \
-               layer index), so the id must be re-resolved against the             \
-               current name. intern_name_fast() keeps a thread-local               \
-               name->id cache, so this stays cheap on the hot path and each        \
-               distinct name lands in its own bucket instead of all sharing        \
-               the first call-site's id (the old static behaviour). */             \
-            ::forge::PerfEventId FORGE_PERF_CONCAT(_eid_, __LINE__) =              \
-                ::forge::PerfProfiler::instance().intern_name_fast(                \
-                    FORGE_PERF_CONCAT(_perf_name_buf_, __LINE__));                 \
-            ::forge::PerfScopeTimer FORGE_PERF_CONCAT(_perf_timer_, __LINE__)(     \
-                FORGE_PERF_CONCAT(_eid_, __LINE__))
+#    define PERF_SCOPE_FMT(fmt, ...)                                                           \
+        char FORGE_PERF_CONCAT(_perf_name_buf_, __LINE__)[256];                                \
+        std::snprintf(FORGE_PERF_CONCAT(_perf_name_buf_, __LINE__),                            \
+                      sizeof(FORGE_PERF_CONCAT(_perf_name_buf_, __LINE__)), fmt, __VA_ARGS__); \
+        /* NOT static: the formatted name changes per call (e.g. the                           \
+           layer index), so the id must be re-resolved against the                             \
+           current name. intern_name_fast() keeps a thread-local                               \
+           name->id cache, so this stays cheap on the hot path and each                        \
+           distinct name lands in its own bucket instead of all sharing                        \
+           the first call-site's id (the old static behaviour). */                             \
+        ::forge::PerfEventId FORGE_PERF_CONCAT(_eid_, __LINE__) =                              \
+            ::forge::PerfProfiler::instance().intern_name_fast(                                \
+                FORGE_PERF_CONCAT(_perf_name_buf_, __LINE__));                                 \
+        ::forge::PerfScopeTimer FORGE_PERF_CONCAT(_perf_timer_,                                \
+                                                  __LINE__)(FORGE_PERF_CONCAT(_eid_, __LINE__))
 
 #    define SET_PERF_CONTEXT(...) ::forge::set_perf_context({__VA_ARGS__})
 #    define CLEAR_PERF_CONTEXT() ::forge::clear_perf_context()

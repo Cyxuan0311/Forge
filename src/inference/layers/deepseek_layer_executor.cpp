@@ -25,18 +25,16 @@ TensorPtr DeepSeekLayerExecutor::attend_gqa(const TensorPtr& normed,
                                              lctx.rope_pos(), cfg.rope_theta, dev);
 
     if (kv_cache_.update(layer_idx, lctx.seq_id(), lctx.start_pos(), rope.k_rope, v, seq_len) < 0) {
-        throw std::runtime_error(
-            "KV cache overflow at layer " + std::to_string(layer_idx) +
-            ": write_pos=" + std::to_string(lctx.start_pos()) +
-            " seq_len=" + std::to_string(seq_len) +
-            " exceeds max_seq_len=" + std::to_string(kv_cache_.max_seq_len()));
+        throw std::runtime_error("KV cache overflow at layer " + std::to_string(layer_idx) +
+                                 ": write_pos=" + std::to_string(lctx.start_pos()) +
+                                 " seq_len=" + std::to_string(seq_len) +
+                                 " exceeds max_seq_len=" + std::to_string(kv_cache_.max_seq_len()));
     }
 
     // Quantized KV (Q4_0 / Q8_0 / Q4_K) must be dequantized to FP32 before the
     // CPU attention kernel; FP32 needs no dequant. Mirrors qwen35_full_attention.
     const auto kv_dt = kv_cache_.kv_dtype();
-    if (kv_dt == KVCacheDType::Q4_0 || kv_dt == KVCacheDType::Q8_0 ||
-        kv_dt == KVCacheDType::Q4_K) {
+    if (kv_dt == KVCacheDType::Q4_0 || kv_dt == KVCacheDType::Q8_0 || kv_dt == KVCacheDType::Q4_K) {
         kv_cache_.dequantize_layer(layer_idx);
     }
 
@@ -58,10 +56,10 @@ TensorPtr DeepSeekLayerExecutor::attend_gqa(const TensorPtr& normed,
     TensorPtr k_expanded = k_sliced;
     TensorPtr v_expanded = v_sliced;
     if (num_kv_heads < num_heads) {
-        k_expanded = AttentionExecutor::expand_kv_heads(k_sliced, total_len, num_heads, num_kv_heads,
-                                                        head_dim, dev);
-        v_expanded = AttentionExecutor::expand_kv_heads(v_sliced, total_len, num_heads, num_kv_heads,
-                                                        head_dim, dev);
+        k_expanded = AttentionExecutor::expand_kv_heads(k_sliced, total_len, num_heads,
+                                                        num_kv_heads, head_dim, dev);
+        v_expanded = AttentionExecutor::expand_kv_heads(v_sliced, total_len, num_heads,
+                                                        num_kv_heads, head_dim, dev);
     }
 
     return ops::scaled_dot_product_attention_2d(rope.q_rope, k_expanded, v_expanded, seq_len,
@@ -75,8 +73,8 @@ TensorPtr DeepSeekLayerExecutor::execute(const TensorPtr& hidden,
 
     auto normed = ops::rms_norm(hidden, lw.attn_norm(), cfg.rms_norm_eps);
 
-    auto attn_out = (lw.layer_type == LayerType::MLA) ? mla_.attend(normed, lctx)
-                                                      : attend_gqa(normed, lctx);
+    auto attn_out =
+        (lw.layer_type == LayerType::MLA) ? mla_.attend(normed, lctx) : attend_gqa(normed, lctx);
 
     auto attn_proj = ops::matmul_transB(attn_out, lw.wo());
     auto hidden_after_attn = ops::add(hidden, attn_proj);

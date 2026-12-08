@@ -49,7 +49,7 @@ static int g_checks = 0;
     } while (0)
 
 #ifdef USE_CUDA
-#include "forge/cuda_kernels.h"
+#    include "forge/cuda_kernels.h"
 
 // ---- borrowed verbatim from test_mixed_attn.cpp: dequant-convention-correct
 //      cache build + CPU FP32 reference. See that file for the rationale (the
@@ -58,9 +58,9 @@ static int g_checks = 0;
 //      CPU convention).
 
 static std::vector<float> reference_attend(const std::vector<float>& q,
-                                          const std::vector<std::vector<float>>& k_rows,
-                                          const std::vector<std::vector<float>>& v_rows,
-                                          int num_kv_heads, int head_dim) {
+                                           const std::vector<std::vector<float>>& k_rows,
+                                           const std::vector<std::vector<float>>& v_rows,
+                                           int num_kv_heads, int head_dim) {
     const int kv_len = static_cast<int>(k_rows.size());
     const int num_heads = static_cast<int>(q.size()) / head_dim;
     const int groups = num_heads / num_kv_heads;
@@ -73,17 +73,21 @@ static std::vector<float> reference_attend(const std::vector<float>& q,
         for (int j = 0; j < kv_len; ++j) {
             const float* krow = k_rows[j].data() + static_cast<size_t>(kvh) * head_dim;
             float d = 0.0f;
-            for (int i = 0; i < head_dim; ++i) d += q[h * head_dim + i] * krow[i];
+            for (int i = 0; i < head_dim; ++i)
+                d += q[h * head_dim + i] * krow[i];
             logits[j] = d * scale;
             mx = std::max(mx, logits[j]);
         }
         float sum = 0.0f;
-        for (int j = 0; j < kv_len; ++j) logits[j] = std::exp(logits[j] - mx), sum += logits[j];
-        for (int j = 0; j < kv_len; ++j) logits[j] /= sum;
+        for (int j = 0; j < kv_len; ++j)
+            logits[j] = std::exp(logits[j] - mx), sum += logits[j];
+        for (int j = 0; j < kv_len; ++j)
+            logits[j] /= sum;
         for (int j = 0; j < kv_len; ++j) {
             const float* vrow = v_rows[j].data() + static_cast<size_t>(kvh) * head_dim;
             const float p = logits[j];
-            for (int i = 0; i < head_dim; ++i) out[h * head_dim + i] += p * vrow[i];
+            for (int i = 0; i < head_dim; ++i)
+                out[h * head_dim + i] += p * vrow[i];
         }
     }
     return out;
@@ -129,7 +133,10 @@ static float fp16_to_float_cpu(uint16_t h) {
         } else {
             int e = -1;
             uint32_t m = man;
-            do { ++e; m <<= 1; } while ((m & 0x400u) == 0);
+            do {
+                ++e;
+                m <<= 1;
+            } while ((m & 0x400u) == 0);
             bits = sign | (static_cast<uint32_t>(127 - 15 - e) << 23) | ((m & 0x3FFu) << 13);
         }
     } else if (exp == 31) {
@@ -152,8 +159,10 @@ static void dequantize_as_engine_reads(KVCacheDType dt, const uint8_t* src, floa
             const int start = b * 32, end = std::min(start + 32, n);
             for (int i = 0; i < 16; ++i) {
                 const int i0 = start + i, i1 = start + i + 16;
-                if (i0 < end) out[i0] = static_cast<float>((qs[i] & 0x0F) - 8) * d;
-                if (i1 < end) out[i1] = static_cast<float>((qs[i] >> 4) - 8) * d;
+                if (i0 < end)
+                    out[i0] = static_cast<float>((qs[i] & 0x0F) - 8) * d;
+                if (i1 < end)
+                    out[i1] = static_cast<float>((qs[i] >> 4) - 8) * d;
             }
         }
         return;
@@ -163,33 +172,47 @@ static void dequantize_as_engine_reads(KVCacheDType dt, const uint8_t* src, floa
 
 static int fmt_code(KVCacheDType d) {
     switch (d) {
-    case KVCacheDType::Q8_0: return 0;
-    case KVCacheDType::Q4_0: return 1;
-    case KVCacheDType::F16:  return 2;
-    default: return -1;
+    case KVCacheDType::Q8_0:
+        return 0;
+    case KVCacheDType::Q4_0:
+        return 1;
+    case KVCacheDType::F16:
+        return 2;
+    default:
+        return -1;
     }
 }
 
 static const char* dt_name(KVCacheDType d) {
     switch (d) {
-    case KVCacheDType::FP32: return "fp32";
-    case KVCacheDType::F16:  return "f16";
-    case KVCacheDType::Q8_0: return "q8_0";
-    case KVCacheDType::Q4_0: return "q4_0";
-    case KVCacheDType::Q4_K: return "q4_k";
-    default: return "?";
+    case KVCacheDType::FP32:
+        return "fp32";
+    case KVCacheDType::F16:
+        return "f16";
+    case KVCacheDType::Q8_0:
+        return "q8_0";
+    case KVCacheDType::Q4_0:
+        return "q4_0";
+    case KVCacheDType::Q4_K:
+        return "q4_k";
+    default:
+        return "?";
     }
 }
 
 static float tol_for(CudaAttnBackend b) {
     switch (b) {
-    case CudaAttnBackend::Fp32Materialize: return 5e-3f;  // fp32 kernel vs fp32 ref
-    case CudaAttnBackend::FusedFp16:       return 2e-2f;  // fp16 rounding
+    case CudaAttnBackend::Fp32Materialize:
+        return 5e-3f;  // fp32 kernel vs fp32 ref
+    case CudaAttnBackend::FusedFp16:
+        return 2e-2f;  // fp16 rounding
     case CudaAttnBackend::FusedQ4_0:
     case CudaAttnBackend::FusedQ8_0:
     case CudaAttnBackend::FusedQ4_K:
-    case CudaAttnBackend::FusedMixed:      return 2e-2f;  // coarse-format floor
-    default:                               return 2e-2f;
+    case CudaAttnBackend::FusedMixed:
+        return 2e-2f;  // coarse-format floor
+    default:
+        return 2e-2f;
     }
 }
 
@@ -197,9 +220,8 @@ static float tol_for(CudaAttnBackend b) {
 // the combination (e.g. mixed at an unsupported head_dim).
 static bool dispatch_backend(CudaAttnBackend backend, const float* d_q, float* d_o,
                              const uint8_t* d_kq, const uint8_t* d_vq, const float* d_kf,
-                             const float* d_vf, size_t kstride, size_t vstride,
-                             KVCacheDType tk, KVCacheDType tv, int kv_len, int nh, int nkv,
-                             int head_dim) {
+                             const float* d_vf, size_t kstride, size_t vstride, KVCacheDType tk,
+                             KVCacheDType tv, int kv_len, int nh, int nkv, int head_dim) {
     switch (backend) {
     case CudaAttnBackend::Fp32Materialize:
         cuda::launch_flash_attention_gqa_decode(d_q, d_kf, d_vf, d_o, kv_len, nh, nkv, head_dim,
@@ -207,24 +229,24 @@ static bool dispatch_backend(CudaAttnBackend backend, const float* d_q, float* d
         return true;
     case CudaAttnBackend::FusedFp16:
         cuda::launch_fused_flash_attention_gqa_decode_f16(d_q, d_kq, d_vq, d_o, kv_len, nh, nkv,
-                                                         head_dim, kstride);
+                                                          head_dim, kstride);
         return true;
     case CudaAttnBackend::FusedQ4_0:
         cuda::launch_fused_flash_attention_gqa_decode_q4_0(d_q, d_kq, d_vq, d_o, kv_len, nh, nkv,
-                                                          head_dim, kstride);
+                                                           head_dim, kstride);
         return true;
     case CudaAttnBackend::FusedQ8_0:
         cuda::launch_fused_flash_attention_gqa_decode_q8_0(d_q, d_kq, d_vq, d_o, kv_len, nh, nkv,
-                                                          head_dim, kstride);
+                                                           head_dim, kstride);
         return true;
     case CudaAttnBackend::FusedQ4_K:
         cuda::launch_fused_flash_attention_gqa_decode_q4_k(d_q, d_kq, d_vq, d_o, kv_len, nh, nkv,
-                                                          head_dim, kstride);
+                                                           head_dim, kstride);
         return true;
     case CudaAttnBackend::FusedMixed:
-        return cuda::launch_fused_flash_attention_gqa_decode_mixed(
-            d_q, d_kq, d_vq, d_o, kv_len, nh, nkv, head_dim, kstride, vstride, fmt_code(tk),
-            fmt_code(tv));
+        return cuda::launch_fused_flash_attention_gqa_decode_mixed(d_q, d_kq, d_vq, d_o, kv_len, nh,
+                                                                   nkv, head_dim, kstride, vstride,
+                                                                   fmt_code(tk), fmt_code(tv));
     default:
         return false;
     }
@@ -241,8 +263,10 @@ static void run_config(KVCacheDType tk, KVCacheDType tv, int head_dim, int nkv, 
 
     std::vector<float> kf(static_cast<size_t>(blocks) * kv_dim);
     std::vector<float> vf(static_cast<size_t>(blocks) * kv_dim);
-    for (auto& x : kf) x = rng.next();
-    for (auto& x : vf) x = rng.next();
+    for (auto& x : kf)
+        x = rng.next();
+    for (auto& x : vf)
+        x = rng.next();
 
     const size_t kstride = KVCache::block_nbytes(tk, kv_dim);
     const size_t vstride = KVCache::block_nbytes(tv, kv_dim);
@@ -271,7 +295,8 @@ static void run_config(KVCacheDType tk, KVCacheDType tv, int head_dim, int nkv, 
     }
 
     std::vector<float> q(static_cast<size_t>(nh) * head_dim);
-    for (auto& x : q) x = rng.next();
+    for (auto& x : q)
+        x = rng.next();
 
     uint8_t *d_kq = nullptr, *d_vq = nullptr;
     float *d_kf = nullptr, *d_vf = nullptr, *d_q = nullptr, *d_o = nullptr;
@@ -291,40 +316,39 @@ static void run_config(KVCacheDType tk, KVCacheDType tv, int head_dim, int nkv, 
     const std::vector<float> ref = reference_attend(q, k_rows, v_rows, nkv, head_dim);
 
     const AttnProblem p{DeviceType::CUDA, DataType::FP32, tk, tv, head_dim, false, false, false};
-    const CudaAttnBackend targets[] = {CudaAttnBackend::Fp32Materialize,
-                                       CudaAttnBackend::FusedFp16,
-                                       CudaAttnBackend::FusedQ4_0,
-                                       CudaAttnBackend::FusedQ8_0,
-                                       CudaAttnBackend::FusedQ4_K,
-                                       CudaAttnBackend::FusedMixed};
+    const CudaAttnBackend targets[] = {
+        CudaAttnBackend::Fp32Materialize, CudaAttnBackend::FusedFp16, CudaAttnBackend::FusedQ4_0,
+        CudaAttnBackend::FusedQ8_0,       CudaAttnBackend::FusedQ4_K, CudaAttnBackend::FusedMixed};
     char msg[192];
     for (auto backend : targets) {
-        if (!backend_capable(backend, p)) continue;  // skip what the table rejects
+        if (!backend_capable(backend, p))
+            continue;  // skip what the table rejects
         setenv("FORGE_ATTN_BACKEND", attn_backend_name(backend), 1);
         const CudaAttnBackend chosen = choose_attention_backend(p);
-        std::snprintf(msg, sizeof(msg),
-                      "override %s -> %s for %s/%s hd=%d heads=%d kv_heads=%d",
+        std::snprintf(msg, sizeof(msg), "override %s -> %s for %s/%s hd=%d heads=%d kv_heads=%d",
                       attn_backend_name(backend), attn_backend_name(chosen), dt_name(tk),
                       dt_name(tv), head_dim, nh, nkv);
         CHECK(chosen == backend, msg);  // override must force the named backend
-        if (chosen != backend) continue;
+        if (chosen != backend)
+            continue;
 
         const bool launched = dispatch_backend(backend, d_q, d_o, d_kq, d_vq, d_kf, d_vf, kstride,
                                                vstride, tk, tv, kv_len, nh, nkv, head_dim);
         std::snprintf(msg, sizeof(msg), "%s launches for %s/%s hd=%d", attn_backend_name(backend),
                       dt_name(tk), dt_name(tv), head_dim);
         CHECK(launched, msg);
-        if (!launched) continue;
+        if (!launched)
+            continue;
         cudaDeviceSynchronize();
 
         std::vector<float> got(static_cast<size_t>(nh) * head_dim);
         cudaMemcpy(got.data(), d_o, got.size() * sizeof(float), cudaMemcpyDeviceToHost);
         float worst = 0.0f;
-        for (size_t i = 0; i < ref.size(); ++i) worst = std::max(worst, std::fabs(got[i] - ref[i]));
-        std::snprintf(msg, sizeof(msg),
-                      "%s matches CPU ref (%.2e) for %s/%s hd=%d heads=%d kv_heads=%d",
-                      attn_backend_name(backend), worst, dt_name(tk), dt_name(tv), head_dim, nh,
-                      nkv);
+        for (size_t i = 0; i < ref.size(); ++i)
+            worst = std::max(worst, std::fabs(got[i] - ref[i]));
+        std::snprintf(
+            msg, sizeof(msg), "%s matches CPU ref (%.2e) for %s/%s hd=%d heads=%d kv_heads=%d",
+            attn_backend_name(backend), worst, dt_name(tk), dt_name(tv), head_dim, nh, nkv);
         CHECK(worst < tol_for(backend), msg);
         cudaMemset(d_o, 0, static_cast<size_t>(nh) * head_dim * sizeof(float));
     }
@@ -357,7 +381,12 @@ static void run_config(KVCacheDType tk, KVCacheDType tv, int head_dim, int nkv, 
         }
     }
 
-    cudaFree(d_kq); cudaFree(d_vq); cudaFree(d_kf); cudaFree(d_vf); cudaFree(d_q); cudaFree(d_o);
+    cudaFree(d_kq);
+    cudaFree(d_vq);
+    cudaFree(d_kf);
+    cudaFree(d_vf);
+    cudaFree(d_q);
+    cudaFree(d_o);
 }
 
 // Paged Q4_K decode: the paged kernel must read the same Q4_K bytes as the
@@ -368,7 +397,9 @@ static void run_config(KVCacheDType tk, KVCacheDType tv, int head_dim, int nkv, 
 static void test_paged_q4_k_decode() {
     const int head_dim = 256;  // PagedQ4_K requires HEAD_DIM a multiple of 256
     const KVCacheDType dt = KVCacheDType::Q4_K;
-    struct Geo { int nkv, nh, kv_len; };
+    struct Geo {
+        int nkv, nh, kv_len;
+    };
     const Geo geos[] = {{4, 8, 64}, {1, 8, 64}, {4, 4, 128}};
     char msg[256];
     for (auto& g : geos) {
@@ -379,8 +410,10 @@ static void test_paged_q4_k_decode() {
 
         std::vector<float> kf(static_cast<size_t>(kv_len) * kv_dim);
         std::vector<float> vf(static_cast<size_t>(kv_len) * kv_dim);
-        for (auto& x : kf) x = rng.next();
-        for (auto& x : vf) x = rng.next();
+        for (auto& x : kf)
+            x = rng.next();
+        for (auto& x : vf)
+            x = rng.next();
 
         const size_t kstride = KVCache::block_nbytes(dt, kv_dim);
         const size_t vstride = kstride;
@@ -394,7 +427,8 @@ static void test_paged_q4_k_decode() {
         }
 
         std::vector<float> q(static_cast<size_t>(nh) * head_dim);
-        for (auto& x : q) x = rng.next();
+        for (auto& x : q)
+            x = rng.next();
 
         uint8_t *d_kq = nullptr, *d_vq = nullptr;
         float *d_q = nullptr, *d_o_gold = nullptr, *d_o_paged = nullptr;
@@ -410,7 +444,7 @@ static void test_paged_q4_k_decode() {
         // Contiguous fused Q4_K gold (already validated against CPU ref by run_config).
         cudaMemset(d_o_gold, 0, static_cast<size_t>(nh) * head_dim * sizeof(float));
         cuda::launch_fused_flash_attention_gqa_decode_q4_k(d_q, d_kq, d_vq, d_o_gold, kv_len, nh,
-                                                          nkv, head_dim, kstride);
+                                                           nkv, head_dim, kstride);
         cudaDeviceSynchronize();
 
         // Paged layout: split the same contiguous buffer into 2 pages via a page
@@ -430,7 +464,8 @@ static void test_paged_q4_k_decode() {
         cudaMemcpy(d_kpages, h_kpages.data(), num_pages * sizeof(void*), cudaMemcpyHostToDevice);
         cudaMemcpy(d_vpages, h_vpages.data(), num_pages * sizeof(void*), cudaMemcpyHostToDevice);
         std::vector<int32_t> h_page_ids(kv_len);
-        for (int j = 0; j < kv_len; ++j) h_page_ids[j] = j / page_size;
+        for (int j = 0; j < kv_len; ++j)
+            h_page_ids[j] = j / page_size;
         int32_t* d_page_ids = nullptr;
         cudaMalloc(&d_page_ids, kv_len * sizeof(int32_t));
         cudaMemcpy(d_page_ids, h_page_ids.data(), kv_len * sizeof(int32_t), cudaMemcpyHostToDevice);
@@ -454,8 +489,14 @@ static void test_paged_q4_k_decode() {
                       nkv, nh, kv_len);
         CHECK(worst < 1e-5f, msg);
 
-        cudaFree(d_kq); cudaFree(d_vq); cudaFree(d_q); cudaFree(d_o_gold); cudaFree(d_o_paged);
-        cudaFree(d_kpages); cudaFree(d_vpages); cudaFree(d_page_ids);
+        cudaFree(d_kq);
+        cudaFree(d_vq);
+        cudaFree(d_q);
+        cudaFree(d_o_gold);
+        cudaFree(d_o_paged);
+        cudaFree(d_kpages);
+        cudaFree(d_vpages);
+        cudaFree(d_page_ids);
     }
 }
 
@@ -468,7 +509,9 @@ static void test_paged_q4_k_decode() {
 // store still packs a partial trailing super-block and the paged writer must
 // match the contiguous writer byte-for-byte so the materialize fallback is exact).
 static void test_paged_q4_k_write_matches_contig() {
-    struct Geo { int head_dim, nkv; };
+    struct Geo {
+        int head_dim, nkv;
+    };
     const Geo geos[] = {{256, 4}, {160, 4}};
     const int rows = 16;
     const KVCacheDType dt = KVCacheDType::Q4_K;
@@ -478,7 +521,8 @@ static void test_paged_q4_k_write_matches_contig() {
         const int kv_dim = nkv * head_dim;
         Rng rng(0xb1a5 ^ static_cast<uint32_t>(head_dim));
         std::vector<float> fp(static_cast<size_t>(rows) * kv_dim);
-        for (auto& x : fp) x = rng.next();
+        for (auto& x : fp)
+            x = rng.next();
 
         const size_t rb = KVCache::block_nbytes(dt, kv_dim);
         std::vector<uint8_t> contig(static_cast<size_t>(rows) * rb);
@@ -515,10 +559,12 @@ static void test_paged_q4_k_write_matches_contig() {
 
         size_t ndiff = 0;
         for (size_t i = 0; i < contig.size(); ++i)
-            if (c2[i] != p2[i]) ++ndiff;
-        std::snprintf(msg, sizeof(msg),
-                      "paged q4_k write == contiguous q4_k write (byte diffs=%zu of %zu) hd=%d nkv=%d",
-                      ndiff, contig.size(), head_dim, nkv);
+            if (c2[i] != p2[i])
+                ++ndiff;
+        std::snprintf(
+            msg, sizeof(msg),
+            "paged q4_k write == contiguous q4_k write (byte diffs=%zu of %zu) hd=%d nkv=%d", ndiff,
+            contig.size(), head_dim, nkv);
         CHECK(ndiff == 0, msg);
 
         cudaFree(d_fp);
@@ -535,8 +581,14 @@ static void test_paged_q4_k_write_matches_contig() {
 // cannot serve the problem -- a typo must not pick an unsupported kernel.
 static void test_override_guard() {
     // f16/f16 KV: forcing fused_q4_0 (incapable for f16) must NOT select it.
-    const AttnProblem p{DeviceType::CUDA, DataType::FP32, KVCacheDType::F16, KVCacheDType::F16,
-                        128, false, false, false};
+    const AttnProblem p{DeviceType::CUDA,
+                        DataType::FP32,
+                        KVCacheDType::F16,
+                        KVCacheDType::F16,
+                        128,
+                        false,
+                        false,
+                        false};
     setenv("FORGE_ATTN_BACKEND", "fused_q4_0", 1);
     const CudaAttnBackend chosen = choose_attention_backend(p);
     CHECK(chosen != CudaAttnBackend::FusedQ4_0,
@@ -545,8 +597,14 @@ static void test_override_guard() {
 
     // Asymmetric q8_0/f16 at head_dim 256: fused_mixed is incapable (mixed caps
     // are {64,96,128}) -> override must be ignored, not forced.
-    const AttnProblem p2{DeviceType::CUDA, DataType::FP32, KVCacheDType::Q8_0, KVCacheDType::F16,
-                         256, false, false, false};
+    const AttnProblem p2{DeviceType::CUDA,
+                         DataType::FP32,
+                         KVCacheDType::Q8_0,
+                         KVCacheDType::F16,
+                         256,
+                         false,
+                         false,
+                         false};
     setenv("FORGE_ATTN_BACKEND", "fused_mixed", 1);
     const CudaAttnBackend chosen2 = choose_attention_backend(p2);
     CHECK(chosen2 != CudaAttnBackend::FusedMixed,
@@ -556,8 +614,14 @@ static void test_override_guard() {
     // Q4_K fused decode is HEAD_DIM==256 only; forcing fused_q4_k on Q4_K at
     // head_dim 128 must be ignored (incapable), proving the layout-fallback
     // decision is enforced through the override mechanism too.
-    const AttnProblem p4{DeviceType::CUDA, DataType::FP32, KVCacheDType::Q4_K, KVCacheDType::Q4_K,
-                         128, false, false, false};
+    const AttnProblem p4{DeviceType::CUDA,
+                         DataType::FP32,
+                         KVCacheDType::Q4_K,
+                         KVCacheDType::Q4_K,
+                         128,
+                         false,
+                         false,
+                         false};
     setenv("FORGE_ATTN_BACKEND", "fused_q4_k", 1);
     const CudaAttnBackend chosen4 = choose_attention_backend(p4);
     CHECK(chosen4 != CudaAttnBackend::FusedQ4_K,
@@ -565,8 +629,14 @@ static void test_override_guard() {
     unsetenv("FORGE_ATTN_BACKEND");
 
     // Unknown token must be ignored too.
-    const AttnProblem p3{DeviceType::CUDA, DataType::FP32, KVCacheDType::F16, KVCacheDType::F16,
-                         128, false, false, false};
+    const AttnProblem p3{DeviceType::CUDA,
+                         DataType::FP32,
+                         KVCacheDType::F16,
+                         KVCacheDType::F16,
+                         128,
+                         false,
+                         false,
+                         false};
     setenv("FORGE_ATTN_BACKEND", "not_a_real_backend", 1);
     const CudaAttnBackend chosen3 = choose_attention_backend(p3);
     CHECK(chosen3 == CudaAttnBackend::FusedFp16,
@@ -579,12 +649,12 @@ int main() {
     std::printf("=== forge-attention-backends-test ===\n");
 #ifdef USE_CUDA
     // KV dtype configs: symmetric {fp32,f16,q8_0,q4_0} + asymmetric mixed pairs.
-    const KVCacheDType cfg_k[] = {KVCacheDType::FP32, KVCacheDType::F16, KVCacheDType::Q8_0,
+    const KVCacheDType cfg_k[] = {KVCacheDType::FP32, KVCacheDType::F16,  KVCacheDType::Q8_0,
                                   KVCacheDType::Q4_0, KVCacheDType::Q8_0, KVCacheDType::F16,
-                                  KVCacheDType::Q4_0, KVCacheDType::F16, KVCacheDType::Q4_K};
-    const KVCacheDType cfg_v[] = {KVCacheDType::FP32, KVCacheDType::F16, KVCacheDType::Q8_0,
-                                  KVCacheDType::Q4_0, KVCacheDType::F16, KVCacheDType::Q8_0,
-                                  KVCacheDType::F16, KVCacheDType::Q4_0, KVCacheDType::Q4_K};
+                                  KVCacheDType::Q4_0, KVCacheDType::F16,  KVCacheDType::Q4_K};
+    const KVCacheDType cfg_v[] = {KVCacheDType::FP32, KVCacheDType::F16,  KVCacheDType::Q8_0,
+                                  KVCacheDType::Q4_0, KVCacheDType::F16,  KVCacheDType::Q8_0,
+                                  KVCacheDType::F16,  KVCacheDType::Q4_0, KVCacheDType::Q4_K};
     const int ncfg = static_cast<int>(sizeof(cfg_k) / sizeof(cfg_k[0]));
     // Fused/mixed kernel head_dim set proven by test_mixed_attn: {64,96,128}.
     // 256 is intentionally excluded from the main matrix — the capability table

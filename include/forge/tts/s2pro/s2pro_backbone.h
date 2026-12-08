@@ -25,11 +25,10 @@ public:
     // flat_tokens: [n_tokens][num_codebooks+1], row-major. Row 0 = main token,
     // rows 1..N = codebook codes. Processes n_tokens and advances KV cache.
     // Returns hidden of the last token (dim) and logits (vocab_size).
-    bool prefill(const int32_t* flat_tokens, int n_tokens,
-                 std::vector<float>& hidden, std::vector<float>& logits,
-                 std::string* err = nullptr);
-    bool step(const int32_t* flat_tokens, std::vector<float>& hidden,
-              std::vector<float>& logits, std::string* err = nullptr);
+    bool prefill(const int32_t* flat_tokens, int n_tokens, std::vector<float>& hidden,
+                 std::vector<float>& logits, std::string* err = nullptr);
+    bool step(const int32_t* flat_tokens, std::vector<float>& hidden, std::vector<float>& logits,
+              std::string* err = nullptr);
 
     // Fast-AR: predict logits for the next residual codebook given slow hidden
     // and the codebook prefix generated so far.
@@ -44,10 +43,11 @@ public:
 
 public:
     struct Mat {
-        std::vector<float> d;       // FP32 (used for small/exact matrices)
-        std::vector<uint16_t> h;    // FP16 storage (used for big transformer weights)
+        std::vector<float> d;     // FP32 (used for small/exact matrices)
+        std::vector<uint16_t> h;  // FP16 storage (used for big transformer weights)
         int out = 0, in = 0;
     };
+
 private:
     struct Layer {
         Mat wqkv, wo, w1, w2, w3;

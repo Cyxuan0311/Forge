@@ -39,15 +39,15 @@ using namespace forge;
 static int g_fail = 0;
 static int g_checks = 0;
 
-#define CHECK(cond, msg)                                                        \
-    do {                                                                        \
-        ++g_checks;                                                             \
-        if (!(cond)) {                                                          \
-            std::printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, (msg));         \
-            ++g_fail;                                                           \
-        } else {                                                                \
-            std::printf("ok   %s\n", (msg));                                     \
-        }                                                                       \
+#define CHECK(cond, msg)                                                \
+    do {                                                                \
+        ++g_checks;                                                     \
+        if (!(cond)) {                                                  \
+            std::printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, (msg)); \
+            ++g_fail;                                                   \
+        } else {                                                        \
+            std::printf("ok   %s\n", (msg));                            \
+        }                                                               \
     } while (0)
 
 // ---------------------------------------------------------------------------
@@ -59,11 +59,15 @@ static uint16_t f2h(float f) {
     uint32_t sign = (b >> 16) & 0x8000u;
     int e = static_cast<int>((b >> 23) & 0xFFu);
     uint32_t m = b & 0x7FFFFFu;
-    if (e == 255) return static_cast<uint16_t>(sign | 0x7C00u | (m >> 13));
-    if (e == 0) return static_cast<uint16_t>(sign | (m >> 13));
+    if (e == 255)
+        return static_cast<uint16_t>(sign | 0x7C00u | (m >> 13));
+    if (e == 0)
+        return static_cast<uint16_t>(sign | (m >> 13));
     int ne = e - 127 + 15;
-    if (ne >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
-    if (ne <= 0) return static_cast<uint16_t>(sign);
+    if (ne >= 31)
+        return static_cast<uint16_t>(sign | 0x7C00u);
+    if (ne <= 0)
+        return static_cast<uint16_t>(sign);
     return static_cast<uint16_t>(sign | (static_cast<uint32_t>(ne) << 10) | (m >> 13));
 }
 
@@ -78,7 +82,10 @@ static float h2f(uint16_t h) {
         } else {
             int e = -1;
             uint32_t m = man;
-            do { m <<= 1; ++e; } while ((m & 0x400u) == 0);
+            do {
+                m <<= 1;
+                ++e;
+            } while ((m & 0x400u) == 0);
             bits = sign | static_cast<uint32_t>(127 - 14 - e) << 23 | (m & 0x3FFu) << 13;
         }
     } else if (exp == 31) {
@@ -101,8 +108,8 @@ static void standalone_decode_q2_k(const uint8_t* q_data, int n, std::vector<flo
         const uint8_t* bp = q_data + static_cast<size_t>(b) * 84;
         const float d = h2f(*reinterpret_cast<const uint16_t*>(bp + 80));
         const float dmin = h2f(*reinterpret_cast<const uint16_t*>(bp + 82));
-        const uint8_t* scales = bp;       // bytes 0..15
-        const uint8_t* q = bp + 16;       // bytes 16..79
+        const uint8_t* scales = bp;  // bytes 0..15
+        const uint8_t* q = bp + 16;  // bytes 16..79
         int is = 0;
         for (int n2 = 0; n2 < QK_K; n2 += 128) {
             const uint8_t* qc = q + (n2 / 128) * 32;
@@ -113,14 +120,16 @@ static void standalone_decode_q2_k(const uint8_t* q_data, int n, std::vector<flo
                 const float ml = dmin * static_cast<float>(sc >> 4);
                 for (int l = 0; l < 16; ++l) {
                     const int idx = b * QK_K + n2 + j * 32 + l;
-                    if (idx < n) out[idx] = dl * static_cast<float>((qc[l] >> shift) & 3) - ml;
+                    if (idx < n)
+                        out[idx] = dl * static_cast<float>((qc[l] >> shift) & 3) - ml;
                 }
                 sc = scales[(n2 / 128) * 8 + 2 * j + 1];
                 const float dl2 = d * static_cast<float>(sc & 0xF);
                 const float ml2 = dmin * static_cast<float>(sc >> 4);
                 for (int l = 0; l < 16; ++l) {
                     const int idx = b * QK_K + n2 + j * 32 + 16 + l;
-                    if (idx < n) out[idx] = dl2 * static_cast<float>((qc[l + 16] >> shift) & 3) - ml2;
+                    if (idx < n)
+                        out[idx] = dl2 * static_cast<float>((qc[l + 16] >> shift) & 3) - ml2;
                 }
                 shift += 2;
             }
@@ -135,8 +144,8 @@ static void standalone_decode_q3_k(const uint8_t* q_data, int n, std::vector<flo
     for (int b = 0; b < nb; ++b) {
         const uint8_t* bp = q_data + static_cast<size_t>(b) * 110;
         const float d_all = h2f(*reinterpret_cast<const uint16_t*>(bp + 108));
-        const uint8_t* hm = bp;       // bytes 0..31
-        const uint8_t* q = bp + 32;   // bytes 32..95
+        const uint8_t* hm = bp;      // bytes 0..31
+        const uint8_t* q = bp + 32;  // bytes 32..95
         uint32_t aux[4];
         std::memcpy(aux, bp + 96, 12);
         const uint32_t tmp = aux[2];
@@ -183,7 +192,7 @@ static void standalone_decode_q3_k(const uint8_t* q_data, int n, std::vector<flo
 // ---------------------------------------------------------------------------
 struct Acc {
     float max_abs = 0.0f;
-    float mean = 0.0f;    // signed DC bias
+    float mean = 0.0f;  // signed DC bias
     float range = 0.0f;
 };
 
@@ -231,18 +240,23 @@ static std::vector<float> make_case(uint32_t seed, int n, int kind) {
     std::vector<float> x(static_cast<size_t>(n), 0.0f);
     Rng r(seed);
     if (kind == 0) {  // mixed signs, several super-blocks + unaligned tail
-        for (int i = 0; i < n; ++i) x[i] = r.next() * 2.5f;
+        for (int i = 0; i < n; ++i)
+            x[i] = r.next() * 2.5f;
     } else if (kind == 1) {  // all positive
-        for (int i = 0; i < n; ++i) x[i] = 0.01f + std::fabs(r.next()) * 3.0f;
+        for (int i = 0; i < n; ++i)
+            x[i] = 0.01f + std::fabs(r.next()) * 3.0f;
     } else if (kind == 2) {  // all negative
-        for (int i = 0; i < n; ++i) x[i] = -0.01f - std::fabs(r.next()) * 3.0f;
+        for (int i = 0; i < n; ++i)
+            x[i] = -0.01f - std::fabs(r.next()) * 3.0f;
     } else if (kind == 3) {  // single outlier (stresses dynamic range)
-        for (int i = 0; i < n; ++i) x[i] = r.next() * 0.05f;
+        for (int i = 0; i < n; ++i)
+            x[i] = r.next() * 0.05f;
         x[n / 2] = 8.0f;
     } else if (kind == 4) {  // all zeros (degenerate block)
         x.assign(static_cast<size_t>(n), 0.0f);
     } else {  // tiny magnitude (fp16 scale rounding)
-        for (int i = 0; i < n; ++i) x[i] = r.next() * 1e-2f;
+        for (int i = 0; i < n; ++i)
+            x[i] = r.next() * 1e-2f;
     }
     return x;
 }
@@ -252,9 +266,9 @@ static std::vector<float> make_case(uint32_t seed, int n, int kind) {
 // `working` is the exact FP32 the requant path dequantizes the Q4_K source into —
 // the correct oracle for the requant step (the requant error is back vs working,
 // NOT back vs the original golden, which would also fold in Q4_K's own error).
-static std::vector<float> requant_and_decode(const std::vector<float>& golden, DataType dt,
-                                            int n, std::vector<uint8_t>& q_out,
-                                            std::vector<float>& working) {
+static std::vector<float> requant_and_decode(const std::vector<float>& golden, DataType dt, int n,
+                                             std::vector<uint8_t>& q_out,
+                                             std::vector<float>& working) {
     // Build a Q4_K source tensor (trusted encoder -> exact requant input).
     const int nb4 = (n + 255) / 256;
     std::vector<uint8_t> q4(static_cast<size_t>(nb4) * 144, 0);
@@ -265,7 +279,8 @@ static std::vector<float> requant_and_decode(const std::vector<float>& golden, D
     auto dq4 = get_dequant_row_fn(DataType::Q4_K);
     dq4(q4.data(), working.data(), n, 0);
 
-    auto src = std::make_shared<Tensor>(DataType::Q4_K, std::vector<int64_t>{1, n}, DeviceType::CPU);
+    auto src =
+        std::make_shared<Tensor>(DataType::Q4_K, std::vector<int64_t>{1, n}, DeviceType::CPU);
     std::memcpy(src->data(), q4.data(), q4.size());
 
     auto q = requant_tensor(src, dt);
@@ -276,8 +291,10 @@ static std::vector<float> requant_and_decode(const std::vector<float>& golden, D
                  reinterpret_cast<const uint8_t*>(q->data()) + q->nbytes());
 
     std::vector<float> back(static_cast<size_t>(n), 0.0f);
-    if (dt == DataType::Q2_K) standalone_decode_q2_k(q_out.data(), n, back);
-    else standalone_decode_q3_k(q_out.data(), n, back);
+    if (dt == DataType::Q2_K)
+        standalone_decode_q2_k(q_out.data(), n, back);
+    else
+        standalone_decode_q3_k(q_out.data(), n, back);
     return back;
 }
 
@@ -290,18 +307,22 @@ static int roundtrip_checks(DataType dt, int levels) {
     const int n = 5 * 256;  // 5 blocks, well clear of a single-block edge case
     int failures_before = g_fail;
     for (int kind = 0; kind < 6; ++kind) {
-        auto golden = make_case(20260000u + static_cast<uint32_t>(kind) * 7u + (dt == DataType::Q3_K ? 100u : 0), n, kind);
+        auto golden = make_case(
+            20260000u + static_cast<uint32_t>(kind) * 7u + (dt == DataType::Q3_K ? 100u : 0), n,
+            kind);
         std::vector<uint8_t> q_out;
         std::vector<float> working;
         auto back = requant_and_decode(golden, dt, n, q_out, working);
         char msg[160];
         std::snprintf(msg, sizeof(msg), "%s: roundtrip produces encoded tensor", dt_name);
         CHECK(!back.empty(), msg);
-        if (back.empty()) continue;
+        if (back.empty())
+            continue;
 
         // Reconstruction error vs the exact requant input (pure dt error).
         Acc a = accuracy(working, back);
-        std::snprintf(msg, sizeof(msg), "%s kind=%d: bounded by %d-bit-error spec", dt_name, kind, levels);
+        std::snprintf(msg, sizeof(msg), "%s kind=%d: bounded by %d-bit-error spec", dt_name, kind,
+                      levels);
         CHECK(bounded(a, levels), msg);
 
         // Forge production decoder must agree with the independent spec decoder
@@ -310,7 +331,8 @@ static int roundtrip_checks(DataType dt, int levels) {
         std::vector<float> back_forge(static_cast<size_t>(n), 0.0f);
         dforge(q_out.data(), back_forge.data(), n, 0);
         Acc a_forge = accuracy(back, back_forge);
-        std::snprintf(msg, sizeof(msg), "%s kind=%d: Forge decoder == standalone decoder", dt_name, kind);
+        std::snprintf(msg, sizeof(msg), "%s kind=%d: Forge decoder == standalone decoder", dt_name,
+                      kind);
         CHECK(a_forge.max_abs < 1e-4f, msg);
     }
 
@@ -332,8 +354,10 @@ static int roundtrip_checks(DataType dt, int levels) {
                 std::memcpy(bp + d_off, &nd, 2);
             }
             std::vector<float> bad_dec(static_cast<size_t>(n), 0.0f);
-            if (dt == DataType::Q2_K) standalone_decode_q2_k(bad.data(), n, bad_dec);
-            else standalone_decode_q3_k(bad.data(), n, bad_dec);
+            if (dt == DataType::Q2_K)
+                standalone_decode_q2_k(bad.data(), n, bad_dec);
+            else
+                standalone_decode_q3_k(bad.data(), n, bad_dec);
             Acc ab = accuracy(working, bad_dec);
             char msg[160];
             std::snprintf(msg, sizeof(msg), "%s: detector rejects scale-corrupted block", dt_name);
@@ -350,8 +374,10 @@ static void policy_checks() {
     // Default-constructed policy: every slot == default_type (Q4_K) -> disabled.
     QuantPolicy def;
     CHECK(!def.enabled(), "default QuantPolicy is disabled");
-    CHECK(select_quant_type(def, "blk.0.attn_q.weight") == DataType::Q4_K, "default: attn_q -> Q4_K");
-    CHECK(select_quant_type(def, "blk.0.ffn_down.weight") == DataType::Q4_K, "default: ffn_down -> Q4_K");
+    CHECK(select_quant_type(def, "blk.0.attn_q.weight") == DataType::Q4_K,
+          "default: attn_q -> Q4_K");
+    CHECK(select_quant_type(def, "blk.0.ffn_down.weight") == DataType::Q4_K,
+          "default: ffn_down -> Q4_K");
 
     // q3_k_m preset: enabled, ffn_down -> Q2_K, output -> Q4_K, others -> Q3_K.
     QuantPolicy p = QuantPolicy::q3_k_m();
@@ -361,49 +387,62 @@ static void policy_checks() {
     CHECK(select_quant_type(p, "blk.0.attn_q.weight") == DataType::Q3_K, "q3_k_m: attn_q -> Q3_K");
     CHECK(select_quant_type(p, "blk.0.attn_k.weight") == DataType::Q3_K, "q3_k_m: attn_k -> Q3_K");
     CHECK(select_quant_type(p, "blk.0.attn_v.weight") == DataType::Q3_K, "q3_k_m: attn_v -> Q3_K");
-    CHECK(select_quant_type(p, "blk.0.ffn_gate.weight") == DataType::Q3_K, "q3_k_m: ffn_gate -> Q3_K");
+    CHECK(select_quant_type(p, "blk.0.ffn_gate.weight") == DataType::Q3_K,
+          "q3_k_m: ffn_gate -> Q3_K");
     CHECK(select_quant_type(p, "blk.0.ffn_up.weight") == DataType::Q3_K, "q3_k_m: ffn_up -> Q3_K");
-    CHECK(select_quant_type(p, "blk.0.ffn_down.weight") == DataType::Q2_K, "q3_k_m: ffn_down -> Q2_K");
+    CHECK(select_quant_type(p, "blk.0.ffn_down.weight") == DataType::Q2_K,
+          "q3_k_m: ffn_down -> Q2_K");
     CHECK(select_quant_type(p, "output.weight") == DataType::Q4_K, "q3_k_m: output -> Q4_K");
-    CHECK(select_quant_type(p, "token_embd.weight") == DataType::Q3_K, "q3_k_m: token_embd -> Q3_K");
-    CHECK(select_quant_type(p, "blk.0.ffn_gate_exps.weight") == DataType::Q3_K, "q3_k_m: moe expert -> Q3_K");
+    CHECK(select_quant_type(p, "token_embd.weight") == DataType::Q3_K,
+          "q3_k_m: token_embd -> Q3_K");
+    CHECK(select_quant_type(p, "blk.0.ffn_gate_exps.weight") == DataType::Q3_K,
+          "q3_k_m: moe expert -> Q3_K");
 
     // Norms must NOT be routed to a category-specific slot.
-    CHECK(select_quant_type(p, "blk.0.attn_q_norm.weight") == DataType::Q3_K, "q3_k_m: attn_q_norm -> default (Q3_K), not attn_qk slot");
+    CHECK(select_quant_type(p, "blk.0.attn_q_norm.weight") == DataType::Q3_K,
+          "q3_k_m: attn_q_norm -> default (Q3_K), not attn_qk slot");
 
     // A policy where attn_qk differs from default but the projection/norm split is honored.
     QuantPolicy p2;
     p2.default_type = DataType::Q3_K;
     p2.attn_qk_type = DataType::Q2_K;
     CHECK(p2.enabled(), "policy with attn_qk != default is enabled");
-    CHECK(select_quant_type(p2, "blk.0.attn_q.weight") == DataType::Q2_K, "attn_q routed to Q2_K slot");
-    CHECK(select_quant_type(p2, "blk.0.attn_q_norm.weight") == DataType::Q3_K, "attn_q_norm stays default (not Q2_K slot)");
-    CHECK(select_quant_type(p2, "blk.0.attn_k.weight") == DataType::Q2_K, "attn_k routed to Q2_K slot");
+    CHECK(select_quant_type(p2, "blk.0.attn_q.weight") == DataType::Q2_K,
+          "attn_q routed to Q2_K slot");
+    CHECK(select_quant_type(p2, "blk.0.attn_q_norm.weight") == DataType::Q3_K,
+          "attn_q_norm stays default (not Q2_K slot)");
+    CHECK(select_quant_type(p2, "blk.0.attn_k.weight") == DataType::Q2_K,
+          "attn_k routed to Q2_K slot");
 
     // MoE experts must take priority over the generic ffn_* routing.
     QuantPolicy p3;
     p3.default_type = DataType::Q3_K;
     p3.ffn_down_type = DataType::Q2_K;
     p3.moe_expert_type = DataType::Q5_K;
-    CHECK(select_quant_type(p3, "blk.0.ffn_gate_exps.weight") == DataType::Q5_K, "moe expert slot wins over generic");
-    CHECK(select_quant_type(p3, "blk.0.ffn_down.weight") == DataType::Q2_K, "non-expert ffn_down -> Q2_K");
+    CHECK(select_quant_type(p3, "blk.0.ffn_gate_exps.weight") == DataType::Q5_K,
+          "moe expert slot wins over generic");
+    CHECK(select_quant_type(p3, "blk.0.ffn_down.weight") == DataType::Q2_K,
+          "non-expert ffn_down -> Q2_K");
 
     // q4_all: 未命中的量化张量统一 Q4_K，attn_gate / ffn_latent_* / output 例外走 Q5_K。
     QuantPolicy p4 = QuantPolicy::q4_all();
     CHECK(p4.enabled(), "q4_all preset is enabled");
     CHECK(select_quant_type(p4, "blk.0.attn_q.weight") == DataType::Q4_K, "q4_all: attn_q -> Q4_K");
-    CHECK(select_quant_type(p4, "blk.0.ffn_down.weight") == DataType::Q4_K, "q4_all: ffn_down -> Q4_K");
-    CHECK(select_quant_type(p4, "blk.0.attn_gate.weight") == DataType::Q5_K, "q4_all: attn_gate -> Q5_K");
-    CHECK(select_quant_type(p4, "blk.0.ffn_latent_down.weight") == DataType::Q5_K, "q4_all: ffn_latent_down -> Q5_K");
-    CHECK(select_quant_type(p4, "blk.0.ffn_latent_up.weight") == DataType::Q5_K, "q4_all: ffn_latent_up -> Q5_K");
+    CHECK(select_quant_type(p4, "blk.0.ffn_down.weight") == DataType::Q4_K,
+          "q4_all: ffn_down -> Q4_K");
+    CHECK(select_quant_type(p4, "blk.0.attn_gate.weight") == DataType::Q5_K,
+          "q4_all: attn_gate -> Q5_K");
+    CHECK(select_quant_type(p4, "blk.0.ffn_latent_down.weight") == DataType::Q5_K,
+          "q4_all: ffn_latent_down -> Q5_K");
+    CHECK(select_quant_type(p4, "blk.0.ffn_latent_up.weight") == DataType::Q5_K,
+          "q4_all: ffn_latent_up -> Q5_K");
     CHECK(select_quant_type(p4, "output.weight") == DataType::Q5_K, "q4_all: output -> Q5_K");
 
     // q8_to_q4: 按源 dtype 规则，只把 Q8_0 转成 Q4_K（与名称槽位互斥）。
     QuantPolicy p5 = QuantPolicy::q8_to_q4();
     CHECK(p5.enabled(), "q8_to_q4 preset is enabled");
     CHECK(p5.requant_by_dtype, "q8_to_q4 uses the source-dtype rule");
-    CHECK(p5.from_type == DataType::Q8_0 && p5.to_type == DataType::Q4_K,
-          "q8_to_q4: Q8_0 -> Q4_K");
+    CHECK(p5.from_type == DataType::Q8_0 && p5.to_type == DataType::Q4_K, "q8_to_q4: Q8_0 -> Q4_K");
 }
 
 // ---------------------------------------------------------------------------
@@ -418,13 +457,13 @@ static void policy_checks() {
 // ---------------------------------------------------------------------------
 struct LoaderRequant {
     DataType target;
-    std::vector<uint8_t> q_out;    // requant result bytes (empty = refused)
-    std::vector<float> back;       // spec decode of q_out
-    std::vector<float> working;    // exact Q4_K-dequantized input (oracle)
+    std::vector<uint8_t> q_out;  // requant result bytes (empty = refused)
+    std::vector<float> back;     // spec decode of q_out
+    std::vector<float> working;  // exact Q4_K-dequantized input (oracle)
 };
 
 static LoaderRequant loader_requant(const QuantPolicy& policy, const std::string& name,
-                                   uint32_t seed, int n) {
+                                    uint32_t seed, int n) {
     LoaderRequant r;
     auto golden = make_case(seed, n, 0);
     const int nb4 = (n + 255) / 256;
@@ -436,15 +475,19 @@ static LoaderRequant loader_requant(const QuantPolicy& policy, const std::string
     dq4(q4.data(), r.working.data(), n, 0);
 
     r.target = select_quant_type(policy, name);
-    auto src = std::make_shared<Tensor>(DataType::Q4_K, std::vector<int64_t>{1, n}, DeviceType::CPU);
+    auto src =
+        std::make_shared<Tensor>(DataType::Q4_K, std::vector<int64_t>{1, n}, DeviceType::CPU);
     std::memcpy(src->data(), q4.data(), q4.size());
     auto q = requant_tensor(src, r.target);
-    if (!q || q->dtype() != r.target) return r;  // refused -> empty q_out signals failure
+    if (!q || q->dtype() != r.target)
+        return r;  // refused -> empty q_out signals failure
     r.q_out.assign(reinterpret_cast<const uint8_t*>(q->data()),
                    reinterpret_cast<const uint8_t*>(q->data()) + q->nbytes());
     r.back.assign(static_cast<size_t>(n), 0.0f);
-    if (r.target == DataType::Q2_K) standalone_decode_q2_k(r.q_out.data(), n, r.back);
-    else if (r.target == DataType::Q3_K) standalone_decode_q3_k(r.q_out.data(), n, r.back);
+    if (r.target == DataType::Q2_K)
+        standalone_decode_q2_k(r.q_out.data(), n, r.back);
+    else if (r.target == DataType::Q3_K)
+        standalone_decode_q3_k(r.q_out.data(), n, r.back);
     else {  // Q4_K (output head / same-type pass-through): decode via Forge decoder
         auto df = get_dequant_row_fn(r.target);
         df(r.q_out.data(), r.back.data(), n, 0);
@@ -454,27 +497,35 @@ static LoaderRequant loader_requant(const QuantPolicy& policy, const std::string
 
 static const char* short_name(DataType dt) {
     switch (dt) {
-        case DataType::Q2_K: return "Q2_K";
-        case DataType::Q3_K: return "Q3_K";
-        case DataType::Q4_K: return "Q4_K";
-        default: return "?";
+    case DataType::Q2_K:
+        return "Q2_K";
+    case DataType::Q3_K:
+        return "Q3_K";
+    case DataType::Q4_K:
+        return "Q4_K";
+    default:
+        return "?";
     }
 }
 
 static void loader_path_checks() {
     QuantPolicy p = QuantPolicy::q3_k_m();
-    struct Case { const char* name; DataType expected; int levels; };
+    struct Case {
+        const char* name;
+        DataType expected;
+        int levels;
+    };
     Case cases[] = {
-        {"blk.0.attn_q.weight",       DataType::Q3_K, 8},
-        {"blk.0.attn_k.weight",       DataType::Q3_K, 8},
-        {"blk.0.attn_v.weight",       DataType::Q3_K, 8},
-        {"blk.0.ffn_gate.weight",     DataType::Q3_K, 8},
-        {"blk.0.ffn_up.weight",       DataType::Q3_K, 8},
-        {"blk.0.ffn_down.weight",     DataType::Q2_K, 4},
-        {"output.weight",             DataType::Q4_K, 15},
-        {"token_embd.weight",         DataType::Q3_K, 8},
+        {"blk.0.attn_q.weight", DataType::Q3_K, 8},
+        {"blk.0.attn_k.weight", DataType::Q3_K, 8},
+        {"blk.0.attn_v.weight", DataType::Q3_K, 8},
+        {"blk.0.ffn_gate.weight", DataType::Q3_K, 8},
+        {"blk.0.ffn_up.weight", DataType::Q3_K, 8},
+        {"blk.0.ffn_down.weight", DataType::Q2_K, 4},
+        {"output.weight", DataType::Q4_K, 15},
+        {"token_embd.weight", DataType::Q3_K, 8},
         {"blk.0.ffn_gate_exps.weight", DataType::Q3_K, 8},
-        {"blk.0.attn_q_norm.weight",  DataType::Q3_K, 8},
+        {"blk.0.attn_q_norm.weight", DataType::Q3_K, 8},
     };
     const int n = 5 * 256;
     uint32_t seed = 99001u;
@@ -483,9 +534,11 @@ static void loader_path_checks() {
         char msg[200];
         std::snprintf(msg, sizeof(msg), "loader: %s target == %s", c.name, short_name(c.expected));
         CHECK(r.target == c.expected, msg);
-        std::snprintf(msg, sizeof(msg), "loader: %s requant produced %s tensor", c.name, short_name(r.target));
+        std::snprintf(msg, sizeof(msg), "loader: %s requant produced %s tensor", c.name,
+                      short_name(r.target));
         CHECK(!r.q_out.empty(), msg);
-        if (r.q_out.empty()) continue;
+        if (r.q_out.empty())
+            continue;
         Acc a = accuracy(r.working, r.back);
         std::snprintf(msg, sizeof(msg), "loader: %s bounded by %d-bit spec", c.name, c.levels);
         CHECK(bounded(a, c.levels), msg);
@@ -506,6 +559,7 @@ int main() {
     roundtrip_checks(DataType::Q3_K, 8);
     policy_checks();
     loader_path_checks();
-    std::printf("\n%s (%d checks, %d failures)\n", g_fail == 0 ? "PASSED" : "FAILED", g_checks, g_fail);
+    std::printf("\n%s (%d checks, %d failures)\n", g_fail == 0 ? "PASSED" : "FAILED", g_checks,
+                g_fail);
     return g_fail == 0 ? 0 : 1;
 }

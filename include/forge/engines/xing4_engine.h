@@ -61,8 +61,8 @@ private:
     void build_yarn_table();
     // Lazily uploads `yarn_s_` to the device; returns nullptr when disabled.
     const float* yarn_s_dev_ptr();
-    std::vector<float> yarn_s_;   // [rope_dim], 1.0 entries when disabled
-    TensorPtr yarn_s_dev_;        // device copy (CUDA path)
+    std::vector<float> yarn_s_;  // [rope_dim], 1.0 entries when disabled
+    TensorPtr yarn_s_dev_;       // device copy (CUDA path)
     float yarn_mscale_ = 1.0f;
 
     // ---- layer body ----
@@ -76,9 +76,9 @@ private:
     // device copies (dequantized once) plus tiny HC affine constants uploaded
     // once per layer instead of per step.
     struct LayerCache {
-        TensorPtr kb_fp32;       // attn_k_b dequantized, host (CPU layers)
-        TensorPtr vb_fp32;       // attn_v_b dequantized, host (CPU layers)
-        TensorPtr kb_fp32_dev;   // device copies (CUDA layers)
+        TensorPtr kb_fp32;      // attn_k_b dequantized, host (CPU layers)
+        TensorPtr vb_fp32;      // attn_v_b dequantized, host (CPU layers)
+        TensorPtr kb_fp32_dev;  // device copies (CUDA layers)
         TensorPtr vb_fp32_dev;
         // wq_b flattened view [n_head*qk_head_dim, q_lora]: view shares weight
         // storage (no copy, no host round-trip); cached per layer to avoid

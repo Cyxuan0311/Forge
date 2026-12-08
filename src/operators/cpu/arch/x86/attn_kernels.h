@@ -80,7 +80,8 @@ static inline void mul_vec_f32(float* dst, const float* v, int n) {
         __m256 b = _mm256_loadu_ps(v + i);
         _mm256_storeu_ps(dst + i, _mm256_mul_ps(a, b));
     }
-    for (; i < n; ++i) dst[i] *= v[i];
+    for (; i < n; ++i)
+        dst[i] *= v[i];
 }
 
 // ---- simd_gemm: C[M x N] += A[M x K] * B[K x N] (row-major, N contiguous) ----
@@ -114,7 +115,8 @@ static inline void simd_gemm_ukernel(float* C, const float* A, const float* B, i
 static inline void simd_gemm_ukernel_1(float* C, const float* A, const float* B, int K, int N) {
     constexpr int KN = 8;
     __m256 acc[6];
-    for (int i = 0; i < 6; ++i) acc[i] = _mm256_loadu_ps(C + i * N);
+    for (int i = 0; i < 6; ++i)
+        acc[i] = _mm256_loadu_ps(C + i * N);
     for (int kk = 0; kk < K; ++kk) {
         __m256 Bv = _mm256_loadu_ps(B + kk * N);
         for (int i = 0; i < 6; ++i) {
@@ -122,7 +124,8 @@ static inline void simd_gemm_ukernel_1(float* C, const float* A, const float* B,
             acc[i] = _mm256_fmadd_ps(Bv, p, acc[i]);
         }
     }
-    for (int i = 0; i < 6; ++i) _mm256_storeu_ps(C + i * N, acc[i]);
+    for (int i = 0; i < 6; ++i)
+        _mm256_storeu_ps(C + i * N, acc[i]);
 }
 
 static inline void simd_gemm(float* C, const float* A, const float* B, int M, int K, int N) {
@@ -139,7 +142,8 @@ static inline void simd_gemm(float* C, const float* A, const float* B, int M, in
                 float* c = C + i * N + jj;
                 const float* a = A + i * K;
                 float v = *c;
-                for (int kk = 0; kk < K; ++kk) v += a[kk] * B[kk * N + jj];
+                for (int kk = 0; kk < K; ++kk)
+                    v += a[kk] * B[kk * N + jj];
                 *c = v;
             }
         A += 6 * K;
@@ -151,7 +155,8 @@ static inline void simd_gemm(float* C, const float* A, const float* B, int M, in
         for (int kk = 0; kk < K; ++kk) {
             float av = a_row[kk];
             const float* b_row = B + kk * N;
-            for (int jj = 0; jj < N; ++jj) c_row[jj] += av * b_row[jj];
+            for (int jj = 0; jj < N; ++jj)
+                c_row[jj] += av * b_row[jj];
         }
         A += K;
         C += N;
@@ -164,17 +169,21 @@ static inline void simd_gemm(float* C, const float* A, const float* B, int M, in
 // Scalar fallback (only compiled if this header is ever included without AVX2).
 static inline float dot_f32(const float* a, const float* b, int n) {
     float s = 0.0f;
-    for (int i = 0; i < n; ++i) s += a[i] * b[i];
+    for (int i = 0; i < n; ++i)
+        s += a[i] * b[i];
     return s;
 }
 static inline void scale_f32(float* data, int n, float scale) {
-    for (int i = 0; i < n; ++i) data[i] *= scale;
+    for (int i = 0; i < n; ++i)
+        data[i] *= scale;
 }
 static inline void fmadd_f32(float* acc, const float* src, int n, float weight) {
-    for (int i = 0; i < n; ++i) acc[i] += weight * src[i];
+    for (int i = 0; i < n; ++i)
+        acc[i] += weight * src[i];
 }
 static inline void mul_vec_f32(float* dst, const float* v, int n) {
-    for (int i = 0; i < n; ++i) dst[i] *= v[i];
+    for (int i = 0; i < n; ++i)
+        dst[i] *= v[i];
 }
 static inline void simd_gemm(float* C, const float* A, const float* B, int M, int K, int N) {
     for (int m = 0; m < M; ++m) {
@@ -183,7 +192,8 @@ static inline void simd_gemm(float* C, const float* A, const float* B, int M, in
         for (int kk = 0; kk < K; ++kk) {
             float av = a_row[kk];
             const float* b_row = B + (size_t)kk * N;
-            for (int n = 0; n < N; ++n) c_row[n] += av * b_row[n];
+            for (int n = 0; n < N; ++n)
+                c_row[n] += av * b_row[n];
         }
     }
 }

@@ -38,16 +38,16 @@ class IndexTtsEmo {
 public:
     // Optional intermediate captures (row-major unless noted).
     struct Debug {
-        std::vector<float> embed;        // [T',512] after subsampling + xscale
-        std::vector<float> pos;          // [T',512] relative positional encoding
-        std::vector<float> layer[4];     // [T',512] after each conformer block
-        std::vector<float> attn[4];      // [T',512] attention output per block
-        std::vector<float> conv[4];      // [T',512] conv-module output per block
-        std::vector<float> after_norm;   // [T',512]
-        std::vector<float> proj_context; // [T',1024]
-        std::vector<float> cond;         // [1,1024] after perceiver RMSNorm
-        std::vector<float> emovec;       // [1280] after emovec_layer
-        std::vector<float> emo_vec;      // [1280] final
+        std::vector<float> embed;         // [T',512] after subsampling + xscale
+        std::vector<float> pos;           // [T',512] relative positional encoding
+        std::vector<float> layer[4];      // [T',512] after each conformer block
+        std::vector<float> attn[4];       // [T',512] attention output per block
+        std::vector<float> conv[4];       // [T',512] conv-module output per block
+        std::vector<float> after_norm;    // [T',512]
+        std::vector<float> proj_context;  // [T',1024]
+        std::vector<float> cond;          // [1,1024] after perceiver RMSNorm
+        std::vector<float> emovec;        // [1280] after emovec_layer
+        std::vector<float> emo_vec;       // [1280] final
     };
 
     // Load all emo-conditioning tensors; false with err on missing weights.
@@ -55,13 +55,13 @@ public:
 
     // x: row-major [frames,1024] speaker conditioning (the w2v hidden state).
     // out: 1280 floats (emo_vec). `dbg` may be null.
-    bool embed(const float* x, int frames, std::vector<float>& out,
-               std::string* err = nullptr, Debug* dbg = nullptr);
+    bool embed(const float* x, int frames, std::vector<float>& out, std::string* err = nullptr,
+               Debug* dbg = nullptr);
 
-    static constexpr int kInputSize = 1024;    // w2v hidden size
-    static constexpr int kModelDim = 512;      // conformer output / GPT cond dim
+    static constexpr int kInputSize = 1024;  // w2v hidden size
+    static constexpr int kModelDim = 512;    // conformer output / GPT cond dim
     static constexpr int kHeads = 4;
-    static constexpr int kHeadDim = 128;       // 512 / 4
+    static constexpr int kHeadDim = 128;  // 512 / 4
     static constexpr int kLinearUnits = 1024;
     static constexpr int kBlocks = 4;
     static constexpr int kConvKernel = 15;

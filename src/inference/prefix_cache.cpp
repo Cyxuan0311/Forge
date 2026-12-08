@@ -1,10 +1,10 @@
 #include "forge/prefix_cache.h"
 
-#include <cstdio>
 #include <algorithm>
 #include <chrono>
-#include <string>
 #include <climits>
+#include <cstdio>
+#include <string>
 #include <utility>
 
 #include "forge/logger.h"
@@ -253,7 +253,8 @@ bool PrefixCache::backup_node(RadixNode* node, KVStorage& storage) {
     if (has_device_resident_descendant(node))
         return false;
 
-    const int seg_start_page = (node->cumulative_len - static_cast<int>(node->seg.size())) / page_size;
+    const int seg_start_page =
+        (node->cumulative_len - static_cast<int>(node->seg.size())) / page_size;
 
     std::vector<std::vector<int32_t>> keys;
     if (node->host_resident) {
@@ -266,8 +267,8 @@ bool PrefixCache::backup_node(RadixNode* node, KVStorage& storage) {
         keys.assign(storage.num_layers(), std::vector<int32_t>(seg_pages, -1));
     }
 
-    if (!storage.backup_prefix_pages(node->owner_seq_id, seg_start_page,
-                                     seg_start_page + seg_pages, &keys)) {
+    if (!storage.backup_prefix_pages(node->owner_seq_id, seg_start_page, seg_start_page + seg_pages,
+                                     &keys)) {
         // e.g. host pool over budget: the node stays device-resident and the
         // caller falls back to a hard eviction.
         return false;
@@ -291,10 +292,12 @@ bool PrefixCache::backup_node_async(RadixNode* node, KVStorage& storage) {
     if (has_device_resident_descendant(node))
         return false;
 
-    const int seg_start_page = (node->cumulative_len - static_cast<int>(node->seg.size())) / page_size;
+    const int seg_start_page =
+        (node->cumulative_len - static_cast<int>(node->seg.size())) / page_size;
 
     std::vector<std::vector<int32_t>> keys;
-    if (node->host_resident && static_cast<int>(node->host_blob_keys.size()) == storage.num_layers()) {
+    if (node->host_resident &&
+        static_cast<int>(node->host_blob_keys.size()) == storage.num_layers()) {
         keys = node->host_blob_keys;
     } else {
         keys.assign(storage.num_layers(), std::vector<int32_t>(seg_pages, -1));
@@ -478,8 +481,8 @@ void PrefixCache::worker_loop() {
 bool PrefixCache::wait_for_restore(std::unique_lock<std::mutex>& lock, RadixNode* node) {
     if (restore_wait_ms_ <= 0)
         return !node->restore_pending;
-    const auto deadline = std::chrono::steady_clock::now() +
-                          std::chrono::milliseconds(restore_wait_ms_);
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(restore_wait_ms_);
     while (node->restore_pending) {
         if (tree_cv_.wait_until(lock, deadline) == std::cv_status::timeout)
             return !node->restore_pending;
@@ -822,9 +825,8 @@ void PrefixCache::mark_blobs_in_l3(RadixNode* node) {
 bool PrefixCache::collect_host_evictable(RadixNode* cur, RadixNode** best) {
     // A node whose blobs live in L3 costs no host bytes, so removing it cannot
     // free anything — it is left in place (and still restorable).
-    if (cur != &root_ &&
-        (!cur->valid || cur->device_resident || cur->ref_count != 0 || cur->backup_pending ||
-         cur->restore_pending || cur->blob_in_l3))
+    if (cur != &root_ && (!cur->valid || cur->device_resident || cur->ref_count != 0 ||
+                          cur->backup_pending || cur->restore_pending || cur->blob_in_l3))
         return false;
     bool clean = true;
     for (auto& c : cur->children) {

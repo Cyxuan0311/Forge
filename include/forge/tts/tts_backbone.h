@@ -33,10 +33,10 @@ class InferenceContext;
 
 // How to stand up the backbone; families derive this from TtsRunConfig.
 struct BackboneLoadOptions {
-    int n_gpu_layers = 0;        // 0 = CPU, >= num_layers = all on GPU
-    int threads = 0;             // 0 = context default
-    int kv_max_seq_len = 4096;   // TTS utterances are short; cap the pool
-    bool use_cuda_graph = false; // capture the one-token decode step
+    int n_gpu_layers = 0;         // 0 = CPU, >= num_layers = all on GPU
+    int threads = 0;              // 0 = context default
+    int kv_max_seq_len = 4096;    // TTS utterances are short; cap the pool
+    bool use_cuda_graph = false;  // capture the one-token decode step
     // LM head row window (0 rows = full vocab). A family that can only ever
     // sample a contiguous vocab slice sets this so the head never touches the
     // remaining rows; logits come back relative to `lm_head_start`.
@@ -67,8 +67,8 @@ public:
 
     // Forwards `ids` starting at `start_pos`; copies the last logits row into
     // `logits` (host FP32, resized to the model vocab).
-    bool forward_ids(const std::vector<int32_t>& ids, int64_t start_pos,
-                     std::vector<float>* logits, std::string* err);
+    bool forward_ids(const std::vector<int32_t>& ids, int64_t start_pos, std::vector<float>* logits,
+                     std::string* err);
 
     // Forwards `n_rows` host embedding rows (row-major [n_rows, hidden]).
     // `logits` and `hidden_out` receive the last row; either may be null.

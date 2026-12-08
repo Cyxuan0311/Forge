@@ -95,8 +95,7 @@ enum class Partition {
 
 class ThreadPool {
 public:
-    explicit ThreadPool(int nthreads)
-        : nth_(nthreads < 1 ? 1 : nthreads) {
+    explicit ThreadPool(int nthreads) : nth_(nthreads < 1 ? 1 : nthreads) {
         workers_.reserve(static_cast<size_t>(nth_ - 1));
         for (int i = 0; i < nth_ - 1; ++i) {
             workers_.emplace_back([this, i] { worker_loop(i); });
@@ -126,16 +125,14 @@ public:
     // faithful replacement for `#pragma omp parallel for schedule(static)` and
     // for ggml's mul_mat row split. body(i0, i1) processes rows [i0, i1). The
     // calling thread participates as worker (nth_-1).
-    void parallel_for(int n, int chunk,
-                      const std::function<void(int, int)>& body) {
+    void parallel_for(int n, int chunk, const std::function<void(int, int)>& body) {
         dispatch(n, chunk, Partition::Static, &body, nullptr);
     }
 
     // Same, but the body also receives the worker index and the total worker
     // count: body(ith, nth, i0, i1). Use when a range needs a per-thread
     // scratch buffer or a strided decomposition.
-    void parallel_for_ex(int n, int chunk,
-                         const std::function<void(int, int, int, int)>& body) {
+    void parallel_for_ex(int n, int chunk, const std::function<void(int, int, int, int)>& body) {
         dispatch(n, chunk, Partition::Static, nullptr, &body);
     }
 
@@ -143,14 +140,12 @@ public:
     // chunks with an atomic fetch_add. Only worth it when per-iteration cost
     // varies a lot (the original schedule(dynamic) sites); the atomic is
     // expensive, which is why this is no longer the default.
-    void parallel_for_dynamic(int n, int chunk,
-                              const std::function<void(int, int)>& body) {
+    void parallel_for_dynamic(int n, int chunk, const std::function<void(int, int)>& body) {
         dispatch(n, chunk, Partition::Dynamic, &body, nullptr);
     }
 
 private:
-    void dispatch(int n, int chunk, Partition part,
-                  const std::function<void(int, int)>* b2,
+    void dispatch(int n, int chunk, Partition part, const std::function<void(int, int)>* b2,
                   const std::function<void(int, int, int, int)>* b4) {
         if (n <= 0) {
             return;
@@ -210,9 +205,7 @@ private:
         // Qwen2.5-7B decode: it made every GEMM ~68 us slower, costing ~1.9 s
         // over a 256-token run -- exactly cancelling the rms_norm savings.
         std::unique_lock<std::mutex> lk(mtx_);
-        cv_done_.wait(lk, [&] {
-            return done_.load(std::memory_order_acquire) == nth_ - 1;
-        });
+        cv_done_.wait(lk, [&] { return done_.load(std::memory_order_acquire) == nth_ - 1; });
     }
 
     void invoke(int ith, int i0, int i1) {
@@ -335,8 +328,7 @@ private:
         pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
 #elif defined(_WIN32)
         const int n = static_cast<int>(std::thread::hardware_concurrency());
-        const int target =
-            n >= nth_ ? (prefer_last ? n - nth_ + ith : ith) : ith;
+        const int target = n >= nth_ ? (prefer_last ? n - nth_ + ith : ith) : ith;
         SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR)1 << target);
 #else
         (void)ith;
@@ -438,8 +430,7 @@ private:
 // Statically partitioned parallel-for over the process-wide pool: each worker
 // gets one contiguous range of rows. `chunk` only sets the alignment of those
 // ranges. This is the drop-in replacement for `schedule(static)`.
-inline void parallel_for_chunks(int n, int chunk,
-                                const std::function<void(int, int)>& body) {
+inline void parallel_for_chunks(int n, int chunk, const std::function<void(int, int)>& body) {
     if (n <= 0) {
         return;
     }
@@ -451,8 +442,8 @@ inline void parallel_for_chunks(int n, int chunk,
 }
 
 // Variant whose body also receives (worker index, worker count).
-inline void parallel_for_chunks_ex(
-    int n, int chunk, const std::function<void(int, int, int, int)>& body) {
+inline void parallel_for_chunks_ex(int n, int chunk,
+                                   const std::function<void(int, int, int, int)>& body) {
     if (n <= 0) {
         return;
     }
@@ -466,8 +457,8 @@ inline void parallel_for_chunks_ex(
 // Dynamic work stealing — the replacement for `schedule(dynamic)`. Reserve it
 // for loops whose per-iteration cost is genuinely uneven; the per-chunk atomic
 // makes it a net loss on uniform, bandwidth-bound kernels.
-inline void parallel_for_chunks_dynamic(
-    int n, int chunk, const std::function<void(int, int)>& body) {
+inline void parallel_for_chunks_dynamic(int n, int chunk,
+                                        const std::function<void(int, int)>& body) {
     if (n <= 0) {
         return;
     }
@@ -512,7 +503,8 @@ inline void parallel_for2_impl(int n0, int n1, Fn&& body, Dispatch&& dispatch) {
     if (total > (int64_t)INT_MAX) {
         // Pathological; fall back to a serial sweep rather than overflowing.
         for (int i0 = 0; i0 < n0; ++i0)
-            for (int i1 = 0; i1 < n1; ++i1) body(i0, i1);
+            for (int i1 = 0; i1 < n1; ++i1)
+                body(i0, i1);
         return;
     }
     dispatch((int)total, [&](int a, int b) {
@@ -527,9 +519,8 @@ inline void parallel_for2_impl(int n0, int n1, Fn&& body, Dispatch&& dispatch) {
 // Statically split; the `schedule(static) collapse(2)` replacement.
 template <typename Fn>
 inline void parallel_for2(int n0, int n1, Fn&& body) {
-    detail::parallel_for2_impl(n0, n1, body, [](int total, auto&& fn) {
-        parallel_for_chunks(total, 1, fn);
-    });
+    detail::parallel_for2_impl(n0, n1, body,
+                               [](int total, auto&& fn) { parallel_for_chunks(total, 1, fn); });
 }
 
 // Work-stealing variant; the `schedule(dynamic) collapse(2)` replacement. Use
@@ -537,9 +528,8 @@ inline void parallel_for2(int n0, int n1, Fn&& body) {
 // i+1 keys.
 template <typename Fn>
 inline void parallel_for2_dynamic(int n0, int n1, Fn&& body) {
-    detail::parallel_for2_impl(n0, n1, body, [](int total, auto&& fn) {
-        parallel_for_chunks_dynamic(total, 1, fn);
-    });
+    detail::parallel_for2_impl(
+        n0, n1, body, [](int total, auto&& fn) { parallel_for_chunks_dynamic(total, 1, fn); });
 }
 
 // Element-wise parallel-for: body(i) runs once per i in [0, n).

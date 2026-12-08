@@ -83,30 +83,30 @@ bool bf16_rejected(OpType op, DataType dt, std::string* msg = nullptr) {
 // FLASH_ATTN_GQA (6-A-7) and ADD / MUL (6-A-8.0) left this set once they gained
 // a real __half kernel (see supported_lowp_ops).
 const std::vector<OpType>& audited_ops() {
-    static const std::vector<OpType> ops = {
-        OpType::MUL_MAT, OpType::ROPE,
-        OpType::SOFT_MAX, OpType::EMBEDDING};
+    static const std::vector<OpType> ops = {OpType::MUL_MAT, OpType::ROPE, OpType::SOFT_MAX,
+                                            OpType::EMBEDDING};
     return ops;
 }
 
 // Ops that have gained a real native low-precision kernel (6-A-2+). The contract
 // accepts FP16/BF16 for these; exact dtype routing happens downstream (CUDA).
 const std::vector<OpType>& supported_lowp_ops() {
-    static const std::vector<OpType> ops = {OpType::RMS_NORM, OpType::SILU, OpType::GELU,
-                                            OpType::GELU_TANH, OpType::MUL_MAT_TRANSB,
-                                            OpType::FLASH_ATTN_GQA, OpType::ADD, OpType::MUL};
+    static const std::vector<OpType> ops = {
+        OpType::RMS_NORM,       OpType::SILU,           OpType::GELU, OpType::GELU_TANH,
+        OpType::MUL_MAT_TRANSB, OpType::FLASH_ATTN_GQA, OpType::ADD,  OpType::MUL};
     return ops;
 }
 
 bool is_supported(OpType op) {
     for (OpType s : supported_lowp_ops())
-        if (s == op) return true;
+        if (s == op)
+            return true;
     return false;
 }
 
 const std::vector<DataType>& quantized_dtypes() {
     static const std::vector<DataType> dts = {DataType::Q4_0, DataType::Q4_K, DataType::Q5_K,
-                                             DataType::Q6_K, DataType::Q8_0};
+                                              DataType::Q6_K, DataType::Q8_0};
     return dts;
 }
 
@@ -115,7 +115,7 @@ void test_policy_defaults() {
     CHECK(p.weight == DataType::FP32);
     CHECK(p.activation == DataType::FP32);
     CHECK(p.accumulator == DataType::FP32);
-    CHECK(p.norm_compute == DataType::FP32);   // 6-A-2: RMSNorm reduces in FP32
+    CHECK(p.norm_compute == DataType::FP32);  // 6-A-2: RMSNorm reduces in FP32
     CHECK(p.kv == DataType::FP32);
     CHECK(forge::is_fp32_policy(p));
     CHECK(forge::is_fp32_policy(forge::fp32_policy()));
@@ -127,8 +127,9 @@ void test_policy_defaults() {
     native_fp16.activation = DataType::FP16;
     native_fp16.kv = DataType::FP32;
     CHECK(!forge::is_fp32_policy(native_fp16));
-    CHECK(native_fp16.accumulator == DataType::FP32);   // accumulation stays FP32 by default
-    CHECK(native_fp16.norm_compute == DataType::FP32);  // norm reduction stays FP32 even when activation=FP16
+    CHECK(native_fp16.accumulator == DataType::FP32);  // accumulation stays FP32 by default
+    CHECK(native_fp16.norm_compute ==
+          DataType::FP32);  // norm reduction stays FP32 even when activation=FP16
 
     // 6-B-5: the BF16 native-execution policy -- what the 6-B-2..6-B-5 kernels
     // actually implement (BF16 storage, FP32 accumulate/reduction, FP32 KV).
@@ -201,13 +202,13 @@ void test_lowp_accepted() {
 // list itself.
 const std::vector<OpType>& bf16_retired_ops() {
     static const std::vector<OpType> ops = {
-        OpType::RMS_NORM,  // 6-B-2: native BF16 RMSNorm (BF16 storage, FP32 reduction)
-        OpType::SILU,      // 6-B-3: native BF16 SiLU (+ gated silu_multiply reuses the gate)
-        OpType::GELU,      // 6-B-3: native BF16 GELU (+ gated gelu_multiply reuses the gate)
-        OpType::GELU_TANH,  // 6-B-3: native BF16 GELU-tanh
+        OpType::RMS_NORM,        // 6-B-2: native BF16 RMSNorm (BF16 storage, FP32 reduction)
+        OpType::SILU,            // 6-B-3: native BF16 SiLU (+ gated silu_multiply reuses the gate)
+        OpType::GELU,            // 6-B-3: native BF16 GELU (+ gated gelu_multiply reuses the gate)
+        OpType::GELU_TANH,       // 6-B-3: native BF16 GELU-tanh
         OpType::MUL_MAT_TRANSB,  // 6-B-4: native BF16 matmul (CUDA_R_16BF, FP32 accumulate)
-        OpType::ADD,  // 6-B-5: native BF16 elementwise add (graph residual node)
-        OpType::MUL,  // 6-B-5: native BF16 elementwise multiply (graph scale node)
+        OpType::ADD,             // 6-B-5: native BF16 elementwise add (graph residual node)
+        OpType::MUL,             // 6-B-5: native BF16 elementwise multiply (graph scale node)
         // 6-B-6: native BF16-Q decode (BF16 Q + FP32 KV, FP32 math, BF16 out).
         // Decode scope only -- same partial-scope precedent as MUL_MAT_TRANSB
         // (dual still rejects): BF16 prefill, BF16 K/V, and non-GQA BF16 all
@@ -219,16 +220,16 @@ const std::vector<OpType>& bf16_retired_ops() {
 
 bool is_bf16_retired(OpType op) {
     for (OpType s : bf16_retired_ops())
-        if (s == op) return true;
+        if (s == op)
+            return true;
     return false;
 }
 
 void test_bf16_gate() {
-    const std::vector<OpType> all_ops = {OpType::RMS_NORM, OpType::SILU, OpType::GELU,
-                                         OpType::GELU_TANH, OpType::MUL_MAT_TRANSB,
-                                         OpType::FLASH_ATTN_GQA, OpType::ADD, OpType::MUL,
-                                         OpType::MUL_MAT, OpType::ROPE, OpType::SOFT_MAX,
-                                         OpType::EMBEDDING};
+    const std::vector<OpType> all_ops = {
+        OpType::RMS_NORM,       OpType::SILU,           OpType::GELU,     OpType::GELU_TANH,
+        OpType::MUL_MAT_TRANSB, OpType::FLASH_ATTN_GQA, OpType::ADD,      OpType::MUL,
+        OpType::MUL_MAT,        OpType::ROPE,           OpType::SOFT_MAX, OpType::EMBEDDING};
     for (OpType op : all_ops) {
         // The gate function itself is unchanged by retirements: BF16 must throw
         // loudly for every op, with the op name and a BF16 marker in the message.
@@ -321,17 +322,15 @@ void test_fp8_contract() {
 
     // 6-C-4.1d/4.3 retired MUL_MAT_TRANSB (native FP8: CUTLASS GEMM for M>1, hand
     // written GEMV for M==1), so it is no longer in the "still rejected" set.
-    const std::vector<OpType> all_ops = {
-        OpType::FLASH_ATTN_GQA, OpType::ADD, OpType::MUL,
-        OpType::MUL_MAT, OpType::ROPE, OpType::SOFT_MAX,
-        OpType::EMBEDDING};
+    const std::vector<OpType> all_ops = {OpType::FLASH_ATTN_GQA, OpType::ADD,  OpType::MUL,
+                                         OpType::MUL_MAT,        OpType::ROPE, OpType::SOFT_MAX,
+                                         OpType::EMBEDDING};
     // 6-C-2 retired RMS_NORM; 6-C-3 retires SILU + GELU + GELU_TANH (the gated
     // variants silu_multiply / gelu_multiply reuse the SILU / GELU gate, so no
     // separate enum); 6-C-4.1d/4.3 retires MUL_MAT_TRANSB. All must NOT be
     // rejected anymore.
-    const std::vector<OpType> fp8_retired_ops = {OpType::RMS_NORM, OpType::SILU,
-                                                 OpType::GELU, OpType::GELU_TANH,
-                                                 OpType::MUL_MAT_TRANSB};
+    const std::vector<OpType> fp8_retired_ops = {OpType::RMS_NORM, OpType::SILU, OpType::GELU,
+                                                 OpType::GELU_TANH, OpType::MUL_MAT_TRANSB};
 
     // ---- FP8 retirement ledger: 6-C-1 opened it empty ("reject everything");
     // 6-C-2 retires RMS_NORM; 6-C-3 retires SILU / GELU / GELU_TANH (gated
@@ -395,8 +394,9 @@ int main() {
     test_fp8_contract();
 
     if (failures == 0) {
-        std::printf("PASS dtype-contract (Phase 6-A-1 + 6-A-2 + 6-A-3 + 6-A-4 + 6-A-5 + 6-B-1 "
-                    "+ 6-C-1)\n");
+        std::printf(
+            "PASS dtype-contract (Phase 6-A-1 + 6-A-2 + 6-A-3 + 6-A-4 + 6-A-5 + 6-B-1 "
+            "+ 6-C-1)\n");
         return 0;
     }
     std::printf("FAILURES: %d\n", failures);

@@ -15,11 +15,11 @@
 
 #pragma once
 
-#include "forge/gpu_memory_planner.h"
-#include "forge/types.h"
-
 #include <optional>
 #include <string>
+
+#include "forge/gpu_memory_planner.h"
+#include "forge/types.h"
 
 namespace forge {
 
@@ -43,10 +43,10 @@ enum class KernelDomain {
 struct KernelProblem {
     KernelDomain domain = KernelDomain::MatMul;
     DataType dtype = DataType::FP32;
-    int M = 1;  // rows / tokens (1 == decode GEMV)
-    int N = 0;  // output columns
-    int K = 0;  // reduction (inner) dimension
-    int batch = 1;  // reserved (multi-batch / paged variants)
+    int M = 1;        // rows / tokens (1 == decode GEMV)
+    int N = 0;        // output columns
+    int K = 0;        // reduction (inner) dimension
+    int batch = 1;    // reserved (multi-batch / paged variants)
     int sm_arch = 0;  // compute capability major*10+minor; 0 = auto-detect
 };
 
@@ -58,20 +58,23 @@ struct KernelProblem {
 // availability); when it fails, the caller falls through to the DP4A chain.
 enum class KernelVariant {
     // MatMul, M == 1 (decode GEMV)
-    GEMV_Q8_1,           // dedicated single-row quantized GEMV (Q8_1 + dp4a)
-    GEMV_BATCH,          // quantized dtype without a single-row kernel: reuse the batched GEMV with M == 1
-    GEMV_DEQUANT_TRANSB, // quantized dtype without any GEMV: dequant whole B to FP32 scratch, then GEMV
-    GEMV_FP32_TRANSB,    // FP32 weight, custom FP32 GEMV (small N)
-    GEMV_FP32_CUBLAS,    // FP32 weight, cuBLAS (large N, output_proj)
-    MATMUL_FP8_E4M3_GEMV, // 6-C-4.2/4.3: W8A8 FP8 E4M3 GEMV (M==1 decode, hand-written, no CUTLASS)
+    GEMV_Q8_1,   // dedicated single-row quantized GEMV (Q8_1 + dp4a)
+    GEMV_BATCH,  // quantized dtype without a single-row kernel: reuse the batched GEMV with M == 1
+    GEMV_DEQUANT_TRANSB,  // quantized dtype without any GEMV: dequant whole B to FP32 scratch, then
+                          // GEMV
+    GEMV_FP32_TRANSB,     // FP32 weight, custom FP32 GEMV (small N)
+    GEMV_FP32_CUBLAS,     // FP32 weight, cuBLAS (large N, output_proj)
+    MATMUL_FP8_E4M3_GEMV,  // 6-C-4.2/4.3: W8A8 FP8 E4M3 GEMV (M==1 decode, hand-written, no
+                           // CUTLASS)
 
     // MatMul, M > 1 (prefill / MMQ)
-    MMQ,                     // tiled int8 dp4a kernel (legacy default path)
-    MMQ_TENSORCORE,          // dequant B to FP16 once + cuBLAS FP16 GEMM (preferred; probed at launch)
-    MATMUL_BATCH_GEMV,       // quantized dtype without an MMQ kernel: batched GEMV
-    MATMUL_DEQUANT_CUBLAS,   // quantized dtype without MMQ/batched GEMV: FP32 dequant scratch + cuBLAS
-    MATMUL_CUBLAS,           // FP32 weight, direct cuBLAS SGEMM
-    MATMUL_FP8_E4M3,         // 6-C-4.1d: W8A8 FP8 E4M3 GEMM (CUTLASS, Ada)
+    MMQ,                // tiled int8 dp4a kernel (legacy default path)
+    MMQ_TENSORCORE,     // dequant B to FP16 once + cuBLAS FP16 GEMM (preferred; probed at launch)
+    MATMUL_BATCH_GEMV,  // quantized dtype without an MMQ kernel: batched GEMV
+    MATMUL_DEQUANT_CUBLAS,  // quantized dtype without MMQ/batched GEMV: FP32 dequant scratch +
+                            // cuBLAS
+    MATMUL_CUBLAS,          // FP32 weight, direct cuBLAS SGEMM
+    MATMUL_FP8_E4M3,        // 6-C-4.1d: W8A8 FP8 E4M3 GEMM (CUTLASS, Ada)
 
     // MoE
     MOE_EXPERT_GEMV,  // grouped expert quantized GEMV (Q8_1 + dp4a)
@@ -174,8 +177,8 @@ struct KernelSignature {
 };
 
 inline bool operator==(const KernelSignature& l, const KernelSignature& r) {
-    return l.domain == r.domain && l.dtype == r.dtype && l.M == r.M && l.N == r.N &&
-           l.K == r.K && l.batch == r.batch && l.sm_arch == r.sm_arch;
+    return l.domain == r.domain && l.dtype == r.dtype && l.M == r.M && l.N == r.N && l.K == r.K &&
+           l.batch == r.batch && l.sm_arch == r.sm_arch;
 }
 
 // Strict weak ordering (std::map key).
@@ -208,10 +211,10 @@ inline KernelSignature make_signature(const KernelProblem& p) {
 }
 
 struct KernelCacheStats {
-    long lookups = 0;   // cacheable prefill consults
-    long hits = 0;      // consults served from the cache
-    long misses = 0;    // cacheable consults not found in the cache
-    long measured = 0;  // autotune measurements recorded via kernel_cache_record
+    long lookups = 0;        // cacheable prefill consults
+    long hits = 0;           // consults served from the cache
+    long misses = 0;         // cacheable consults not found in the cache
+    long measured = 0;       // autotune measurements recorded via kernel_cache_record
     long tc_selected = 0;    // recorded winners that chose the TensorCore path
     long dp4a_selected = 0;  // recorded winners that chose the MMQ (dp4a) path
 };
@@ -279,9 +282,12 @@ enum class QuantMatmulPolicy {
 
 inline const char* quant_matmul_policy_name(QuantMatmulPolicy p) {
     switch (p) {
-    case QuantMatmulPolicy::Auto: return "auto";
-    case QuantMatmulPolicy::TensorCore: return "tc";
-    case QuantMatmulPolicy::MMQ: return "mmq";
+    case QuantMatmulPolicy::Auto:
+        return "auto";
+    case QuantMatmulPolicy::TensorCore:
+        return "tc";
+    case QuantMatmulPolicy::MMQ:
+        return "mmq";
     }
     return "?";
 }
@@ -300,9 +306,9 @@ struct QuantPolicyFacts {
     size_t dequant_total_fp16 = 0;      // sum of FP16 dequant over CUDA quantized weights
     size_t configured_cache_bytes = 0;  // CLI/env cap on the per-weight dequant cache
     // env snapshot (read once)
-    std::string matmul_path;       // FORGE_MATMUL_PATH ("" if unset)
-    bool force_tc = false;         // FORGE_FORCE_TC == "1"
-    bool force_mmq = false;        // FORGE_FORCE_MMQ == "1"
+    std::string matmul_path;  // FORGE_MATMUL_PATH ("" if unset)
+    bool force_tc = false;    // FORGE_FORCE_TC == "1"
+    bool force_mmq = false;   // FORGE_FORCE_MMQ == "1"
 };
 
 // The outcome of memory planning: which path to run *and* the optional cache
@@ -362,7 +368,7 @@ struct QuantPolicyDecision {
 
 // Apply the rule chain; returns the first concrete decision, else fallback.
 QuantPolicyDecision resolve_quant_policy(const QuantPolicyFacts& facts,
-                                          QuantMatmulPolicy fallback = QuantMatmulPolicy::MMQ);
+                                         QuantMatmulPolicy fallback = QuantMatmulPolicy::MMQ);
 
 // ---- Per-dtype registry: which dtypes participate in TC dispatch ----
 // Registering a dataType adds it to VRAM-aware TC/MMQ selection; it then reuses
@@ -410,7 +416,6 @@ void resolve_quant_policy_vram_aware(DataType dt, size_t safety_margin_bytes);
 // (leaving the static heuristic untouched) when an env override pins the path,
 // the dtype lacks a comparable pair, or the probe buffers cannot be allocated
 // -- degradation must never break startup.
-bool calibrate_quant_prefill(DataType dt, const void* b_data, int N, int K, int M,
-                             int repeats = 3);
+bool calibrate_quant_prefill(DataType dt, const void* b_data, int N, int K, int M, int repeats = 3);
 
 }  // namespace forge

@@ -13,8 +13,8 @@ namespace zonos3 {
 class ZacIstft {
 public:
     // mixer: [fir_kernel, 2] (branch-major), resample: [kernel_len, rs_new].
-    bool init(const std::vector<float>& mixer, const std::vector<float>& resample,
-              int fir_kernel, int rs_new, int rs_orig);
+    bool init(const std::vector<float>& mixer, const std::vector<float>& resample, int fir_kernel,
+              int rs_new, int rs_orig);
     void reset();
     // spec: [frames, n_rows], n_rows = (736+2)+(2208+2). Appends PCM to out.
     void push(const float* spec, int frames, std::vector<float>* out);

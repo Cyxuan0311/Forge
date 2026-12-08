@@ -67,9 +67,8 @@ public:
     // cudaStreamBeginCapture). `pos_dev` points at dev_dyn[0] = start_pos; a
     // replayed graph re-reads it on the GPU instead of trusting the host value
     // that was baked into the kernel arguments at capture time.
-    TensorPtr graph_stage(int kind, const std::vector<TensorPtr>& proj,
-                          const TensorPtr& dst, int layer_idx, int seq_len,
-                          int64_t start_pos, int seq_id, DeviceType dev,
+    TensorPtr graph_stage(int kind, const std::vector<TensorPtr>& proj, const TensorPtr& dst,
+                          int layer_idx, int seq_len, int64_t start_pos, int seq_id, DeviceType dev,
                           cudaStream_t stream = 0, const int64_t* pos_dev = nullptr);
 
     // ---- Capture preparation (called by the builder at graph-build time) ----
@@ -108,13 +107,11 @@ private:
     // `pos_dev` are capture plumbing; defaults keep imperative callers intact.
     TensorPtr apply_mla_cuda(const TensorPtr& normed, const LayerExecutionContext& lctx,
                              const std::vector<TensorPtr>* proj = nullptr,
-                             const TensorPtr& out = nullptr,
-                             cudaStream_t stream = 0,
+                             const TensorPtr& out = nullptr, cudaStream_t stream = 0,
                              const int64_t* pos_dev = nullptr);
     TensorPtr apply_gdn_cuda(const TensorPtr& normed, const LayerExecutionContext& lctx,
                              const std::vector<TensorPtr>* proj = nullptr,
-                             const TensorPtr& out = nullptr,
-                             cudaStream_t stream = 0);
+                             const TensorPtr& out = nullptr, cudaStream_t stream = 0);
 #endif
 
     // FFN 分支
@@ -122,8 +119,7 @@ private:
     TensorPtr apply_dense_ffn(const TensorPtr& x, const LayerExecutionContext& lctx);
     TensorPtr apply_moe_ffn(const TensorPtr& x, const LayerExecutionContext& lctx,
                             const std::vector<TensorPtr>* proj = nullptr,
-                            const TensorPtr& out = nullptr,
-                            cudaStream_t stream = 0);
+                            const TensorPtr& out = nullptr, cudaStream_t stream = 0);
 
     // Idempotent per-layer GDN cache init. Called from graph_prewarm (build
     // time, never inside capture) and defensively from apply_gdn_cuda.
@@ -150,12 +146,12 @@ private:
     // init 时一次性上传。若逐次 H2D (cudaMemcpy), 每步 18 层 × 3 次阻塞拷贝
     // 会把默认流流水线整条排空。
     struct GdnCache {
-        TensorPtr conv_w_q;   // 设备端 [d_inner, d_conv]
+        TensorPtr conv_w_q;  // 设备端 [d_inner, d_conv]
         TensorPtr conv_w_k;
         TensorPtr conv_w_v;
-        TensorPtr bias_d;     // 设备端 [d_inner]
-        TensorPtr a_d;        // 设备端 [num_heads]
-        TensorPtr nw_d;       // 设备端 [head_dim]
+        TensorPtr bias_d;  // 设备端 [d_inner]
+        TensorPtr a_d;     // 设备端 [num_heads]
+        TensorPtr nw_d;    // 设备端 [head_dim]
         bool init = false;
     };
     std::vector<GdnCache> gdn_cache_;
@@ -200,12 +196,12 @@ private:
     // Per-step derived-row scratch, shared across layers (stages run strictly
     // in order on one stream). Sized for the largest chunk a graph can see.
     struct MlaDevScratch {
-        TensorPtr c_nope_raw;     // [rows, kv_lora]
-        TensorPtr c_rope_raw;     // [rows, rope_dim]
-        TensorPtr c_nope_norm;    // [rows, kv_lora]
-        TensorPtr k_pe_rot;       // [rows, rope_dim]
-        TensorPtr v_all;          // [rows, n_head*v_dim]
-        TensorPtr gdn_attn;       // [rows, d_inner] recurrence output
+        TensorPtr c_nope_raw;   // [rows, kv_lora]
+        TensorPtr c_rope_raw;   // [rows, rope_dim]
+        TensorPtr c_nope_norm;  // [rows, kv_lora]
+        TensorPtr k_pe_rot;     // [rows, rope_dim]
+        TensorPtr v_all;        // [rows, n_head*v_dim]
+        TensorPtr gdn_attn;     // [rows, d_inner] recurrence output
         int rows = 0;
     };
     MlaDevScratch mla_scratch_;

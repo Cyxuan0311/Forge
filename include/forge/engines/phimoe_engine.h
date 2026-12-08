@@ -36,8 +36,7 @@ protected:
     // 批式图路径差异点: 逐序列回退 / MoE 捕获安全 gate / bias head。
     TensorPtr forward_batch_fallback(const InferenceBatch& batch) override;
     bool batch_graph_extra_gates(const InferenceBatch& batch) const override;
-    TensorPtr batch_graph_head(TensorPtr h, const ModelConfig& cfg,
-                               bool set_last_hidden) override;
+    TensorPtr batch_graph_head(TensorPtr h, const ModelConfig& cfg, bool set_last_hidden) override;
 
 private:
     // Apply RMSNorm then add bias (broadcast 1D bias over rows). bias may be null.

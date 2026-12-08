@@ -9,15 +9,15 @@
  *     content blocks and Anthropic-style SSE events
  */
 
+#include <httplib.h>
+
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <sstream>
-
-#include <httplib.h>
 #include <nlohmann/json.hpp>
+#include <sstream>
 
 #include "forge/agent/tool_registry.h"
 #include "forge/dashboard.h"
@@ -46,8 +46,8 @@ std::string gen_id(const char* prefix) {
 }
 
 // OpenAI error shape: {"error": {"message", "type", "code"}}
-void send_error(httplib::Response& res, int status, const std::string& message,
-                const char* type, const char* code) {
+void send_error(httplib::Response& res, int status, const std::string& message, const char* type,
+                const char* code) {
     json j;
     j["error"]["message"] = message;
     j["error"]["type"] = type;
@@ -114,11 +114,16 @@ void send_anthropic_error(httplib::Response& res, int status, const std::string&
 
 static bool decode_base64(const std::string& in, std::vector<uint8_t>& out) {
     auto b64val = [](char c) -> int {
-        if (c >= 'A' && c <= 'Z') return c - 'A';
-        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-        if (c >= '0' && c <= '9') return c - '0' + 52;
-        if (c == '+') return 62;
-        if (c == '/') return 63;
+        if (c >= 'A' && c <= 'Z')
+            return c - 'A';
+        if (c >= 'a' && c <= 'z')
+            return c - 'a' + 26;
+        if (c >= '0' && c <= '9')
+            return c - '0' + 52;
+        if (c == '+')
+            return 62;
+        if (c == '/')
+            return 63;
         return -1;
     };
     out.clear();
@@ -144,8 +149,8 @@ static bool decode_base64(const std::string& in, std::vector<uint8_t>& out) {
 // Parse one OpenAI `messages`-shaped array into `out`. Shared by `messages` and
 // `delta_messages` so both accept exactly the same message form.
 static bool parse_message_array(const nlohmann::json& arr,
-                                std::vector<fsrv::ChatTemplateMessage>& out,
-                                const char* field, std::string* err) {
+                                std::vector<fsrv::ChatTemplateMessage>& out, const char* field,
+                                std::string* err) {
     for (const auto& m : arr) {
         if (!m.is_object() || !m.contains("role")) {
             *err = "Each message must be an object with 'role'";
@@ -161,9 +166,8 @@ static bool parse_message_array(const nlohmann::json& arr,
             for (const auto& tc : m["tool_calls"]) {
                 if (!tc.is_object())
                     continue;
-                const json& fn = (tc.contains("function") && tc["function"].is_object())
-                                     ? tc["function"]
-                                     : tc;
+                const json& fn =
+                    (tc.contains("function") && tc["function"].is_object()) ? tc["function"] : tc;
                 fsrv::ChatTemplateToolCall call;
                 call.id = tc.value("id", "");
                 call.name = fn.value("name", "");
@@ -179,8 +183,9 @@ static bool parse_message_array(const nlohmann::json& arr,
         }
         if (!m.contains("content") || m["content"].is_null()) {
             if (msg.role != "assistant" || msg.tool_calls.empty()) {
-                *err = "'content' must be a string, an array of parts, or null "
-                       "for an assistant tool_calls message";
+                *err =
+                    "'content' must be a string, an array of parts, or null "
+                    "for an assistant tool_calls message";
                 return false;
             }
         } else if (m["content"].is_string()) {
@@ -199,8 +204,7 @@ static bool parse_message_array(const nlohmann::json& arr,
                 } else if (type == "image_url") {
                     std::string url;
                     if (part.contains("image_url") && part["image_url"].is_object() &&
-                        part["image_url"].contains("url") &&
-                        part["image_url"]["url"].is_string()) {
+                        part["image_url"].contains("url") && part["image_url"]["url"].is_string()) {
                         url = part["image_url"]["url"].get<std::string>();
                     } else if (part.contains("url") && part["url"].is_string()) {
                         url = part["url"].get<std::string>();
@@ -208,8 +212,9 @@ static bool parse_message_array(const nlohmann::json& arr,
                     if (url.empty())
                         continue;
                     if (url.rfind("data:", 0) != 0) {
-                        *err = "only inline data: (base64) image URLs are supported; remote "
-                               "image URLs are not fetched by the server";
+                        *err =
+                            "only inline data: (base64) image URLs are supported; remote "
+                            "image URLs are not fetched by the server";
                         return false;
                     }
                     const auto comma = url.find(',');
@@ -255,8 +260,7 @@ bool parse_chat_request(const httplib::Request& http_req, fsrv::ChatCompletionRe
         out.session_id = body["session_id"].get<std::string>();
     const bool has_messages =
         body.contains("messages") && body["messages"].is_array() && !body["messages"].empty();
-    const bool has_delta = body.contains("delta_messages") &&
-                           body["delta_messages"].is_array() &&
+    const bool has_delta = body.contains("delta_messages") && body["delta_messages"].is_array() &&
                            !body["delta_messages"].empty();
     if (body.contains("messages") && !body["messages"].is_array())
         err = "'messages' must be an array";
@@ -265,8 +269,9 @@ bool parse_chat_request(const httplib::Request& http_req, fsrv::ChatCompletionRe
     if (!err.empty())
         return false;
     if (!has_messages && !has_delta) {
-        err = "'messages' must be a non-empty array (or send 'delta_messages' with a "
-               "session_id to append to an existing conversation)";
+        err =
+            "'messages' must be a non-empty array (or send 'delta_messages' with a "
+            "session_id to append to an existing conversation)";
         return false;
     }
     // Sending both is ambiguous: does `messages` replace the history or extend it?
@@ -281,8 +286,9 @@ bool parse_chat_request(const httplib::Request& http_req, fsrv::ChatCompletionRe
     }
     if (has_delta) {
         if (out.session_id.empty()) {
-            err = "'delta_messages' requires a non-empty 'session_id': there is no stored "
-                   "history to append to";
+            err =
+                "'delta_messages' requires a non-empty 'session_id': there is no stored "
+                "history to append to";
             return false;
         }
         if (!parse_message_array(body["delta_messages"], out.delta_messages, "delta_messages",
@@ -346,9 +352,8 @@ bool parse_chat_request(const httplib::Request& http_req, fsrv::ChatCompletionRe
         for (const auto& t : body["tools"]) {
             if (!t.is_object())
                 continue;
-            const json& fn = (t.contains("function") && t["function"].is_object())
-                                 ? t["function"]
-                                 : t;
+            const json& fn =
+                (t.contains("function") && t["function"].is_object()) ? t["function"] : t;
             fsrv::ToolSpec spec;
             spec.name = fn.value("name", "");
             spec.description = fn.value("description", "");
@@ -375,8 +380,7 @@ bool parse_chat_request(const httplib::Request& http_req, fsrv::ChatCompletionRe
 // server's universal ChatTemplateMessage list. `tool_result` blocks arrive in
 // user turns but are replayed as `tool` messages, matching the OpenAI path.
 static bool parse_anthropic_content(const json& content, const std::string& role,
-                                    std::vector<fsrv::ChatTemplateMessage>& out,
-                                    std::string* err) {
+                                    std::vector<fsrv::ChatTemplateMessage>& out, std::string* err) {
     if (content.is_string()) {
         fsrv::ChatTemplateMessage msg;
         msg.role = role;
@@ -395,8 +399,8 @@ static bool parse_anthropic_content(const json& content, const std::string& role
         std::string text;
         if (c.is_array()) {
             for (const auto& part : c) {
-                if (part.is_object() && part.value("type", "") == "text" &&
-                    part.contains("text") && part["text"].is_string())
+                if (part.is_object() && part.value("type", "") == "text" && part.contains("text") &&
+                    part["text"].is_string())
                     text += part["text"].get<std::string>();
             }
         }
@@ -434,8 +438,7 @@ static bool parse_anthropic_content(const json& content, const std::string& role
         } else if (type == "thinking") {
             // Assistant thinking replay: Anthropic clients send back the
             // thinking block verbatim on the next turn.
-            if (role == "assistant" && part.contains("thinking") &&
-                part["thinking"].is_string())
+            if (role == "assistant" && part.contains("thinking") && part["thinking"].is_string())
                 base.reasoning_content += part["thinking"].get<std::string>();
         } else if (type == "tool_use") {
             if (role != "assistant")
@@ -480,8 +483,8 @@ static bool parse_anthropic_request(const httplib::Request& http_req,
             text = sys.get<std::string>();
         else if (sys.is_array()) {
             for (const auto& part : sys) {
-                if (part.is_object() && part.value("type", "") == "text" &&
-                    part.contains("text") && part["text"].is_string())
+                if (part.is_object() && part.value("type", "") == "text" && part.contains("text") &&
+                    part["text"].is_string())
                     text += part["text"].get<std::string>();
             }
         } else {
@@ -496,8 +499,7 @@ static bool parse_anthropic_request(const httplib::Request& http_req,
         }
     }
 
-    if (!body.contains("messages") || !body["messages"].is_array() ||
-        body["messages"].empty()) {
+    if (!body.contains("messages") || !body["messages"].is_array() || body["messages"].empty()) {
         err = "'messages' must be a non-empty array";
         return false;
     }
@@ -637,9 +639,7 @@ public:
     forge::MetricsRegistry::RequestScope* operator->() {
         return scope_.recording() ? &scope_ : nullptr;
     }
-    forge::MetricsRegistry::RequestScope* get() {
-        return scope_.recording() ? &scope_ : nullptr;
-    }
+    forge::MetricsRegistry::RequestScope* get() { return scope_.recording() ? &scope_ : nullptr; }
     explicit operator bool() const { return scope_.recording(); }
     /// Stop the scope from recording anything on destruction.
     ///
@@ -667,8 +667,7 @@ private:
 // constructed after parsing -- so they have nothing to discard.
 void record_early_exit(int64_t arrival_ms, int prompt_tokens, forge::RequestStatus status,
                        bool streaming, const std::string& session_id) {
-    forge::MetricsRegistry::instance().record_rejected(arrival_ms, prompt_tokens, status,
-                                                       streaming,
+    forge::MetricsRegistry::instance().record_rejected(arrival_ms, prompt_tokens, status, streaming,
                                                        forge::fnv1a32(session_id));
 }
 
@@ -718,9 +717,11 @@ void handle_chat_completions(const httplib::Request& http_req, httplib::Response
     {
         bool any_images = false;
         for (const auto& m : creq.messages)
-            if (!m.images.empty()) any_images = true;
+            if (!m.images.empty())
+                any_images = true;
         for (const auto& m : creq.delta_messages)
-            if (!m.images.empty()) any_images = true;
+            if (!m.images.empty())
+                any_images = true;
         if (any_images) {
             if (!state.has_vision()) {
                 record_early_exit(arrival_ms, 0, forge::RequestStatus::BadRequest, false,
@@ -740,12 +741,13 @@ void handle_chat_completions(const httplib::Request& http_req, httplib::Response
     // Dashboard per-request handle, backdated to the arrival stamp above. Held by
     // shared_ptr because the streaming path must keep it alive past the return
     // of this handler (see below).
-    auto tracker = std::make_shared<RequestTracker>(creq.stream, creq.session_id, arrival_ms,
-                                                    arrival_mono);
+    auto tracker =
+        std::make_shared<RequestTracker>(creq.stream, creq.session_id, arrival_ms, arrival_mono);
 
     // Admission control: reject when the inference queue is full.
     if (!state.try_acquire_slot()) {
-        if (tracker) tracker->discard();
+        if (tracker)
+            tracker->discard();
         record_early_exit(arrival_ms, 0, forge::RequestStatus::Rejected, creq.stream,
                           creq.session_id);
         // Under KVMem the queue is capped at one by construction (the working set
@@ -774,13 +776,15 @@ void handle_chat_completions(const httplib::Request& http_req, httplib::Response
         } catch (const fsrv::ContextLengthExceededError& e) {
             // Client-fixable request: reject with 400 before any prefill work,
             // mirroring vLLM's max-context admission error.
-            if (tracker) tracker->discard();
+            if (tracker)
+                tracker->discard();
             record_early_exit(arrival_ms, 0, forge::RequestStatus::BadRequest, false,
                               creq.session_id);
             send_error(res, 400, e.what(), "invalid_request_error", "400");
             return;
         } catch (const std::exception& e) {
-            if (tracker) tracker->discard();
+            if (tracker)
+                tracker->discard();
             record_early_exit(arrival_ms, 0, forge::RequestStatus::Error, false, creq.session_id);
             send_error(res, 500, std::string("Inference failed: ") + e.what(), "server_error",
                        "500");
@@ -792,10 +796,10 @@ void handle_chat_completions(const httplib::Request& http_req, httplib::Response
         out["object"] = "chat.completion";
         out["created"] = unix_now();
         out["model"] = state.model_id();
-        out["choices"] = json::array({json{
-            {"index", 0},
-            {"message", build_assistant_message(r, creq.include_reasoning)},
-            {"finish_reason", r.finish_reason}}});
+        out["choices"] =
+            json::array({json{{"index", 0},
+                              {"message", build_assistant_message(r, creq.include_reasoning)},
+                              {"finish_reason", r.finish_reason}}});
         out["usage"] = build_usage(r);
         res.set_content(out.dump(), "application/json");
         return;
@@ -817,17 +821,18 @@ void handle_chat_completions(const httplib::Request& http_req, httplib::Response
     res.set_header("X-Accel-Buffering", "no");
     res.set_chunked_content_provider(
         "text/event-stream",
-        [&state, creq, id, created, slot, tracker, arrival_ms](size_t, httplib::DataSink& sink) -> bool {
+        [&state, creq, id, created, slot, tracker, arrival_ms](size_t,
+                                                               httplib::DataSink& sink) -> bool {
             auto make_chunk = [&](json delta, const char* finish) {
                 json chunk;
                 chunk["id"] = id;
                 chunk["object"] = "chat.completion.chunk";
                 chunk["created"] = created;
                 chunk["model"] = state.model_id();
-                chunk["choices"] = json::array({json{
-                    {"index", 0},
-                    {"delta", std::move(delta)},
-                    {"finish_reason", finish ? json(finish) : json(nullptr)}}});
+                chunk["choices"] =
+                    json::array({json{{"index", 0},
+                                      {"delta", std::move(delta)},
+                                      {"finish_reason", finish ? json(finish) : json(nullptr)}}});
                 return "data: " + chunk.dump() + "\n\n";
             };
 
@@ -875,12 +880,14 @@ void handle_chat_completions(const httplib::Request& http_req, httplib::Response
             } catch (const fsrv::ContextLengthExceededError& e) {
                 error_text = e.what();
                 error_type = "invalid_request_error";
-                if (tracker) tracker->discard();
+                if (tracker)
+                    tracker->discard();
                 record_early_exit(arrival_ms, 0, forge::RequestStatus::BadRequest, true,
                                   creq.session_id);
             } catch (const std::exception& e) {
                 error_text = e.what();
-                if (tracker) tracker->discard();
+                if (tracker)
+                    tracker->discard();
                 record_early_exit(arrival_ms, 0, forge::RequestStatus::Error, true,
                                   creq.session_id);
             }
@@ -890,8 +897,7 @@ void handle_chat_completions(const httplib::Request& http_req, httplib::Response
                     json jerr;
                     jerr["error"]["message"] =
                         error_type.empty() ? ("Inference failed: " + error_text) : error_text;
-                    jerr["error"]["type"] =
-                        error_type.empty() ? "server_error" : error_type;
+                    jerr["error"]["type"] = error_type.empty() ? "server_error" : error_type;
                     std::string payload = "data: " + jerr.dump() + "\n\n";
                     sink.write(payload.data(), payload.size());
                 } else {
@@ -902,11 +908,11 @@ void handle_chat_completions(const httplib::Request& http_req, httplib::Response
                         json tcs = json::array();
                         for (size_t i = 0; i < r.tool_calls.size(); ++i) {
                             const auto& tc = r.tool_calls[i];
-                            tcs.push_back({{"index", i},
-                                           {"id", tc.id},
-                                           {"type", tc.type},
-                                           {"function", {{"name", tc.name},
-                                                         {"arguments", tc.arguments}}}});
+                            tcs.push_back(
+                                {{"index", i},
+                                 {"id", tc.id},
+                                 {"type", tc.type},
+                                 {"function", {{"name", tc.name}, {"arguments", tc.arguments}}}});
                         }
                         delta["tool_calls"] = tcs;
                         delta["content"] = json(nullptr);
@@ -947,8 +953,8 @@ void handle_chat_completions(const httplib::Request& http_req, httplib::Response
 // Responses wire format (SSE) so no client-side change is needed.
 
 // Convert a Responses request body into a ChatCompletionRequest.
-bool parse_responses_request(const httplib::Request& http_req,
-                             fsrv::ChatCompletionRequest& out, std::string& err) {
+bool parse_responses_request(const httplib::Request& http_req, fsrv::ChatCompletionRequest& out,
+                             std::string& err) {
     json body = json::parse(http_req.body, nullptr, false);
     if (body.is_discarded()) {
         err = "Invalid JSON in request body";
@@ -1068,9 +1074,8 @@ bool parse_responses_request(const httplib::Request& http_req,
         for (const auto& t : body["tools"]) {
             if (!t.is_object())
                 continue;
-            const json& fn = (t.contains("function") && t["function"].is_object())
-                                 ? t["function"]
-                                 : t;
+            const json& fn =
+                (t.contains("function") && t["function"].is_object()) ? t["function"] : t;
             fsrv::ToolSpec spec;
             spec.name = fn.value("name", "");
             spec.description = fn.value("description", "");
@@ -1095,26 +1100,24 @@ bool parse_responses_request(const httplib::Request& http_req,
 // function_call items carry explicit `id`s: the @ai-sdk/openai Responses
 // schema (zod) rejects items without `id`, which silently drops the tool call
 // and leaves the client with an empty "stop" turn.
-json build_responses_output(const fsrv::ChatCompletionResult& r,
-                            const std::string& message_item_id,
+json build_responses_output(const fsrv::ChatCompletionResult& r, const std::string& message_item_id,
                             const std::string& reasoning_item_id,
                             const std::vector<std::string>& fc_ids) {
     json items = json::array();
     // Reasoning item first (mirrors OpenAI ordering: reasoning -> message ->
     // function_call) when <think> content was separated during generation.
     if (!reasoning_item_id.empty() && !r.reasoning.empty()) {
-        items.push_back(json{{"id", reasoning_item_id},
-                             {"type", "reasoning"},
-                             {"summary", json::array()}});
+        items.push_back(
+            json{{"id", reasoning_item_id}, {"type", "reasoning"}, {"summary", json::array()}});
     }
     // A response may carry both a prose message and function-call items.
     if (!r.text.empty()) {
-        items.push_back(json{{"id", message_item_id},
-                             {"type", "message"},
-                             {"status", "completed"},
-                             {"role", "assistant"},
-                             {"content", json::array({json{{"type", "output_text"},
-                                                           {"text", r.text}}})}});
+        items.push_back(
+            json{{"id", message_item_id},
+                 {"type", "message"},
+                 {"status", "completed"},
+                 {"role", "assistant"},
+                 {"content", json::array({json{{"type", "output_text"}, {"text", r.text}}})}});
     }
     for (size_t i = 0; i < r.tool_calls.size(); ++i) {
         const auto& tc = r.tool_calls[i];
@@ -1163,11 +1166,12 @@ void handle_responses(const httplib::Request& http_req, httplib::Response& res,
         return;
     }
 
-    auto tracker = std::make_shared<RequestTracker>(creq.stream, creq.session_id, arrival_ms,
-                                                    arrival_mono);
+    auto tracker =
+        std::make_shared<RequestTracker>(creq.stream, creq.session_id, arrival_ms, arrival_mono);
 
     if (!state.try_acquire_slot()) {
-        if (tracker) tracker->discard();
+        if (tracker)
+            tracker->discard();
         record_early_exit(arrival_ms, 0, forge::RequestStatus::Rejected, creq.stream,
                           creq.session_id);
         // Under KVMem the queue is capped at one by construction (the working set
@@ -1194,17 +1198,18 @@ void handle_responses(const httplib::Request& http_req, httplib::Response& res,
         try {
             r = state.chat_completion(creq, nullptr, nullptr, tracker->get());
         } catch (const fsrv::ContextLengthExceededError& e) {
-            if (tracker) tracker->discard();
+            if (tracker)
+                tracker->discard();
             record_early_exit(arrival_ms, 0, forge::RequestStatus::BadRequest, false,
                               creq.session_id);
             send_error(res, 400, e.what(), "invalid_request_error", "400");
             return;
         } catch (const std::exception& e) {
-            if (tracker) tracker->discard();
-            record_early_exit(arrival_ms, 0, forge::RequestStatus::Error, false,
-                              creq.session_id);
-            send_error(res, 500, std::string("Inference failed: ") + e.what(),
-                       "server_error", "500");
+            if (tracker)
+                tracker->discard();
+            record_early_exit(arrival_ms, 0, forge::RequestStatus::Error, false, creq.session_id);
+            send_error(res, 500, std::string("Inference failed: ") + e.what(), "server_error",
+                       "500");
             return;
         }
         json out;
@@ -1234,7 +1239,8 @@ void handle_responses(const httplib::Request& http_req, httplib::Response& res,
     res.set_header("X-Accel-Buffering", "no");
     res.set_chunked_content_provider(
         "text/event-stream",
-        [&state, creq, id, item_id, slot, tracker, arrival_ms](size_t, httplib::DataSink& sink) -> bool {
+        [&state, creq, id, item_id, slot, tracker, arrival_ms](size_t,
+                                                               httplib::DataSink& sink) -> bool {
             auto sse = [&](const std::string& type, json data) -> bool {
                 if (!sink.is_writable())
                     return false;
@@ -1269,13 +1275,12 @@ void handle_responses(const httplib::Request& http_req, httplib::Response& res,
             // holds even when tools are offered (opencode streams prose and
             // only emits a function_call output item if the model actually
             // calls a tool).
-            sse("response.output_item.added",
-                json{{"output_index", 0},
-                     {"item", json{{"id", item_id},
-                                   {"type", "message"},
-                                   {"status", "in_progress"},
-                                   {"role", "assistant"},
-                                   {"content", json::array()}}}});
+            sse("response.output_item.added", json{{"output_index", 0},
+                                                   {"item", json{{"id", item_id},
+                                                                 {"type", "message"},
+                                                                 {"status", "in_progress"},
+                                                                 {"role", "assistant"},
+                                                                 {"content", json::array()}}}});
             sse("response.content_part.added",
                 json{{"output_index", 0},
                      {"content_index", 0},
@@ -1291,11 +1296,10 @@ void handle_responses(const httplib::Request& http_req, httplib::Response& res,
                 // item_id is required by the OpenAI Responses SSE schema; the
                 // @ai-sdk/openai parser uses it to attach the delta to the
                 // message item (it ignores output_index for text deltas).
-                return sse("response.output_text.delta",
-                           json{{"item_id", item_id},
-                                {"output_index", 0},
-                                {"content_index", 0},
-                                {"delta", delta}});
+                return sse("response.output_text.delta", json{{"item_id", item_id},
+                                                              {"output_index", 0},
+                                                              {"content_index", 0},
+                                                              {"delta", delta}});
             };
 
             // Reasoning (<think>) deltas stream as a separate Responses
@@ -1338,12 +1342,14 @@ void handle_responses(const httplib::Request& http_req, httplib::Response& res,
             } catch (const fsrv::ContextLengthExceededError& e) {
                 error_text = e.what();
                 error_type = "invalid_request_error";
-                if (tracker) tracker->discard();
+                if (tracker)
+                    tracker->discard();
                 record_early_exit(arrival_ms, 0, forge::RequestStatus::BadRequest, true,
                                   creq.session_id);
             } catch (const std::exception& e) {
                 error_text = e.what();
-                if (tracker) tracker->discard();
+                if (tracker)
+                    tracker->discard();
                 record_early_exit(arrival_ms, 0, forge::RequestStatus::Error, true,
                                   creq.session_id);
             }
@@ -1354,10 +1360,9 @@ void handle_responses(const httplib::Request& http_req, httplib::Response& res,
             if (!error_text.empty()) {
                 json f = base;
                 f["status"] = "failed";
-                json err = json{{"message", error_type.empty()
-                                                  ? ("Inference failed: " + error_text)
-                                                  : error_text},
-                                 {"type", error_type.empty() ? "server_error" : error_type}};
+                json err = json{{"message", error_type.empty() ? ("Inference failed: " + error_text)
+                                                               : error_text},
+                                {"type", error_type.empty() ? "server_error" : error_type}};
                 sse("response.failed", json{{"response", f}, {"error", err}});
                 sink.done();
                 return true;
@@ -1371,20 +1376,18 @@ void handle_responses(const httplib::Request& http_req, httplib::Response& res,
             // markers. The /chat/completions path already uses r.text for the
             // equivalent final chunk; this keeps both endpoints consistent.
             if (tools_stream && r.tool_calls.empty() && !r.text.empty()) {
-                (void)sse("response.output_text.delta",
-                          json{{"item_id", item_id},
-                               {"output_index", 0},
-                               {"content_index", 0},
-                               {"delta", r.text}});
+                (void)sse("response.output_text.delta", json{{"item_id", item_id},
+                                                             {"output_index", 0},
+                                                             {"content_index", 0},
+                                                             {"delta", r.text}});
             }
             // Close the reasoning item (if it streamed) before finishing the
             // message item, mirroring OpenAI's event order.
             if (rs_output_index >= 0) {
-                sse("response.reasoning_summary_text.done",
-                    json{{"item_id", rs_id},
-                         {"output_index", rs_output_index},
-                         {"summary_index", 0},
-                         {"text", r.reasoning}});
+                sse("response.reasoning_summary_text.done", json{{"item_id", rs_id},
+                                                                 {"output_index", rs_output_index},
+                                                                 {"summary_index", 0},
+                                                                 {"text", r.reasoning}});
                 sse("response.reasoning_summary_part.done",
                     json{{"item_id", rs_id},
                          {"output_index", rs_output_index},
@@ -1394,16 +1397,14 @@ void handle_responses(const httplib::Request& http_req, httplib::Response& res,
                     json{{"output_index", rs_output_index},
                          {"item", json{{"id", rs_id},
                                        {"type", "reasoning"},
-                                       {"summary", json::array({json{
-                                            {"type", "summary_text"},
-                                            {"text", r.reasoning}}})}}}});
+                                       {"summary", json::array({json{{"type", "summary_text"},
+                                                                     {"text", r.reasoning}}})}}}});
             }
 
-            sse("response.output_text.done",
-                json{{"item_id", item_id},
-                     {"output_index", 0},
-                     {"content_index", 0},
-                     {"text", r.text}});
+            sse("response.output_text.done", json{{"item_id", item_id},
+                                                  {"output_index", 0},
+                                                  {"content_index", 0},
+                                                  {"text", r.text}});
             sse("response.output_item.done",
                 json{{"output_index", 0},
                      {"item", json{{"id", item_id},
@@ -1419,12 +1420,9 @@ void handle_responses(const httplib::Request& http_req, httplib::Response& res,
             std::vector<std::string> fc_ids;
             fc_ids.reserve(r.tool_calls.size());
             for (const auto& tc : r.tool_calls) {
-                json item = json{{"id", gen_id("fc")},
-                                 {"type", "function_call"},
-                                 {"name", tc.name},
-                                 {"arguments", tc.arguments},
-                                 {"call_id", tc.id},
-                                 {"status", "completed"}};
+                json item = json{{"id", gen_id("fc")}, {"type", "function_call"},
+                                 {"name", tc.name},    {"arguments", tc.arguments},
+                                 {"call_id", tc.id},   {"status", "completed"}};
                 fc_ids.push_back(item["id"].get<std::string>());
                 sse("response.output_item.added",
                     json{{"output_index", next_output_index}, {"item", item}});
@@ -1433,15 +1431,14 @@ void handle_responses(const httplib::Request& http_req, httplib::Response& res,
                 ++next_output_index;
             }
 
-            json done_obj = json{{"id", id},
-                                 {"object", "response"},
-                                 {"status", "completed"},
-                                 {"model", state.model_id()},
-                                 {"output", build_responses_output(
-                                                r, item_id,
-                                                rs_output_index >= 0 ? rs_id : std::string(),
-                                                fc_ids)},
-                                 {"usage", responses_usage(r)}};
+            json done_obj = json{
+                {"id", id},
+                {"object", "response"},
+                {"status", "completed"},
+                {"model", state.model_id()},
+                {"output", build_responses_output(
+                               r, item_id, rs_output_index >= 0 ? rs_id : std::string(), fc_ids)},
+                {"usage", responses_usage(r)}};
             sse("response.completed", json{{"response", done_obj}});
             sink.done();
             return true;
@@ -1495,8 +1492,7 @@ void setup_middleware(httplib::Server& svr, const ServerOptions& opt) {
 
     const std::string expect = opt.api_key.empty() ? "" : ("Bearer " + opt.api_key);
 
-    svr.set_pre_routing_handler([expect](const httplib::Request& req,
-                                         httplib::Response& res) {
+    svr.set_pre_routing_handler([expect](const httplib::Request& req, httplib::Response& res) {
         if (req.method == "OPTIONS") {
             res.status = 204;
             return httplib::Server::HandlerResponse::Handled;
@@ -1506,13 +1502,11 @@ void setup_middleware(httplib::Server& svr, const ServerOptions& opt) {
         // page loads, and the UI collects the key itself (Connection panel)
         // to authenticate every /v1 call. Same rationale as the dashboard's
         // dedicated port (see include/forge/dashboard.h), but on the main port.
-        const bool chat_asset = req.method == "GET" &&
-                                (req.path == "/chat" || req.path.compare(0, 6, "/chat/") == 0);
-        if (!chat_asset && !expect.empty() &&
-            req.get_header_value("Authorization") != expect) {
+        const bool chat_asset =
+            req.method == "GET" && (req.path == "/chat" || req.path.compare(0, 6, "/chat/") == 0);
+        if (!chat_asset && !expect.empty() && req.get_header_value("Authorization") != expect) {
             json j;
-            j["error"]["message"] =
-                "Invalid API key. Provide it as 'Authorization: Bearer <key>'.";
+            j["error"]["message"] = "Invalid API key. Provide it as 'Authorization: Bearer <key>'.";
             j["error"]["type"] = "invalid_request_error";
             j["error"]["code"] = "invalid_api_key";
             res.status = 401;
@@ -1589,8 +1583,7 @@ void handle_tool_exec(const httplib::Request& http_req, httplib::Response& res) 
     else if (body.contains("args") && body["args"].is_object())
         args = body["args"];
 
-    const fsrv::ToolResult r =
-        fsrv::execute_tool(body["name"].get<std::string>(), args, ctx);
+    const fsrv::ToolResult r = fsrv::execute_tool(body["name"].get<std::string>(), args, ctx);
 
     // A failed tool is still a successful HTTP call: the model needs the error
     // text to react to ("the search failed, answer without it"). Only an
@@ -1640,10 +1633,11 @@ void handle_anthropic_messages(const httplib::Request& http_req, httplib::Respon
         }
     }
 
-    auto tracker = std::make_shared<RequestTracker>(creq.stream, creq.session_id, arrival_ms,
-                                                    arrival_mono);
+    auto tracker =
+        std::make_shared<RequestTracker>(creq.stream, creq.session_id, arrival_ms, arrival_mono);
     if (!state.try_acquire_slot()) {
-        if (tracker) tracker->discard();
+        if (tracker)
+            tracker->discard();
         record_early_exit(arrival_ms, 0, forge::RequestStatus::Rejected, creq.stream,
                           creq.session_id);
         send_anthropic_error(res, 429,
@@ -1662,13 +1656,15 @@ void handle_anthropic_messages(const httplib::Request& http_req, httplib::Respon
         try {
             r = state.chat_completion(creq, nullptr, nullptr, tracker->get());
         } catch (const fsrv::ContextLengthExceededError& e) {
-            if (tracker) tracker->discard();
+            if (tracker)
+                tracker->discard();
             record_early_exit(arrival_ms, 0, forge::RequestStatus::BadRequest, false,
                               creq.session_id);
             send_anthropic_error(res, 400, e.what(), "invalid_request_error");
             return;
         } catch (const std::exception& e) {
-            if (tracker) tracker->discard();
+            if (tracker)
+                tracker->discard();
             record_early_exit(arrival_ms, 0, forge::RequestStatus::Error, false, creq.session_id);
             send_anthropic_error(res, 500, std::string("Inference failed: ") + e.what(),
                                  "api_error");
@@ -1682,8 +1678,8 @@ void handle_anthropic_messages(const httplib::Request& http_req, httplib::Respon
         out["content"] = build_anthropic_content(r);
         out["stop_reason"] = anthropic_stop_reason(r.finish_reason);
         out["stop_sequence"] = nullptr;
-        out["usage"] = json{{"input_tokens", r.prompt_tokens},
-                            {"output_tokens", r.completion_tokens}};
+        out["usage"] =
+            json{{"input_tokens", r.prompt_tokens}, {"output_tokens", r.completion_tokens}};
         res.set_content(out.dump(), "application/json");
         return;
     }
@@ -1744,8 +1740,7 @@ void handle_anthropic_messages(const httplib::Request& http_req, httplib::Respon
             fsrv::ChatCompletionResult r;
             std::string error_text, error_type;
             auto on_reasoning = [&](const std::string& delta) -> bool {
-                if (active_kind != "thinking" &&
-                    !open_block("thinking", json{{"thinking", ""}}))
+                if (active_kind != "thinking" && !open_block("thinking", json{{"thinking", ""}}))
                     return false;
                 return sse("content_block_delta",
                            json{{"index", active_index},
@@ -1767,41 +1762,45 @@ void handle_anthropic_messages(const httplib::Request& http_req, httplib::Respon
             } catch (const fsrv::ContextLengthExceededError& e) {
                 error_text = e.what();
                 error_type = "invalid_request_error";
-                if (tracker) tracker->discard();
+                if (tracker)
+                    tracker->discard();
                 record_early_exit(arrival_ms, 0, forge::RequestStatus::BadRequest, true,
                                   creq.session_id);
             } catch (const std::exception& e) {
                 error_text = e.what();
-                if (tracker) tracker->discard();
+                if (tracker)
+                    tracker->discard();
                 record_early_exit(arrival_ms, 0, forge::RequestStatus::Error, true,
                                   creq.session_id);
             }
 
             if (sink.is_writable()) {
                 if (!error_text.empty()) {
-                    sse("error", json{{"error",
-                                       {{"type", error_type.empty() ? "api_error" : error_type},
-                                        {"message", error_type.empty()
-                                                        ? "Inference failed: " + error_text
-                                                        : error_text}}}});
+                    sse("error",
+                        json{{"error",
+                              {{"type", error_type.empty() ? "api_error" : error_type},
+                               {"message", error_type.empty() ? "Inference failed: " + error_text
+                                                              : error_text}}}});
                 } else {
                     close_active();
                     for (const auto& tc : r.tool_calls) {
-                        if (!open_block("tool_use", json{{"id", tc.id},
-                                                         {"name", tc.name},
-                                                         {"input", json::object()}}))
+                        if (!open_block(
+                                "tool_use",
+                                json{{"id", tc.id}, {"name", tc.name}, {"input", json::object()}}))
                             break;
                         sse("content_block_delta",
                             json{{"index", active_index},
-                                 {"delta", {{"type", "input_json_delta"},
-                                            {"partial_json", tc.arguments}}}});
+                                 {"delta",
+                                  {{"type", "input_json_delta"}, {"partial_json", tc.arguments}}}});
                         close_active();
                     }
                     sse("message_delta",
-                        json{{"delta", {{"stop_reason", anthropic_stop_reason(r.finish_reason)},
-                                        {"stop_sequence", nullptr}}},
-                             {"usage", {{"input_tokens", r.prompt_tokens},
-                                        {"output_tokens", r.completion_tokens}}}});
+                        json{{"delta",
+                              {{"stop_reason", anthropic_stop_reason(r.finish_reason)},
+                               {"stop_sequence", nullptr}}},
+                             {"usage",
+                              {{"input_tokens", r.prompt_tokens},
+                               {"output_tokens", r.completion_tokens}}}});
                     sse("message_stop", json::object());
                 }
             }
@@ -1813,19 +1812,18 @@ void handle_anthropic_messages(const httplib::Request& http_req, httplib::Respon
 void register_routes(httplib::Server& svr, ServerState& state) {
     svr.Get("/health", [](const httplib::Request&, httplib::Response& res) { handle_health(res); });
 
-    svr.Get("/v1/tools", [](const httplib::Request&, httplib::Response& res) {
-        handle_tools_list(res);
-    });
+    svr.Get("/v1/tools",
+            [](const httplib::Request&, httplib::Response& res) { handle_tools_list(res); });
 
     svr.Post("/v1/tools/exec", [](const httplib::Request& req, httplib::Response& res) {
         handle_tool_exec(req, res);
     });
 
-    svr.Get("/v1/models",
-            [&state](const httplib::Request&, httplib::Response& res) { handle_models(state, res); });
+    svr.Get("/v1/models", [&state](const httplib::Request&, httplib::Response& res) {
+        handle_models(state, res);
+    });
 
-    svr.Post("/v1/chat/completions", [&state](const httplib::Request& req,
-                                              httplib::Response& res) {
+    svr.Post("/v1/chat/completions", [&state](const httplib::Request& req, httplib::Response& res) {
         handle_chat_completions(req, res, state);
     });
 
@@ -1835,12 +1833,10 @@ void register_routes(httplib::Server& svr, ServerState& state) {
     });
 
     // OpenAI Responses API (opencode drives chat through this endpoint).
-    svr.Post("/responses", [&state](const httplib::Request& req,
-                                    httplib::Response& res) {
+    svr.Post("/responses", [&state](const httplib::Request& req, httplib::Response& res) {
         handle_responses(req, res, state);
     });
-    svr.Post("/v1/responses", [&state](const httplib::Request& req,
-                                       httplib::Response& res) {
+    svr.Post("/v1/responses", [&state](const httplib::Request& req, httplib::Response& res) {
         handle_responses(req, res, state);
     });
 

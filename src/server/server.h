@@ -81,14 +81,14 @@ struct ServerOptions {
     // matmul path. -1 = default (1024 MB); 0 = cache disabled (callers fall
     // back to transient scratch); >0 = explicit budget.
     long dequant_cache_mb = -1;
-    std::string api_key;   // "" = no auth; otherwise "Authorization: Bearer <key>" required
+    std::string api_key;  // "" = no auth; otherwise "Authorization: Bearer <key>" required
     // --enable-code-exec: allow POST /v1/tools/exec to run the run_python tool.
     // Off by default because that executes model-authored code as the server
     // user; the rlimits and timeout in python_exec.cpp bound runaway resource
     // use but are NOT a sandbox. /v1/tools reports the tool as unavailable
     // unless this is set (or FORGE_ALLOW_CODE_EXEC=1 is in the environment).
     bool enable_code_exec = false;
-    int max_inflight = 4;  // max queued inference requests (excess -> 429)
+    int max_inflight = 4;     // max queued inference requests (excess -> 429)
     std::string mmproj_path;  // "" = no vision encoder; otherwise the mmproj GGUF
     // Per-request performance logging on stdout after every chat completion:
     //   --perf        one summary line (tokens, prefill/decode ms, tok/s)
@@ -358,7 +358,8 @@ private:
     std::unique_ptr<Tokenizer> tokenizer_;
     std::unique_ptr<InferenceContext> ctx_;
     std::unique_ptr<ChatTemplateEngine> chat_template_;
-    VisionEncoder* vision_ = nullptr;  // loaded only when --mmproj is set (raw: avoids incomplete-type dtor)
+    VisionEncoder* vision_ =
+        nullptr;  // loaded only when --mmproj is set (raw: avoids incomplete-type dtor)
     AgentPipelineConfig agent_cfg_;  // resolved once in load() (FORGE_TOOL_DIALECT)
     std::mutex inference_mutex_;     // serializes all inference (single KV cache)
     std::string model_id_;
@@ -416,8 +417,8 @@ private:
     std::unique_ptr<RequestScheduler> batch_scheduler_;
     std::thread batch_thread_;
     std::atomic<bool> batch_running_{false};
-    std::mutex batch_mutex_;                 // protects batch_requests_
-    std::condition_variable batch_cv_;       // wakes the scheduler thread
+    std::mutex batch_mutex_;            // protects batch_requests_
+    std::condition_variable batch_cv_;  // wakes the scheduler thread
     std::unordered_map<int, std::shared_ptr<BatchRequest>> batch_requests_;
 
     void start_batch_driver();

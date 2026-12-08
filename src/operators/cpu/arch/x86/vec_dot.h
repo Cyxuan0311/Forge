@@ -23,8 +23,8 @@ namespace cpu {
 // ---- Q8_0 activation block (for dot products, not for storage) ----
 // Uses FP32 scale for simplicity (only exists in working memory).
 struct block_q8_0_act {
-    float   d;       // scale (FP32)
-    int8_t  qs[32];  // quantized values
+    float d;        // scale (FP32)
+    int8_t qs[32];  // quantized values
 };
 
 #ifdef USE_AVX2
@@ -54,9 +54,8 @@ static inline float fp16_to_fp32(uint16_t h) {
     const float denormalized_value = std::bit_cast<float>((two_w >> 17) | magic_mask) - magic_bias;
     const uint32_t denormalized_cutoff = 1u << 27;
     const uint32_t result =
-        sign | (two_w < denormalized_cutoff
-                    ? std::bit_cast<uint32_t>(denormalized_value)
-                    : std::bit_cast<uint32_t>(normalized_value));
+        sign | (two_w < denormalized_cutoff ? std::bit_cast<uint32_t>(denormalized_value)
+                                            : std::bit_cast<uint32_t>(normalized_value));
     return std::bit_cast<float>(result);
 }
 
@@ -102,15 +101,18 @@ static inline void quantize_row_q8_0_act(const float* src, block_q8_0_act* dst, 
         float amax = 0.0f;
         for (int j = 0; j < n_el; ++j) {
             float v = std::abs(src[base + j]);
-            if (v > amax) amax = v;
+            if (v > amax)
+                amax = v;
         }
         float d = amax / 127.0f;
         float id = d > 0.0f ? 1.0f / d : 0.0f;
         dst[i].d = d;
         for (int j = 0; j < n_el; ++j) {
             int q = (int)(src[base + j] * id + (src[base + j] >= 0 ? 0.5f : -0.5f));
-            if (q < -128) q = -128;
-            if (q > 127) q = 127;
+            if (q < -128)
+                q = -128;
+            if (q > 127)
+                q = 127;
             dst[i].qs[j] = (int8_t)q;
         }
         for (int j = n_el; j < QK; ++j)
@@ -123,9 +125,8 @@ static inline void quantize_row_q8_0_act(const float* src, block_q8_0_act* dst, 
 // Q4_0 weight × Q8_0_act activation dot product.
 // Q4_0 value = (nibble - 8) * scale_w
 // dot = scale_w * scale_a * (maddubs(nibbles, q8) - 8 * sum(q8))
-static inline float vec_dot_q4_0_q8_0_avx2(const uint8_t* w_row,
-                                             const block_q8_0_act* act,
-                                             int nb) {
+static inline float vec_dot_q4_0_q8_0_avx2(const uint8_t* w_row, const block_q8_0_act* act,
+                                           int nb) {
     constexpr int BLOCK_BYTES = 18;
     __m256 acc = _mm256_setzero_ps();
     const __m256i ones_epi8 = _mm256_set1_epi8(1);
@@ -139,7 +140,7 @@ static inline float vec_dot_q4_0_q8_0_avx2(const uint8_t* w_row,
         memcpy(&scale_bits, blk, 2);
         float combined_scale = vdot::fp16_to_fp32(scale_bits) * act[i].d;
 
-        __m256i q4 = vdot::nibbles_to_bytes_32(blk + 2);  // unsigned [0..15]
+        __m256i q4 = vdot::nibbles_to_bytes_32(blk + 2);             // unsigned [0..15]
         __m256i q8 = _mm256_loadu_si256((const __m256i*)act[i].qs);  // signed
 
         // maddubs: unsigned × signed → 16 int16 pair-sums
@@ -162,9 +163,8 @@ static inline float vec_dot_q4_0_q8_0_avx2(const uint8_t* w_row,
 // Q4_1 weight × Q8_0_act activation dot product.
 // Q4_1 value = nibble * d + m
 // dot = d * maddubs(nibbles, q8) * scale_a + m * sum(q8) * scale_a
-static inline float vec_dot_q4_1_q8_0_avx2(const uint8_t* w_row,
-                                             const block_q8_0_act* act,
-                                             int nb) {
+static inline float vec_dot_q4_1_q8_0_avx2(const uint8_t* w_row, const block_q8_0_act* act,
+                                           int nb) {
     constexpr int BLOCK_BYTES = 20;
     __m256 acc_d = _mm256_setzero_ps();
     float acc_m = 0.0f;
@@ -207,9 +207,8 @@ static inline float vec_dot_q4_1_q8_0_avx2(const uint8_t* w_row,
 //   sy = w * sign(act)
 //   dot = sum(ax * sy) = sum(act * w), pair sums now <= 128 * 128 * 2 = 32768,
 // i.e. at most a single-ULP saturation in the double-extreme corner case.
-static inline float vec_dot_q8_0_q8_0_avx2(const uint8_t* w_row,
-                                             const block_q8_0_act* act,
-                                             int nb) {
+static inline float vec_dot_q8_0_q8_0_avx2(const uint8_t* w_row, const block_q8_0_act* act,
+                                           int nb) {
     constexpr int BLOCK_BYTES = 34;
     __m256 acc = _mm256_setzero_ps();
     const __m256i ones_epi16 = _mm256_set1_epi16(1);
@@ -239,9 +238,8 @@ static inline float vec_dot_q8_0_q8_0_avx2(const uint8_t* w_row,
 // Q5_0 weight × Q8_0_act activation dot product.
 // Q5_0 value = (5bit_value - 16) * scale, 5bit = nibble | (bit5 << 4)
 // Correction: -16 * sum(q8_act) per block
-static inline float vec_dot_q5_0_q8_0_avx2(const uint8_t* w_row,
-                                             const block_q8_0_act* act,
-                                             int nb) {
+static inline float vec_dot_q5_0_q8_0_avx2(const uint8_t* w_row, const block_q8_0_act* act,
+                                           int nb) {
     constexpr int BLOCK_BYTES = 22;  // d[2] + qh[4] + qs[16]
     __m256 acc = _mm256_setzero_ps();
     const __m256i ones_epi8 = _mm256_set1_epi8(1);
@@ -276,9 +274,8 @@ static inline float vec_dot_q5_0_q8_0_avx2(const uint8_t* w_row,
 
 // Q5_1 weight × Q8_0_act activation dot product.
 // Q5_1 value = 5bit_value * d + m
-static inline float vec_dot_q5_1_q8_0_avx2(const uint8_t* w_row,
-                                             const block_q8_0_act* act,
-                                             int nb) {
+static inline float vec_dot_q5_1_q8_0_avx2(const uint8_t* w_row, const block_q8_0_act* act,
+                                           int nb) {
     constexpr int BLOCK_BYTES = 24;  // d[2] + m[2] + qh[4] + qs[16]
     __m256 acc_d = _mm256_setzero_ps();
     float acc_m = 0.0f;

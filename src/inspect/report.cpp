@@ -2,11 +2,11 @@
 
 #include <algorithm>
 #include <cctype>
-#include <cstring>
-#include <unordered_set>
 #include <cstdio>
+#include <cstring>
 #include <functional>
 #include <map>
+#include <unordered_set>
 
 #include "arch_ops.h"
 #include "color.h"
@@ -66,8 +66,8 @@ std::vector<std::pair<std::string, std::string>> summary_rows(const LoadedModel&
     out.emplace_back("quant", human_bytes(st.total_bytes));
     out.emplace_back("elements", std::to_string(st.total_elements));
     if (!st.largest_tensor_name.empty())
-        out.emplace_back("largest", st.largest_tensor_name + " (" +
-                                         human_bytes(st.peak_tensor_bytes) + ")");
+        out.emplace_back("largest",
+                         st.largest_tensor_name + " (" + human_bytes(st.peak_tensor_bytes) + ")");
     return out;
 }
 
@@ -75,42 +75,78 @@ std::vector<std::pair<std::string, std::string>> summary_rows(const LoadedModel&
 // "general.file_type" (an int, not a string).
 const char* file_type_name(int64_t ft) {
     switch (ft) {
-        case 1: return "ALL_F32";
-        case 2: return "MOSTLY_F16";
-        case 3: return "MOSTLY_Q4_0";
-        case 4: return "MOSTLY_Q4_1";
-        case 5: return "MOSTLY_Q4_2";
-        case 6: return "MOSTLY_Q4_3";
-        case 7: return "MOSTLY_Q8_0";
-        case 8: return "MOSTLY_Q5_0";
-        case 9: return "MOSTLY_Q5_1";
-        case 10: return "MOSTLY_Q2_K";
-        case 11: return "MOSTLY_Q3_K_S";
-        case 12: return "MOSTLY_Q3_K_M";
-        case 13: return "MOSTLY_Q3_K_L";
-        case 14: return "MOSTLY_Q4_K_S";
-        case 15: return "MOSTLY_Q4_K_M";
-        case 16: return "MOSTLY_Q5_K_S";
-        case 17: return "MOSTLY_Q5_K_M";
-        case 18: return "MOSTLY_Q6_K";
-        case 19: return "MOSTLY_Q8_K";
-        case 20: return "MOSTLY_IQ2_XXS";
-        case 21: return "MOSTLY_IQ2_XS";
-        case 22: return "MOSTLY_IQ3_XXS";
-        case 23: return "MOSTLY_IQ1_S";
-        case 24: return "MOSTLY_IQ4_NL";
-        case 25: return "MOSTLY_IQ3_S";
-        case 26: return "MOSTLY_IQ2_S";
-        case 27: return "MOSTLY_IQ4_XS";
-        case 28: return "MOSTLY_IQ1_M";
-        case 29: return "MOSTLY_BF16";
-        case 30: return "MOSTLY_Q4_0_4_4";
-        case 31: return "MOSTLY_Q4_0_4_8";
-        case 32: return "MOSTLY_Q4_0_8_8";
-        case 33: return "MOSTLY_TQ1_0";
-        case 34: return "MOSTLY_TQ2_0";
-        case 36: return "MOSTLY_TQ1_0";
-        default: return "(unknown)";
+    case 1:
+        return "ALL_F32";
+    case 2:
+        return "MOSTLY_F16";
+    case 3:
+        return "MOSTLY_Q4_0";
+    case 4:
+        return "MOSTLY_Q4_1";
+    case 5:
+        return "MOSTLY_Q4_2";
+    case 6:
+        return "MOSTLY_Q4_3";
+    case 7:
+        return "MOSTLY_Q8_0";
+    case 8:
+        return "MOSTLY_Q5_0";
+    case 9:
+        return "MOSTLY_Q5_1";
+    case 10:
+        return "MOSTLY_Q2_K";
+    case 11:
+        return "MOSTLY_Q3_K_S";
+    case 12:
+        return "MOSTLY_Q3_K_M";
+    case 13:
+        return "MOSTLY_Q3_K_L";
+    case 14:
+        return "MOSTLY_Q4_K_S";
+    case 15:
+        return "MOSTLY_Q4_K_M";
+    case 16:
+        return "MOSTLY_Q5_K_S";
+    case 17:
+        return "MOSTLY_Q5_K_M";
+    case 18:
+        return "MOSTLY_Q6_K";
+    case 19:
+        return "MOSTLY_Q8_K";
+    case 20:
+        return "MOSTLY_IQ2_XXS";
+    case 21:
+        return "MOSTLY_IQ2_XS";
+    case 22:
+        return "MOSTLY_IQ3_XXS";
+    case 23:
+        return "MOSTLY_IQ1_S";
+    case 24:
+        return "MOSTLY_IQ4_NL";
+    case 25:
+        return "MOSTLY_IQ3_S";
+    case 26:
+        return "MOSTLY_IQ2_S";
+    case 27:
+        return "MOSTLY_IQ4_XS";
+    case 28:
+        return "MOSTLY_IQ1_M";
+    case 29:
+        return "MOSTLY_BF16";
+    case 30:
+        return "MOSTLY_Q4_0_4_4";
+    case 31:
+        return "MOSTLY_Q4_0_4_8";
+    case 32:
+        return "MOSTLY_Q4_0_8_8";
+    case 33:
+        return "MOSTLY_TQ1_0";
+    case 34:
+        return "MOSTLY_TQ2_0";
+    case 36:
+        return "MOSTLY_TQ1_0";
+    default:
+        return "(unknown)";
     }
 }
 
@@ -123,8 +159,7 @@ struct TNode {
     std::vector<TNode> children;
 };
 
-std::vector<TNode> build_nodes(const GgufSnapshot& snap, const TensorStats& stats,
-                               int depth) {
+std::vector<TNode> build_nodes(const GgufSnapshot& snap, const TensorStats& stats, int depth) {
     auto split = [](const std::string& s) {
         std::vector<std::string> parts;
         std::string cur;
@@ -191,25 +226,37 @@ std::string json_esc(const std::string& s) {
     std::string o;
     for (char c : s) {
         switch (c) {
-            case '"': o += "\\\""; break;
-            case '\\': o += "\\\\"; break;
-            case '\n': o += "\\n"; break;
-            case '\t': o += "\\t"; break;
-            case '\r': o += "\\r"; break;
-            default:
-                if (static_cast<unsigned char>(c) < 0x20) {
-                    char b[8];
-                    std::snprintf(b, sizeof(b), "\\u%04x", c);
-                    o += b;
-                } else {
-                    o += c;
-                }
+        case '"':
+            o += "\\\"";
+            break;
+        case '\\':
+            o += "\\\\";
+            break;
+        case '\n':
+            o += "\\n";
+            break;
+        case '\t':
+            o += "\\t";
+            break;
+        case '\r':
+            o += "\\r";
+            break;
+        default:
+            if (static_cast<unsigned char>(c) < 0x20) {
+                char b[8];
+                std::snprintf(b, sizeof(b), "\\u%04x", c);
+                o += b;
+            } else {
+                o += c;
+            }
         }
     }
     return o;
 }
 
-std::string json_str(std::string s) { return "\"" + json_esc(s) + "\""; }
+std::string json_str(std::string s) {
+    return "\"" + json_esc(s) + "\"";
+}
 
 // Number columns left-aligned where they are labels, else right-aligned.
 bool cells_are_numeric(const std::vector<std::string>& cells) {
@@ -249,7 +296,8 @@ ArchInfo sniff_arch(const GgufSnapshot& snap) {
     if (ai.head_dim == 0 && ai.n_heads > 0 && ai.hidden_size > 0)
         ai.head_dim = ai.hidden_size / ai.n_heads;
     ai.context_length = i(ap + ".context_length");
-    if (ai.context_length == 0) ai.context_length = i(ap + ".max_context_length");
+    if (ai.context_length == 0)
+        ai.context_length = i(ap + ".max_context_length");
     // There is no GGUF key literally named "...tokens.length": the count only exists
     // as the element count of the string array, which the scanner records. Falling back
     // to the arch's own vocab_size keeps the value right for models that state it.
@@ -259,7 +307,8 @@ ArchInfo sniff_arch(const GgufSnapshot& snap) {
             it != snap.meta_str_array_len.end())
             ai.vocab_size = static_cast<int64_t>(it->second);
     }
-    if (ai.vocab_size == 0) ai.vocab_size = i(ap + ".vocab_size");
+    if (ai.vocab_size == 0)
+        ai.vocab_size = i(ap + ".vocab_size");
     // Hybrid archs store a per-layer array; 0 means "no attention in this layer".
     // Forge (parse_lfm2_config / the common parser) takes max(array) as
     // num_kv_heads and then allocates KV uniformly for every layer, so the estimate
@@ -297,7 +346,6 @@ ArchInfo sniff_arch(const GgufSnapshot& snap) {
     return ai;
 }
 
-
 // ---------------------------------------------------------------------------
 // KV / VRAM estimation
 // ---------------------------------------------------------------------------
@@ -307,28 +355,36 @@ ArchInfo sniff_arch(const GgufSnapshot& snap) {
 // not enough: for n=512, q8_0 is 17*34 = 578 B, not 512*1.0625 = 544 B, and
 // using the ratio understates a q8_0 cache by 6%.
 int64_t kv_row_bytes(const std::string& dtype, int64_t n) {
-    if (n <= 0) return 0;
-    if (dtype == "f16") return n * 2;
-    if (dtype == "fp32") return n * 4;
-    if (dtype == "q8_0") return ((n + 31) / 32) * 34;
-    if (dtype == "q4_0") return ((n + 31) / 32) * 18;
-    if (dtype == "q4_k") return ((n + 255) / 256) * 144;
-    if (dtype == "fp8_e4m3" || dtype == "fp8_e5m2") return n;  // 1 B/elem, no blocks
-    return -1;  // unknown
+    if (n <= 0)
+        return 0;
+    if (dtype == "f16")
+        return n * 2;
+    if (dtype == "fp32")
+        return n * 4;
+    if (dtype == "q8_0")
+        return ((n + 31) / 32) * 34;
+    if (dtype == "q4_0")
+        return ((n + 31) / 32) * 18;
+    if (dtype == "q4_k")
+        return ((n + 255) / 256) * 144;
+    if (dtype == "fp8_e4m3" || dtype == "fp8_e5m2")
+        return n;  // 1 B/elem, no blocks
+    return -1;     // unknown
 }
 
 double kv_bytes_per_element(const std::string& dtype) {
     // The engine has no BF16/Q5_K/Q6_K KV dtype, so neither do we: offering them
     // would print a confident number the engine cannot actually produce.
     switch (kv_row_bytes(dtype, 4096)) {
-    case -1: return -1.0;
-    default: return static_cast<double>(kv_row_bytes(dtype, 4096)) / 4096.0;
+    case -1:
+        return -1.0;
+    default:
+        return static_cast<double>(kv_row_bytes(dtype, 4096)) / 4096.0;
     }
 }
 
 bool parse_kv_dtype(const std::string& in, std::string* out) {
-    static const char* kNames[] = {"f16",  "fp32",       "q8_0",  "q4_0",
-                                   "q4_k", "fp8_e4m3",   "fp8_e5m2"};
+    static const char* kNames[] = {"f16", "fp32", "q8_0", "q4_0", "q4_k", "fp8_e4m3", "fp8_e5m2"};
     std::string v = in;
     for (auto& c : v)
         c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -339,8 +395,14 @@ bool parse_kv_dtype(const std::string& in, std::string* out) {
         }
     }
     // Accept the fp16/fp32 aliases too.
-    if (v == "fp16") { *out = "f16"; return true; }
-    if (v == "f32") { *out = "fp32"; return true; }
+    if (v == "fp16") {
+        *out = "f16";
+        return true;
+    }
+    if (v == "f32") {
+        *out = "fp32";
+        return true;
+    }
     return false;
 }
 
@@ -353,8 +415,9 @@ MemoryEstimate estimate_memory(const GgufSnapshot& snap, const ArchInfo& ai, int
     me.kv_dtype = kv_dtype.empty() ? "f16" : kv_dtype;
 
     if (!ai.kv_estimable) {
-        me.reason = "file does not state enough metadata to size the KV cache "
-                    "(need block_count and a head dim)";
+        me.reason =
+            "file does not state enough metadata to size the KV cache "
+            "(need block_count and a head dim)";
         return me;
     }
 
@@ -398,10 +461,9 @@ MemoryEstimate estimate_memory(const GgufSnapshot& snap, const ArchInfo& ai, int
             // Assume weights are spread evenly across layers, which holds well
             // except for MoE (where experts dominate) -- noted in the output.
             const int64_t per_layer = me.weight_bytes / ai.n_layers;
-            const int64_t budget_for_weights =
-                vram_budget - me.kv_bytes_total - me.compute_reserve;
-            me.layers_resident = per_layer > 0 ? std::max<int64_t>(0, budget_for_weights / per_layer)
-                                               : 0;
+            const int64_t budget_for_weights = vram_budget - me.kv_bytes_total - me.compute_reserve;
+            me.layers_resident =
+                per_layer > 0 ? std::max<int64_t>(0, budget_for_weights / per_layer) : 0;
             if (me.layers_resident > ai.n_layers)
                 me.layers_resident = ai.n_layers;
             me.layers_to_offload = ai.n_layers - me.layers_resident;
@@ -414,13 +476,12 @@ MemoryEstimate estimate_memory(const GgufSnapshot& snap, const ArchInfo& ai, int
 std::string render_memory(const GgufSnapshot& snap, const ArchInfo& ai, const MemoryEstimate& me) {
     std::string out;
     if (!me.ok) {
-        out += "  " + label("memory") + "      " + col::paint("cannot estimate: " + me.reason,
-                                                                   col::Style::Yellow) +
-               "\n";
+        out += "  " + label("memory") + "      " +
+               col::paint("cannot estimate: " + me.reason, col::Style::Yellow) + "\n";
         return out;
     }
-    out += "  " + label("kv dtype") + "    " + col::paint(me.kv_dtype, col::Style::Cyan) +
-           "  (" + fmt_fixed(me.bytes_per_elem) + " B/elem)\n";
+    out += "  " + label("kv dtype") + "    " + col::paint(me.kv_dtype, col::Style::Cyan) + "  (" +
+           fmt_fixed(me.bytes_per_elem) + " B/elem)\n";
     out += "  " + label("context") + "     " +
            col::paint(std::to_string(me.ctx) + " tokens", col::Style::Cyan) + "  (" +
            std::to_string(ai.n_layers) + " layers x " + std::to_string(ai.n_kv_heads) +
@@ -439,10 +500,10 @@ std::string render_memory(const GgufSnapshot& snap, const ArchInfo& ai, const Me
            col::paint(human_bytes(me.kv_bytes_total), col::Style::Yellow) + "\n";
     out += "  " + label("weights") + "    " +
            col::paint(human_bytes(me.weight_bytes), col::Style::Yellow) + "\n";
-    out += "  " + label("compute") + "     " +
-           col::paint("~" + human_bytes(me.compute_reserve) + " (assumed overhead)",
-                      col::Style::Dim) +
-           "\n";
+    out +=
+        "  " + label("compute") + "     " +
+        col::paint("~" + human_bytes(me.compute_reserve) + " (assumed overhead)", col::Style::Dim) +
+        "\n";
     out += "  " + label("total") + "       " +
            col::paint(human_bytes(me.total_bytes), col::Style::Bold) + "\n";
     if (me.vram_budget > 0) {
@@ -466,17 +527,18 @@ std::string render_memory(const GgufSnapshot& snap, const ArchInfo& ai, const Me
                        "\n";
                 if (ai.n_expert > 0)
                     out += "  " + label("") + "             " +
-                           col::paint("note: MoE weights are unevenly sized, so the per-layer "
-                                      "split is a rough estimate",
-                                      col::Style::Dim) +
+                           col::paint(
+                               "note: MoE weights are unevenly sized, so the per-layer "
+                               "split is a rough estimate",
+                               col::Style::Dim) +
                            "\n";
             }
             // Shrinking the context is always available, and for long-context models
             // it is by far the biggest lever on the cache.
             out += "  " + label("") + "             " +
-                   col::paint("shrinking the context would free up to " +
-                                  human_bytes(me.kv_bytes_total),
-                              col::Style::Dim) +
+                   col::paint(
+                       "shrinking the context would free up to " + human_bytes(me.kv_bytes_total),
+                       col::Style::Dim) +
                    "\n";
         }
     }
@@ -487,25 +549,20 @@ std::string render_memory(const GgufSnapshot& snap, const ArchInfo& ai, const Me
 std::string render_header_line(const std::string& path, const GgufSnapshot& snap) {
     std::string out;
     out += col::paint(path, col::Style::BoldCyan);
-    out += "  (" + col::paint(human_bytes(static_cast<int64_t>(snap.file_size)),
-                              col::Style::Yellow);
+    out +=
+        "  (" + col::paint(human_bytes(static_cast<int64_t>(snap.file_size)), col::Style::Yellow);
     out += ", GGUF v" + col::paint(std::to_string(snap.version), col::Style::Cyan) + ")\n";
     return out;
 }
 
-std::string render_summary(const GgufSnapshot& snap, const ArchInfo& ai,
-                           const TensorStats& stats) {
+std::string render_summary(const GgufSnapshot& snap, const ArchInfo& ai, const TensorStats& stats) {
     std::string out;
     out += "  " + label("arch") + "        " +
-           col::paint(ai.arch.empty() ? "(unknown)" : ai.arch, col::Style::BoldMagenta) +
-           "\n";
+           col::paint(ai.arch.empty() ? "(unknown)" : ai.arch, col::Style::BoldMagenta) + "\n";
     out += "  " + label("model") + "       " +
-           col::paint(ai.model_name.empty() ? "(unnamed)" : ai.model_name,
-                      col::Style::Bold) +
-           "\n";
+           col::paint(ai.model_name.empty() ? "(unnamed)" : ai.model_name, col::Style::Bold) + "\n";
     out += "  " + label("file_type") + "   " +
-           col::paint(ai.file_type.empty() ? "(unspecified)" : ai.file_type,
-                      col::Style::Yellow) +
+           col::paint(ai.file_type.empty() ? "(unspecified)" : ai.file_type, col::Style::Yellow) +
            "\n";
     out += "  " + label("tensors") + "     " +
            col::paint(std::to_string(snap.tensor_count), col::Style::Cyan) + "  (" +
@@ -577,9 +634,9 @@ std::string render_chart(const TensorStats& stats) {
         for (int i = 0; i < len; ++i)
             bar += "█";
         char buf[32];
-        std::snprintf(buf, sizeof(buf), "%5.1f%%",
-                      100.0 * static_cast<double>(d.bytes) /
-                          static_cast<double>(stats.total_bytes));
+        std::snprintf(
+            buf, sizeof(buf), "%5.1f%%",
+            100.0 * static_cast<double>(d.bytes) / static_cast<double>(stats.total_bytes));
         out += std::string(8 - (int)d.name.size(), ' ');
         out += col::paint(d.name, col::Style::BoldMagenta);
         out += "  " + col::paint(bar, col::Style::BoldGreen) + "  ";
@@ -604,8 +661,7 @@ std::string render_op_pipeline(const ArchInfo& ai) {
     std::string out;
     const ArchOpPipeline* p = pipeline_for(ai.arch);
     if (!p) {
-        out += "  No operator pipeline registered for arch \"" + ai.arch +
-               "\".\n";
+        out += "  No operator pipeline registered for arch \"" + ai.arch + "\".\n";
         return out;
     }
     auto emit = [&](const std::string& title, const std::vector<OpStep>& steps) {
@@ -641,9 +697,11 @@ int layer_index_of(const std::string& name) {
     static const char* kMarkers[] = {"blk.", "layers.", "layer.", "block_", "blocks."};
     for (const char* m : kMarkers) {
         const size_t p = name.find(m);
-        if (p == std::string::npos) continue;
+        if (p == std::string::npos)
+            continue;
         const size_t s = p + std::strlen(m);
-        if (s >= name.size() || !std::isdigit(static_cast<unsigned char>(name[s]))) continue;
+        if (s >= name.size() || !std::isdigit(static_cast<unsigned char>(name[s])))
+            continue;
         int64_t v = 0;
         size_t i = s;
         while (i < name.size() && std::isdigit(static_cast<unsigned char>(name[i])))
@@ -682,7 +740,8 @@ std::vector<Finding> validate_model(const GgufSnapshot& snap, const ArchInfo& ai
         std::unordered_set<int> uniq;
         for (const auto& t : snap.tensors) {
             const int li = layer_index_of(t.name);
-            if (li >= 0) uniq.insert(li);
+            if (li >= 0)
+                uniq.insert(li);
         }
         seen.assign(uniq.begin(), uniq.end());
         std::sort(seen.begin(), seen.end());
@@ -693,8 +752,9 @@ std::vector<Finding> validate_model(const GgufSnapshot& snap, const ArchInfo& ai
         if (max_layer + 1 != ai.n_layers) {
             add(out, Severity::Error, "block_count_mismatch",
                 ai.arch + ".block_count is " + std::to_string(ai.n_layers) +
-                    " but the tensors cover layers 0.." + std::to_string(max_layer) +
-                    " (" + std::to_string(seen.size()) + " distinct); the file is truncated or "
+                    " but the tensors cover layers 0.." + std::to_string(max_layer) + " (" +
+                    std::to_string(seen.size()) +
+                    " distinct); the file is truncated or "
                     "the count is wrong");
         }
         // Layers declared but entirely absent from the tensor list.
@@ -703,7 +763,8 @@ std::vector<Finding> validate_model(const GgufSnapshot& snap, const ArchInfo& ai
             int n_missing = 0;
             for (int l = 0; l < ai.n_layers && n_missing < 4; ++l) {
                 if (!std::binary_search(seen.begin(), seen.end(), l)) {
-                    if (!missing.empty()) missing += ", ";
+                    if (!missing.empty())
+                        missing += ", ";
                     missing += std::to_string(l);
                     ++n_missing;
                 }
@@ -729,8 +790,10 @@ std::vector<Finding> validate_model(const GgufSnapshot& snap, const ArchInfo& ai
         int n_dup = 0;
         for (const auto& t : snap.tensors) {
             if (!seen_names.insert(t.name).second) {
-                if (!dup.empty()) dup += ", ";
-                if (n_dup < 3) dup += t.name;
+                if (!dup.empty())
+                    dup += ", ";
+                if (n_dup < 3)
+                    dup += t.name;
                 ++n_dup;
             }
         }
@@ -777,7 +840,8 @@ std::vector<Finding> validate_model(const GgufSnapshot& snap, const ArchInfo& ai
     // Vocabulary vs the embedding matrix.
     if (ai.vocab_size > 0) {
         for (const auto& t : snap.tensors) {
-            if (t.name.find("token_embd") == std::string::npos) continue;
+            if (t.name.find("token_embd") == std::string::npos)
+                continue;
             // GGUF stores shape in ggml order, so the vocabulary may be either the
             // first or the last dim depending on who wrote the file. Any dim matching
             // the tokenizer count is fine; none matching is a real mismatch.
@@ -785,7 +849,8 @@ std::vector<Finding> validate_model(const GgufSnapshot& snap, const ArchInfo& ai
                 std::find(t.shape.begin(), t.shape.end(), ai.vocab_size) == t.shape.end()) {
                 std::string dims;
                 for (size_t i = 0; i < t.shape.size(); ++i) {
-                    if (i) dims += "x";
+                    if (i)
+                        dims += "x";
                     dims += std::to_string(t.shape[i]);
                 }
                 add(out, Severity::Error, "vocab_mismatch",
@@ -807,23 +872,22 @@ std::vector<Finding> validate_model(const GgufSnapshot& snap, const ArchInfo& ai
         uint64_t end = 0;
         for (const auto& t : snap.tensors) {
             sum += static_cast<uint64_t>(t.data_size);
-            const uint64_t stop = static_cast<uint64_t>(t.file_offset) +
-                                  static_cast<uint64_t>(t.data_size);
+            const uint64_t stop =
+                static_cast<uint64_t>(t.file_offset) + static_cast<uint64_t>(t.data_size);
             end = std::max(end, stop);
         }
         if (end > snap.file_size) {
             add(out, Severity::Error, "tensor_data_past_eof",
-                "tensor data extends to byte " + std::to_string(end) +
-                    " but the file is only " + std::to_string(snap.file_size) +
-                    " bytes; the file is truncated");
+                "tensor data extends to byte " + std::to_string(end) + " but the file is only " +
+                    std::to_string(snap.file_size) + " bytes; the file is truncated");
         }
         // Metadata and alignment overhead: a big gap is normal, a huge one is not.
         if (snap.file_size > 0 && end > 0 && sum > 0) {
             const double covered = static_cast<double>(end) / static_cast<double>(snap.file_size);
             if (covered <= 1.0 && covered < 0.80 && snap.tensor_count > 0) {
                 add(out, Severity::Info, "tensor_coverage",
-                    "tensor data covers only " +
-                        fmt_fixed(covered * 100.0, 1) + "% of the file; the rest is metadata, "
+                    "tensor data covers only " + fmt_fixed(covered * 100.0, 1) +
+                        "% of the file; the rest is metadata, "
                         "padding or data not described by the tensor table");
             }
         }
@@ -847,16 +911,20 @@ std::string render_validation(const std::vector<Finding>& findings) {
     }
     int n_err = 0, n_warn = 0;
     for (const auto& f : findings) {
-        if (f.severity == Severity::Error) ++n_err;
-        else if (f.severity == Severity::Warning) ++n_warn;
+        if (f.severity == Severity::Error)
+            ++n_err;
+        else if (f.severity == Severity::Warning)
+            ++n_warn;
     }
     if (n_err)
-        out += "  " + col::paint(std::to_string(n_err) + " error" + (n_err > 1 ? "s" : ""),
-                                 col::Style::Red) +
-               "\n";
+        out +=
+            "  " +
+            col::paint(std::to_string(n_err) + " error" + (n_err > 1 ? "s" : ""), col::Style::Red) +
+            "\n";
     if (n_warn)
-        out += "  " + col::paint(std::to_string(n_warn) + " warning" + (n_warn > 1 ? "s" : ""),
-                                 col::Style::Yellow) +
+        out += "  " +
+               col::paint(std::to_string(n_warn) + " warning" + (n_warn > 1 ? "s" : ""),
+                          col::Style::Yellow) +
                "\n";
     for (const auto& f : findings) {
         const char* tag = "info";
@@ -868,8 +936,8 @@ std::string render_validation(const std::vector<Finding>& findings) {
             tag = "warn ";
             st = col::Style::Yellow;
         }
-        out += "  " + col::paint(std::string(tag) + " ", st) + col::paint(f.code, col::Style::Bold) +
-               "  " + f.message + "\n";
+        out += "  " + col::paint(std::string(tag) + " ", st) +
+               col::paint(f.code, col::Style::Bold) + "  " + f.message + "\n";
     }
     return out;
 }
@@ -894,7 +962,8 @@ std::string render_peak_tensors(const GgufSnapshot& snap, int top, const std::st
         std::string name = snap.tensors[i].name;
         for (auto& c : name)
             c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        if (name.find(needle) != std::string::npos) order.push_back(i);
+        if (name.find(needle) != std::string::npos)
+            order.push_back(i);
     }
     if (matched)
         *matched = static_cast<int>(order.size());
@@ -918,9 +987,10 @@ std::string render_peak_tensors(const GgufSnapshot& snap, int top, const std::st
                col::paint(cnt, col::Style::Dim) + ")\n";
     }
     if (n < order.size())
-        out += "  " + col::paint("... and " + std::to_string(order.size() - n) + " more",
-                                 col::Style::Dim) +
-               "\n";
+        out +=
+            "  " +
+            col::paint("... and " + std::to_string(order.size() - n) + " more", col::Style::Dim) +
+            "\n";
     if (order.empty() && !needle.empty())
         out += "  " + col::paint("no tensor matches '" + filter + "'", col::Style::Yellow) + "\n";
     return out;
@@ -930,7 +1000,8 @@ std::string render_tensor_detail(const GgufSnapshot& snap, const std::string& na
     if (found)
         *found = false;
     for (const auto& t : snap.tensors) {
-        if (t.name != name) continue;
+        if (t.name != name)
+            continue;
         if (found)
             *found = true;
         int64_t numel = 1;
@@ -938,7 +1009,8 @@ std::string render_tensor_detail(const GgufSnapshot& snap, const std::string& na
             numel *= d;
         std::string dims;
         for (size_t i = 0; i < t.shape.size(); ++i) {
-            if (i) dims += " x ";
+            if (i)
+                dims += " x ";
             dims += std::to_string(t.shape[i]);
         }
         std::string out;
@@ -950,7 +1022,7 @@ std::string render_tensor_detail(const GgufSnapshot& snap, const std::string& na
         row("shape", dims.empty() ? std::string("scalar") : dims);
         row("elements", std::to_string(numel));
         row("bytes", col::paint(human_bytes(t.data_size), col::Style::Cyan) + " (" +
-                        std::to_string(t.data_size) + ")");
+                         std::to_string(t.data_size) + ")");
         row("offset", std::to_string(t.file_offset));
         // The packed size the scanner derived versus what a loader would compute from
         // the dtype: a disagreement means the index and the dtype disagree.
@@ -973,7 +1045,7 @@ std::string render_layer_table(const TensorStats& stats, int top) {
     for (size_t i = 0; i < n; ++i) {
         const auto& [name, bytes] = stats.layer_bytes[i];
         const double pct = stats.total_bytes ? 100.0 * static_cast<double>(bytes) /
-                                                  static_cast<double>(stats.total_bytes)
+                                                   static_cast<double>(stats.total_bytes)
                                              : 0.0;
         char buf[16];
         std::snprintf(buf, sizeof(buf), "%4.1f%%  ", pct);
@@ -991,10 +1063,12 @@ std::string render_layer_table(const TensorStats& stats, int top) {
 namespace {
 
 std::string shape_of(const std::vector<int64_t>& dims) {
-    if (dims.empty()) return "-";
+    if (dims.empty())
+        return "-";
     std::string out;
     for (size_t i = 0; i < dims.size(); ++i) {
-        if (i) out += "x";
+        if (i)
+            out += "x";
         out += std::to_string(dims[i]);
     }
     return out;
@@ -1027,7 +1101,8 @@ TensorDiff compute_tensor_diff(const GgufSnapshot& a, const GgufSnapshot& b) {
         d.shape_b = shape_of(it->second->shape);
         d.bytes_a = t->data_size;
         d.bytes_b = it->second->data_size;
-        if (d.dtype_a != d.dtype_b) d.changed = "dtype";
+        if (d.dtype_a != d.dtype_b)
+            d.changed = "dtype";
         if (d.shape_a != d.shape_b) {
             d.changed = d.changed.empty() ? "shape" : d.changed + "+shape";
         }
@@ -1041,7 +1116,8 @@ TensorDiff compute_tensor_diff(const GgufSnapshot& a, const GgufSnapshot& b) {
     }
     for (const auto& [name, t] : ib) {
         (void)t;
-        if (ia.find(name) == ia.end()) td.only_b.push_back(name);
+        if (ia.find(name) == ia.end())
+            td.only_b.push_back(name);
     }
     auto by_name = [](const std::string& x, const std::string& y) { return x < y; };
     std::sort(td.only_a.begin(), td.only_a.end(), by_name);
@@ -1055,17 +1131,17 @@ namespace {
 
 // One line per category, with the count elided when zero so a clean diff is quiet.
 std::string td_line(const char* name, size_t n, col::Style st) {
-    return "  " + label(name) + "   " +
-           col::paint(std::to_string(n), n ? st : col::Style::Dim) + "\n";
+    return "  " + label(name) + "   " + col::paint(std::to_string(n), n ? st : col::Style::Dim) +
+           "\n";
 }
 
 void td_names(std::string& out, const char* label, const std::vector<std::string>& names, int top,
               col::Style st) {
-    if (names.empty()) return;
-    out += "  " + std::string(label) + "  " +
-           col::paint(std::to_string(names.size()), st) + "\n";
-    const size_t n = top > 0 ? std::min<size_t>(static_cast<size_t>(top), names.size())
-                             : names.size();
+    if (names.empty())
+        return;
+    out += "  " + std::string(label) + "  " + col::paint(std::to_string(names.size()), st) + "\n";
+    const size_t n =
+        top > 0 ? std::min<size_t>(static_cast<size_t>(top), names.size()) : names.size();
     for (size_t i = 0; i < n; ++i)
         out += "      " + names[i] + "\n";
     if (n < names.size())
@@ -1133,11 +1209,11 @@ std::string render_tensor_diff_json(const TensorDiff& td, int top) {
         out += (i ? ",\n" : "\n");
         out += IND + IND + IND + "{ " + json_str("name") + ": " + json_str(d.name) + ", " +
                json_str("changed") + ": " + json_str(d.changed) + ", " + json_str("dtype_a") +
-               ": " + json_str(d.dtype_a) + ", " + json_str("dtype_b") + ": " + json_str(d.dtype_b) +
-               ", " + json_str("shape_a") + ": " + json_str(d.shape_a) + ", " + json_str("shape_b") +
-               ": " + json_str(d.shape_b) + ", " + json_str("bytes_a") + ": " +
-               std::to_string(d.bytes_a) + ", " + json_str("bytes_b") + ": " +
-               std::to_string(d.bytes_b) + " }";
+               ": " + json_str(d.dtype_a) + ", " + json_str("dtype_b") + ": " +
+               json_str(d.dtype_b) + ", " + json_str("shape_a") + ": " + json_str(d.shape_a) +
+               ", " + json_str("shape_b") + ": " + json_str(d.shape_b) + ", " +
+               json_str("bytes_a") + ": " + std::to_string(d.bytes_a) + ", " + json_str("bytes_b") +
+               ": " + std::to_string(d.bytes_b) + " }";
     }
     out += (td.changed.empty() ? "" : "\n" + IND + IND);
     out += "]\n}\n";
@@ -1149,7 +1225,8 @@ std::vector<DiffMetric> compute_diff(const LoadedModel& a, const LoadedModel& b)
     auto add = [&](const char* m, std::function<std::string(const LoadedModel&)> f) {
         out.push_back({m, f(a), f(b)});
     };
-    add("size", [](const LoadedModel& x) { return human_bytes(static_cast<int64_t>(x.snap.file_size)); });
+    add("size",
+        [](const LoadedModel& x) { return human_bytes(static_cast<int64_t>(x.snap.file_size)); });
     add("tensors", [](const LoadedModel& x) { return std::to_string(x.snap.tensor_count); });
     add("kv_pairs", [](const LoadedModel& x) { return std::to_string(x.snap.metadata_count); });
     add("quant", [](const LoadedModel& x) { return human_bytes(x.stats.total_bytes); });
@@ -1180,27 +1257,30 @@ std::string render_multi_json(const std::vector<LoadedModel>& models, const Rend
     std::string out = "{\n";
     out += IND + "\"models\": [\n";
     for (size_t i = 0; i < models.size(); ++i) {
-        if (i) out += ",\n";
+        if (i)
+            out += ",\n";
         out += IND + IND + indent_block(render_json(models[i], o), IND + IND);
     }
     out += "\n" + IND + "],\n";
 
     out += IND + "\"diff\": [\n";
     for (size_t i = 1; i < models.size(); ++i) {
-        if (i > 1) out += ",\n";
+        if (i > 1)
+            out += ",\n";
         out += IND + IND + "{ \"against\": " + json_str(models[i].path) + ",\n";
         out += IND + IND + IND + "\"summary\": {";
         const auto dm = compute_diff(models[0], models[i]);
         for (size_t k = 0; k < dm.size(); ++k) {
-            if (k) out += ", ";
-            out += json_str(dm[k].metric) + ": { \"a\": " + json_str(dm[k].a) + ", \"b\": " +
-                   json_str(dm[k].b) + " }";
+            if (k)
+                out += ", ";
+            out += json_str(dm[k].metric) + ": { \"a\": " + json_str(dm[k].a) +
+                   ", \"b\": " + json_str(dm[k].b) + " }";
         }
         out += " },\n";
         out += IND + IND + IND + "\"tensors\": ";
-        out += indent_block(render_tensor_diff_json(compute_tensor_diff(models[0].snap, models[i].snap),
-                                                    0),
-                            IND + IND + IND);
+        out += indent_block(
+            render_tensor_diff_json(compute_tensor_diff(models[0].snap, models[i].snap), 0),
+            IND + IND + IND);
         out += "\n" + IND + IND + "}";
     }
     out += "\n" + IND + "]\n}\n";
@@ -1233,7 +1313,8 @@ std::string render_multi_yaml(const std::vector<LoadedModel>& models, const Rend
             const auto td = compute_tensor_diff(models[0].snap, models[i].snap);
             out += "      common: " + std::to_string(td.common) + "\n";
             out += "      identical: " + std::to_string(td.common_identical) + "\n";
-            out += "      changed: " + std::to_string(static_cast<int64_t>(td.changed.size())) + "\n";
+            out +=
+                "      changed: " + std::to_string(static_cast<int64_t>(td.changed.size())) + "\n";
             out += "      only_in_a:\n";
             for (const auto& n : td.only_a)
                 out += "        - " + n + "\n";
@@ -1252,8 +1333,8 @@ std::string render_diff_text(const LoadedModel& a, const LoadedModel& b) {
         const int pad = static_cast<int>(18 - d.metric.size());
         if (pad > 0)
             out += std::string(static_cast<size_t>(pad), ' ');
-        out += col::paint(d.a, col::Style::Cyan) + "  →  " +
-               col::paint(d.b, col::Style::Yellow) + "\n";
+        out += col::paint(d.a, col::Style::Cyan) + "  →  " + col::paint(d.b, col::Style::Yellow) +
+               "\n";
     }
     return out;
 }
@@ -1283,8 +1364,8 @@ namespace {
 std::string yaml_scalar(const std::string& s) {
     if (s.empty())
         return "''";
-    const bool need = s.find_first_of(":#'\" \t\n") != std::string::npos ||
-                      s == "null" || s == "true" || s == "false";
+    const bool need = s.find_first_of(":#'\" \t\n") != std::string::npos || s == "null" ||
+                      s == "true" || s == "false";
     if (!need)
         return s;
     std::string o = "'";
@@ -1364,23 +1445,25 @@ std::string render_json(const LoadedModel& m, const RenderOptions& o) {
         out += IND + IND + "}";
     }
     out += st.by_dtype.empty() ? "],\n" : "\n" + IND + "],\n";
-// layers
-    const size_t nlay = std::min(o.top_layers > 0 ? static_cast<size_t>(o.top_layers)
-                                                   : st.layer_bytes.size(),
-                                 st.layer_bytes.size());
+    // layers
+    const size_t nlay =
+        std::min(o.top_layers > 0 ? static_cast<size_t>(o.top_layers) : st.layer_bytes.size(),
+                 st.layer_bytes.size());
     out += IND + "\"layers\": [";
     for (size_t i = 0; i < nlay; ++i) {
         out += (i ? ",\n" : "\n");
         out += IND + IND + "{\n";
-        out += IND + IND + IND + json_str("name") + ": " + json_str(st.layer_bytes[i].first) + ",\n";
-        out += IND + IND + IND + json_str("bytes") + ": " + std::to_string(st.layer_bytes[i].second) + "\n";
+        out +=
+            IND + IND + IND + json_str("name") + ": " + json_str(st.layer_bytes[i].first) + ",\n";
+        out += IND + IND + IND + json_str("bytes") + ": " +
+               std::to_string(st.layer_bytes[i].second) + "\n";
         out += IND + IND + "}";
     }
     out += st.layer_bytes.empty() || nlay == 0 ? "],\n" : "\n" + IND + "],\n";
     // memory estimate (opt-in, before the trailing metadata section)
     if (o.memory) {
-        const auto me = estimate_memory(s, ai, o.ctx, o.kv_dtype,
-                                        o.vram_mb > 0 ? o.vram_mb * 1024 * 1024 : -1);
+        const auto me =
+            estimate_memory(s, ai, o.ctx, o.kv_dtype, o.vram_mb > 0 ? o.vram_mb * 1024 * 1024 : -1);
         out += IND + "\"memory\": {\n";
         if (!me.ok) {
             out += IND + IND + json_str("error") + ": " + json_str(me.reason) + "\n";
@@ -1390,16 +1473,17 @@ std::string render_json(const LoadedModel& m, const RenderOptions& o) {
                    fmt_fixed(me.bytes_per_elem, 4) + ",\n";
             out += IND + IND + json_str("context") + ": " + std::to_string(me.ctx) + ",\n";
             out += IND + IND + json_str("n_layers") + ": " + std::to_string(ai.n_layers) + ",\n";
-            out += IND + IND + json_str("n_attn_layers") + ": " +
-                   std::to_string(ai.n_attn_layers) + ",\n";
-            out += IND + IND + json_str("n_kv_heads") + ": " + std::to_string(ai.n_kv_heads) + ",\n";
+            out += IND + IND + json_str("n_attn_layers") + ": " + std::to_string(ai.n_attn_layers) +
+                   ",\n";
+            out +=
+                IND + IND + json_str("n_kv_heads") + ": " + std::to_string(ai.n_kv_heads) + ",\n";
             out += IND + IND + json_str("head_dim") + ": " + std::to_string(ai.head_dim) + ",\n";
             out += IND + IND + json_str("kv_bytes_per_token") + ": " +
                    std::to_string(me.kv_bytes_per_token) + ",\n";
             out += IND + IND + json_str("kv_bytes_total") + ": " +
                    std::to_string(me.kv_bytes_total) + ",\n";
-            out += IND + IND + json_str("weight_bytes") + ": " +
-                   std::to_string(me.weight_bytes) + ",\n";
+            out += IND + IND + json_str("weight_bytes") + ": " + std::to_string(me.weight_bytes) +
+                   ",\n";
             out += IND + IND + json_str("compute_reserve_bytes") + ": " +
                    std::to_string(me.compute_reserve) + ",\n";
             out += IND + IND + json_str("total_bytes") + ": " + std::to_string(me.total_bytes);
@@ -1422,10 +1506,11 @@ std::string render_json(const LoadedModel& m, const RenderOptions& o) {
         out += IND + "\"validation\": {\n";
         int n_err = 0;
         for (const auto& f : fs)
-            if (f.severity == Severity::Error) ++n_err;
+            if (f.severity == Severity::Error)
+                ++n_err;
         out += IND + IND + json_str("errors") + ": " + std::to_string(n_err) + ",\n";
-        out += IND + IND + json_str("ok") + ": " + std::string(n_err == 0 ? "true" : "false") +
-               ",\n";
+        out +=
+            IND + IND + json_str("ok") + ": " + std::string(n_err == 0 ? "true" : "false") + ",\n";
         out += IND + IND + "\"findings\": [";
         for (size_t i = 0; i < fs.size(); ++i) {
             const char* sev = fs[i].severity == Severity::Error
@@ -1498,9 +1583,9 @@ std::string render_yaml(const LoadedModel& m, const RenderOptions& o) {
         out += "    count: " + std::to_string(d.count) + "\n";
         out += "    elements: " + std::to_string(d.elements) + "\n";
     }
-    const size_t nlay = std::min(o.top_layers > 0 ? static_cast<size_t>(o.top_layers)
-                                                   : st.layer_bytes.size(),
-                                 st.layer_bytes.size());
+    const size_t nlay =
+        std::min(o.top_layers > 0 ? static_cast<size_t>(o.top_layers) : st.layer_bytes.size(),
+                 st.layer_bytes.size());
     if (nlay) {
         out += "layers:\n";
         for (size_t i = 0; i < nlay; ++i) {
@@ -1539,17 +1624,16 @@ std::string render_markdown(const LoadedModel& m, const RenderOptions& o) {
     out += "| dtype | bytes | count | elements |\n|---|---|---|---|\n";
     for (const auto& d : st.by_dtype)
         out += "| " + md_escape(d.name) + " | " + std::to_string(d.bytes) + " | " +
-                std::to_string(d.count) + " | " + std::to_string(d.elements) + " |\n";
+               std::to_string(d.count) + " | " + std::to_string(d.elements) + " |\n";
     out += "\n## Largest tensors\n\n";
     out += "| name | dtype | elements | bytes |\n|---|---|---|---|\n";
     std::vector<size_t> order(s.tensors.size());
     for (size_t i = 0; i < order.size(); ++i)
         order[i] = i;
-    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-        return s.tensors[a].data_size > s.tensors[b].data_size;
-    });
-    const size_t npeaks = std::min(o.peaks > 0 ? static_cast<size_t>(o.peaks) : order.size(),
-                                   order.size());
+    std::sort(order.begin(), order.end(),
+              [&](size_t a, size_t b) { return s.tensors[a].data_size > s.tensors[b].data_size; });
+    const size_t npeaks =
+        std::min(o.peaks > 0 ? static_cast<size_t>(o.peaks) : order.size(), order.size());
     for (size_t i = 0; i < npeaks; ++i) {
         const auto& t = s.tensors[order[i]];
         int64_t numel = 1;
@@ -1615,26 +1699,24 @@ std::string render_csv(const LoadedModel& m, const RenderOptions& o) {
         out += join({d.name, std::to_string(d.bytes), std::to_string(d.count),
                      std::to_string(d.elements)}) +
                "\n";
-    const size_t nlay = std::min(o.top_layers > 0 ? static_cast<size_t>(o.top_layers)
-                                                   : st.layer_bytes.size(),
-                                 st.layer_bytes.size());
+    const size_t nlay =
+        std::min(o.top_layers > 0 ? static_cast<size_t>(o.top_layers) : st.layer_bytes.size(),
+                 st.layer_bytes.size());
     if (nlay) {
         out += "# layers\n";
         out += join({"layer", "bytes"}) + "\n";
         for (size_t i = 0; i < nlay; ++i)
-            out += join({st.layer_bytes[i].first, std::to_string(st.layer_bytes[i].second)}) +
-                   "\n";
+            out += join({st.layer_bytes[i].first, std::to_string(st.layer_bytes[i].second)}) + "\n";
     }
     out += "# peaks\n";
     out += join({"name", "dtype", "elements", "bytes"}) + "\n";
     std::vector<size_t> order(s.tensors.size());
     for (size_t i = 0; i < order.size(); ++i)
         order[i] = i;
-    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-        return s.tensors[a].data_size > s.tensors[b].data_size;
-    });
-    const size_t npeaks = std::min(o.peaks > 0 ? static_cast<size_t>(o.peaks) : order.size(),
-                                   order.size());
+    std::sort(order.begin(), order.end(),
+              [&](size_t a, size_t b) { return s.tensors[a].data_size > s.tensors[b].data_size; });
+    const size_t npeaks =
+        std::min(o.peaks > 0 ? static_cast<size_t>(o.peaks) : order.size(), order.size());
     for (size_t i = 0; i < npeaks; ++i) {
         const auto& t = s.tensors[order[i]];
         int64_t numel = 1;
@@ -1686,8 +1768,8 @@ std::string render_ini(const LoadedModel& m, const RenderOptions& o) {
     // The -M / -V sections were silently absent from ini output before, so a script
     // reading ini never saw them no matter what was asked for.
     if (o.memory) {
-        const auto me = estimate_memory(s, ai, o.ctx, o.kv_dtype,
-                                        o.vram_mb > 0 ? o.vram_mb * 1024 * 1024 : -1);
+        const auto me =
+            estimate_memory(s, ai, o.ctx, o.kv_dtype, o.vram_mb > 0 ? o.vram_mb * 1024 * 1024 : -1);
         out += "\n[memory]\n";
         out += "ok = " + std::string(me.ok ? "yes" : "no") + "\n";
         if (!me.ok) {
@@ -1713,7 +1795,8 @@ std::string render_ini(const LoadedModel& m, const RenderOptions& o) {
         const auto fs = validate_model(s, ai);
         int n_err = 0;
         for (const auto& f : fs)
-            if (f.severity == Severity::Error) ++n_err;
+            if (f.severity == Severity::Error)
+                ++n_err;
         out += "\n[validation]\n";
         out += "ok = " + std::string(n_err == 0 ? "yes" : "no") + "\n";
         out += "errors = " + std::to_string(n_err) + "\n";

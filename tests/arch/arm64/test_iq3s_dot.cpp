@@ -13,14 +13,14 @@
  */
 
 #include <cstring>
+
+#include "gemm.h"
+#include "gemv.h"
+#include "iq3s_common.inc"
+#include "quant_tables.h"
+#include "quants.h"
 #include "vec.h"
 #include "vec_dot.h"
-#include "gemv.h"
-#include "gemm.h"
-#include "quants.h"
-#include "quant_tables.h"
-
-#include "iq3s_common.inc"
 
 static int errors = 0;
 
@@ -30,7 +30,8 @@ static void run_case(int nb, uint32_t seed) {
     make_iq3s_row(row.data(), nb, seed);
 
     std::vector<float> act(K);
-    for (int i = 0; i < K; ++i) act[i] = std::sin((float)i * 0.13f) * 3.0f + (float)(i % 7);
+    for (int i = 0; i < K; ++i)
+        act[i] = std::sin((float)i * 0.13f) * 3.0f + (float)(i % 7);
 
     std::vector<forge::cpu::block_q8_K> q8(nb);
     quantize_row_q8_K_local(act.data(), q8.data(), K);
@@ -41,8 +42,7 @@ static void run_case(int nb, uint32_t seed) {
     float abs_err = std::fabs(got - want);
     float rel = std::fabs(want) > 1e-30f ? abs_err / std::fabs(want) : abs_err;
     if (rel > 1e-3f) {
-        printf("FAIL nb=%d seed=%u got=%.6f want=%.6f abs=%.3e\n",
-               nb, seed, got, want, abs_err);
+        printf("FAIL nb=%d seed=%u got=%.6f want=%.6f abs=%.3e\n", nb, seed, got, want, abs_err);
         ++errors;
     } else {
         printf("ok   nb=%d seed=%u got=%.6f want=%.6f\n", nb, seed, got, want);
@@ -54,7 +54,10 @@ int main() {
     run_case(2, 0xdeadbeefu);
     run_case(3, 0xabcdef01u);
     run_case(4, 0x0badcafeu);
-    if (errors) { printf("FAILED (%d)\n", errors); return 1; }
+    if (errors) {
+        printf("FAILED (%d)\n", errors);
+        return 1;
+    }
     printf("ALL PASSED\n");
     return 0;
 }

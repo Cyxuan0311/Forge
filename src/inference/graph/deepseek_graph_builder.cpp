@@ -30,7 +30,8 @@ void pack_rope_params(int32_t* p, int is_q, int num_h, int head_dim, int seq_len
 
 // CPU 上取到的 KV 在 CUDA 层需要搬运。抽出来避免 GQA/MLA 两处重复。
 int add_to_cuda_node(ComputeGraph& graph, const char* name, int src_idx, DeviceType dev) {
-    if (dev != DeviceType::CUDA) return src_idx;
+    if (dev != DeviceType::CUDA)
+        return src_idx;
     return graph.add_node(
         name, "cpy", {ref(src_idx)},
         [](const std::vector<TensorPtr>& inputs) -> TensorPtr {
@@ -107,17 +108,20 @@ int DeepSeekGraphBuilder::build_gqa_layer(const GraphBuildContext& bctx) {
 
     int wq_idx = graph.add_input(lw.wq());
     std::vector<int> q_inputs = {ref(normed_idx), wq_idx};
-    if (lw.bq()) q_inputs.push_back(graph.add_input(lw.bq()));
+    if (lw.bq())
+        q_inputs.push_back(graph.add_input(lw.bq()));
     int q_idx = graph.add_node("q_proj", OpType::MUL_MAT_TRANSB, q_inputs, nullptr, dev);
 
     int wk_idx = graph.add_input(lw.wk());
     std::vector<int> k_inputs = {ref(normed_idx), wk_idx};
-    if (lw.bk()) k_inputs.push_back(graph.add_input(lw.bk()));
+    if (lw.bk())
+        k_inputs.push_back(graph.add_input(lw.bk()));
     int k_idx = graph.add_node("k_proj", OpType::MUL_MAT_TRANSB, k_inputs, nullptr, dev);
 
     int wv_idx = graph.add_input(lw.wv());
     std::vector<int> v_inputs = {ref(normed_idx), wv_idx};
-    if (lw.bv()) v_inputs.push_back(graph.add_input(lw.bv()));
+    if (lw.bv())
+        v_inputs.push_back(graph.add_input(lw.bv()));
     int v_idx = graph.add_node("v_proj", OpType::MUL_MAT_TRANSB, v_inputs, nullptr, dev);
 
     int32_t rope_params[OP_PARAMS_MAX_SIZE / sizeof(int32_t)] = {};
@@ -131,8 +135,8 @@ int DeepSeekGraphBuilder::build_gqa_layer(const GraphBuildContext& bctx) {
 
     int cache_idx = graph.add_node(
         "cache_cpy", "cpy_k", {ref(k_rope_idx), ref(v_idx)},
-        [&kv_cache, layer_idx, seq_len, dev, runtime](
-            const std::vector<TensorPtr>& inputs) -> TensorPtr {
+        [&kv_cache, layer_idx, seq_len, dev,
+         runtime](const std::vector<TensorPtr>& inputs) -> TensorPtr {
             kv_cache.update(layer_idx, runtime->seq_id, runtime->start_pos, inputs[0], inputs[1],
                             seq_len);
             if (kv_cache.kv_dtype() == KVCacheDType::Q4_0) {
@@ -249,8 +253,8 @@ int DeepSeekGraphBuilder::build_mla_layer(const GraphBuildContext& bctx) {
 
     int cache_idx = graph.add_node(
         "cache_cpy", "cpy_k", {ref(k_rope_idx), ref(v_latent_idx)},
-        [&kv_cache, layer_idx, seq_len, dev, runtime](
-            const std::vector<TensorPtr>& inputs) -> TensorPtr {
+        [&kv_cache, layer_idx, seq_len, dev,
+         runtime](const std::vector<TensorPtr>& inputs) -> TensorPtr {
             kv_cache.update(layer_idx, runtime->seq_id, runtime->start_pos, inputs[0], inputs[1],
                             seq_len);
             if (kv_cache.kv_dtype() == KVCacheDType::Q4_0) {

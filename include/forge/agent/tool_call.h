@@ -15,10 +15,10 @@
 namespace forge {
 
 struct ToolCall {
-    std::string id;          // e.g. "call-<hex>-<n>"
+    std::string id;  // e.g. "call-<hex>-<n>"
     std::string type = "function";
-    std::string name;        // function name
-    std::string arguments;   // JSON string (arguments object serialized)
+    std::string name;       // function name
+    std::string arguments;  // JSON string (arguments object serialized)
 };
 
 // A tool the client exposes; parsed from the OpenAI `tools` array.

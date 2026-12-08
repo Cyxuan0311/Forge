@@ -228,10 +228,10 @@ int main() {
     int failures = run_correctness();
     if (failures == 0) {
         std::printf("[6-A-3] micro-bench (FP16 vs FP32, two regimes)\n");
-        run_bench(4096, 2000);       // small  -> launch-bound
-        run_bench(8192, 1000);       // small  -> launch-bound
-        run_bench(512 * 4096, 50);   // large  -> bandwidth-bound
-        run_bench(512 * 8192, 50);   // large  -> bandwidth-bound
+        run_bench(4096, 2000);      // small  -> launch-bound
+        run_bench(8192, 1000);      // small  -> launch-bound
+        run_bench(512 * 4096, 50);  // large  -> bandwidth-bound
+        run_bench(512 * 8192, 50);  // large  -> bandwidth-bound
         std::printf("PASS silu-fp16 (Phase 6-A-3)\n");
         return 0;
     }

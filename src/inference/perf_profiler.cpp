@@ -44,8 +44,8 @@ void dump_phase_profile(const char* title, double wall_ms, int n_tokens,
 
     fprintf(stderr, "\n===== %s PROFILE =====\n", title);
     fprintf(stderr, "[%s-profile] wall = %.1f ms (%d tokens)\n", title, wall_ms, n_tokens);
-    fprintf(stderr, "[%s-profile] layers total = %.1f ms across %zu layer(s)\n", title,
-            layer_total, layers.size());
+    fprintf(stderr, "[%s-profile] layers total = %.1f ms across %zu layer(s)\n", title, layer_total,
+            layers.size());
     fprintf(stderr, "[%s-profile] per-layer (ms):\n", title);
     for (auto& l : layers)
         fprintf(stderr, "  %-22s %9.2f ms\n", l.first.c_str(), l.second.total_ms);

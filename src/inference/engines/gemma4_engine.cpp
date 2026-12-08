@@ -7,6 +7,7 @@
 #include <fstream>
 #include <stdexcept>
 
+#include "cpu/common/thread_pool.h"
 #include "forge/cuda_kernels.h"
 #include "forge/cuda_mem_pool.h"
 #include "forge/inference/forward_request.h"
@@ -19,10 +20,10 @@
 #include "forge/logger.h"
 #include "forge/operators.h"
 #include "forge/perf_profiler.h"
-#include "cpu/common/thread_pool.h"
 
 #ifdef USE_CUDA
 #    include <cuda_runtime.h>
+
 #    include "forge/backend.h"
 #endif
 
@@ -79,7 +80,8 @@ bool Gemma4Engine::init_weights() {
             bool is_swa = (i < (int)cfg.swa_layers.size() && cfg.swa_layers[i] == 1);
             if (!is_swa) {
                 rope_freqs = weights_.layers[i].get("rope_freqs");
-                if (rope_freqs) break;
+                if (rope_freqs)
+                    break;
             }
         }
     }
@@ -168,11 +170,13 @@ void Gemma4Engine::init_kv_cache(const ModelConfig& cfg) {
     // paged kernels from any other variable when a paged result looks wrong.
     const bool force_host_pool = std::getenv("FORGE_GEMMA4_PAGED_HOST_POOL") != nullptr;
     DeviceType kv_dev = DeviceType::CPU;
-    if (ctx_.params().offload_kqv && all_layers_cuda && (!paged || (fused_dtype_pair && !force_host_pool)))
+    if (ctx_.params().offload_kqv && all_layers_cuda &&
+        (!paged || (fused_dtype_pair && !force_host_pool)))
         kv_dev = DeviceType::CUDA;
     if (paged && kv_dev == DeviceType::CPU)
-        LOG_INFO("Gemma4 paged KV: keeping the page pool on the host (fused paged "
-                 "kernels cannot serve this KV dtype pair, or FORGE_GEMMA4_PAGED_HOST_POOL=1)");
+        LOG_INFO(
+            "Gemma4 paged KV: keeping the page pool on the host (fused paged "
+            "kernels cannot serve this KV dtype pair, or FORGE_GEMMA4_PAGED_HOST_POOL=1)");
 
     // Gemma4: per-layer KV cache with different head dimensions
     // Full-attention layers use head_dim, SWA layers use head_dim_swa
@@ -422,11 +426,13 @@ TensorPtr Gemma4Engine::forward_request(const ForwardRequest& req) {
 }
 
 void Gemma4Engine::apply_logit_postprocess(TensorPtr& logits, const ModelConfig& cfg) {
-    if (!logits) return;
+    if (!logits)
+        return;
 
     bool has_softcap = (cfg.f_final_logit_softcapping > 0.0f);
     bool has_suppress = !cfg.suppress_tokens.empty();
-    if (!has_softcap && !has_suppress) return;
+    if (!has_softcap && !has_suppress)
+        return;
 
     PERF_SCOPE("forward/logit_softcap");
     int vocab_size = logits->shape().back();
@@ -444,7 +450,8 @@ void Gemma4Engine::apply_logit_postprocess(TensorPtr& logits, const ModelConfig&
                 auto cpu_tokens = std::make_shared<Tensor>(
                     DataType::INT32, std::vector<int64_t>{n_sup}, DeviceType::CPU);
                 int* cpu_data = static_cast<int*>(cpu_tokens->data());
-                for (int i = 0; i < n_sup; ++i) cpu_data[i] = cfg.suppress_tokens[i];
+                for (int i = 0; i < n_sup; ++i)
+                    cpu_data[i] = cfg.suppress_tokens[i];
                 suppress_tokens_gpu_ = std::make_shared<Tensor>(
                     DataType::INT32, std::vector<int64_t>{n_sup}, DeviceType::CUDA);
                 suppress_tokens_gpu_->copy_from(*cpu_tokens);
@@ -452,14 +459,15 @@ void Gemma4Engine::apply_logit_postprocess(TensorPtr& logits, const ModelConfig&
             n_suppress = static_cast<int>(cfg.suppress_tokens.size());
             d_suppress = static_cast<const int*>(suppress_tokens_gpu_->data());
         }
-        cuda::launch_logit_softcap(static_cast<float*>(logits->data()), cap, has_softcap, d_suppress,
-                                   n_suppress, vocab_size);
+        cuda::launch_logit_softcap(static_cast<float*>(logits->data()), cap, has_softcap,
+                                   d_suppress, n_suppress, vocab_size);
         return;
     }
 #endif
     // CPU path: softcap is fused into the sampler (softcap + max/argmax in one
     // traversal), so only suppress tokens are handled here.
-    if (!has_suppress) return;
+    if (!has_suppress)
+        return;
     logits = ensure_cpu(logits);
     float* data = static_cast<float*>(logits->data());
     int num_rows = static_cast<int>(logits->numel()) / vocab_size;
@@ -472,8 +480,7 @@ void Gemma4Engine::apply_logit_postprocess(TensorPtr& logits, const ModelConfig&
     }
 }
 
-namespace {
-}  // namespace
+namespace {}  // namespace
 
 Gemma4Engine::~Gemma4Engine() = default;
 
@@ -490,8 +497,8 @@ Gemma4Engine::~Gemma4Engine() = default;
 // 依赖 paged 存储(scheduler 给每个请求 current_pos 从 0 起, contiguous KV
 // 的物理行就是 pos, 多序列并存会互相覆盖)。
 bool Gemma4Engine::batched_decode_gate(const InferenceBatch& batch) {
-    return batch.is_decode() && batch.size() > 1 && !batch.all_logits &&
-           kv_memory() && kv_memory()->is_paged();
+    return batch.is_decode() && batch.size() > 1 && !batch.all_logits && kv_memory() &&
+           kv_memory()->is_paged();
 }
 
 // prefill / mixed 批: per-sequence forward()(Gemma4 定制 embedding 缩放与
@@ -505,17 +512,21 @@ TensorPtr Gemma4Engine::forward_batch_fallback(const InferenceBatch& batch) {
     int vocab_size = -1;
 
     // Process all sequences and collect logits
-    struct SeqLogits { int idx; std::vector<float> data; };
+    struct SeqLogits {
+        int idx;
+        std::vector<float> data;
+    };
     std::vector<SeqLogits> all_logits;
 
     for (int i = 0; i < n_seq; i++) {
         const auto& item = batch.items[i];
         int seq_len = static_cast<int>(item.tokens.size());
-        auto input_ids = std::make_shared<Tensor>(DataType::INT32,
-                                                   std::vector<int64_t>{seq_len}, DeviceType::CPU);
+        auto input_ids = std::make_shared<Tensor>(DataType::INT32, std::vector<int64_t>{seq_len},
+                                                  DeviceType::CPU);
         std::memcpy(input_ids->data(), item.tokens.data(), seq_len * sizeof(int32_t));
 
-        auto logits = forward_request(ForwardRequest::from_ids(input_ids, item.start_pos, item.seq_id));
+        auto logits =
+            forward_request(ForwardRequest::from_ids(input_ids, item.start_pos, item.seq_id));
         if (!logits)
             continue;
 
@@ -523,8 +534,8 @@ TensorPtr Gemma4Engine::forward_batch_fallback(const InferenceBatch& batch) {
 
         vocab_size = static_cast<int>(logits_cpu->shape().back());
         int seq_len_out = static_cast<int>(logits_cpu->shape()[0]);
-        const float* src = static_cast<const float*>(logits_cpu->data()) +
-                           (seq_len_out - 1) * vocab_size;
+        const float* src =
+            static_cast<const float*>(logits_cpu->data()) + (seq_len_out - 1) * vocab_size;
 
         SeqLogits sl;
         sl.idx = i;
@@ -535,9 +546,8 @@ TensorPtr Gemma4Engine::forward_batch_fallback(const InferenceBatch& batch) {
     if (all_logits.empty() || vocab_size <= 0)
         return nullptr;
 
-    auto result = std::make_shared<Tensor>(DataType::FP32,
-                                            std::vector<int64_t>{n_seq, vocab_size},
-                                            DeviceType::CPU);
+    auto result = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{n_seq, vocab_size},
+                                           DeviceType::CPU);
     float* dst = static_cast<float*>(result->data());
     std::memset(dst, 0, n_seq * vocab_size * sizeof(float));
 
@@ -554,8 +564,7 @@ TensorPtr Gemma4Engine::forward_batch_decode(const InferenceBatch& batch) {
     // batch 路径按 TransformerEngine::forward_batch 的约定用更多线程。
     forge::cpu::set_num_threads(ctx_.params().n_threads_batch);
     init_kv_cache(cfg);
-    if (!kv_memory_ || !kv_memory_->is_paged() ||
-        !batch_kv_dtype_supported(kv_memory_->storage()))
+    if (!kv_memory_ || !kv_memory_->is_paged() || !batch_kv_dtype_supported(kv_memory_->storage()))
         return forward_batch_fallback(batch);
 
     // CUDA Graph 批量 decode: FORGE_BATCH_GRAPH=1 开启(经 try_batch_graph;
@@ -575,8 +584,8 @@ bool Gemma4Engine::batch_decode_supported(const ModelConfig&) const {
 TensorPtr Gemma4Engine::batch_graph_embed(const TensorPtr& ids_on_dev, int rows) {
     const auto& cfg = model_.config();
     auto token_emb = model_.weights().get("token_embedding");
-    auto hidden = embedding_.embed(ids_on_dev, token_emb, weights_, cfg,
-                                   layer_device_target(0).type, rows);
+    auto hidden =
+        embedding_.embed(ids_on_dev, token_emb, weights_, cfg, layer_device_target(0).type, rows);
     if (!hidden)
         return nullptr;
     embedding_.ensure_ple_dev();
@@ -617,8 +626,7 @@ int Gemma4Engine::batch_graph_kv_read_layer(int layer) const {
     return is_swa ? cfg.n_layer_kv_from_start - 2 : cfg.n_layer_kv_from_start - 1;
 }
 
-TensorPtr Gemma4Engine::forward_layer(const TensorPtr& hidden,
-                                      const LayerExecutionContext& lctx) {
+TensorPtr Gemma4Engine::forward_layer(const TensorPtr& hidden, const LayerExecutionContext& lctx) {
     const auto& cfg = lctx.config;
     const auto& lw = lctx.weights;
 
@@ -638,36 +646,36 @@ TensorPtr Gemma4Engine::forward_layer(const TensorPtr& hidden,
         if (lw.ffn_gate_inp()) {
             ffn_out = Gemma4Moe::apply(attn_residual, lctx, this);
         } else {
-        // Standard GeGLU FFN
-        PERF_SCOPE("layer/ffn");
-        auto ffn_normed = ops::rms_norm(attn_residual, lw.ffn_norm(), cfg.rms_norm_eps);
+            // Standard GeGLU FFN
+            PERF_SCOPE("layer/ffn");
+            auto ffn_normed = ops::rms_norm(attn_residual, lw.ffn_norm(), cfg.rms_norm_eps);
 
 #ifdef USE_CUDA
-        // Fused gate+up+GeGLU kernel for Q4_K weights on GPU
-        const int seq_len = lctx.seq_len();
-        auto w1_tensor = lw.w1();
-        auto w3_tensor = lw.w3();
-        if (seq_len == 1 && lctx.device == DeviceType::CUDA && w1_tensor && w3_tensor &&
-            w1_tensor->device() == DeviceType::CUDA && w3_tensor->device() == DeviceType::CUDA &&
-            w1_tensor->dtype() == DataType::Q4_K && w3_tensor->dtype() == DataType::Q4_K) {
-            // matmul_transB convention: b shape is [N, K] = [intermediate_dim, hidden_dim]
-            int K = cfg.hidden_dim;
-            int N = static_cast<int>(w1_tensor->shape()[0]);
-            auto gated = std::make_shared<Tensor>(DataType::FP32,
-                                                  std::vector<int64_t>{seq_len, N},
-                                                  DeviceType::CUDA);
-            cuda::launch_ffn_up_fused_q4_k_geglu_q8_1(static_cast<const float*>(ffn_normed->data()),
-                                                      w1_tensor->data(), w3_tensor->data(),
-                                                      static_cast<float*>(gated->data()), K, N);
-            ffn_out = ops::matmul_transB(gated, lw.w2());
-        } else
+            // Fused gate+up+GeGLU kernel for Q4_K weights on GPU
+            const int seq_len = lctx.seq_len();
+            auto w1_tensor = lw.w1();
+            auto w3_tensor = lw.w3();
+            if (seq_len == 1 && lctx.device == DeviceType::CUDA && w1_tensor && w3_tensor &&
+                w1_tensor->device() == DeviceType::CUDA &&
+                w3_tensor->device() == DeviceType::CUDA && w1_tensor->dtype() == DataType::Q4_K &&
+                w3_tensor->dtype() == DataType::Q4_K) {
+                // matmul_transB convention: b shape is [N, K] = [intermediate_dim, hidden_dim]
+                int K = cfg.hidden_dim;
+                int N = static_cast<int>(w1_tensor->shape()[0]);
+                auto gated = std::make_shared<Tensor>(
+                    DataType::FP32, std::vector<int64_t>{seq_len, N}, DeviceType::CUDA);
+                cuda::launch_ffn_up_fused_q4_k_geglu_q8_1(
+                    static_cast<const float*>(ffn_normed->data()), w1_tensor->data(),
+                    w3_tensor->data(), static_cast<float*>(gated->data()), K, N);
+                ffn_out = ops::matmul_transB(gated, lw.w2());
+            } else
 #endif
-        {
-            auto gate = ops::matmul_transB(ffn_normed, lw.w1());
-            auto up = ops::matmul_transB(ffn_normed, lw.w3());
-            auto gated = ops::gelu_multiply(gate, up);
-            ffn_out = ops::matmul_transB(gated, lw.w2());
-        }
+            {
+                auto gate = ops::matmul_transB(ffn_normed, lw.w1());
+                auto up = ops::matmul_transB(ffn_normed, lw.w3());
+                auto gated = ops::gelu_multiply(gate, up);
+                ffn_out = ops::matmul_transB(gated, lw.w2());
+            }
         }
     }
 
@@ -688,7 +696,7 @@ TensorPtr Gemma4Engine::forward_layer(const TensorPtr& hidden,
 }
 
 TensorPtr Gemma4Engine::graph_attention_block(const TensorPtr& normed,
-                                             const LayerExecutionContext& lctx) {
+                                              const LayerExecutionContext& lctx) {
     const auto& cfg = lctx.config;
     const auto& lw = lctx.weights;
     TensorPtr attn_out = attention_.attend(normed, lctx);
@@ -700,14 +708,15 @@ TensorPtr Gemma4Engine::graph_attention_block(const TensorPtr& normed,
 }
 
 TensorPtr Gemma4Engine::graph_apply_per_layer(const TensorPtr& output,
-                                             const LayerExecutionContext& lctx) {
+                                              const LayerExecutionContext& lctx) {
     return embedding_.apply_per_layer(output, lctx);
 }
 
 TensorPtr Gemma4Engine::graph_layer_scale(const TensorPtr& output,
-                                         const LayerExecutionContext& lctx) {
+                                          const LayerExecutionContext& lctx) {
     const auto& lw = lctx.weights;
-    if (!lw.layer_out_scale()) return output;
+    if (!lw.layer_out_scale())
+        return output;
     // layer_out_scale 常驻 CUDA; 每步同步 D2H 既慢又在批量图捕获步内非法,
     // 缓存解码后的标量(warmup 首次填充, 之后直接命中)。
     float s = 1.0f;

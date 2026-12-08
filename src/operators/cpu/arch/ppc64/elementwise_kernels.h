@@ -4,7 +4,7 @@
 // VSX uses C operator overloading (+, -, *, &, |, ^) directly on vector types.
 
 #ifdef USE_VSX
-#include <altivec.h>
+#    include <altivec.h>
 #endif
 #include <cmath>
 
@@ -73,12 +73,12 @@ static inline void mul_f32_vec(const float* a, const float* b, float* out, int n
 // Max relative error < 1e-6 for |x| <= 20. Matches the x86 AVX2 / ARM64 NEON Cephes path.
 static inline __vector float cephes_exp_f32_vsx(__vector float x) {
     const float log2e = 1.4426950408889634f;
-    const float c1    = 0.6931471805599453f;
-    const float c2    = 0.2402265069591007f;
-    const float c3    = 0.05549525927235975f;
-    const float c4    = 0.009608917886916534f;
-    const float c5    = 0.001333355814681543f;
-    const float c6    = 0.0001540353039338152f;
+    const float c1 = 0.6931471805599453f;
+    const float c2 = 0.2402265069591007f;
+    const float c3 = 0.05549525927235975f;
+    const float c4 = 0.009608917886916534f;
+    const float c5 = 0.001333355814681543f;
+    const float c6 = 0.0001540353039338152f;
 
     __vector float xl = x * vec_splats(log2e);
     // floor(xl) via trunc + adjust for negative non-integers
@@ -86,7 +86,7 @@ static inline __vector float cephes_exp_f32_vsx(__vector float x) {
     __vector float nf = vec_ctf(n, 0);
     __vector unsigned int lt_mask = (__vector unsigned int)vec_cmplt(xl, nf);
     n = n - (__vector signed int)(lt_mask & vec_splats((unsigned int)1));
-    __vector float f = xl - vec_ctf(n, 0);   // f in [0, 1)
+    __vector float f = xl - vec_ctf(n, 0);  // f in [0, 1)
 
     // 2^f ≈ 1 + f*(c1 + f*(c2 + f*(c3 + f*(c4 + f*(c5 + f*c6)))))
     __vector float poly = vec_splats(c6);
@@ -99,8 +99,7 @@ static inline __vector float cephes_exp_f32_vsx(__vector float x) {
 
     // Scale by 2^n: add 127 (bias) and shift into exponent bits
     __vector unsigned int exp_bits = vec_sl(
-        (__vector unsigned int)(n + vec_splats((signed int)127)),
-        vec_splats((unsigned int)23));
+        (__vector unsigned int)(n + vec_splats((signed int)127)), vec_splats((unsigned int)23));
     return poly * (__vector float)exp_bits;
 }
 
@@ -169,7 +168,7 @@ static inline void gelu_mul_f32_vec(const float* gate, const float* up, float* o
     }
 }
 
-#endif // USE_VSX
+#endif  // USE_VSX
 
 }  // namespace cpu
 }  // namespace forge

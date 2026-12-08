@@ -14,7 +14,8 @@ int failures = 0;
 
 void check(bool ok, const char* what) {
     std::printf("%s %s\n", ok ? "ok  " : "FAIL", what);
-    if (!ok) ++failures;
+    if (!ok)
+        ++failures;
 }
 
 std::vector<uint8_t> make_qk(int block_bytes, int K, int N) {
@@ -28,7 +29,8 @@ std::vector<uint8_t> make_qk(int block_bytes, int K, int N) {
 }
 
 bool close(const forge::TensorPtr& a, const forge::TensorPtr& b) {
-    if (a->shape() != b->shape()) return false;
+    if (a->shape() != b->shape())
+        return false;
     const float* x = static_cast<const float*>(a->data());
     const float* y = static_cast<const float*>(b->data());
     for (int64_t i = 0; i < a->numel(); ++i) {
@@ -49,24 +51,26 @@ int main() {
 #else
     constexpr int K = 2048, N = 512;
     std::vector<float> a(K);
-    for (int i = 0; i < K; ++i) a[i] = std::sin(0.1f * i);
-    auto x = std::make_shared<forge::Tensor>(forge::Tensor::from_buffer(
-        a.data(), forge::DataType::FP32, std::vector<int64_t>{1, K}, forge::DeviceType::CPU,
-        false));
+    for (int i = 0; i < K; ++i)
+        a[i] = std::sin(0.1f * i);
+    auto x = std::make_shared<forge::Tensor>(
+        forge::Tensor::from_buffer(a.data(), forge::DataType::FP32, std::vector<int64_t>{1, K},
+                                   forge::DeviceType::CPU, false));
 
     auto q4 = make_qk(144, K, N);
     auto q6 = make_qk(210, K, N);
-    auto t4 = std::make_shared<forge::Tensor>(forge::Tensor::from_buffer(
-        q4.data(), forge::DataType::Q4_K, std::vector<int64_t>{N, K}, forge::DeviceType::CPU,
-        false));
-    auto t6 = std::make_shared<forge::Tensor>(forge::Tensor::from_buffer(
-        q6.data(), forge::DataType::Q6_K, std::vector<int64_t>{N, K}, forge::DeviceType::CPU,
-        false));
+    auto t4 = std::make_shared<forge::Tensor>(
+        forge::Tensor::from_buffer(q4.data(), forge::DataType::Q4_K, std::vector<int64_t>{N, K},
+                                   forge::DeviceType::CPU, false));
+    auto t6 = std::make_shared<forge::Tensor>(
+        forge::Tensor::from_buffer(q6.data(), forge::DataType::Q6_K, std::vector<int64_t>{N, K},
+                                   forge::DeviceType::CPU, false));
 
     const uint8_t* r4 = forge::ops::get_repacked_q4_K(t4->data(), K, N);
     const uint8_t* r6 = forge::ops::get_repacked_q6_K(t6->data(), K, N);
     check(r4 != nullptr && r6 != nullptr, "repack pointers available");
-    if (!r4 || !r6) return 1;
+    if (!r4 || !r6)
+        return 1;
 
     auto d4 = forge::ops::matmul_transB_prepacked_q4_k(x, r4, K, N);
     check(close(d4, forge::ops::matmul_transB(x, t4)), "Q4_K pre-repacked GEMV parity");

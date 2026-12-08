@@ -19,9 +19,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <string>
-
 #include <nlohmann/json.hpp>
+#include <string>
 
 #include "forge/agent/tool_registry.h"
 
@@ -57,7 +56,8 @@ static void test_schema() {
     std::string err;
 
     check("valid full args accepted",
-          forge::validate_arguments(schema, json::parse(R"({"city":"Paris","days":3})"), &err), err);
+          forge::validate_arguments(schema, json::parse(R"({"city":"Paris","days":3})"), &err),
+          err);
 
     check("missing required rejected",
           !forge::validate_arguments(schema, json::parse(R"({"days":3})"), &err), err);
@@ -68,16 +68,14 @@ static void test_schema() {
     check("  ...and says what it wanted", err.find("string") != std::string::npos, err);
 
     check("float for integer rejected",
-          !forge::validate_arguments(schema, json::parse(R"({"city":"P","days":1.5})"), &err),
-          err);
+          !forge::validate_arguments(schema, json::parse(R"({"city":"P","days":1.5})"), &err), err);
 
     check("enum violation rejected",
           !forge::validate_arguments(schema, json::parse(R"({"city":"P","unit":"kelvin"})"), &err),
           err);
 
     check("bad array element rejected",
-          !forge::validate_arguments(schema, json::parse(R"({"city":"P","tags":[1]})"), &err),
-          err);
+          !forge::validate_arguments(schema, json::parse(R"({"city":"P","tags":[1]})"), &err), err);
 
     check("empty schema accepts anything",
           forge::validate_arguments("", json::parse(R"({"whatever":1})"), &err), err);
@@ -101,11 +99,13 @@ static void test_clamp() {
 
     // UTF-8 must not be cut mid-sequence.
     std::string utf8;
-    for (int i = 0; i < 200; ++i) utf8 += "\xE4\xB8\xAD";  // 3-byte CJK
+    for (int i = 0; i < 200; ++i)
+        utf8 += "\xE4\xB8\xAD";  // 3-byte CJK
     const std::string cut = forge::clamp_output(utf8, 301);
     const std::string tail = cut.substr(cut.size() - 20);
     for (char c : tail) {
-        if ((static_cast<unsigned char>(c) & 0xC0) == 0x80) continue;
+        if ((static_cast<unsigned char>(c) & 0xC0) == 0x80)
+            continue;
     }
     // The marker suffix is ASCII, so just assert we still have content and the
     // body round-trips as valid UTF-8 in practice (no lone continuation byte at
@@ -140,9 +140,8 @@ static void test_execute_contract() {
 
     const ToolResult unknown = forge::execute_tool("does_not_exist", json::object(), ToolContext{});
     check("unknown tool fails", !unknown.ok);
-    check("  ...with text the model can read", unknown.content.find("no such tool") !=
-                                                std::string::npos,
-          unknown.content);
+    check("  ...with text the model can read",
+          unknown.content.find("no such tool") != std::string::npos, unknown.content);
 
     // register_python_tool ran inside ensure_default_tools; with code exec off
     // it must be present but unavailable, not silently missing.
@@ -168,8 +167,10 @@ static void test_execute_contract() {
     bool names_ok = true;
     bool avail_ok = true;
     for (const auto& t : cat) {
-        if (!t.contains("name") || !t["name"].is_string()) names_ok = false;
-        if (!t.contains("available") || !t["available"].is_boolean()) avail_ok = false;
+        if (!t.contains("name") || !t["name"].is_string())
+            names_ok = false;
+        if (!t.contains("available") || !t["available"].is_boolean())
+            avail_ok = false;
     }
     check("every catalogue entry has a name", names_ok);
     check("every catalogue entry reports availability", avail_ok);
@@ -232,7 +233,8 @@ static void test_python() {
     const ToolResult printed = forge::execute_tool(
         "run_python", json::parse(R"J({"code":"print('once')"})J"), ToolContext{});
     size_t n = 0;
-    for (size_t i = 0; (i = printed.content.find("once", i)) != std::string::npos; ++i) ++n;
+    for (size_t i = 0; (i = printed.content.find("once", i)) != std::string::npos; ++i)
+        ++n;
     check("explicit print works", n == 1, printed.content);
 
     // A bare string literal as the last line is dead code, not a value to echo.
@@ -244,18 +246,20 @@ static void test_python() {
     // Variables and imports still resolve: the snippet runs in one namespace.
     const ToolResult state = forge::execute_tool(
         "run_python",
-        json::parse(R"J({"code":"import math\nvals = [1, 4, 9]\nsum(math.sqrt(v) for v in vals)"})J"),
+        json::parse(
+            R"J({"code":"import math\nvals = [1, 4, 9]\nsum(math.sqrt(v) for v in vals)"})J"),
         ToolContext{});
     check("imports and state persist within the snippet",
-          state.content.find('\n6') != std::string::npos || state.content.find('6') != std::string::npos,
+          state.content.find('\n6') != std::string::npos ||
+              state.content.find('6') != std::string::npos,
           state.content);  // sqrt(1)+sqrt(4)+sqrt(9) == 6
 
     // A runtime error still surfaces as a failure with its traceback.
-    const ToolResult boom = forge::execute_tool(
-        "run_python", json::parse(R"J({"code":"1/0"})J"), ToolContext{});
+    const ToolResult boom =
+        forge::execute_tool("run_python", json::parse(R"J({"code":"1/0"})J"), ToolContext{});
     check("runtime error reported", !boom.ok);
-    check("  ...with ZeroDivisionError", boom.content.find("ZeroDivisionError") != std::string::npos,
-          boom.content);
+    check("  ...with ZeroDivisionError",
+          boom.content.find("ZeroDivisionError") != std::string::npos, boom.content);
 
     // Empty code is a schema-valid but useless call; say so rather than spawning.
     const ToolResult empty =

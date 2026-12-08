@@ -139,17 +139,23 @@ TensorPtr extract_expert_2d(const TensorPtr& w3d, int expert_idx, int n_expert) 
     if (!w3d)
         return nullptr;
     auto& shp = w3d->shape();
-    if (shp.size() < 2) return w3d;
+    if (shp.size() < 2)
+        return w3d;
     if (shp.size() == 3) {
         int axis = 2;
         for (int a = 0; a < 3; ++a) {
-            if (shp[a] == n_expert) { axis = a; break; }
+            if (shp[a] == n_expert) {
+                axis = a;
+                break;
+            }
         }
-        if (expert_idx >= shp[axis]) return nullptr;
+        if (expert_idx >= shp[axis])
+            return nullptr;
         auto expert_slice = w3d->slice(axis, expert_idx, expert_idx + 1);
         std::vector<int64_t> d2;
         for (int a = 0; a < 3; ++a) {
-            if (a != axis) d2.push_back(expert_slice.shape()[a]);
+            if (a != axis)
+                d2.push_back(expert_slice.shape()[a]);
         }
         return std::make_shared<Tensor>(expert_slice.view(d2));
     }
@@ -176,8 +182,8 @@ TensorPtr MellumMoe::apply(const TensorPtr& attn_residual, const LayerExecutionC
     // ---- 全 GPU fused 路径: launch_moe_router (softmax-all + top-k + topk 归一,
     // 与 mellum norm_weights 语义一致) + 融合 expert GEMV, 无 CPU 往返。
     if (router_logits->device() == DeviceType::CUDA && dev == DeviceType::CUDA) {
-        auto router = run_moe_router_gpu(static_cast<const float*>(router_logits->data()),
-                                         n_expert, n_expert_used, seq_len);
+        auto router = run_moe_router_gpu(static_cast<const float*>(router_logits->data()), n_expert,
+                                         n_expert_used, seq_len);
         auto indices_tensor = router.indices;
         auto weights_tensor = router.weights;
 
@@ -190,8 +196,7 @@ TensorPtr MellumMoe::apply(const TensorPtr& attn_residual, const LayerExecutionC
         const bool fused_ok = moe_kernel_supported(lw.ffn_gate_exps()->dtype(), seq_len) &&
                               moe_kernel_supported(lw.ffn_up_exps()->dtype(), seq_len) &&
                               moe_kernel_supported(lw.ffn_down_exps()->dtype(), seq_len) &&
-                              widths_equal &&
-                              expert_axis_outermost(lw.ffn_gate_exps(), n_expert) &&
+                              widths_equal && expert_axis_outermost(lw.ffn_gate_exps(), n_expert) &&
                               expert_axis_outermost(lw.ffn_up_exps(), n_expert) &&
                               expert_axis_outermost(lw.ffn_down_exps(), n_expert) &&
                               std::getenv("FORGE_FORCE_MOE_FALLBACK") == nullptr;
@@ -222,9 +227,9 @@ TensorPtr MellumMoe::apply(const TensorPtr& attn_residual, const LayerExecutionC
             auto gated = std::make_shared<Tensor>(
                 DataType::FP32, std::vector<int64_t>{n_slots, N_gate}, DeviceType::CUDA);
             if (cfg.swiglu_clamp_exp > 0.0f) {
-                cuda::launch_silu_multiply_clamped(
-                    gu, gu + (size_t)n_slots * N_gate, static_cast<float*>(gated->data()),
-                    n_slots * N_gate, cfg.swiglu_clamp_exp);
+                cuda::launch_silu_multiply_clamped(gu, gu + (size_t)n_slots * N_gate,
+                                                   static_cast<float*>(gated->data()),
+                                                   n_slots * N_gate, cfg.swiglu_clamp_exp);
             } else {
                 cuda::launch_silu_multiply(gu, gu + (size_t)n_slots * N_gate,
                                            static_cast<float*>(gated->data()), n_slots * N_gate);
@@ -262,9 +267,8 @@ TensorPtr MellumMoe::apply(const TensorPtr& attn_residual, const LayerExecutionC
         }
 
         // ---- 逐 token × 逐 top-k expert (GPU 权重, CPU 累加; 正确性优先) ----
-        auto expert_out = std::make_shared<Tensor>(DataType::FP32,
-                                                   std::vector<int64_t>{seq_len, cfg.hidden_dim},
-                                                   DeviceType::CPU);
+        auto expert_out = std::make_shared<Tensor>(
+            DataType::FP32, std::vector<int64_t>{seq_len, cfg.hidden_dim}, DeviceType::CPU);
         std::fill_n(static_cast<float*>(expert_out->data()), seq_len * cfg.hidden_dim, 0.0f);
         float* expert_out_data = static_cast<float*>(expert_out->data());
 
@@ -297,9 +301,8 @@ TensorPtr MellumMoe::apply(const TensorPtr& attn_residual, const LayerExecutionC
     auto normed_cpu = ensure_cpu(normed);
     const float* logits_data = static_cast<const float*>(router_logits_cpu->data());
 
-    auto expert_out = std::make_shared<Tensor>(DataType::FP32,
-                                               std::vector<int64_t>{seq_len, cfg.hidden_dim},
-                                               DeviceType::CPU);
+    auto expert_out = std::make_shared<Tensor>(
+        DataType::FP32, std::vector<int64_t>{seq_len, cfg.hidden_dim}, DeviceType::CPU);
     std::fill_n(static_cast<float*>(expert_out->data()), seq_len * cfg.hidden_dim, 0.0f);
     float* expert_out_data = static_cast<float*>(expert_out->data());
 
@@ -308,14 +311,16 @@ TensorPtr MellumMoe::apply(const TensorPtr& attn_residual, const LayerExecutionC
         float max_logit = -std::numeric_limits<float>::infinity();
         for (int e = 0; e < n_expert; ++e) {
             probs[e] = logits_data[s * n_expert + e];
-            if (probs[e] > max_logit) max_logit = probs[e];
+            if (probs[e] > max_logit)
+                max_logit = probs[e];
         }
         float sum_exp = 0.0f;
         for (int e = 0; e < n_expert; ++e) {
             probs[e] = std::exp(probs[e] - max_logit);
             sum_exp += probs[e];
         }
-        for (int e = 0; e < n_expert; ++e) probs[e] /= sum_exp;
+        for (int e = 0; e < n_expert; ++e)
+            probs[e] /= sum_exp;
 
         std::vector<int> indices(n_expert);
         std::iota(indices.begin(), indices.end(), 0);
@@ -323,15 +328,15 @@ TensorPtr MellumMoe::apply(const TensorPtr& attn_residual, const LayerExecutionC
                           [&](int a, int b) { return probs[a] > probs[b]; });
 
         float topk_sum = 0.0f;
-        for (int k = 0; k < n_expert_used; ++k) topk_sum += probs[indices[k]];
+        for (int k = 0; k < n_expert_used; ++k)
+            topk_sum += probs[indices[k]];
 
         if (engine && n_expert_used > 0) {
             std::vector<int> active(indices.begin(), indices.begin() + n_expert_used);
             engine->sync_experts_resident(lctx.layer_idx, active);
         }
 
-        const float* token_in =
-            static_cast<const float*>(normed_cpu->data()) + s * cfg.hidden_dim;
+        const float* token_in = static_cast<const float*>(normed_cpu->data()) + s * cfg.hidden_dim;
         float* out_row = expert_out_data + s * cfg.hidden_dim;
 
         for (int k = 0; k < n_expert_used; ++k) {

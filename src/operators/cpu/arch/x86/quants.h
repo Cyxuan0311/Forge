@@ -5,19 +5,20 @@
 
 #ifdef USE_AVX2
 
-#include <immintrin.h>
-#include <cmath>
-#include <cstdlib>
-#include <vector>
+#    include <immintrin.h>
 
-#include "elementwise_kernels.h"
-#include "../../common/quant_helpers.h"
-#include "../../common/quant_tables.h"
-#include "../../common/quant_tables_iq13.h"
-#include "scales.h"
-#include "cpu/common/thread_pool.h"
-#include "vec.h"
-#include "forge/types.h"
+#    include <cmath>
+#    include <cstdlib>
+#    include <vector>
+
+#    include "../../common/quant_helpers.h"
+#    include "../../common/quant_tables.h"
+#    include "../../common/quant_tables_iq13.h"
+#    include "cpu/common/thread_pool.h"
+#    include "elementwise_kernels.h"
+#    include "forge/types.h"
+#    include "scales.h"
+#    include "vec.h"
 
 namespace forge {
 namespace ops {
@@ -31,11 +32,12 @@ static inline __m256i make_m128i_si256(__m128i lo, __m128i hi) {
 // _mm256_sign_epi8: byte j = 0x01 if bit (j%8) of sign byte (j/8) is clear,
 // 0xFF if set.  Used by the vectorized IQ2_S / IQ3_S dot kernels.
 static inline __m256i expand_iq_signs_32(const uint8_t* sign_bytes) {
-    static const int8_t ctl_lo[16] = {0,0,0,0,0,0,0,0, 1,1,1,1,1,1,1,1};
-    static const int8_t ctl_hi[16] = {2,2,2,2,2,2,2,2, 3,3,3,3,3,3,3,3};
+    static const int8_t ctl_lo[16] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1};
+    static const int8_t ctl_hi[16] = {2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3};
     static const uint8_t bit_sel[32] = {
-        0x01,0x02,0x04,0x08,0x10,0x20,0x40,0x80, 0x01,0x02,0x04,0x08,0x10,0x20,0x40,0x80,
-        0x01,0x02,0x04,0x08,0x10,0x20,0x40,0x80, 0x01,0x02,0x04,0x08,0x10,0x20,0x40,0x80,
+        0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x01, 0x02, 0x04,
+        0x08, 0x10, 0x20, 0x40, 0x80, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20,
+        0x40, 0x80, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80,
     };
 
     uint32_t sb;
@@ -47,8 +49,8 @@ static inline __m256i expand_iq_signs_32(const uint8_t* sign_bytes) {
 
     const __m256i sel = _mm256_loadu_si256((const __m256i*)bit_sel);
     const __m256i m = _mm256_and_si256(sdup, sel);
-    const __m256i s = _mm256_cmpeq_epi8(m, sel);      // 0xFF/0x00
-    return _mm256_or_si256(s, _mm256_set1_epi8(1));   // 0xFF/0x01 for sign_epi8
+    const __m256i s = _mm256_cmpeq_epi8(m, sel);     // 0xFF/0x00
+    return _mm256_or_si256(s, _mm256_set1_epi8(1));  // 0xFF/0x01 for sign_epi8
 }
 
 // ============================================================================
@@ -56,8 +58,8 @@ static inline __m256i expand_iq_signs_32(const uint8_t* sign_bytes) {
 // IQ2_S block: 82 bytes = d[2] + qs[32B] + signs[32B] + qh[8B] + sc[8B]
 // ============================================================================
 
-static inline float dot_iq2_s_q8_K_avx2(const uint8_t* iq2s_row,
-                                        const cpu::block_q8_K* q8, int nb) {
+static inline float dot_iq2_s_q8_K_avx2(const uint8_t* iq2s_row, const cpu::block_q8_K* q8,
+                                        int nb) {
     constexpr int QK_K = 256;
     constexpr int IQ2_S_BLOCK_SIZE = 82;
 
@@ -65,7 +67,8 @@ static inline float dot_iq2_s_q8_K_avx2(const uint8_t* iq2s_row,
 
     for (int bi = 0; bi < nb; ++bi) {
         const uint8_t* block_ptr = iq2s_row + (size_t)bi * IQ2_S_BLOCK_SIZE;
-        const float d = cpu::fp16_to_float_scalar(*reinterpret_cast<const uint16_t*>(block_ptr)) * q8[bi].d;
+        const float d =
+            cpu::fp16_to_float_scalar(*reinterpret_cast<const uint16_t*>(block_ptr)) * q8[bi].d;
         const uint8_t* qs = block_ptr + 2;      // 32 value bytes (4 per ib32)
         const uint8_t* signs = block_ptr + 34;  // 32 sign bytes  (4 per ib32)
         const uint8_t* qh = block_ptr + 66;     // 8 high-bit bytes (1 per ib32)
@@ -82,8 +85,8 @@ static inline float dot_iq2_s_q8_K_avx2(const uint8_t* iq2s_row,
             const int idx3 = qs[3] | ((qhb << 2) & 0x300);
             qs += 4;
 
-            const __m256i g = _mm256_set_epi64x(iq2s_grid[idx3], iq2s_grid[idx2],
-                                                iq2s_grid[idx1], iq2s_grid[idx0]);
+            const __m256i g = _mm256_set_epi64x(iq2s_grid[idx3], iq2s_grid[idx2], iq2s_grid[idx1],
+                                                iq2s_grid[idx0]);
             const __m256i sm = expand_iq_signs_32(signs);
             signs += 4;
 
@@ -96,8 +99,8 @@ static inline float dot_iq2_s_q8_K_avx2(const uint8_t* iq2s_row,
             // the integer dot and apply 0.125*d at block end.
             const int s0 = 2 * (sc[ib32] & 0xf) + 1;
             const int s1 = 2 * (sc[ib32] >> 4) + 1;
-            const __m256i scv = _mm256_set_m128i(_mm_set1_epi16((short)s1),
-                                                 _mm_set1_epi16((short)s0));
+            const __m256i scv =
+                _mm256_set_m128i(_mm_set1_epi16((short)s1), _mm_set1_epi16((short)s0));
             sumi = _mm256_add_epi32(sumi, _mm256_madd_epi16(dot16, scv));
         }
 
@@ -107,8 +110,8 @@ static inline float dot_iq2_s_q8_K_avx2(const uint8_t* iq2s_row,
     return cpu::hsum_avx2(accumf);
 }
 
-static void gemv_iq2_s_q8k_transB_avx2(const float* a, const uint8_t* w, float* out,
-                                       int M, int K, int N) {
+static void gemv_iq2_s_q8k_transB_avx2(const float* a, const uint8_t* w, float* out, int M, int K,
+                                       int N) {
     constexpr int QK_K = 256;
     constexpr int IQ2_S_BLOCK_SIZE = 82;
     const int nb = (K + QK_K - 1) / QK_K;
@@ -143,32 +146,38 @@ static void gemv_iq2_s_q8k_transB_avx2(const float* a, const uint8_t* w, float* 
 // IQ2_XS block: 74 bytes = d[2] + qs[32 uint16_t = 64B] + scales[8B]
 // ============================================================================
 
-static inline float dot_iq2_xs_q8_K_avx2(const uint8_t* iq2xs_row,
-                                         const cpu::block_q8_K* q8, int nb) {
+static inline float dot_iq2_xs_q8_K_avx2(const uint8_t* iq2xs_row, const cpu::block_q8_K* q8,
+                                         int nb) {
     constexpr int QK_K = 256;
 
     // Sign expansion masks (ported from llama.cpp ggml-cpu/arch/x86/quants.c)
     static const char block_sign_shuffle_mask_1[32] = {
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02,
-        0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x02, 0x02,
+        0x02, 0x02, 0x02, 0x02, 0x02, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04,
+        0x04, 0x04, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06,
     };
     static const char block_sign_shuffle_mask_2[32] = {
-        0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a,
-        0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e,
+        0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0a, 0x0a, 0x0a,
+        0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c,
+        0x0c, 0x0c, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e,
     };
     static const uint8_t bit_selector_mask_bytes[32] = {
-        0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80,
-        0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80,
+        0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x01, 0x02, 0x04,
+        0x08, 0x10, 0x20, 0x40, 0x80, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20,
+        0x40, 0x80, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80,
     };
     static const uint8_t k_bit_helper[32] = {
-        0x00, 0x80, 0x80, 0x00, 0x80, 0x00, 0x00, 0x80, 0x80, 0x00, 0x00, 0x80, 0x00, 0x80, 0x80, 0x00,
-        0x00, 0x80, 0x80, 0x00, 0x80, 0x00, 0x00, 0x80, 0x80, 0x00, 0x00, 0x80, 0x00, 0x80, 0x80, 0x00,
+        0x00, 0x80, 0x80, 0x00, 0x80, 0x00, 0x00, 0x80, 0x80, 0x00, 0x00,
+        0x80, 0x00, 0x80, 0x80, 0x00, 0x00, 0x80, 0x80, 0x00, 0x80, 0x00,
+        0x00, 0x80, 0x80, 0x00, 0x00, 0x80, 0x00, 0x80, 0x80, 0x00,
     };
 
     const __m256i mone = _mm256_set1_epi8(1);
     const __m256i bit_selector_mask = _mm256_loadu_si256((const __m256i*)bit_selector_mask_bytes);
-    const __m256i block_sign_shuffle_1 = _mm256_loadu_si256((const __m256i*)block_sign_shuffle_mask_1);
-    const __m256i block_sign_shuffle_2 = _mm256_loadu_si256((const __m256i*)block_sign_shuffle_mask_2);
+    const __m256i block_sign_shuffle_1 =
+        _mm256_loadu_si256((const __m256i*)block_sign_shuffle_mask_1);
+    const __m256i block_sign_shuffle_2 =
+        _mm256_loadu_si256((const __m256i*)block_sign_shuffle_mask_2);
     const __m256i bit_helper = _mm256_loadu_si256((const __m256i*)k_bit_helper);
     const __m256i m511 = _mm256_set1_epi16(511);
     const __m128i m4 = _mm_set1_epi8(0xf);
@@ -178,7 +187,8 @@ static inline float dot_iq2_xs_q8_K_avx2(const uint8_t* iq2xs_row,
 
     for (int bi = 0; bi < nb; ++bi) {
         const uint8_t* block_ptr = iq2xs_row + (size_t)bi * 74;
-        const float d = cpu::fp16_to_float_scalar(*reinterpret_cast<const uint16_t*>(block_ptr)) * q8[bi].d;
+        const float d =
+            cpu::fp16_to_float_scalar(*reinterpret_cast<const uint16_t*>(block_ptr)) * q8[bi].d;
         const uint16_t* q2 = reinterpret_cast<const uint16_t*>(block_ptr + 2);
         const int8_t* q8d = q8[bi].qs;
 
@@ -186,7 +196,8 @@ static inline float dot_iq2_xs_q8_K_avx2(const uint8_t* iq2xs_row,
         uint64_t aux64;
         memcpy(&aux64, block_ptr + 66, 8);
         __m128i stmp = _mm_set1_epi64x(aux64);
-        stmp = _mm_unpacklo_epi8(_mm_and_si128(stmp, m4), _mm_and_si128(_mm_srli_epi16(stmp, 4), m4));
+        stmp =
+            _mm_unpacklo_epi8(_mm_and_si128(stmp, m4), _mm_and_si128(_mm_srli_epi16(stmp, 4), m4));
         const __m128i scales = _mm_add_epi8(_mm_slli_epi16(stmp, 1), m1);
 
         __m256i sumi1 = _mm256_setzero_si256();
@@ -201,8 +212,8 @@ static inline float dot_iq2_xs_q8_K_avx2(const uint8_t* iq2xs_row,
             // the 8-byte grid entries directly with 4 x _mm256_i32gather_epi64
             // instead of spilling to the stack and doing 16 scalar loads.
             const __m256i g16 = _mm256_and_si256(q2_data, m511);
-            const __m256i lo32 = _mm256_cvtepu16_epi32(_mm256_castsi256_si128(g16)); // indices 0-7
-            const __m256i hi32 = _mm256_cvtepu16_epi32(_mm256_extractf128_si256(g16, 1)); // 8-15
+            const __m256i lo32 = _mm256_cvtepu16_epi32(_mm256_castsi256_si128(g16));  // indices 0-7
+            const __m256i hi32 = _mm256_cvtepu16_epi32(_mm256_extractf128_si256(g16, 1));  // 8-15
             const __m256i q2_1 = _mm256_i32gather_epi64((const long long*)iq2xs_grid,
                                                         _mm256_castsi256_si128(lo32), 8);
             const __m256i q2_2 = _mm256_i32gather_epi64((const long long*)iq2xs_grid,
@@ -215,14 +226,20 @@ static inline float dot_iq2_xs_q8_K_avx2(const uint8_t* iq2xs_row,
             // Sign bits: low 3 bits select ksigns_iq2xs entry, high bit via xors
             const __m256i partial_sign_bits = _mm256_srli_epi16(q2_data, 9);
             const __m256i partial_sign_bits_upper = _mm256_srli_epi16(q2_data, 13);
-            const __m256i partial_sign_bits_for_counting = _mm256_xor_si256(partial_sign_bits, partial_sign_bits_upper);
-            const __m256i odd_bits = _mm256_shuffle_epi8(bit_helper, partial_sign_bits_for_counting);
+            const __m256i partial_sign_bits_for_counting =
+                _mm256_xor_si256(partial_sign_bits, partial_sign_bits_upper);
+            const __m256i odd_bits =
+                _mm256_shuffle_epi8(bit_helper, partial_sign_bits_for_counting);
             const __m256i full_sign_bits = _mm256_or_si256(partial_sign_bits, odd_bits);
 
-            const __m256i q8_1 = _mm256_loadu_si256((const __m256i*)q8d); q8d += 32;
-            const __m256i q8_2 = _mm256_loadu_si256((const __m256i*)q8d); q8d += 32;
-            const __m256i q8_3 = _mm256_loadu_si256((const __m256i*)q8d); q8d += 32;
-            const __m256i q8_4 = _mm256_loadu_si256((const __m256i*)q8d); q8d += 32;
+            const __m256i q8_1 = _mm256_loadu_si256((const __m256i*)q8d);
+            q8d += 32;
+            const __m256i q8_2 = _mm256_loadu_si256((const __m256i*)q8d);
+            q8d += 32;
+            const __m256i q8_3 = _mm256_loadu_si256((const __m256i*)q8d);
+            q8d += 32;
+            const __m256i q8_4 = _mm256_loadu_si256((const __m256i*)q8d);
+            q8d += 32;
 
             const __m128i full_signs_l = _mm256_castsi256_si128(full_sign_bits);
             const __m128i full_signs_h = _mm256_extractf128_si256(full_sign_bits, 1);
@@ -231,19 +248,23 @@ static inline float dot_iq2_xs_q8_K_avx2(const uint8_t* iq2xs_row,
 
             __m256i signs;
             signs = _mm256_shuffle_epi8(full_signs_1, block_sign_shuffle_1);
-            signs = _mm256_cmpeq_epi8(_mm256_and_si256(signs, bit_selector_mask), bit_selector_mask);
+            signs =
+                _mm256_cmpeq_epi8(_mm256_and_si256(signs, bit_selector_mask), bit_selector_mask);
             const __m256i q8s_1 = _mm256_sign_epi8(q8_1, _mm256_or_si256(signs, mone));
 
             signs = _mm256_shuffle_epi8(full_signs_1, block_sign_shuffle_2);
-            signs = _mm256_cmpeq_epi8(_mm256_and_si256(signs, bit_selector_mask), bit_selector_mask);
+            signs =
+                _mm256_cmpeq_epi8(_mm256_and_si256(signs, bit_selector_mask), bit_selector_mask);
             const __m256i q8s_2 = _mm256_sign_epi8(q8_2, _mm256_or_si256(signs, mone));
 
             signs = _mm256_shuffle_epi8(full_signs_2, block_sign_shuffle_1);
-            signs = _mm256_cmpeq_epi8(_mm256_and_si256(signs, bit_selector_mask), bit_selector_mask);
+            signs =
+                _mm256_cmpeq_epi8(_mm256_and_si256(signs, bit_selector_mask), bit_selector_mask);
             const __m256i q8s_3 = _mm256_sign_epi8(q8_3, _mm256_or_si256(signs, mone));
 
             signs = _mm256_shuffle_epi8(full_signs_2, block_sign_shuffle_2);
-            signs = _mm256_cmpeq_epi8(_mm256_and_si256(signs, bit_selector_mask), bit_selector_mask);
+            signs =
+                _mm256_cmpeq_epi8(_mm256_and_si256(signs, bit_selector_mask), bit_selector_mask);
             const __m256i q8s_4 = _mm256_sign_epi8(q8_4, _mm256_or_si256(signs, mone));
 
             const __m256i dot1 = _mm256_maddubs_epi16(q2_1, q8s_1);
@@ -251,10 +272,14 @@ static inline float dot_iq2_xs_q8_K_avx2(const uint8_t* iq2xs_row,
             const __m256i dot3 = _mm256_maddubs_epi16(q2_3, q8s_3);
             const __m256i dot4 = _mm256_maddubs_epi16(q2_4, q8s_4);
 
-            const __m256i sc1 = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales, cpu::get_scale_shuffle(ib32 + 0)));
-            const __m256i sc2 = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales, cpu::get_scale_shuffle(ib32 + 1)));
-            const __m256i sc3 = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales, cpu::get_scale_shuffle(ib32 + 2)));
-            const __m256i sc4 = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales, cpu::get_scale_shuffle(ib32 + 3)));
+            const __m256i sc1 =
+                _mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales, cpu::get_scale_shuffle(ib32 + 0)));
+            const __m256i sc2 =
+                _mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales, cpu::get_scale_shuffle(ib32 + 1)));
+            const __m256i sc3 =
+                _mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales, cpu::get_scale_shuffle(ib32 + 2)));
+            const __m256i sc4 =
+                _mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales, cpu::get_scale_shuffle(ib32 + 3)));
 
             sumi1 = _mm256_add_epi32(sumi1, _mm256_madd_epi16(dot1, sc1));
             sumi2 = _mm256_add_epi32(sumi2, _mm256_madd_epi16(dot2, sc2));
@@ -262,14 +287,15 @@ static inline float dot_iq2_xs_q8_K_avx2(const uint8_t* iq2xs_row,
             sumi2 = _mm256_add_epi32(sumi2, _mm256_madd_epi16(dot4, sc4));
         }
 
-        accumf = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(_mm256_add_epi32(sumi1, sumi2)), accumf);
+        accumf = _mm256_fmadd_ps(_mm256_set1_ps(d),
+                                 _mm256_cvtepi32_ps(_mm256_add_epi32(sumi1, sumi2)), accumf);
     }
 
     return 0.125f * cpu::hsum_avx2(accumf);
 }
 
-static void gemv_iq2_xs_q8k_transB_avx2(const float* a, const uint8_t* w, float* out,
-                                        int M, int K, int N) {
+static void gemv_iq2_xs_q8k_transB_avx2(const float* a, const uint8_t* w, float* out, int M, int K,
+                                        int N) {
     constexpr int QK_K = 256;
     constexpr int IQ2_XS_BLOCK_SIZE = 74;
     const int nb = (K + QK_K - 1) / QK_K;
@@ -313,18 +339,18 @@ static void gemv_iq2_xs_q8k_transB_avx2(const float* a, const uint8_t* w, float*
 // IQ3_S sub-block, using 8 qs bytes + one qh byte (9-bit indices).
 static inline __m256i iq3s_grid_vec(const uint8_t* qs8, uint8_t qhb) {
     const uint64_t row0 = ((uint64_t)iq3s_grid[qs8[1] | ((qhb << 7) & 256)] << 32) |
-                           (uint64_t)iq3s_grid[qs8[0] | ((qhb << 8) & 256)];
+                          (uint64_t)iq3s_grid[qs8[0] | ((qhb << 8) & 256)];
     const uint64_t row1 = ((uint64_t)iq3s_grid[qs8[3] | ((qhb << 5) & 256)] << 32) |
-                           (uint64_t)iq3s_grid[qs8[2] | ((qhb << 6) & 256)];
+                          (uint64_t)iq3s_grid[qs8[2] | ((qhb << 6) & 256)];
     const uint64_t row2 = ((uint64_t)iq3s_grid[qs8[5] | ((qhb << 3) & 256)] << 32) |
-                           (uint64_t)iq3s_grid[qs8[4] | ((qhb << 4) & 256)];
+                          (uint64_t)iq3s_grid[qs8[4] | ((qhb << 4) & 256)];
     const uint64_t row3 = ((uint64_t)iq3s_grid[qs8[7] | ((qhb << 1) & 256)] << 32) |
-                           (uint64_t)iq3s_grid[qs8[6] | ((qhb << 2) & 256)];
+                          (uint64_t)iq3s_grid[qs8[6] | ((qhb << 2) & 256)];
     return _mm256_set_epi64x(row3, row2, row1, row0);
 }
 
-static inline float dot_iq3_s_q8_K_avx2(const uint8_t* iq3s_row,
-                                        const cpu::block_q8_K* q8, int nb) {
+static inline float dot_iq3_s_q8_K_avx2(const uint8_t* iq3s_row, const cpu::block_q8_K* q8,
+                                        int nb) {
     constexpr int QK_K = 256;
     constexpr int IQ3_S_BLOCK_SIZE = 110;
 
@@ -332,7 +358,8 @@ static inline float dot_iq3_s_q8_K_avx2(const uint8_t* iq3s_row,
 
     for (int bi = 0; bi < nb; ++bi) {
         const uint8_t* block_ptr = iq3s_row + (size_t)bi * IQ3_S_BLOCK_SIZE;
-        const float d = cpu::fp16_to_float_scalar(*reinterpret_cast<const uint16_t*>(block_ptr)) * q8[bi].d;
+        const float d =
+            cpu::fp16_to_float_scalar(*reinterpret_cast<const uint16_t*>(block_ptr)) * q8[bi].d;
         const uint8_t* qs = block_ptr + 2;
         const uint8_t* qh = block_ptr + 2 + 64;
         const uint8_t* signs = block_ptr + 2 + 64 + 8;
@@ -366,8 +393,8 @@ static inline float dot_iq3_s_q8_K_avx2(const uint8_t* iq3s_row,
     return cpu::hsum_avx2(accumf);
 }
 
-static void gemv_iq3_s_q8k_transB_avx2(const float* a, const uint8_t* w, float* out,
-                                       int M, int K, int N) {
+static void gemv_iq3_s_q8k_transB_avx2(const float* a, const uint8_t* w, float* out, int M, int K,
+                                       int N) {
     constexpr int QK_K = 256;
     constexpr int IQ3_S_BLOCK_SIZE = 110;
     const int nb = (K + QK_K - 1) / QK_K;
@@ -415,8 +442,8 @@ static void gemv_iq3_s_q8k_transB_avx2(const float* a, const uint8_t* w, float* 
 // Ported from llama.cpp ggml_vec_dot_iq2_xxs_q8_K (ggml-cpu/arch/x86/quants.c).
 // IQ2_XXS block: 66 bytes = d[2] + qs uint16[32] (64B), 256 elements.
 // ============================================================================
-static inline float dot_iq2_xxs_q8_K_avx2(const uint8_t* iq2xxs_row,
-                                          const cpu::block_q8_K* q8, int nb) {
+static inline float dot_iq2_xxs_q8_K_avx2(const uint8_t* iq2xxs_row, const cpu::block_q8_K* q8,
+                                          int nb) {
     constexpr int QK_K = 256;
     constexpr int IQ2_XXS_BLOCK_SIZE = 66;
 
@@ -438,7 +465,8 @@ static inline float dot_iq2_xxs_q8_K_avx2(const uint8_t* iq2xxs_row,
 
     for (int bi = 0; bi < nb; ++bi) {
         const uint8_t* block_ptr = iq2xxs_row + (size_t)bi * IQ2_XXS_BLOCK_SIZE;
-        const float d = cpu::fp16_to_float_scalar(*reinterpret_cast<const uint16_t*>(block_ptr)) * q8[bi].d;
+        const float d =
+            cpu::fp16_to_float_scalar(*reinterpret_cast<const uint16_t*>(block_ptr)) * q8[bi].d;
         const uint16_t* q2 = reinterpret_cast<const uint16_t*>(block_ptr + 2);
         const int8_t* q8d = q8[bi].qs;
 
@@ -446,17 +474,22 @@ static inline float dot_iq2_xxs_q8_K_avx2(const uint8_t* iq2xxs_row,
         __m256i sumi2 = _mm256_setzero_si256();
 
         for (int ib32 = 0; ib32 < QK_K / 32; ib32 += 2) {
-            const __m256i q8_1 = _mm256_loadu_si256((const __m256i*)q8d); q8d += 32;
-            const __m256i q8_2 = _mm256_loadu_si256((const __m256i*)q8d); q8d += 32;
-            memcpy(aux32, q2, 4 * sizeof(uint32_t)); q2 += 8;
+            const __m256i q8_1 = _mm256_loadu_si256((const __m256i*)q8d);
+            q8d += 32;
+            const __m256i q8_2 = _mm256_loadu_si256((const __m256i*)q8d);
+            q8d += 32;
+            memcpy(aux32, q2, 4 * sizeof(uint32_t));
+            q2 += 8;
             const __m256i q2_1 = _mm256_set_epi64x(iq2xxs_grid[aux8[3]], iq2xxs_grid[aux8[2]],
                                                    iq2xxs_grid[aux8[1]], iq2xxs_grid[aux8[0]]);
             const __m256i q2_2 = _mm256_set_epi64x(iq2xxs_grid[aux8[11]], iq2xxs_grid[aux8[10]],
                                                    iq2xxs_grid[aux8[9]], iq2xxs_grid[aux8[8]]);
-            const __m256i s2_1 = _mm256_set_epi64x(signs64[(aux32[1] >> 21) & 127], signs64[(aux32[1] >> 14) & 127],
-                                                   signs64[(aux32[1] >> 7) & 127], signs64[aux32[1] & 127]);
-            const __m256i s2_2 = _mm256_set_epi64x(signs64[(aux32[3] >> 21) & 127], signs64[(aux32[3] >> 14) & 127],
-                                                   signs64[(aux32[3] >> 7) & 127], signs64[aux32[3] & 127]);
+            const __m256i s2_1 =
+                _mm256_set_epi64x(signs64[(aux32[1] >> 21) & 127], signs64[(aux32[1] >> 14) & 127],
+                                  signs64[(aux32[1] >> 7) & 127], signs64[aux32[1] & 127]);
+            const __m256i s2_2 =
+                _mm256_set_epi64x(signs64[(aux32[3] >> 21) & 127], signs64[(aux32[3] >> 14) & 127],
+                                  signs64[(aux32[3] >> 7) & 127], signs64[aux32[3] & 127]);
             const __m256i q8s_1 = _mm256_sign_epi8(q8_1, s2_1);
             const __m256i q8s_2 = _mm256_sign_epi8(q8_2, s2_2);
             const __m256i dot1 = _mm256_maddubs_epi16(q2_1, q8s_1);
@@ -476,8 +509,8 @@ static inline float dot_iq2_xxs_q8_K_avx2(const uint8_t* iq2xxs_row,
     return 0.125f * cpu::hsum_avx2(accumf);
 }
 
-static void gemv_iq2_xxs_q8k_transB_avx2(const float* a, const uint8_t* w, float* out,
-                                         int M, int K, int N) {
+static void gemv_iq2_xxs_q8k_transB_avx2(const float* a, const uint8_t* w, float* out, int M, int K,
+                                         int N) {
     constexpr int QK_K = 256;
     constexpr int IQ2_XXS_BLOCK_SIZE = 66;
     const int nb = (K + QK_K - 1) / QK_K;
@@ -502,7 +535,8 @@ static void gemv_iq2_xxs_q8k_transB_avx2(const float* a, const uint8_t* w, float
             for (int n = n0; n < n1; ++n) {
                 const uint8_t* row = w + (size_t)n * row_bytes;
                 for (int m = 0; m < M; ++m)
-                    out[(size_t)m * N + n] = dot_iq2_xxs_q8_K_avx2(row, q8_all.data() + (size_t)m * nb, nb);
+                    out[(size_t)m * N + n] =
+                        dot_iq2_xxs_q8_K_avx2(row, q8_all.data() + (size_t)m * nb, nb);
             }
         });
     }
@@ -513,8 +547,8 @@ static void gemv_iq2_xxs_q8k_transB_avx2(const float* a, const uint8_t* w, float
 // Ported from llama.cpp ggml_vec_dot_iq3_xxs_q8_K (ggml-cpu/arch/x86/quants.c).
 // IQ3_XXS block: 98 bytes = d[2] + qs[64B] (4-bit grid idx per elem) + scales[32B].
 // ============================================================================
-static inline float dot_iq3_xxs_q8_K_avx2(const uint8_t* iq3xxs_row,
-                                          const cpu::block_q8_K* q8, int nb) {
+static inline float dot_iq3_xxs_q8_K_avx2(const uint8_t* iq3xxs_row, const cpu::block_q8_K* q8,
+                                          int nb) {
     constexpr int QK_K = 256;
     constexpr int IQ3_XXS_BLOCK_SIZE = 98;
 
@@ -533,7 +567,8 @@ static inline float dot_iq3_xxs_q8_K_avx2(const uint8_t* iq3xxs_row,
 
     for (int bi = 0; bi < nb; ++bi) {
         const uint8_t* block_ptr = iq3xxs_row + (size_t)bi * IQ3_XXS_BLOCK_SIZE;
-        const float d = cpu::fp16_to_float_scalar(*reinterpret_cast<const uint16_t*>(block_ptr)) * q8[bi].d;
+        const float d =
+            cpu::fp16_to_float_scalar(*reinterpret_cast<const uint16_t*>(block_ptr)) * q8[bi].d;
         const uint8_t* q3 = block_ptr + 2;
         const uint8_t* gas = q3 + QK_K / 4;
         const int8_t* q8d = q8[bi].qs;
@@ -542,23 +577,26 @@ static inline float dot_iq3_xxs_q8_K_avx2(const uint8_t* iq3xxs_row,
         __m256i sumi2 = _mm256_setzero_si256();
 
         for (int ib32 = 0; ib32 < QK_K / 32; ib32 += 2) {
-            const __m256i q8_1 = _mm256_loadu_si256((const __m256i*)q8d); q8d += 32;
-            const __m256i q8_2 = _mm256_loadu_si256((const __m256i*)q8d); q8d += 32;
-            const __m256i q2_1 = _mm256_set_epi32(iq3xxs_grid[q3[7]], iq3xxs_grid[q3[6]],
-                                                  iq3xxs_grid[q3[5]], iq3xxs_grid[q3[4]],
-                                                  iq3xxs_grid[q3[3]], iq3xxs_grid[q3[2]],
-                                                  iq3xxs_grid[q3[1]], iq3xxs_grid[q3[0]]);
+            const __m256i q8_1 = _mm256_loadu_si256((const __m256i*)q8d);
+            q8d += 32;
+            const __m256i q8_2 = _mm256_loadu_si256((const __m256i*)q8d);
+            q8d += 32;
+            const __m256i q2_1 = _mm256_set_epi32(
+                iq3xxs_grid[q3[7]], iq3xxs_grid[q3[6]], iq3xxs_grid[q3[5]], iq3xxs_grid[q3[4]],
+                iq3xxs_grid[q3[3]], iq3xxs_grid[q3[2]], iq3xxs_grid[q3[1]], iq3xxs_grid[q3[0]]);
             q3 += 8;
-            const __m256i q2_2 = _mm256_set_epi32(iq3xxs_grid[q3[7]], iq3xxs_grid[q3[6]],
-                                                  iq3xxs_grid[q3[5]], iq3xxs_grid[q3[4]],
-                                                  iq3xxs_grid[q3[3]], iq3xxs_grid[q3[2]],
-                                                  iq3xxs_grid[q3[1]], iq3xxs_grid[q3[0]]);
+            const __m256i q2_2 = _mm256_set_epi32(
+                iq3xxs_grid[q3[7]], iq3xxs_grid[q3[6]], iq3xxs_grid[q3[5]], iq3xxs_grid[q3[4]],
+                iq3xxs_grid[q3[3]], iq3xxs_grid[q3[2]], iq3xxs_grid[q3[1]], iq3xxs_grid[q3[0]]);
             q3 += 8;
-            memcpy(aux32, gas, 8); gas += 8;
-            const __m256i s2_1 = _mm256_set_epi64x(signs64[(aux32[0] >> 21) & 127], signs64[(aux32[0] >> 14) & 127],
-                                                   signs64[(aux32[0] >> 7) & 127], signs64[aux32[0] & 127]);
-            const __m256i s2_2 = _mm256_set_epi64x(signs64[(aux32[1] >> 21) & 127], signs64[(aux32[1] >> 14) & 127],
-                                                   signs64[(aux32[1] >> 7) & 127], signs64[aux32[1] & 127]);
+            memcpy(aux32, gas, 8);
+            gas += 8;
+            const __m256i s2_1 =
+                _mm256_set_epi64x(signs64[(aux32[0] >> 21) & 127], signs64[(aux32[0] >> 14) & 127],
+                                  signs64[(aux32[0] >> 7) & 127], signs64[aux32[0] & 127]);
+            const __m256i s2_2 =
+                _mm256_set_epi64x(signs64[(aux32[1] >> 21) & 127], signs64[(aux32[1] >> 14) & 127],
+                                  signs64[(aux32[1] >> 7) & 127], signs64[aux32[1] & 127]);
             const __m256i q8s_1 = _mm256_sign_epi8(q8_1, s2_1);
             const __m256i q8s_2 = _mm256_sign_epi8(q8_2, s2_2);
             const __m256i dot1 = _mm256_maddubs_epi16(q2_1, q8s_1);
@@ -578,8 +616,8 @@ static inline float dot_iq3_xxs_q8_K_avx2(const uint8_t* iq3xxs_row,
     return 0.25f * cpu::hsum_avx2(accumf);
 }
 
-static void gemv_iq3_xxs_q8k_transB_avx2(const float* a, const uint8_t* w, float* out,
-                                         int M, int K, int N) {
+static void gemv_iq3_xxs_q8k_transB_avx2(const float* a, const uint8_t* w, float* out, int M, int K,
+                                         int N) {
     constexpr int QK_K = 256;
     constexpr int IQ3_XXS_BLOCK_SIZE = 98;
     const int nb = (K + QK_K - 1) / QK_K;
@@ -617,7 +655,8 @@ static void gemv_iq3_xxs_q8k_transB_avx2(const float* a, const uint8_t* w, float
             for (int n = n0; n < n1; ++n) {
                 const uint8_t* row = w + (size_t)n * row_bytes;
                 for (int m = 0; m < M; ++m)
-                    out[(size_t)m * N + n] = dot_iq3_xxs_q8_K_avx2(row, q8_all.data() + (size_t)m * nb, nb);
+                    out[(size_t)m * N + n] =
+                        dot_iq3_xxs_q8_K_avx2(row, q8_all.data() + (size_t)m * nb, nb);
             }
         });
     }
@@ -629,7 +668,7 @@ static void gemv_iq3_xxs_q8k_transB_avx2(const float* a, const uint8_t* w, float
 // non-BMI2 branch). IQ1_M block: 56 bytes = qs[32B] + qh[16B] + scales uint16[4]
 // (block super-scale is packed into the top nibbles of scales).
 // ============================================================================
-#define FORGE_IQ1M_DELTA 0.125f
+#    define FORGE_IQ1M_DELTA 0.125f
 
 // x·y for int8 vectors where x comes from an int8 grid table (may be negative):
 // |x| * (y * sign(x)) via maddubs == exact x·y per 16-bit pair.
@@ -639,8 +678,8 @@ static inline __m256i mul_add_epi8_avx2(const __m256i x, const __m256i y) {
     return _mm256_maddubs_epi16(ax, sy);
 }
 
-static inline float dot_iq1_m_q8_K_avx2(const uint8_t* iq1m_row,
-                                        const cpu::block_q8_K* q8, int nb) {
+static inline float dot_iq1_m_q8_K_avx2(const uint8_t* iq1m_row, const cpu::block_q8_K* q8,
+                                        int nb) {
     constexpr int QK_K = 256;
     constexpr int IQ1_M_BLOCK_SIZE = 56;
 
@@ -682,19 +721,21 @@ static inline float dot_iq1_m_q8_K_avx2(const uint8_t* iq1m_row,
         __m256i sumi2 = _mm256_setzero_si256();
 
         for (int ib = 0; ib < QK_K / 32; ib += 2) {
-            const __m256i q1b_1 = _mm256_set_epi64x(
-                iq1s_grid[qs[3] | (((uint16_t)qh[1] << 4) & 0x700)],
-                iq1s_grid[qs[2] | (((uint16_t)qh[1] << 8) & 0x700)],
-                iq1s_grid[qs[1] | (((uint16_t)qh[0] << 4) & 0x700)],
-                iq1s_grid[qs[0] | (((uint16_t)qh[0] << 8) & 0x700)]);
-            const __m256i q1b_2 = _mm256_set_epi64x(
-                iq1s_grid[qs[7] | (((uint16_t)qh[3] << 4) & 0x700)],
-                iq1s_grid[qs[6] | (((uint16_t)qh[3] << 8) & 0x700)],
-                iq1s_grid[qs[5] | (((uint16_t)qh[2] << 4) & 0x700)],
-                iq1s_grid[qs[4] | (((uint16_t)qh[2] << 8) & 0x700)]);
+            const __m256i q1b_1 =
+                _mm256_set_epi64x(iq1s_grid[qs[3] | (((uint16_t)qh[1] << 4) & 0x700)],
+                                  iq1s_grid[qs[2] | (((uint16_t)qh[1] << 8) & 0x700)],
+                                  iq1s_grid[qs[1] | (((uint16_t)qh[0] << 4) & 0x700)],
+                                  iq1s_grid[qs[0] | (((uint16_t)qh[0] << 8) & 0x700)]);
+            const __m256i q1b_2 =
+                _mm256_set_epi64x(iq1s_grid[qs[7] | (((uint16_t)qh[3] << 4) & 0x700)],
+                                  iq1s_grid[qs[6] | (((uint16_t)qh[3] << 8) & 0x700)],
+                                  iq1s_grid[qs[5] | (((uint16_t)qh[2] << 4) & 0x700)],
+                                  iq1s_grid[qs[4] | (((uint16_t)qh[2] << 8) & 0x700)]);
 
-            const __m256i q8b_1 = _mm256_loadu_si256((const __m256i*)q8d); q8d += 32;
-            const __m256i q8b_2 = _mm256_loadu_si256((const __m256i*)q8d); q8d += 32;
+            const __m256i q8b_1 = _mm256_loadu_si256((const __m256i*)q8d);
+            q8d += 32;
+            const __m256i q8b_2 = _mm256_loadu_si256((const __m256i*)q8d);
+            q8d += 32;
 
             const __m256i dot1 = mul_add_epi8_avx2(q1b_1, q8b_1);
             const __m256i dot2 = mul_add_epi8_avx2(q1b_2, q8b_2);
@@ -728,7 +769,8 @@ static inline float dot_iq1_m_q8_K_avx2(const uint8_t* iq1m_row,
             sumi1 = _mm256_add_epi32(sumi1, _mm256_add_epi32(p1, p2));
             sumi2 = _mm256_add_epi32(sumi2, _mm256_add_epi32(p3, p4));
 
-            qs += 8; qh += 4;
+            qs += 8;
+            qh += 4;
         }
 
         const __m256 dv = _mm256_set1_ps(d);
@@ -739,8 +781,8 @@ static inline float dot_iq1_m_q8_K_avx2(const uint8_t* iq1m_row,
     return cpu::hsum_avx2(accum1) + FORGE_IQ1M_DELTA * cpu::hsum_avx2(accum2);
 }
 
-static void gemv_iq1_m_q8k_transB_avx2(const float* a, const uint8_t* w, float* out,
-                                       int M, int K, int N) {
+static void gemv_iq1_m_q8k_transB_avx2(const float* a, const uint8_t* w, float* out, int M, int K,
+                                       int N) {
     constexpr int QK_K = 256;
     constexpr int IQ1_M_BLOCK_SIZE = 56;
     const int nb = (K + QK_K - 1) / QK_K;
@@ -765,7 +807,8 @@ static void gemv_iq1_m_q8k_transB_avx2(const float* a, const uint8_t* w, float* 
             for (int n = n0; n < n1; ++n) {
                 const uint8_t* row = w + (size_t)n * row_bytes;
                 for (int m = 0; m < M; ++m)
-                    out[(size_t)m * N + n] = dot_iq1_m_q8_K_avx2(row, q8_all.data() + (size_t)m * nb, nb);
+                    out[(size_t)m * N + n] =
+                        dot_iq1_m_q8_K_avx2(row, q8_all.data() + (size_t)m * nb, nb);
             }
         });
     }
@@ -776,8 +819,8 @@ static void gemv_iq1_m_q8k_transB_avx2(const float* a, const uint8_t* w, float* 
 // IQ4_NL block: 18 bytes = d[2] + qs[16B] per 32 elements
 // ============================================================================
 
-static inline float dot_iq4_nl_q8_K_avx2(const uint8_t* iq4nl_row,
-                                         const cpu::block_q8_K* q8, int nb) {
+static inline float dot_iq4_nl_q8_K_avx2(const uint8_t* iq4nl_row, const cpu::block_q8_K* q8,
+                                         int nb) {
     constexpr int QK_K = 256;
     constexpr int IQ4_NL_BLOCK_SIZE = 18;
     constexpr int IQ4_NL_BLOCK_EL = 32;
@@ -792,7 +835,8 @@ static inline float dot_iq4_nl_q8_K_avx2(const uint8_t* iq4nl_row,
         const float d_q8 = y->d;
         const int8_t* q8d = y->qs;
 
-        const uint8_t* block_ptr = iq4nl_row + (size_t)bi * (QK_K / IQ4_NL_BLOCK_EL) * IQ4_NL_BLOCK_SIZE;
+        const uint8_t* block_ptr =
+            iq4nl_row + (size_t)bi * (QK_K / IQ4_NL_BLOCK_EL) * IQ4_NL_BLOCK_SIZE;
         float block_acc = 0.0f;
 
         for (int sb = 0; sb < QK_K / IQ4_NL_BLOCK_EL; ++sb) {
@@ -856,17 +900,16 @@ static inline __m256i dot32x8_iq4xs_avx2(const uint8_t* qs, const int8_t* q8d,
     __m128i q8_low = _mm_loadu_si128((const __m128i*)q8d);
     __m128i q8_high = _mm_loadu_si128((const __m128i*)(q8d + 16));
 
-    return _mm256_add_epi32(_mm256_madd_epi16(_mm256_cvtepi8_epi16(vals_low),
-                                              _mm256_cvtepi8_epi16(q8_low)),
-                            _mm256_madd_epi16(_mm256_cvtepi8_epi16(vals_high),
-                                              _mm256_cvtepi8_epi16(q8_high)));
+    return _mm256_add_epi32(
+        _mm256_madd_epi16(_mm256_cvtepi8_epi16(vals_low), _mm256_cvtepi8_epi16(q8_low)),
+        _mm256_madd_epi16(_mm256_cvtepi8_epi16(vals_high), _mm256_cvtepi8_epi16(q8_high)));
 }
 
 // All 8 int32 lanes of a sub-block are converted to FP32 and multiplied by
 // that sub-block's scale in a single FMADD: one horizontal sum per 256-element
 // block instead of one per 32-element sub-block.
-static inline float dot_iq4_xs_q8_K_avx2(const uint8_t* iq4xs_row,
-                                             const cpu::block_q8_K* q8, int nb) {
+static inline float dot_iq4_xs_q8_K_avx2(const uint8_t* iq4xs_row, const cpu::block_q8_K* q8,
+                                         int nb) {
     constexpr int QK_K = 256;
     constexpr int IQ4_XS_BLOCK_SIZE = 136;
 
@@ -887,10 +930,10 @@ static inline float dot_iq4_xs_q8_K_avx2(const uint8_t* iq4xs_row,
 
         __m256 block_sum = _mm256_setzero_ps();
         for (int g = 0; g < QK_K / 64; ++g) {
-            const uint8_t ls1 = static_cast<uint8_t>(scales_l[g] & 0xf) |
-                                static_cast<uint8_t>((h << 4) & 0x30);
-            const uint8_t ls2 = static_cast<uint8_t>(scales_l[g] >> 4) |
-                                static_cast<uint8_t>((h << 2) & 0x30);
+            const uint8_t ls1 =
+                static_cast<uint8_t>(scales_l[g] & 0xf) | static_cast<uint8_t>((h << 4) & 0x30);
+            const uint8_t ls2 =
+                static_cast<uint8_t>(scales_l[g] >> 4) | static_cast<uint8_t>((h << 2) & 0x30);
             h >>= 4;
             const float d1 = d * static_cast<float>(ls1 - 32);
             const float d2 = d * static_cast<float>(ls2 - 32);
@@ -907,8 +950,8 @@ static inline float dot_iq4_xs_q8_K_avx2(const uint8_t* iq4xs_row,
     return acc;
 }
 
-static void gemv_iq4_xs_q8k_transB_avx2(const float* a, const uint8_t* w, float* out,
-                                        int M, int K, int N) {
+static void gemv_iq4_xs_q8k_transB_avx2(const float* a, const uint8_t* w, float* out, int M, int K,
+                                        int N) {
     constexpr int QK_K = 256;
     constexpr int IQ4_XS_BLOCK_SIZE = 136;
     const int nb = (K + QK_K - 1) / QK_K;
@@ -1012,8 +1055,8 @@ static void gemv_iq4_xs_fused_ffn_up_avx2(const float* a, const uint8_t* w_gate,
 // IQ3_S SiLUGated FFN gate+up in one parallel region: one activation
 // quantization, one barrier, and the gated row lives in L1 between the two
 // dot products.  Numerically identical to gate/up matmul + silu_multiply.
-static void gemv_iq3_s_fused_ffn_up_avx2(const float* a, const uint8_t* w_gate,
-                                         const uint8_t* w_up, float* out, int K, int N) {
+static void gemv_iq3_s_fused_ffn_up_avx2(const float* a, const uint8_t* w_gate, const uint8_t* w_up,
+                                         float* out, int K, int N) {
     constexpr int QK_K = 256;
     constexpr int IQ3_S_BLOCK_SIZE = 110;
     const int nb = (K + QK_K - 1) / QK_K;
@@ -1053,8 +1096,8 @@ static void gemv_iq3_s_fused_ffn_up_avx2(const float* a, const uint8_t* w_gate,
 
 // IQ2_S SiLUGated FFN gate+up in one parallel region: one activation
 // quantization, one barrier, and SiLU(gate)*up fused into the output.
-static void gemv_iq2_s_fused_ffn_up_avx2(const float* a, const uint8_t* w_gate,
-                                         const uint8_t* w_up, float* out, int K, int N) {
+static void gemv_iq2_s_fused_ffn_up_avx2(const float* a, const uint8_t* w_gate, const uint8_t* w_up,
+                                         float* out, int K, int N) {
     constexpr int QK_K = 256;
     constexpr int IQ2_S_BLOCK_SIZE = 82;
     const int nb = (K + QK_K - 1) / QK_K;
@@ -1165,8 +1208,8 @@ static void gemv_iq2_xxs_fused_ffn_up_avx2(const float* a, const uint8_t* w_gate
 // Q8_K activation is quantized once and both weight stacks share the same
 // thread partition. Output layout is [q(Nq), gate(Ng)] per row.
 static void gemv_iq2_xxs_fused_q_gate_avx2(const float* a, const uint8_t* w_q,
-                                           const uint8_t* w_gate, float* out, int M, int K,
-                                           int Nq, int Ng) {
+                                           const uint8_t* w_gate, float* out, int M, int K, int Nq,
+                                           int Ng) {
     constexpr int QK_K = 256;
     constexpr int IQ2_XXS_BLOCK_SIZE = 66;
     const int nb = (K + QK_K - 1) / QK_K;
@@ -1184,9 +1227,8 @@ static void gemv_iq2_xxs_fused_q_gate_avx2(const float* a, const uint8_t* w_q,
         quantize_row_q8_K(a, q8_buf.data(), K);
         auto body = [&](int n0, int n1) {
             for (int n = n0; n < n1; ++n) {
-                const uint8_t* row = (n < Nq)
-                    ? w_q + (size_t)n * row_bytes
-                    : w_gate + (size_t)(n - Nq) * row_bytes;
+                const uint8_t* row =
+                    (n < Nq) ? w_q + (size_t)n * row_bytes : w_gate + (size_t)(n - Nq) * row_bytes;
                 out[n] = ops::dot_iq2_xxs_q8_K_avx2(row, q8_buf.data(), nb);
             }
         };
@@ -1200,9 +1242,8 @@ static void gemv_iq2_xxs_fused_q_gate_avx2(const float* a, const uint8_t* w_q,
             quantize_row_q8_K(a + (size_t)m * K, q8_all.data() + (size_t)m * nb, K);
         auto body = [&](int n0, int n1) {
             for (int n = n0; n < n1; ++n) {
-                const uint8_t* row = (n < Nq)
-                    ? w_q + (size_t)n * row_bytes
-                    : w_gate + (size_t)(n - Nq) * row_bytes;
+                const uint8_t* row =
+                    (n < Nq) ? w_q + (size_t)n * row_bytes : w_gate + (size_t)(n - Nq) * row_bytes;
                 for (int m = 0; m < M; ++m) {
                     out[(size_t)m * out_stride + n] =
                         ops::dot_iq2_xxs_q8_K_avx2(row, q8_all.data() + (size_t)m * nb, nb);
@@ -1234,11 +1275,11 @@ static void gemv_kv_iq4_xs_q5_k_avx2(const float* a, const uint8_t* w_k, const u
         parallel_for_chunks(total, 1, [&](int n0, int n1) {
             for (int n = n0; n < n1; ++n) {
                 if (n < Nk) {
-                    out_k[n] = ops::dot_iq4_xs_q8_K_avx2(w_k + (size_t)n * k_row_bytes,
-                                                         q8_buf.data(), nb);
+                    out_k[n] =
+                        ops::dot_iq4_xs_q8_K_avx2(w_k + (size_t)n * k_row_bytes, q8_buf.data(), nb);
                 } else {
-                    out_v[n - Nk] = dot_q5_K_q8_K_avx2(w_v + (size_t)(n - Nk) * v_row_bytes,
-                                                       q8_buf.data(), nb);
+                    out_v[n - Nk] =
+                        dot_q5_K_q8_K_avx2(w_v + (size_t)(n - Nk) * v_row_bytes, q8_buf.data(), nb);
                 }
             }
         });
@@ -1272,13 +1313,14 @@ static void gemv_kv_iq4_xs_q5_k_avx2(const float* a, const uint8_t* w_k, const u
 namespace forge {
 namespace ops {
 
-static void gemv_iq4_nl_q8k_transB_avx2(const float* a, const uint8_t* w, float* out,
-                                        int M, int K, int N) {
+static void gemv_iq4_nl_q8k_transB_avx2(const float* a, const uint8_t* w, float* out, int M, int K,
+                                        int N) {
     constexpr int QK_K = 256;
     constexpr int IQ4_NL_BLOCK_SIZE = 18;
     constexpr int IQ4_NL_BLOCK_EL = 32;
     const int nb = (K + QK_K - 1) / QK_K;
-    const size_t row_bytes = (size_t)(K + IQ4_NL_BLOCK_EL - 1) / IQ4_NL_BLOCK_EL * IQ4_NL_BLOCK_SIZE;
+    const size_t row_bytes =
+        (size_t)(K + IQ4_NL_BLOCK_EL - 1) / IQ4_NL_BLOCK_EL * IQ4_NL_BLOCK_SIZE;
 
     if (M == 1) {
         cpu::scratch_vec<cpu::block_q8_K> q8_buf(nb);
@@ -1313,15 +1355,24 @@ using DotQ8KFn = float (*)(const uint8_t*, const cpu::block_q8_K*, int);
 
 static inline DotQ8KFn get_dot_q8k_fn(DataType dt) {
     switch (dt) {
-    case DataType::IQ2_XS: return dot_iq2_xs_q8_K_avx2;
-    case DataType::IQ3_S:  return dot_iq3_s_q8_K_avx2;
-    case DataType::IQ4_NL: return dot_iq4_nl_q8_K_avx2;
-    case DataType::IQ4_XS: return dot_iq4_xs_q8_K_avx2;
-    case DataType::IQ2_S:  return dot_iq2_s_q8_K_avx2;
-    case DataType::IQ2_XXS: return dot_iq2_xxs_q8_K_avx2;
-    case DataType::IQ3_XXS: return dot_iq3_xxs_q8_K_avx2;
-    case DataType::IQ1_M:   return dot_iq1_m_q8_K_avx2;
-    default: return nullptr;
+    case DataType::IQ2_XS:
+        return dot_iq2_xs_q8_K_avx2;
+    case DataType::IQ3_S:
+        return dot_iq3_s_q8_K_avx2;
+    case DataType::IQ4_NL:
+        return dot_iq4_nl_q8_K_avx2;
+    case DataType::IQ4_XS:
+        return dot_iq4_xs_q8_K_avx2;
+    case DataType::IQ2_S:
+        return dot_iq2_s_q8_K_avx2;
+    case DataType::IQ2_XXS:
+        return dot_iq2_xxs_q8_K_avx2;
+    case DataType::IQ3_XXS:
+        return dot_iq3_xxs_q8_K_avx2;
+    case DataType::IQ1_M:
+        return dot_iq1_m_q8_K_avx2;
+    default:
+        return nullptr;
     }
 }
 
@@ -1329,7 +1380,8 @@ static inline DotQ8KFn get_dot_q8k_fn(DataType dt) {
 // Q4_K x Q8_K fused dot product (AVX2) — used by mixed-precision QKV fusion
 // ============================================================================
 
-static inline float dot_q4_K_q8_K_row_avx2(const uint8_t* q4_row, const cpu::block_q8_K* q8, int nb) {
+static inline float dot_q4_K_q8_K_row_avx2(const uint8_t* q4_row, const cpu::block_q8_K* q8,
+                                           int nb) {
     constexpr int QK_K = 256;
     const __m256i m4 = _mm256_set1_epi8(0xF);
     __m256 acc = _mm256_setzero_ps();
@@ -1375,8 +1427,10 @@ static inline float dot_q4_K_q8_K_row_avx2(const uint8_t* q4_row, const cpu::blo
         __m256i sumi = _mm256_setzero_si256();
 
         for (int j = 0; j < QK_K / 64; ++j) {
-            const __m256i scale_l = _mm256_shuffle_epi8(scales, cpu::get_scale_shuffle_k4(2 * j + 0));
-            const __m256i scale_h = _mm256_shuffle_epi8(scales, cpu::get_scale_shuffle_k4(2 * j + 1));
+            const __m256i scale_l =
+                _mm256_shuffle_epi8(scales, cpu::get_scale_shuffle_k4(2 * j + 0));
+            const __m256i scale_h =
+                _mm256_shuffle_epi8(scales, cpu::get_scale_shuffle_k4(2 * j + 1));
 
             const __m256i q4bits = _mm256_loadu_si256((const __m256i*)q4);
             q4 += 32;
@@ -1406,8 +1460,8 @@ static inline float dot_q4_K_q8_K_row_avx2(const uint8_t* q4_row, const cpu::blo
 }
 
 static void gemv_q3_k_q4_k_fused_qkv_avx2(const float* a, const uint8_t* wq, const uint8_t* wk,
-                                           const uint8_t* wv, float* out_q, float* out_k,
-                                           float* out_v, int K, int N_q, int N_k, int N_v) {
+                                          const uint8_t* wv, float* out_q, float* out_k,
+                                          float* out_v, int K, int N_q, int N_k, int N_v) {
     constexpr int QK_K = 256;
     constexpr int Q3_K_BLOCK_BYTES = 110;
     constexpr int Q4_K_BLOCK_BYTES = 144;
@@ -1426,7 +1480,8 @@ static void gemv_q3_k_q4_k_fused_qkv_avx2(const float* a, const uint8_t* wq, con
                     _mm_prefetch((const char*)(q3_row + (i + 1) * Q3_K_BLOCK_BYTES), _MM_HINT_T0);
                     _mm_prefetch((const char*)(q8_buf.data() + i + 1), _MM_HINT_T0);
                     acc = _mm256_add_ps(
-                        acc, cpu::q3_k_sb_dot_avx2(q3_row + (size_t)i * Q3_K_BLOCK_BYTES, &q8_buf[i]));
+                        acc,
+                        cpu::q3_k_sb_dot_avx2(q3_row + (size_t)i * Q3_K_BLOCK_BYTES, &q8_buf[i]));
                 }
                 out[n] = cpu::hsum_avx2(acc);
             }
@@ -1449,11 +1504,12 @@ static void gemv_q3_k_q4_k_fused_qkv_avx2(const float* a, const uint8_t* wq, con
 // Q5_K x Q8_K fused dot product (AVX2)
 // ============================================================================
 
-static inline float dot_q5_K_q8_K_row_avx2(const uint8_t* q5_row, const cpu::block_q8_K* q8, int nb) {
+static inline float dot_q5_K_q8_K_row_avx2(const uint8_t* q5_row, const cpu::block_q8_K* q8,
+                                           int nb) {
     constexpr int QK_K = 256;
     const __m256i m4 = _mm256_set1_epi8(0xF);
     const __m128i mzero = _mm_setzero_si128();
-    const __m256i mone  = _mm256_set1_epi8(1);
+    const __m256i mone = _mm256_set1_epi8(1);
 
     __m256 acc = _mm256_setzero_ps();
     float summs = 0.f;
@@ -1472,7 +1528,7 @@ static inline float dot_q5_K_q8_K_row_avx2(const uint8_t* q5_row, const cpu::blo
         _mm_prefetch((const char*)(q8 + i + 1), _MM_HINT_T0);
 
         const uint8_t* q5 = x->ql;
-        const int8_t*  q8d = y->qs;
+        const int8_t* q8d = y->qs;
 
         const float d = y->d * cpu::fp16_to_float_scalar(x->d);
         const float dmin = -y->d * cpu::fp16_to_float_scalar(x->dmin);
@@ -1505,24 +1561,30 @@ static inline float dot_q5_K_q8_K_row_avx2(const uint8_t* q5_row, const cpu::blo
         int bit = 0;
 
         for (int j = 0; j < QK_K / 64; ++j) {
-            const __m256i scale_0 = _mm256_shuffle_epi8(scales, cpu::get_scale_shuffle_k4(2 * j + 0));
-            const __m256i scale_1 = _mm256_shuffle_epi8(scales, cpu::get_scale_shuffle_k4(2 * j + 1));
+            const __m256i scale_0 =
+                _mm256_shuffle_epi8(scales, cpu::get_scale_shuffle_k4(2 * j + 0));
+            const __m256i scale_1 =
+                _mm256_shuffle_epi8(scales, cpu::get_scale_shuffle_k4(2 * j + 1));
 
             const __m256i q5bits = _mm256_loadu_si256((const __m256i*)q5);
             q5 += 32;
 
             const __m256i q5l_0 = _mm256_and_si256(q5bits, m4);
-            const __m256i q5h_0 = _mm256_slli_epi16(_mm256_srli_epi16(_mm256_and_si256(hbits, hmask), bit++), 4);
-            const __m256i q5_0  = _mm256_add_epi8(q5l_0, q5h_0);
+            const __m256i q5h_0 =
+                _mm256_slli_epi16(_mm256_srli_epi16(_mm256_and_si256(hbits, hmask), bit++), 4);
+            const __m256i q5_0 = _mm256_add_epi8(q5l_0, q5h_0);
             hmask = _mm256_slli_epi16(hmask, 1);
 
             const __m256i q5l_1 = _mm256_and_si256(_mm256_srli_epi16(q5bits, 4), m4);
-            const __m256i q5h_1 = _mm256_slli_epi16(_mm256_srli_epi16(_mm256_and_si256(hbits, hmask), bit++), 4);
-            const __m256i q5_1  = _mm256_add_epi8(q5l_1, q5h_1);
+            const __m256i q5h_1 =
+                _mm256_slli_epi16(_mm256_srli_epi16(_mm256_and_si256(hbits, hmask), bit++), 4);
+            const __m256i q5_1 = _mm256_add_epi8(q5l_1, q5h_1);
             hmask = _mm256_slli_epi16(hmask, 1);
 
-            const __m256i q8_0 = _mm256_loadu_si256((const __m256i*)q8d); q8d += 32;
-            const __m256i q8_1 = _mm256_loadu_si256((const __m256i*)q8d); q8d += 32;
+            const __m256i q8_0 = _mm256_loadu_si256((const __m256i*)q8d);
+            q8d += 32;
+            const __m256i q8_1 = _mm256_loadu_si256((const __m256i*)q8d);
+            q8d += 32;
 
             __m256i p16_0 = _mm256_maddubs_epi16(q5_0, q8_0);
             __m256i p16_1 = _mm256_maddubs_epi16(q5_1, q8_1);
@@ -1539,7 +1601,7 @@ static inline float dot_q5_K_q8_K_row_avx2(const uint8_t* q5_row, const cpu::blo
 }
 
 static void gemv_q5_k_transB_avx2(const float* a, const uint8_t* w, float* out, int M, int K,
-                                    int N) {
+                                  int N) {
     constexpr int QK_K = 256;
     constexpr int Q5_K_BLOCK_BYTES = 176;
     constexpr int nrc = 2;
@@ -1551,7 +1613,8 @@ static void gemv_q5_k_transB_avx2(const float* a, const uint8_t* w, float* out, 
 
         cpu::parallel_for_chunks(N, 1, [&](int n0, int n1) {
             for (int n = n0; n < n1; ++n) {
-                _mm_prefetch((const char*)(w + (size_t)(n + 4) * nb * Q5_K_BLOCK_BYTES), _MM_HINT_T1);
+                _mm_prefetch((const char*)(w + (size_t)(n + 4) * nb * Q5_K_BLOCK_BYTES),
+                             _MM_HINT_T1);
                 const uint8_t* q5_row = w + (size_t)n * nb * Q5_K_BLOCK_BYTES;
                 out[n] = dot_q5_K_q8_K_row_avx2(q5_row, q8_buf.data(), nb);
             }
@@ -1567,15 +1630,16 @@ static void gemv_q5_k_transB_avx2(const float* a, const uint8_t* w, float* out, 
                 for (int n = n0; n < n1; ++n) {
                     const uint8_t* q5_row = w + (size_t)n * nb * Q5_K_BLOCK_BYTES;
                     for (int m = 0; m < m_cur; ++m)
-                        out[(m_start + m) * N + n] = dot_q5_K_q8_K_row_avx2(q5_row, q8_tile.data() + m * nb, nb);
+                        out[(m_start + m) * N + n] =
+                            dot_q5_K_q8_K_row_avx2(q5_row, q8_tile.data() + m * nb, nb);
                 }
             });
         }
     }
 }
 
-static void gemv_q5_k_fused_ffn_up_avx2(const float* a, const uint8_t* w_gate,
-                                         const uint8_t* w_up, float* out, int K, int N) {
+static void gemv_q5_k_fused_ffn_up_avx2(const float* a, const uint8_t* w_gate, const uint8_t* w_up,
+                                        float* out, int K, int N) {
     constexpr int QK_K = 256;
     constexpr int Q5_K_BLOCK_BYTES = 176;
     const int nb = (K + QK_K - 1) / QK_K;
@@ -1597,8 +1661,8 @@ static void gemv_q5_k_fused_ffn_up_avx2(const float* a, const uint8_t* w_gate,
     });
 }
 
-static void gemv_q2_k_fused_ffn_up_avx2(const float* a, const uint8_t* w_gate,
-                                         const uint8_t* w_up, float* out, int K, int N) {
+static void gemv_q2_k_fused_ffn_up_avx2(const float* a, const uint8_t* w_gate, const uint8_t* w_up,
+                                        float* out, int K, int N) {
     constexpr int QK_K = 256;
     constexpr int Q2_K_BLOCK_BYTES = 84;
     const int nb = (K + QK_K - 1) / QK_K;

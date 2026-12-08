@@ -1,4 +1,3 @@
-#include "cpu/common/thread_pool.h"
 #include "forge/inference/layers/norm_executor.h"
 
 #include <algorithm>
@@ -6,9 +5,9 @@
 #include <cstring>
 #include <vector>
 
+#include "cpu/common/thread_pool.h"
 #include "forge/cuda_kernels.h"
 #include "forge/operators.h"
-
 
 namespace forge {
 
@@ -75,22 +74,24 @@ TensorPtr NormExecutor::apply_qk_norm(const TensorPtr& x, const TensorPtr& norm_
     }
 
     cpu::parallel_for2(seq_len, num_heads, [&](int s, int h) {
-            float* head_ptr = data + s * num_heads * head_dim + h * head_dim;
-            float norm_sq = 0.0f;
-            for (int d = 0; d < head_dim; ++d) norm_sq += head_ptr[d] * head_ptr[d];
-            float inv_rms = 1.0f / std::sqrt(norm_sq / head_dim + eps);
-            for (int d = 0; d < head_dim; ++d) head_ptr[d] *= inv_rms * nw[d];
-        });
+        float* head_ptr = data + s * num_heads * head_dim + h * head_dim;
+        float norm_sq = 0.0f;
+        for (int d = 0; d < head_dim; ++d)
+            norm_sq += head_ptr[d] * head_ptr[d];
+        float inv_rms = 1.0f / std::sqrt(norm_sq / head_dim + eps);
+        for (int d = 0; d < head_dim; ++d)
+            head_ptr[d] *= inv_rms * nw[d];
+    });
 
     return result;
 }
 
 NormExecutor::QKNormResult NormExecutor::apply_qk_norm_pair(
-    const TensorPtr& q, const TensorPtr& k, const TensorPtr& q_norm,
-    const TensorPtr& k_norm, int num_q_heads, int num_kv_heads, int head_dim, float eps,
-    DeviceType dev) {
+    const TensorPtr& q, const TensorPtr& k, const TensorPtr& q_norm, const TensorPtr& k_norm,
+    int num_q_heads, int num_kv_heads, int head_dim, float eps, DeviceType dev) {
     QKNormResult out;
-    if (!q && !k) return out;
+    if (!q && !k)
+        return out;
     if (!q) {
         out.k = apply_qk_norm(k, k_norm, num_kv_heads, head_dim, eps, dev);
         return out;
@@ -116,7 +117,8 @@ NormExecutor::QKNormResult NormExecutor::apply_qk_norm_pair(
 
     auto copy_norm_weight = [&](const TensorPtr& nw, std::vector<float>& dst) {
         dst.assign(head_dim, 1.0f);
-        if (!nw || nw->dtype() != DataType::FP32) return;
+        if (!nw || nw->dtype() != DataType::FP32)
+            return;
         const float* src = nullptr;
         TensorPtr tmp;
         if (nw->device() == DeviceType::CUDA) {
@@ -156,14 +158,16 @@ NormExecutor::QKNormResult NormExecutor::apply_qk_norm_pair(
             const int s = r / total_heads;
             const int h = r % total_heads;
             const bool is_q = h < num_q_heads;
-            float* head = is_q
-                ? qo + (static_cast<size_t>(s) * num_q_heads + h) * head_dim
-                : ko + (static_cast<size_t>(s) * num_kv_heads + (h - num_q_heads)) * head_dim;
+            float* head =
+                is_q ? qo + (static_cast<size_t>(s) * num_q_heads + h) * head_dim
+                     : ko + (static_cast<size_t>(s) * num_kv_heads + (h - num_q_heads)) * head_dim;
             const float* w = is_q ? qw.data() : kw.data();
             float norm_sq = 0.0f;
-            for (int d = 0; d < head_dim; ++d) norm_sq += head[d] * head[d];
+            for (int d = 0; d < head_dim; ++d)
+                norm_sq += head[d] * head[d];
             const float inv_rms = 1.0f / std::sqrt(norm_sq / head_dim + eps);
-            for (int d = 0; d < head_dim; ++d) head[d] *= inv_rms * w[d];
+            for (int d = 0; d < head_dim; ++d)
+                head[d] *= inv_rms * w[d];
         }
     });
     return out;

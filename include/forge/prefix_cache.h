@@ -204,8 +204,8 @@ public:
     void evict_lru(size_t max_entries, KVStorage& storage);
 
     // Stats
-    int hits() const { return hits_; }             // all served hits (device + host)
-    int host_hits() const { return hits_host_; }   // subset restored from the host pool
+    int hits() const { return hits_; }            // all served hits (device + host)
+    int host_hits() const { return hits_host_; }  // subset restored from the host pool
     int misses() const { return misses_; }
     // Phase 2: background work counters (`pending_jobs` is 0 when idle).
     int pending_jobs() const { return pending_; }
@@ -301,7 +301,7 @@ private:
         Kind kind = Kind::Backup;
         RadixNode* node = nullptr;
         KVStorage* storage = nullptr;
-        int seq_id = -1;      // Backup: owner seq whose pages are copied
+        int seq_id = -1;  // Backup: owner seq whose pages are copied
         int p0 = 0;
         int p1 = 0;
         std::vector<std::vector<int32_t>> keys;  // Backup: blob ids (out)

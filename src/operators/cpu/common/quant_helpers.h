@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <vector>
+
 #include "forge/host_mem_pool.h"
 
 namespace forge {
@@ -98,8 +99,8 @@ static inline float wgt_f16_scalar(uint16_t bits) {
         const float v = std::ldexp(static_cast<float>(mantissa) / 1024.0f, -14);
         return sign ? -v : v;
     }
-    const float v = std::ldexp(1.0f + static_cast<float>(mantissa) / 1024.0f,
-                               static_cast<int>(exponent) - 15);
+    const float v =
+        std::ldexp(1.0f + static_cast<float>(mantissa) / 1024.0f, static_cast<int>(exponent) - 15);
     return sign ? -v : v;
 }
 
@@ -166,7 +167,7 @@ static void parallel_for_steal(int total, int chunk_size, Fn&& fn) {
     if (total <= 0)
         return;
     int n_chunks = (total + chunk_size - 1) / chunk_size;
-cpu::parallel_for_chunks_dynamic(n_chunks, 1, [&](int c0, int c1) {
+    cpu::parallel_for_chunks_dynamic(n_chunks, 1, [&](int c0, int c1) {
         for (int c = c0; c < c1; ++c) {
             int start = c * chunk_size;
             int end = start + chunk_size;

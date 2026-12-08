@@ -52,9 +52,8 @@ static constexpr int kProbeRounds = 5;           // rounds per candidate
 static constexpr double kPreferPhysicalMargin = 0.92;
 
 static double now_seconds() {
-    return std::chrono::duration<double>(
-               std::chrono::steady_clock::now().time_since_epoch())
-               .count();
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
 }
 
 int physical_core_count() {
@@ -68,15 +67,12 @@ int physical_core_count() {
         std::vector<uint8_t> buf(len);
         if (GetLogicalProcessorInformationEx(
                 RelationProcessorCore,
-                reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(
-                    buf.data()),
-                &len)) {
+                reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()), &len)) {
             int cores = 0;
             size_t off = 0;
             while (off < len) {
                 auto* hdr =
-                    reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(
-                        buf.data() + off);
+                    reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + off);
                 if (hdr->Relationship == RelationProcessorCore)
                     ++cores;
                 if (hdr->Size == 0)
@@ -106,8 +102,7 @@ int physical_core_count() {
         if (*end != '\0' || idx < 0)
             continue;
         char path[128];
-        snprintf(path, sizeof(path), "/sys/devices/system/cpu/%s/topology/core_id",
-                 e->d_name);
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/%s/topology/core_id", e->d_name);
         FILE* f = fopen(path, "r");
         if (!f)
             continue;
@@ -153,8 +148,7 @@ static double median_burst_ms(int threads, const std::function<void()>& fn) {
         double dt = now_seconds() - t0;
         bursts.push_back(dt);
         double t1 = now_seconds();
-        while (now_seconds() - t1 < 1.0e-3) {
-        }  // idle like decode's non-GEMV work
+        while (now_seconds() - t1 < 1.0e-3) {}  // idle like decode's non-GEMV work
     }
     std::sort(bursts.begin(), bursts.end());
     return bursts[bursts.size() / 2];
@@ -163,15 +157,17 @@ static double median_burst_ms(int threads, const std::function<void()>& fn) {
 // Two proxies: Q4_0 fused FFN-up (dominant for quantized FFN models) and FP32
 // GEMV (dominant for models with FP32 SSM/router projections, e.g. SenseNova).
 // Score is the sum of medians so a thread count good for only one class loses.
-static double gemv_ms(int threads, TensorPtr& t_in, TensorPtr& t_gate,
-                       TensorPtr& t_up, TensorPtr& t_fp32) {
-    double q4 = median_burst_ms(threads, [&]{
+static double gemv_ms(int threads, TensorPtr& t_in, TensorPtr& t_gate, TensorPtr& t_up,
+                      TensorPtr& t_fp32) {
+    double q4 = median_burst_ms(threads, [&] {
         auto out = ops::matmul_transB_fused_ffn_up_q4_0(t_in, t_gate, t_up);
-        volatile float sink = *static_cast<const float*>(out->data()); (void)sink;
+        volatile float sink = *static_cast<const float*>(out->data());
+        (void)sink;
     });
-    double fp32 = median_burst_ms(threads, [&]{
+    double fp32 = median_burst_ms(threads, [&] {
         auto out = ops::matmul_transB(t_in, t_fp32);
-        volatile float sink = *static_cast<const float*>(out->data()); (void)sink;
+        volatile float sink = *static_cast<const float*>(out->data());
+        (void)sink;
     });
     return q4 + fp32;
 }
@@ -211,8 +207,7 @@ int detect_best_cpu_threads(int hidden, int intermediate) {
     candidates.push_back(physical / 2);
     candidates.push_back(physical);
     std::sort(candidates.begin(), candidates.end());
-    candidates.erase(std::unique(candidates.begin(), candidates.end()),
-                     candidates.end());
+    candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
     for (int& c : candidates)
         c = std::max(1, std::min(c, logical));
 
@@ -237,20 +232,19 @@ int detect_best_cpu_threads(int hidden, int intermediate) {
     }
     std::vector<float> in(hidden, 0.5f);
     // FP32 proxy: same shape as one FFN weight, FP32 (SSM-style projection).
-    auto fp32_w = std::make_shared<Tensor>(DataType::FP32,
-        std::vector<int64_t>{(int64_t)intermediate, (int64_t)hidden}, DeviceType::CPU);
+    auto fp32_w = std::make_shared<Tensor>(
+        DataType::FP32, std::vector<int64_t>{(int64_t)intermediate, (int64_t)hidden},
+        DeviceType::CPU);
     float* fp32_data = static_cast<float*>(fp32_w->data());
     for (size_t i = 0; i < (size_t)intermediate * hidden; ++i)
         fp32_data[i] = float(int(i % 251) - 125) / 125.0f;
 
-    TensorPtr t_in = std::make_shared<Tensor>(Tensor::from_buffer(
-        in.data(), DataType::FP32, std::vector<int64_t>{1, hidden}));
+    TensorPtr t_in = std::make_shared<Tensor>(
+        Tensor::from_buffer(in.data(), DataType::FP32, std::vector<int64_t>{1, hidden}));
     TensorPtr t_gate = std::make_shared<Tensor>(Tensor::from_buffer(
-        gate.data(), DataType::Q4_0,
-        std::vector<int64_t>{(int64_t)intermediate, (int64_t)hidden}));
+        gate.data(), DataType::Q4_0, std::vector<int64_t>{(int64_t)intermediate, (int64_t)hidden}));
     TensorPtr t_up = std::make_shared<Tensor>(Tensor::from_buffer(
-        up.data(), DataType::Q4_0,
-        std::vector<int64_t>{(int64_t)intermediate, (int64_t)hidden}));
+        up.data(), DataType::Q4_0, std::vector<int64_t>{(int64_t)intermediate, (int64_t)hidden}));
 
     int best_threads = physical;
     double best_ms = 1e30;
@@ -263,7 +257,8 @@ int detect_best_cpu_threads(int hidden, int intermediate) {
             best_threads = c;
         }
     }
-    if (best_threads <= 0) best_threads = physical;
+    if (best_threads <= 0)
+        best_threads = physical;
 
     // Restore the logical default; engines set the real count per call from
     // ContextParams.

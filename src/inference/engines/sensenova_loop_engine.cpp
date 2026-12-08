@@ -15,6 +15,7 @@
 
 #ifdef USE_CUDA
 #    include <cuda_runtime.h>
+
 #    include "forge/cuda_stream_route.h"
 #endif
 
@@ -32,27 +33,26 @@ static TensorPtr extract_cols(const TensorPtr& parent, int64_t c0, int64_t c1) {
         // Device-side strided 2D copy: no D2H round-trip. Under partial offload
         // mHC packs/streams live on the GPU; pulling them to the host and back
         // three times per sublayer cost far more than the copy itself.
-        auto dev = std::make_shared<Tensor>(DataType::FP32,
-                                            std::vector<int64_t>{rows, cols}, DeviceType::CUDA);
+        auto dev = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{rows, cols},
+                                            DeviceType::CUDA);
         cudaMemcpy2DAsync(dev->data(), static_cast<size_t>(cols) * sizeof(float),
                           static_cast<const float*>(parent->data()) + c0,
                           static_cast<size_t>(W) * sizeof(float),
-                          static_cast<size_t>(cols) * sizeof(float),
-                          static_cast<size_t>(rows), cudaMemcpyDeviceToDevice,
-                          forge::cuda::route(nullptr));
+                          static_cast<size_t>(cols) * sizeof(float), static_cast<size_t>(rows),
+                          cudaMemcpyDeviceToDevice, forge::cuda::route(nullptr));
         return dev;
     }
 #endif
     auto cpu = ensure_cpu(parent);
-    auto out = std::make_shared<Tensor>(DataType::FP32,
-                                        std::vector<int64_t>{rows, cols}, DeviceType::CPU);
+    auto out =
+        std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{rows, cols}, DeviceType::CPU);
     const float* src = static_cast<const float*>(cpu->data());
     float* dst = static_cast<float*>(out->data());
     for (int64_t r = 0; r < rows; ++r)
         std::copy_n(src + r * W + c0, cols, dst + r * cols);
     if (parent->device() != DeviceType::CPU) {
-        auto dev = std::make_shared<Tensor>(DataType::FP32,
-                                            std::vector<int64_t>{rows, cols}, parent->device());
+        auto dev = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{rows, cols},
+                                            parent->device());
         dev->copy_from(*out);
         return dev;
     }
@@ -65,8 +65,8 @@ SensenovaLoopEngine::SensenovaLoopEngine(Model& model, InferenceContext& ctx)
     sn_cfg_ = &model.config();
     std::fprintf(stderr,
                  "[SensenovaLoop] engine init: layers=%d loop=[%d,%d)x%d shift=%d mhc_streams=%d\n",
-                 sn_cfg_->num_layers, sn_cfg_->loop_start, sn_cfg_->loop_end,
-                 sn_cfg_->loop_count, sn_cfg_->loop_shift, sn_cfg_->mhc_streams);
+                 sn_cfg_->num_layers, sn_cfg_->loop_start, sn_cfg_->loop_end, sn_cfg_->loop_count,
+                 sn_cfg_->loop_shift, sn_cfg_->mhc_streams);
 }
 
 void SensenovaLoopEngine::reset() {
@@ -75,13 +75,13 @@ void SensenovaLoopEngine::reset() {
     in_mhc_ = false;
 }
 
-void SensenovaLoopEngine::mhcSublayer(TensorPtr& a, TensorPtr& b, int layer_idx,
-                                      const TensorPtr& w, const TensorPtr& bias,
-                                      const TensorPtr& norm_w, bool is_attn,
+void SensenovaLoopEngine::mhcSublayer(TensorPtr& a, TensorPtr& b, int layer_idx, const TensorPtr& w,
+                                      const TensorPtr& bias, const TensorPtr& norm_w, bool is_attn,
                                       const ForwardRequest& req, DeviceTarget dev) {
     if (!w || !bias) {  // no mHC weights — fall back to plain single-stream
         TensorPtr h = a;
-        if (norm_w) h = ops::rms_norm(a, norm_w, sn_cfg_->rms_norm_eps);
+        if (norm_w)
+            h = ops::rms_norm(a, norm_w, sn_cfg_->rms_norm_eps);
         if (is_attn) {
             auto lctx = make_layer_context(layer_idx, req, dev);
             auto lw = lctx.weights;
@@ -92,27 +92,31 @@ void SensenovaLoopEngine::mhcSublayer(TensorPtr& a, TensorPtr& b, int layer_idx,
             auto lctx = make_layer_context(layer_idx, req, dev);
             h = apply_ffn(a, lctx);
         }
-        a = h; b = h;
+        a = h;
+        b = h;
         return;
     }
 
-    const int64_t d = a->shape()[1];   // [seq, d]
+    const int64_t d = a->shape()[1];  // [seq, d]
     const int seq = static_cast<int>(a->shape()[0]);
     // mHC operates on FP32 streams; ensure all operands share one device. The
     // stream tensors (a/b) live where the layer runs; mHC router weights may be
     // on CPU under partial offload, so move them to match.
     TensorPtr w_dev = w, bias_dev = bias;
-    if (w_dev->device() != dev.type) w_dev = transfer_hidden(w_dev, dev);
-    if (bias_dev->device() != dev.type) bias_dev = transfer_hidden(bias_dev, dev);
+    if (w_dev->device() != dev.type)
+        w_dev = transfer_hidden(w_dev, dev);
+    if (bias_dev->device() != dev.type)
+        bias_dev = transfer_hidden(bias_dev, dev);
     // route -> packed [seq, d+6]
-    auto packed = std::make_shared<Tensor>(DataType::FP32,
-                                           std::vector<int64_t>{seq, d + 6}, dev.type);
-    { PERF_SCOPE("mhc/route_only");
-      ops::mhc_route(static_cast<const float*>(a->data()),
-                     static_cast<const float*>(b->data()),
-                     static_cast<const float*>(w_dev->data()),
-                     static_cast<const float*>(bias_dev->data()),
-                     static_cast<float*>(packed->data()), seq, static_cast<int>(d), dev.type); }
+    auto packed =
+        std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{seq, d + 6}, dev.type);
+    {
+        PERF_SCOPE("mhc/route_only");
+        ops::mhc_route(static_cast<const float*>(a->data()), static_cast<const float*>(b->data()),
+                       static_cast<const float*>(w_dev->data()),
+                       static_cast<const float*>(bias_dev->data()),
+                       static_cast<float*>(packed->data()), seq, static_cast<int>(d), dev.type);
+    }
 
     // routed branch = packed[:, 0:d] — a strided slice; compact before use.
     auto branch = extract_cols(packed, 0, d);
@@ -142,16 +146,16 @@ void SensenovaLoopEngine::mhcSublayer(TensorPtr& a, TensorPtr& b, int layer_idx,
             sub_out = x;
         }
     }
-    if (!sub_out) sub_out = x;
+    if (!sub_out)
+        sub_out = x;
 
     // merge -> [seq, 2d]
-    auto merged = std::make_shared<Tensor>(DataType::FP32,
-                                           std::vector<int64_t>{seq, 2 * d}, dev.type);
-    ops::mhc_merge(static_cast<const float*>(a->data()),
-                   static_cast<const float*>(b->data()),
+    auto merged =
+        std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{seq, 2 * d}, dev.type);
+    ops::mhc_merge(static_cast<const float*>(a->data()), static_cast<const float*>(b->data()),
                    static_cast<const float*>(sub_out->data()),
-                   static_cast<const float*>(packed->data()),
-                   static_cast<float*>(merged->data()), seq, static_cast<int>(d), dev.type);
+                   static_cast<const float*>(packed->data()), static_cast<float*>(merged->data()),
+                   seq, static_cast<int>(d), dev.type);
     a = extract_cols(merged, 0, d);
     b = extract_cols(merged, d, 2 * d);
 }
@@ -168,8 +172,8 @@ TensorPtr SensenovaLoopEngine::forward_layer(const TensorPtr& hidden_in,
 
     const int i = lctx.layer_idx;
     const ForwardRequest& req = lctx.request;
-    const int kind = (i < static_cast<int>(cfg.mhc_layer_kinds.size()))
-                   ? cfg.mhc_layer_kinds[i] : 0;
+    const int kind =
+        (i < static_cast<int>(cfg.mhc_layer_kinds.size())) ? cfg.mhc_layer_kinds[i] : 0;
     const auto& lw = lctx.weights;
 
     if (kind == 0 && !in_mhc_) {
@@ -186,16 +190,16 @@ TensorPtr SensenovaLoopEngine::forward_layer(const TensorPtr& hidden_in,
         in_mhc_ = true;
     }
     TensorPtr a = hidden, b = stream_b_;
-    mhcSublayer(a, b, i, lw.get("hc_attn_w"), lw.get("hc_attn_b"), lw.attn_norm(),
-                true, req, dev);
-    mhcSublayer(a, b, i, lw.get("hc_ffn_w"), lw.get("hc_ffn_b"), lw.post_attention_norm(),
-                false, req, dev);
+    mhcSublayer(a, b, i, lw.get("hc_attn_w"), lw.get("hc_attn_b"), lw.attn_norm(), true, req, dev);
+    mhcSublayer(a, b, i, lw.get("hc_ffn_w"), lw.get("hc_ffn_b"), lw.post_attention_norm(), false,
+                req, dev);
     if (leaves) {
         auto sum = ops::add(a, b);
         auto half = std::make_shared<Tensor>(DataType::FP32, sum->shape(), sum->device());
         auto hc = ensure_cpu(half);
         std::fill_n(static_cast<float*>(hc->data()), hc->numel(), 0.5f);
-        if (half->device() != DeviceType::CPU) half->copy_from(*hc);
+        if (half->device() != DeviceType::CPU)
+            half->copy_from(*hc);
         hidden = ops::multiply(sum, half);
         stream_b_.reset();
         in_mhc_ = false;

@@ -29,19 +29,19 @@
 //      FORGE_FORCE_MMQ) pin a path and bypass the cache entirely.
 // =========================================================================
 
-#include <cstdlib>
-
 #include "forge/kernel_selector.h"
 
+#include <cstdlib>
+
 #ifdef USE_CUDA
+
+#    include <cuda_runtime.h>
 
 #    include <cstdlib>
 #    include <cstring>
 #    include <map>
 #    include <mutex>
 #    include <unordered_map>
-
-#    include <cuda_runtime.h>
 
 #    include "forge/cuda_kernels.h"
 #    include "forge/logger.h"
@@ -54,14 +54,16 @@ namespace internal {
 
 cuda::GemvFn lookup_gemv(DataType dt) {
     int idx = static_cast<int>(dt);
-    if (idx < 0 || idx >= static_cast<int>(sizeof(cuda::gemv_dispatch) / sizeof(cuda::gemv_dispatch[0])))
+    if (idx < 0 ||
+        idx >= static_cast<int>(sizeof(cuda::gemv_dispatch) / sizeof(cuda::gemv_dispatch[0])))
         return nullptr;
     return cuda::gemv_dispatch[idx];
 }
 
 cuda::GemvBatchFn lookup_gemv_batch(DataType dt) {
     int idx = static_cast<int>(dt);
-    if (idx < 0 || idx >= static_cast<int>(sizeof(cuda::gemv_batch_dispatch) / sizeof(cuda::gemv_batch_dispatch[0])))
+    if (idx < 0 || idx >= static_cast<int>(sizeof(cuda::gemv_batch_dispatch) /
+                                           sizeof(cuda::gemv_batch_dispatch[0])))
         return nullptr;
     return cuda::gemv_batch_dispatch[idx];
 }
@@ -199,10 +201,8 @@ int detect_sm_arch() {
         int major = 0;
         int minor = 0;
         if (cudaGetDevice(&dev) != cudaSuccess ||
-            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) !=
-                cudaSuccess ||
-            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) !=
-                cudaSuccess) {
+            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
             major = 0;
             minor = 0;
         }
@@ -243,13 +243,13 @@ struct TcMinM {
     int min_m;
 };
 static constexpr TcMinM kTcMinM[] = {
-    {DataType::Q8_0, 96},  // measured ~48-64,  margin -> 96
-    {DataType::Q5_K, 96},  // measured ~64-80,  margin -> 96
-    {DataType::Q6_K, 96},  // measured ~80,     margin -> 96
-    {DataType::Q4_K, 128}, // measured ~96-110, margin -> 128
-    {DataType::Q4_0, 128}, // measured ~96-110, margin -> 128
-    {DataType::Q3_K, 256}, // Phase 6-MMQ: prefill-only TC (M==1 was 3.2x slower,
-                           // so keep a wide margin above the other 4-BPW types).
+    {DataType::Q8_0, 96},   // measured ~48-64,  margin -> 96
+    {DataType::Q5_K, 96},   // measured ~64-80,  margin -> 96
+    {DataType::Q6_K, 96},   // measured ~80,     margin -> 96
+    {DataType::Q4_K, 128},  // measured ~96-110, margin -> 128
+    {DataType::Q4_0, 128},  // measured ~96-110, margin -> 128
+    {DataType::Q3_K, 256},  // Phase 6-MMQ: prefill-only TC (M==1 was 3.2x slower,
+                            // so keep a wide margin above the other 4-BPW types).
 };
 static constexpr int kTcMinMDefault = 128;  // future eligible dtypes stay at the
                                             // most conservative level
@@ -323,11 +323,11 @@ KernelVariant select_gemv(const KernelProblem& p) {
 // autotuner once opted in (FORGE_AUTOTUNE=1); benchmark force envs stay the
 // highest priority.
 bool prefer_tensor_core(int M, DataType dt) {
-#if !FORGE_USE_CUBLAS
+#    if !FORGE_USE_CUBLAS
     (void)M;
     (void)dt;
     return false;
-#else
+#    else
     if (!tensorcore_eligible(dt))
         return false;
     const char* env = std::getenv("FORGE_MATMUL_PATH");
@@ -354,7 +354,7 @@ bool prefer_tensor_core(int M, DataType dt) {
     // Conservative per-dtype thresholds (see kTcMinM); the eligibility gate
     // above already excluded the rest.
     return M >= tc_min_m(dt);
-#endif
+#    endif
 }
 
 KernelVariant select_matmul(const KernelProblem& p) {
@@ -387,8 +387,8 @@ KernelVariant select_matmul(const KernelProblem& p) {
     // FFN TensorCore path needs and makes prefill thrash. Keep such weights on
     // MMQ, which reads the quantized matrix directly.
     constexpr size_t kMaxWholeDequantBytes = 256ULL * 1024 * 1024;
-    const size_t b_fp16_bytes = static_cast<size_t>(p.N) * static_cast<size_t>(p.K) *
-                                sizeof(uint16_t);
+    const size_t b_fp16_bytes =
+        static_cast<size_t>(p.N) * static_cast<size_t>(p.K) * sizeof(uint16_t);
     const bool dequant_worthwhile = b_fp16_bytes <= kMaxWholeDequantBytes;
     if (sm80_plus && dequant_worthwhile && prefer_tensor_core(p.M, p.dtype))
         return KernelVariant::MMQ_TENSORCORE;
@@ -577,9 +577,9 @@ QuantExecutionPlan plan_quant_pinned(QuantMatmulPolicy policy, const QuantPolicy
         // Honour the requested cap verbatim. An explicit request must never be
         // second-guessed -- silently shrinking it would make benchmarks measure
         // something other than what was asked for.
-        p.dequant_cache_bytes =
-            f.configured_cache_bytes < f.dequant_total_fp16 ? f.configured_cache_bytes
-                                                            : f.dequant_total_fp16;
+        p.dequant_cache_bytes = f.configured_cache_bytes < f.dequant_total_fp16
+                                    ? f.configured_cache_bytes
+                                    : f.dequant_total_fp16;
     }
     return p;
 }
@@ -664,7 +664,8 @@ static const QuantPolicyRule kQuantPolicyRules[] = {
     {"vram_aware", quant_rule_vram_aware},
 };
 
-QuantPolicyDecision resolve_quant_policy(const QuantPolicyFacts& facts, QuantMatmulPolicy fallback) {
+QuantPolicyDecision resolve_quant_policy(const QuantPolicyFacts& facts,
+                                         QuantMatmulPolicy fallback) {
     for (const auto& r : kQuantPolicyRules) {
         if (auto d = r.fn(facts))
             return {*d, r.name};
@@ -720,7 +721,8 @@ void apply_quant_execution_plan(const QuantExecutionPlan& plan) {
 QuantExecutionPlan resolve_quant_execution_plan(DataType dt, size_t kv_cache_bytes_missing,
                                                 size_t safety_margin_bytes) {
     ensure_quant_tc_dtypes();
-    QuantPolicyFacts facts = gather_quant_policy_facts(dt, kv_cache_bytes_missing, safety_margin_bytes);
+    QuantPolicyFacts facts =
+        gather_quant_policy_facts(dt, kv_cache_bytes_missing, safety_margin_bytes);
     QuantExecutionPlan plan = plan_quant_execution(facts);
     g_quant_plan = plan;
     set_quant_matmul_policy(dt, plan.path);  // record the per-dtype resolved path
@@ -763,9 +765,8 @@ DequantFp16Fn lookup_dequant_fp16(DataType dt) {
 
 }  // namespace
 
-bool calibrate_quant_prefill(DataType dt, const void* b_data, int N, int K, int M,
-                             int repeats) {
-#if !FORGE_USE_CUBLAS
+bool calibrate_quant_prefill(DataType dt, const void* b_data, int N, int K, int M, int repeats) {
+#    if !FORGE_USE_CUBLAS
     (void)dt;
     (void)b_data;
     (void)N;
@@ -773,7 +774,7 @@ bool calibrate_quant_prefill(DataType dt, const void* b_data, int N, int K, int 
     (void)M;
     (void)repeats;
     return false;
-#else
+#    else
     if (!tensorcore_eligible(dt) || !b_data || M <= 1 || N <= 0 || K <= 0 || repeats < 1)
         return false;
     if (std::getenv("FORGE_NO_PREFILL_CALIB"))  // A/B switch: keep the static rule
@@ -811,8 +812,8 @@ bool calibrate_quant_prefill(DataType dt, const void* b_data, int N, int K, int 
     if (!headroom_ok) {
         // TensorCore cannot keep its scratch resident here: pin MMQ outright.
         set_quant_matmul_policy(dt, QuantMatmulPolicy::MMQ);
-        LOG_WARN("prefill calibration: " + std::string(quant_tc_dtype_tag(dt)) + " M=" +
-                 std::to_string(M) + " N=" + std::to_string(N) + " K=" + std::to_string(K) +
+        LOG_WARN("prefill calibration: " + std::string(quant_tc_dtype_tag(dt)) +
+                 " M=" + std::to_string(M) + " N=" + std::to_string(N) + " K=" + std::to_string(K) +
                  " -> mmq (scratch=" + std::to_string(b_bytes / (1024 * 1024)) +
                  "MB + reserve=" + std::to_string(kActivationReserveBytes / (1024 * 1024)) +
                  "MB > vram_free=" + std::to_string(free_mem / (1024 * 1024)) + "MB)");
@@ -832,13 +833,16 @@ bool calibrate_quant_prefill(DataType dt, const void* b_data, int N, int K, int 
     if (!allocated) {
         // Headroom said TC fits but the probe buffers would not allocate: keep
         // the static rule (which selects TC here) rather than guess.
-        if (a_data) cudaFree(a_data);
-        if (o_data) cudaFree(o_data);
-        if (b_fp16) cudaFree(b_fp16);
+        if (a_data)
+            cudaFree(a_data);
+        if (o_data)
+            cudaFree(o_data);
+        if (b_fp16)
+            cudaFree(b_fp16);
         LOG_WARN(std::string("prefill calibration skipped (probe alloc failed): ") +
-                 quant_tc_dtype_tag(dt) + " M=" + std::to_string(M) + " N=" +
-                 std::to_string(N) + " K=" + std::to_string(K) + " vram_free=" +
-                 std::to_string(free_mem / (1024 * 1024)) + "MB");
+                 quant_tc_dtype_tag(dt) + " M=" + std::to_string(M) + " N=" + std::to_string(N) +
+                 " K=" + std::to_string(K) +
+                 " vram_free=" + std::to_string(free_mem / (1024 * 1024)) + "MB");
         return false;
     }
     // Values are irrelevant to the timing; zero the activation so the GEMM sees
@@ -885,15 +889,13 @@ bool calibrate_quant_prefill(DataType dt, const void* b_data, int N, int K, int 
     // 5% margin: only prefer the more memory-fragile TensorCore path when it is
     // clearly ahead on this GPU, so run-to-run jitter cannot flip the decision.
     const bool tc_wins = tc_ms < mmq_ms * 0.95f;
-    set_quant_matmul_policy(dt, tc_wins ? QuantMatmulPolicy::TensorCore
-                                        : QuantMatmulPolicy::MMQ);
+    set_quant_matmul_policy(dt, tc_wins ? QuantMatmulPolicy::TensorCore : QuantMatmulPolicy::MMQ);
     const std::string msg =
-        "prefill calibration: " + std::string(quant_tc_dtype_tag(dt)) + " M=" +
-        std::to_string(M) + " N=" + std::to_string(N) + " K=" + std::to_string(K) +
-        " mmq=" + std::to_string(mmq_ms) + "ms tc=" + std::to_string(tc_ms) + "ms vram_free=" +
-        std::to_string(free_mem / (1024 * 1024)) + "MB -> " +
-        quant_matmul_policy_name(tc_wins ? QuantMatmulPolicy::TensorCore
-                                         : QuantMatmulPolicy::MMQ);
+        "prefill calibration: " + std::string(quant_tc_dtype_tag(dt)) + " M=" + std::to_string(M) +
+        " N=" + std::to_string(N) + " K=" + std::to_string(K) + " mmq=" + std::to_string(mmq_ms) +
+        "ms tc=" + std::to_string(tc_ms) +
+        "ms vram_free=" + std::to_string(free_mem / (1024 * 1024)) + "MB -> " +
+        quant_matmul_policy_name(tc_wins ? QuantMatmulPolicy::TensorCore : QuantMatmulPolicy::MMQ);
     // Picking MMQ is a deliberate throughput trade; keep it visible by default
     // (same policy as the execution-plan line). TC is the happy path.
     if (tc_wins)
@@ -901,10 +903,12 @@ bool calibrate_quant_prefill(DataType dt, const void* b_data, int N, int K, int 
     else
         LOG_WARN(msg);
     return true;
-#endif
+#    endif
 }
 
-QuantExecutionPlan quant_execution_plan() { return g_quant_plan; }
+QuantExecutionPlan quant_execution_plan() {
+    return g_quant_plan;
+}
 
 bool kernel_autotune_eligible(const KernelProblem& problem) {
     return cacheable_prefill(problem);

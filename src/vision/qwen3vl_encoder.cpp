@@ -10,20 +10,19 @@
 //   6. Post LayerNorm
 //   7. Final 2x2 spatial merge + mm projector (mm.0 + mm.2 GELU MLP)
 // ============================================================================
-#include "forge/vision_encoder.h"
-
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <numeric>
 
+#include "cpu/common/thread_pool.h"
 #include "forge/logger.h"
 #include "forge/model.h"
 #include "forge/operators.h"
-#include "cpu/common/thread_pool.h"
 #include "forge/perf_profiler.h"
-#include "forge/vit_shared.h"
+#include "forge/vision_encoder.h"
 #include "forge/vision_registry.h"
+#include "forge/vit_shared.h"
 
 #ifdef USE_CUDA
 #    include "forge/cuda_kernels.h"
@@ -197,15 +196,16 @@ void Qwen3VLViTEncoder::prepare_weights(DeviceType dev) {
         const int64_t K = 3 * static_cast<int64_t>(config_.patch_size) * config_.patch_size;
         if (src->dtype() != DataType::FP32 || src->numel() != D * K)
             return nullptr;  // unexpected layout: patch_embedding keeps the strided path
-        auto t = std::make_shared<Tensor>(DataType::FP32,
-                                          std::vector<int64_t>{K, D}, DeviceType::CPU);
+        auto t =
+            std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{K, D}, DeviceType::CPU);
         const float* s = static_cast<const float*>(src->data());
         float* o = static_cast<float*>(t->data());
         forge::cpu::parallel_for_chunks(static_cast<int>(K), 1, [&](int k0, int k1) {
             for (int k = k0; k < k1; ++k) {
                 const float* col = s + k;
                 float* row = o + static_cast<size_t>(k) * D;
-                for (int64_t d = 0; d < D; ++d) row[d] = col[d * K];
+                for (int64_t d = 0; d < D; ++d)
+                    row[d] = col[d * K];
             }
         });
         return t;
@@ -345,7 +345,7 @@ const ViTLayerWeights& Qwen3VLViTEncoder::load_block(int i, DeviceType dev) {
 // ---- preprocess ----
 
 TensorPtr Qwen3VLViTEncoder::preprocess(const float* rgb_data, int width, int height,
-                                         int channels) const {
+                                        int channels) const {
     int img_size = config_.image_size;
     auto pixels = std::make_shared<Tensor>(
         DataType::FP32, std::vector<int64_t>{3, img_size, img_size}, DeviceType::CPU);
@@ -372,8 +372,8 @@ TensorPtr Qwen3VLViTEncoder::preprocess(const float* rgb_data, int width, int he
                     float v01 = rgb_data[(y0 * width + x1) * 3 + c];
                     float v10 = rgb_data[(y1 * width + x0) * 3 + c];
                     float v11 = rgb_data[(y1 * width + x1) * 3 + c];
-                    val = v00 * (1 - fx) * (1 - fy) + v01 * fx * (1 - fy) +
-                          v10 * (1 - fx) * fy + v11 * fx * fy;
+                    val = v00 * (1 - fx) * (1 - fy) + v01 * fx * (1 - fy) + v10 * (1 - fx) * fy +
+                          v11 * fx * fy;
                 }
                 val = val / 255.0f;
                 val = (val - mean[c]) / std_[c];
@@ -416,12 +416,10 @@ TensorPtr Qwen3VLViTEncoder::patch_embedding(const TensorPtr& pixel_values) {
         w1_data = static_cast<const float*>(cached_patch_w1_->data());
     }
     // Contiguous [K][embed] copies (see prepare_weights); preferred when present.
-    const float* w0t = cached_patch_w0_t_
-                           ? static_cast<const float*>(cached_patch_w0_t_->data())
-                           : nullptr;
-    const float* w1t = cached_patch_w1_t_
-                           ? static_cast<const float*>(cached_patch_w1_t_->data())
-                           : nullptr;
+    const float* w0t =
+        cached_patch_w0_t_ ? static_cast<const float*>(cached_patch_w0_t_->data()) : nullptr;
+    const float* w1t =
+        cached_patch_w1_t_ ? static_cast<const float*>(cached_patch_w1_t_->data()) : nullptr;
 
     // Bias
     std::vector<float> bias(embed_dim, 0.0f);
@@ -450,7 +448,8 @@ TensorPtr Qwen3VLViTEncoder::patch_embedding(const TensorPtr& pixel_values) {
                         int kv_idx = c * ps * ps + dy * ps + dx;
                         if (w0t) {
                             const float* wr = w0t + static_cast<size_t>(kv_idx) * embed_dim;
-                            for (int d = 0; d < embed_dim; ++d) patch_out[d] += pixel_val * wr[d];
+                            for (int d = 0; d < embed_dim; ++d)
+                                patch_out[d] += pixel_val * wr[d];
                         } else if (w0_data) {
                             for (int d = 0; d < embed_dim; ++d) {
                                 patch_out[d] += pixel_val * w0_data[d * 3 * ps * ps + kv_idx];
@@ -458,7 +457,8 @@ TensorPtr Qwen3VLViTEncoder::patch_embedding(const TensorPtr& pixel_values) {
                         }
                         if (w1t) {
                             const float* wr = w1t + static_cast<size_t>(kv_idx) * embed_dim;
-                            for (int d = 0; d < embed_dim; ++d) patch_out[d] += pixel_val * wr[d];
+                            for (int d = 0; d < embed_dim; ++d)
+                                patch_out[d] += pixel_val * wr[d];
                         } else if (w1_data) {
                             for (int d = 0; d < embed_dim; ++d) {
                                 patch_out[d] += pixel_val * w1_data[d * 3 * ps * ps + kv_idx];
@@ -492,8 +492,8 @@ TensorPtr Qwen3VLViTEncoder::spatial_merge(const TensorPtr& patches, int nx, int
     int half_nx = nx / 2;
     int half_ny = ny / 2;
 
-    auto output = std::make_shared<Tensor>(
-        DataType::FP32, std::vector<int64_t>{num_patches, dim}, DeviceType::CPU);
+    auto output = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{num_patches, dim},
+                                           DeviceType::CPU);
     const float* src = static_cast<const float*>(patches->data());
     float* dst = static_cast<float*>(output->data());
 
@@ -546,9 +546,10 @@ TensorPtr Qwen3VLViTEncoder::add_position_embedding(const TensorPtr& patches, in
     // 640 -> 40x40 -- resample that map bilinearly instead of truncating it to
     // the first nx*ny entries, which would give each patch the embedding of an
     // unrelated position. g == base_grid keeps the exact-index behavior.
-    const int base_grid = static_cast<int>(std::lround(std::sqrt(static_cast<double>(max_patches))));
-    const bool resample = (nx == ny && base_grid > 0 && base_grid * base_grid == max_patches &&
-                           nx != base_grid);
+    const int base_grid =
+        static_cast<int>(std::lround(std::sqrt(static_cast<double>(max_patches))));
+    const bool resample =
+        (nx == ny && base_grid > 0 && base_grid * base_grid == max_patches && nx != base_grid);
 
     forge::cpu::parallel_for_chunks(num_patches, 1, [&](int i0, int i1) {
         for (int i = i0; i < i1; ++i) {
@@ -621,7 +622,7 @@ TensorPtr Qwen3VLViTEncoder::add_position_embedding(const TensorPtr& patches, in
 //   Sections 2 and 3 are computed in cache but never accessed by rotate_pairs
 
 void Qwen3VLViTEncoder::apply_mrope(float* data, int num_patches, int num_heads, int head_dim,
-                                      const int32_t* positions) {
+                                    const int32_t* positions) {
     // data layout: [num_patches, num_heads, head_dim]
     // positions layout: [num_patches * 4] (4 position IDs per patch)
     int n_dims = head_dim / 2;       // 32 for head_dim=64
@@ -689,9 +690,9 @@ void Qwen3VLViTEncoder::apply_mrope(float* data, int num_patches, int num_heads,
 // ViT block with fused QKV + M-RoPE.
 
 TensorPtr Qwen3VLViTEncoder::forward_vit_block(const TensorPtr& hidden, const ViTLayerWeights& lw,
-                                                 int num_heads, int head_dim,
-                                                 const int32_t* positions,
-                                                 const int32_t* positions_dev) {
+                                               int num_heads, int head_dim,
+                                               const int32_t* positions,
+                                               const int32_t* positions_dev) {
     int num_patches = static_cast<int>(hidden->shape()[0]);
     int dim = num_heads * head_dim;
 
@@ -728,12 +729,12 @@ TensorPtr Qwen3VLViTEncoder::forward_vit_block(const TensorPtr& hidden, const Vi
             }
             const float* qkv_data = static_cast<const float*>(qkv_cpu->data());
 
-            q = std::make_shared<Tensor>(DataType::FP32,
-                                          std::vector<int64_t>{num_patches, dim}, DeviceType::CPU);
-            k = std::make_shared<Tensor>(DataType::FP32,
-                                          std::vector<int64_t>{num_patches, dim}, DeviceType::CPU);
-            v = std::make_shared<Tensor>(DataType::FP32,
-                                          std::vector<int64_t>{num_patches, dim}, DeviceType::CPU);
+            q = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{num_patches, dim},
+                                         DeviceType::CPU);
+            k = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{num_patches, dim},
+                                         DeviceType::CPU);
+            v = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{num_patches, dim},
+                                         DeviceType::CPU);
             float* q_data = static_cast<float*>(q->data());
             float* k_data = static_cast<float*>(k->data());
             float* v_data = static_cast<float*>(v->data());
@@ -781,8 +782,8 @@ TensorPtr Qwen3VLViTEncoder::forward_vit_block(const TensorPtr& hidden, const Vi
     }
 
     // Self-attention
-    auto attn_out = ops::scaled_dot_product_attention_2d(q, k, v, num_patches, num_heads,
-                                                         head_dim, nullptr, false);
+    auto attn_out = ops::scaled_dot_product_attention_2d(q, k, v, num_patches, num_heads, head_dim,
+                                                         nullptr, false);
 
     // Output projection
     auto attn_proj = ops::matmul_transB(attn_out, lw.attn_out_weight, lw.attn_out_bias);
@@ -804,7 +805,7 @@ TensorPtr Qwen3VLViTEncoder::forward_vit_block(const TensorPtr& hidden, const Vi
 // ---- forward_deepstack ----
 
 TensorPtr Qwen3VLViTEncoder::forward_deepstack(const TensorPtr& hidden, int layer_idx,
-                                                 int num_patches, DeviceType dev) {
+                                               int num_patches, DeviceType dev) {
     // Dead code in the current forward pass (encode() runs the ViT blocks only),
     // and prepare_weights deliberately does not stage these -- 312 MB of FP32
     // for a 4B tower for features nobody consumes. Materialize on demand so the
@@ -857,15 +858,14 @@ TensorPtr Qwen3VLViTEncoder::forward_deepstack(const TensorPtr& hidden, int laye
         float* out_ptr = concat_data + idx * concat_dim;
         for (int dh = 0; dh < config_.spatial_merge_size; ++dh) {
             for (int dw = 0; dw < config_.spatial_merge_size; ++dw) {
-                int orig_idx =
-                    (gh * config_.spatial_merge_size + dh) * grid_size +
-                    (gw * config_.spatial_merge_size + dw);
+                int orig_idx = (gh * config_.spatial_merge_size + dh) * grid_size +
+                               (gw * config_.spatial_merge_size + dw);
                 const float* src = h_data + orig_idx * dim;
                 int offset = (dh * config_.spatial_merge_size + dw) * dim;
                 std::memcpy(out_ptr + offset, src, dim * sizeof(float));
             }
         }
-        });
+    });
 
     // LayerNorm + FC1 + GELU + FC2
     auto h = to_device(concat_tokens, dev);
@@ -884,7 +884,7 @@ TensorPtr Qwen3VLViTEncoder::forward_deepstack(const TensorPtr& hidden, int laye
 // This matches llama.cpp's: ggml_reshape_3d(embeddings, n_embd*4, n_pos/4, batch)
 
 TensorPtr Qwen3VLViTEncoder::project(const TensorPtr& hidden, int num_patches, int nx, int ny,
-                                      DeviceType dev) {
+                                     DeviceType dev) {
     int dim = config_.embedding_length;
     int merge_factor = config_.spatial_merge_size * config_.spatial_merge_size;  // 4
 
@@ -936,7 +936,7 @@ TensorPtr Qwen3VLViTEncoder::project(const TensorPtr& hidden, int num_patches, i
 // ---- encode ----
 
 std::vector<float> Qwen3VLViTEncoder::encode(const float* rgb_data, int width, int height,
-                                               int channels) {
+                                             int channels) {
     if (!initialized_) {
         LOG_ERROR("Qwen3VLViTEncoder: not initialized");
         return {};
@@ -950,7 +950,8 @@ std::vector<float> Qwen3VLViTEncoder::encode(const float* rgb_data, int width, i
 #ifdef USE_CUDA
     try {
         // Test CUDA availability with a small allocation
-        auto test = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1}, DeviceType::CUDA);
+        auto test =
+            std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1}, DeviceType::CUDA);
         (void)test;
         dev = DeviceType::CUDA;
     } catch (...) {
@@ -1012,10 +1013,10 @@ std::vector<float> Qwen3VLViTEncoder::encode(const float* rgb_data, int width, i
         int within = rem % 4;
         int x = block_x * 2 + (within / 2);
         int y = block_y * 2 + (within % 2);
-        positions[i * 4 + 0] = y;       // section 0: row/height
-        positions[i * 4 + 1] = x;       // section 1: column/width
-        positions[i * 4 + 2] = 0;       // section 2: unused
-        positions[i * 4 + 3] = 0;       // section 3: unused
+        positions[i * 4 + 0] = y;  // section 0: row/height
+        positions[i * 4 + 1] = x;  // section 1: column/width
+        positions[i * 4 + 2] = 0;  // section 2: unused
+        positions[i * 4 + 3] = 0;  // section 3: unused
     }
 
     // Move to CUDA for ViT blocks if available
@@ -1052,7 +1053,10 @@ std::vector<float> Qwen3VLViTEncoder::encode(const float* rgb_data, int width, i
             // DeepStack: collect side features at specific layers
             bool is_deepstack = false;
             for (int dl : config_.deepstack_layers) {
-                if (dl == i) { is_deepstack = true; break; }
+                if (dl == i) {
+                    is_deepstack = true;
+                    break;
+                }
             }
             // Note: deepstack features are computed but not returned in the
             // main encode() path. They would be used for layer-wise injection

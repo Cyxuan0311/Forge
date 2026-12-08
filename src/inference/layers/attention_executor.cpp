@@ -1,4 +1,3 @@
-#include "cpu/common/thread_pool.h"
 #include "forge/inference/layers/attention_executor.h"
 
 #include <cstdio>
@@ -8,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "cpu/common/thread_pool.h"
 #include "cpu/simd.h"
 #include "forge/attention_selector.h"
 #include "forge/cuda_kernels.h"
@@ -16,7 +16,6 @@
 #include "forge/operators.h"
 #include "forge/perf_profiler.h"
 
-
 namespace forge {
 
 namespace {
@@ -24,23 +23,23 @@ namespace {
 // IQ4_XS K + Q5_K V share the same activation in decode. Returns false when
 // the model does not match (bias, device, seq_len) so callers keep the generic
 // path unchanged.
-bool project_kv_fused(const TensorPtr& x, const TensorPtr& wk, const TensorPtr& wv,
-                      bool has_bias, const TensorPtr& bk, const TensorPtr& bv, DeviceType dev,
-                      int seq_len, TensorPtr& out_k, TensorPtr& out_v) {
+bool project_kv_fused(const TensorPtr& x, const TensorPtr& wk, const TensorPtr& wv, bool has_bias,
+                      const TensorPtr& bk, const TensorPtr& bv, DeviceType dev, int seq_len,
+                      TensorPtr& out_k, TensorPtr& out_v) {
     if (dev != DeviceType::CPU || seq_len != 1 || !x || x->device() != DeviceType::CPU || !wk ||
         !wv || wk->dtype() != DataType::IQ4_XS || wv->dtype() != DataType::Q5_K)
         return false;
-    if (has_bias && ((bk && bk->numel() > 0) || (bv && bv->numel() > 0))) return false;
-    if (std::getenv("FORGE_NO_FUSED_ATTN_KV")) return false;
+    if (has_bias && ((bk && bk->numel() > 0) || (bv && bv->numel() > 0)))
+        return false;
+    if (std::getenv("FORGE_NO_FUSED_ATTN_KV"))
+        return false;
 
     const int Nk = static_cast<int>(wk->shape()[0]);
     const int Nv = static_cast<int>(wv->shape()[0]);
     auto fused = ops::matmul_transB_fused_kv_iq4_xs_q5_k(x, wk, wv);
     const float* src = static_cast<const float*>(fused->data());
-    out_k = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, Nk},
-                                     DeviceType::CPU);
-    out_v = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, Nv},
-                                     DeviceType::CPU);
+    out_k = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, Nk}, DeviceType::CPU);
+    out_v = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, Nv}, DeviceType::CPU);
     std::memcpy(out_k->data(), src, static_cast<size_t>(Nk) * sizeof(float));
     std::memcpy(out_v->data(), src + Nk, static_cast<size_t>(Nv) * sizeof(float));
     return true;
@@ -76,8 +75,8 @@ AttentionExecutor::QKVResult AttentionExecutor::project_qkv(const TensorPtr& x,
         result.v = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, N_v},
                                             DeviceType::CUDA);
         cuda::launch_qkv_fused_q8_0(
-            static_cast<const float*>(x->data()), wq->data(), N_q, wk->data(), N_k, wv->data(),
-            N_v, static_cast<float*>(result.q->data()), static_cast<float*>(result.k->data()),
+            static_cast<const float*>(x->data()), wq->data(), N_q, wk->data(), N_k, wv->data(), N_v,
+            static_cast<float*>(result.q->data()), static_cast<float*>(result.k->data()),
             static_cast<float*>(result.v->data()), K_proj);
         if (bq && bq->numel() > 0)
             cuda::launch_add_bias(static_cast<const float*>(result.q->data()),
@@ -97,7 +96,7 @@ AttentionExecutor::QKVResult AttentionExecutor::project_qkv(const TensorPtr& x,
     }
     // CUDA Q4_0 fused path
     else if (dev == DeviceType::CUDA && seq_len == 1 && wq->dtype() == DataType::Q4_0 &&
-        wk->dtype() == DataType::Q4_0 && wv->dtype() == DataType::Q4_0) {
+             wk->dtype() == DataType::Q4_0 && wv->dtype() == DataType::Q4_0) {
 #ifdef USE_CUDA
         int K_proj = static_cast<int>(wq->shape()[1]);
         int N_q = static_cast<int>(wq->shape()[0]);
@@ -220,9 +219,12 @@ AttentionExecutor::QKVResult AttentionExecutor::project_qkv(const TensorPtr& x,
              !std::getenv("FORGE_NO_FUSED_QKV_Q8_0")) {
         int Nq = (int)wq->shape()[0], Nk = (int)wk->shape()[0], Nv = (int)wv->shape()[0];
         auto qkv = ops::matmul_transB_fused_qkv_q8_0(x, wq, wk, wv);
-        result.q = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, Nq}, DeviceType::CPU);
-        result.k = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, Nk}, DeviceType::CPU);
-        result.v = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, Nv}, DeviceType::CPU);
+        result.q =
+            std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, Nq}, DeviceType::CPU);
+        result.k =
+            std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, Nk}, DeviceType::CPU);
+        result.v =
+            std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, Nv}, DeviceType::CPU);
         const float* src = static_cast<const float*>(qkv->data());
         std::memcpy(result.q->data(), src, Nq * sizeof(float));
         std::memcpy(result.k->data(), src + Nq, Nk * sizeof(float));
@@ -230,17 +232,20 @@ AttentionExecutor::QKVResult AttentionExecutor::project_qkv(const TensorPtr& x,
         if (bq && bq->numel() > 0) {
             float* d = static_cast<float*>(result.q->data());
             const float* b = static_cast<const float*>(bq->data());
-            for (int i = 0; i < Nq; ++i) d[i] += b[i];
+            for (int i = 0; i < Nq; ++i)
+                d[i] += b[i];
         }
         if (bk && bk->numel() > 0) {
             float* d = static_cast<float*>(result.k->data());
             const float* b = static_cast<const float*>(bk->data());
-            for (int i = 0; i < Nk; ++i) d[i] += b[i];
+            for (int i = 0; i < Nk; ++i)
+                d[i] += b[i];
         }
         if (bv && bv->numel() > 0) {
             float* d = static_cast<float*>(result.v->data());
             const float* b = static_cast<const float*>(bv->data());
-            for (int i = 0; i < Nv; ++i) d[i] += b[i];
+            for (int i = 0; i < Nv; ++i)
+                d[i] += b[i];
         }
     }
     // CPU Q4_0 fused path
@@ -454,20 +459,19 @@ AttentionExecutor::QKVResult AttentionExecutor::project_qkv(const TensorPtr& x,
     }
     // CPU IQ2_XXS Q + output-gate fused decode: same activation, two weight
     // stacks, one thread region. K/V still use their normal projections.
-    else if (dev == DeviceType::CPU && seq_len == 1 && x->device() == DeviceType::CPU &&
-             wq && lw.attn_gate() && wq->dtype() == DataType::IQ2_XXS &&
-             lw.attn_gate()->dtype() == DataType::IQ2_XXS &&
-             !(has_bias && bq && bq->numel() > 0) &&
+    else if (dev == DeviceType::CPU && seq_len == 1 && x->device() == DeviceType::CPU && wq &&
+             lw.attn_gate() && wq->dtype() == DataType::IQ2_XXS &&
+             lw.attn_gate()->dtype() == DataType::IQ2_XXS && !(has_bias && bq && bq->numel() > 0) &&
              !std::getenv("FORGE_NO_FUSED_ATTN_Q_GATE")) {
         auto wg = lw.attn_gate();
         const int Nq = static_cast<int>(wq->shape()[0]);
         const int Ng = static_cast<int>(wg->shape()[0]);
         auto fused = ops::matmul_transB_fused_q_gate_iq2_xxs(x, wq, wg);
         const float* src = static_cast<const float*>(fused->data());
-        result.q = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, Nq},
-                                            DeviceType::CPU);
-        result.gate = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, Ng},
-                                               DeviceType::CPU);
+        result.q =
+            std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, Nq}, DeviceType::CPU);
+        result.gate =
+            std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, Ng}, DeviceType::CPU);
         std::memcpy(result.q->data(), src, static_cast<size_t>(Nq) * sizeof(float));
         std::memcpy(result.gate->data(), src + Nq, static_cast<size_t>(Ng) * sizeof(float));
         if (!project_kv_fused(x, wk, wv, has_bias, bk, bv, dev, seq_len, result.k, result.v)) {
@@ -492,35 +496,34 @@ AttentionExecutor::QKVResult AttentionExecutor::project_qkv(const TensorPtr& x,
 // point and whether FP8 row scales are used, so they are generated from a macro.
 // Non-CUDA builds fall back to materializing K/V and running the FP32 GQA SDPA.
 #ifdef USE_CUDA
-#define FORGE_QUANT_PREFILL_CASE(ENUM_PATH, DTYPE, LAUNCH_FN, SCALED)                          \
-    case ENUM_PATH: {                                                                          \
-        attn_out = std::make_shared<Tensor>(                                                    \
-            DataType::FP32, std::vector<int64_t>{seq_len, num_heads * head_dim},               \
-            DeviceType::CUDA);                                                                 \
-        {                                                                                      \
-            void* d_q_K = kv_cache_.d_q_key_cache(layer_idx);                                   \
-            void* d_q_V = kv_cache_.d_q_value_cache(layer_idx);                                 \
-            size_t q_row_size = KVCache::block_nbytes(DTYPE, num_kv_heads * head_dim);         \
-            const float* k_sc =                                                                \
-                (SCALED) ? static_cast<const float*>(kv_cache_.d_q_key_scale(layer_idx))       \
-                         : nullptr;                                                             \
-            const float* v_sc =                                                                \
-                (SCALED) ? static_cast<const float*>(kv_cache_.d_q_value_scale(layer_idx))     \
-                         : nullptr;                                                             \
-            cuda::LAUNCH_FN(static_cast<const float*>(q->data()), d_q_K, d_q_V,                \
-                            static_cast<float*>(attn_out->data()), seq_len, total_len,         \
-                            num_heads, num_kv_heads, head_dim, q_row_size, mask_data, causal,  \
-                            k_sc, v_sc, 0);                                                    \
-        }                                                                                      \
-        break;                                                                                 \
+#    define FORGE_QUANT_PREFILL_CASE(ENUM_PATH, DTYPE, LAUNCH_FN, SCALED)                          \
+    case ENUM_PATH: {                                                                              \
+        attn_out = std::make_shared<Tensor>(DataType::FP32,                                        \
+                                            std::vector<int64_t>{seq_len, num_heads * head_dim},   \
+                                            DeviceType::CUDA);                                     \
+        {                                                                                          \
+            void* d_q_K = kv_cache_.d_q_key_cache(layer_idx);                                      \
+            void* d_q_V = kv_cache_.d_q_value_cache(layer_idx);                                    \
+            size_t q_row_size = KVCache::block_nbytes(DTYPE, num_kv_heads * head_dim);             \
+            const float* k_sc =                                                                    \
+                (SCALED) ? static_cast<const float*>(kv_cache_.d_q_key_scale(layer_idx))           \
+                         : nullptr;                                                                \
+            const float* v_sc =                                                                    \
+                (SCALED) ? static_cast<const float*>(kv_cache_.d_q_value_scale(layer_idx))         \
+                         : nullptr;                                                                \
+            cuda::LAUNCH_FN(static_cast<const float*>(q->data()), d_q_K, d_q_V,                    \
+                            static_cast<float*>(attn_out->data()), seq_len, total_len, num_heads,  \
+                            num_kv_heads, head_dim, q_row_size, mask_data, causal, k_sc, v_sc, 0); \
+        }                                                                                          \
+        break;                                                                                     \
     }
 #else
-#define FORGE_QUANT_PREFILL_CASE(ENUM_PATH, DTYPE, LAUNCH_FN, SCALED)                          \
-    case ENUM_PATH: {                                                                          \
-        attn_out = ops::scaled_dot_product_attention_2d_gqa(                                   \
-            q, kv_cache_.get_key_filled(layer_idx), kv_cache_.get_value_filled(layer_idx),     \
-            seq_len, total_len, num_heads, num_kv_heads, head_dim, mask, true);                \
-        break;                                                                                 \
+#    define FORGE_QUANT_PREFILL_CASE(ENUM_PATH, DTYPE, LAUNCH_FN, SCALED)                  \
+    case ENUM_PATH: {                                                                      \
+        attn_out = ops::scaled_dot_product_attention_2d_gqa(                               \
+            q, kv_cache_.get_key_filled(layer_idx), kv_cache_.get_value_filled(layer_idx), \
+            seq_len, total_len, num_heads, num_kv_heads, head_dim, mask, true);            \
+        break;                                                                             \
     }
 #endif
 
@@ -528,53 +531,51 @@ AttentionExecutor::QKVResult AttentionExecutor::project_qkv(const TensorPtr& x,
 // Asymmetric K/V: the two sides have different block geometries, so both the row
 // strides and the per-head byte offsets differ. Passing one row size here (as the
 // monomorphic macro does) is what made this configuration unservable.
-#define FORGE_PAGED_MIXED_PREFILL_CASE(ENUM_PATH, DK, DV, LAUNCH_FN)                           \
-    case ENUM_PATH: {                                                                          \
-        attn_out = std::make_shared<Tensor>(                                                    \
-            DataType::FP32, std::vector<int64_t>{seq_len, num_heads * head_dim},               \
-            DeviceType::CUDA);                                                                 \
-        {                                                                                      \
-            const int32_t* d_page_ids = paged_tables(layer_idx, seq_id);                       \
-            const size_t k_row_size =                                                          \
-                KVCache::block_nbytes(DK, num_kv_heads * head_dim);                            \
-            const size_t v_row_size =                                                          \
-                KVCache::block_nbytes(DV, num_kv_heads * head_dim);                            \
-            cuda::LAUNCH_FN(                                                                  \
-                static_cast<const float*>(q->data()), storage_->d_key_page_ptrs(layer_idx),      \
-                storage_->d_value_page_ptrs(layer_idx), d_page_ids,                            \
-                static_cast<float*>(attn_out->data()), seq_len, total_len, num_heads,           \
-                num_kv_heads, head_dim, storage_->page_size(), k_row_size, v_row_size,          \
-                mask_data, causal, nullptr, nullptr, 0, ring_pages);                             \
-        }                                                                                      \
-        break;                                                                                 \
+#    define FORGE_PAGED_MIXED_PREFILL_CASE(ENUM_PATH, DK, DV, LAUNCH_FN)                           \
+    case ENUM_PATH: {                                                                              \
+        attn_out = std::make_shared<Tensor>(DataType::FP32,                                        \
+                                            std::vector<int64_t>{seq_len, num_heads * head_dim},   \
+                                            DeviceType::CUDA);                                     \
+        {                                                                                          \
+            const int32_t* d_page_ids = paged_tables(layer_idx, seq_id);                           \
+            const size_t k_row_size = KVCache::block_nbytes(DK, num_kv_heads * head_dim);          \
+            const size_t v_row_size = KVCache::block_nbytes(DV, num_kv_heads * head_dim);          \
+            cuda::LAUNCH_FN(static_cast<const float*>(q->data()),                                  \
+                            storage_->d_key_page_ptrs(layer_idx),                                  \
+                            storage_->d_value_page_ptrs(layer_idx), d_page_ids,                    \
+                            static_cast<float*>(attn_out->data()), seq_len, total_len, num_heads,  \
+                            num_kv_heads, head_dim, storage_->page_size(), k_row_size, v_row_size, \
+                            mask_data, causal, nullptr, nullptr, 0, ring_pages);                   \
+        }                                                                                          \
+        break;                                                                                     \
     }
 
-#define FORGE_PAGED_PREFILL_CASE(ENUM_PATH, DTYPE, LAUNCH_FN)                                  \
-    case ENUM_PATH: {                                                                          \
-        attn_out = std::make_shared<Tensor>(                                                    \
-            DataType::FP32, std::vector<int64_t>{seq_len, num_heads * head_dim},               \
-            DeviceType::CUDA);                                                                 \
-        {                                                                                      \
-            const int32_t* d_page_ids = paged_tables(layer_idx, seq_id);                       \
-            size_t q_row_size = KVCache::block_nbytes(DTYPE, num_kv_heads * head_dim);         \
-            cuda::LAUNCH_FN(static_cast<const float*>(q->data()),                              \
-                            storage_->d_key_page_ptrs(layer_idx),                              \
-                            storage_->d_value_page_ptrs(layer_idx), d_page_ids,                \
-                            static_cast<float*>(attn_out->data()), seq_len, total_len,         \
-                            num_heads, num_kv_heads, head_dim, storage_->page_size(),          \
-                            q_row_size, mask_data, causal, nullptr, nullptr, 0, ring_pages);    \
-        }                                                                                      \
-        break;                                                                                 \
+#    define FORGE_PAGED_PREFILL_CASE(ENUM_PATH, DTYPE, LAUNCH_FN)                                 \
+    case ENUM_PATH: {                                                                             \
+        attn_out = std::make_shared<Tensor>(DataType::FP32,                                       \
+                                            std::vector<int64_t>{seq_len, num_heads * head_dim},  \
+                                            DeviceType::CUDA);                                    \
+        {                                                                                         \
+            const int32_t* d_page_ids = paged_tables(layer_idx, seq_id);                          \
+            size_t q_row_size = KVCache::block_nbytes(DTYPE, num_kv_heads * head_dim);            \
+            cuda::LAUNCH_FN(static_cast<const float*>(q->data()),                                 \
+                            storage_->d_key_page_ptrs(layer_idx),                                 \
+                            storage_->d_value_page_ptrs(layer_idx), d_page_ids,                   \
+                            static_cast<float*>(attn_out->data()), seq_len, total_len, num_heads, \
+                            num_kv_heads, head_dim, storage_->page_size(), q_row_size, mask_data, \
+                            causal, nullptr, nullptr, 0, ring_pages);                             \
+        }                                                                                         \
+        break;                                                                                    \
     }
 #else
-#define FORGE_PAGED_PREFILL_CASE(ENUM_PATH, DTYPE, LAUNCH_FN)                                  \
-    case ENUM_PATH: {                                                                          \
-        TensorPtr k_paged, v_paged;                                                            \
-        get_kv_on_device(k_paged, v_paged);                                                    \
-        attn_out = ops::scaled_dot_product_attention_2d_gqa(                                   \
-            q, k_paged, v_paged, seq_len, total_len, num_heads, num_kv_heads, head_dim, mask,  \
-            true);                                                                             \
-        break;                                                                                 \
+#    define FORGE_PAGED_PREFILL_CASE(ENUM_PATH, DTYPE, LAUNCH_FN)                               \
+    case ENUM_PATH: {                                                                           \
+        TensorPtr k_paged, v_paged;                                                             \
+        get_kv_on_device(k_paged, v_paged);                                                     \
+        attn_out = ops::scaled_dot_product_attention_2d_gqa(q, k_paged, v_paged, seq_len,       \
+                                                            total_len, num_heads, num_kv_heads, \
+                                                            head_dim, mask, true);              \
+        break;                                                                                  \
     }
 #endif
 
@@ -646,22 +647,22 @@ TensorPtr AttentionExecutor::attend(const TensorPtr& q, const ModelConfig& cfg, 
                 // f16->fp32 conversion is cheap enough that full-window
                 // materialization was never the bottleneck. On a miss the
                 // legacy materialization path runs unchanged.
-                if (!k_out && dev == DeviceType::CPU &&
-                    storage_->device() == DeviceType::CPU) {
+                if (!k_out && dev == DeviceType::CPU && storage_->device() == DeviceType::CPU) {
                     TensorPtr mk, mv;
                     if (storage_->read_window_host(layer_idx, seq_id, &mk, &mv)) {
                         k_out = mk;
                         v_out = mv;
                     }
                 }
-                if (!k_out) k_out = storage_->read_key_seq(layer_idx, seq_id);
-                if (!k_out || !v_out) v_out = storage_->read_value_seq(layer_idx, seq_id);
+                if (!k_out)
+                    k_out = storage_->read_key_seq(layer_idx, seq_id);
+                if (!k_out || !v_out)
+                    v_out = storage_->read_value_seq(layer_idx, seq_id);
                 // CUDA-backed pool: rows are only reachable through the page
                 // table (read_key* return null by design). Materialized paths
                 // that still end up here (attention sinks / FP32 softmax,
                 // flint prefill) gather the sequence window on device.
-                if (!k_out && dev == DeviceType::CUDA &&
-                    storage_->device() == DeviceType::CUDA) {
+                if (!k_out && dev == DeviceType::CUDA && storage_->device() == DeviceType::CUDA) {
                     TensorPtr mk, mv;
                     if (storage_->read_window_device(layer_idx, seq_id, &mk, &mv)) {
                         k_out = mk;
@@ -681,7 +682,8 @@ TensorPtr AttentionExecutor::attend(const TensorPtr& q, const ModelConfig& cfg, 
                 storage_->device() == DeviceType::CUDA) {
                 throw std::runtime_error(
                     "paged CUDA storage cannot materialize K/V for this attention path "
-                    "(layer=" + std::to_string(layer_idx) + ", seq=" + std::to_string(seq_id) +
+                    "(layer=" +
+                    std::to_string(layer_idx) + ", seq=" + std::to_string(seq_id) +
                     ", seq_len=" + std::to_string(seq_len) + ")");
             }
         } else {
@@ -720,52 +722,54 @@ TensorPtr AttentionExecutor::attend(const TensorPtr& q, const ModelConfig& cfg, 
                 v_cuda->copy_from(*v_out);
                 v_out = v_cuda;
             } else {
-            // Persistent per-layer device mirror: append only the rows filled
-            // since the previous step instead of re-uploading the whole window
-            // every layer every step. Grows amortized (capacity doubles) and is
-            // invalidated when the write generation changes (reset/rewind).
-            const uint64_t ep = kv_cache_.write_epoch();
-            if (!mirror_epoch_init_ || ep != mirror_epoch_) {
-                // reset() or a rewinding write: every mirrored row is suspect.
-                for (auto& mm : cpu_mirror_) {
-                    mm.k_filled = 0;
-                    mm.v_filled = 0;
+                // Persistent per-layer device mirror: append only the rows filled
+                // since the previous step instead of re-uploading the whole window
+                // every layer every step. Grows amortized (capacity doubles) and is
+                // invalidated when the write generation changes (reset/rewind).
+                const uint64_t ep = kv_cache_.write_epoch();
+                if (!mirror_epoch_init_ || ep != mirror_epoch_) {
+                    // reset() or a rewinding write: every mirrored row is suspect.
+                    for (auto& mm : cpu_mirror_) {
+                        mm.k_filled = 0;
+                        mm.v_filled = 0;
+                    }
+                    mirror_epoch_ = ep;
+                    mirror_epoch_init_ = true;
                 }
-                mirror_epoch_ = ep;
-                mirror_epoch_init_ = true;
-            }
-            if (static_cast<int>(cpu_mirror_.size()) <= layer_idx) {
-                cpu_mirror_.resize(layer_idx + 1);
-            }
-            ContigCpuMirror& m = cpu_mirror_[layer_idx];
-            auto mirror = [&](const TensorPtr& src, TensorPtr& cached, int& cached_filled) {
-                const int64_t rows = src->shape()[0];
-                const int64_t kvd = src->shape()[1];
-                if (rows < cached_filled) cached_filled = 0;  // cache reset/rewind
-                if (!cached || cached->shape()[0] < rows || cached->shape()[1] != kvd) {
-                    int64_t cap = cached ? cached->shape()[0] * 2 : 0;
-                    if (cap < rows) cap = rows;
-                    if (cap < 64) cap = 64;
-                    cached = std::make_shared<Tensor>(DataType::FP32,
-                                                      std::vector<int64_t>{cap, kvd},
-                                                      DeviceType::CUDA);
-                    cached_filled = 0;  // fresh allocation: re-upload from row 0
+                if (static_cast<int>(cpu_mirror_.size()) <= layer_idx) {
+                    cpu_mirror_.resize(layer_idx + 1);
                 }
-                if (rows > cached_filled) {
+                ContigCpuMirror& m = cpu_mirror_[layer_idx];
+                auto mirror = [&](const TensorPtr& src, TensorPtr& cached, int& cached_filled) {
+                    const int64_t rows = src->shape()[0];
+                    const int64_t kvd = src->shape()[1];
+                    if (rows < cached_filled)
+                        cached_filled = 0;  // cache reset/rewind
+                    if (!cached || cached->shape()[0] < rows || cached->shape()[1] != kvd) {
+                        int64_t cap = cached ? cached->shape()[0] * 2 : 0;
+                        if (cap < rows)
+                            cap = rows;
+                        if (cap < 64)
+                            cap = 64;
+                        cached = std::make_shared<Tensor>(
+                            DataType::FP32, std::vector<int64_t>{cap, kvd}, DeviceType::CUDA);
+                        cached_filled = 0;  // fresh allocation: re-upload from row 0
+                    }
+                    if (rows > cached_filled) {
 #ifdef USE_CUDA
-                    const size_t off = static_cast<size_t>(cached_filled) * kvd;
-                    const size_t bytes =
-                        static_cast<size_t>(rows - cached_filled) * kvd * sizeof(float);
-                    cudaMemcpyAsync(static_cast<float*>(cached->data()) + off,
-                                    static_cast<const float*>(src->data()) + off, bytes,
-                                    cudaMemcpyHostToDevice, stream);
+                        const size_t off = static_cast<size_t>(cached_filled) * kvd;
+                        const size_t bytes =
+                            static_cast<size_t>(rows - cached_filled) * kvd * sizeof(float);
+                        cudaMemcpyAsync(static_cast<float*>(cached->data()) + off,
+                                        static_cast<const float*>(src->data()) + off, bytes,
+                                        cudaMemcpyHostToDevice, stream);
 #endif
-                    cached_filled = static_cast<int>(rows);
-                }
-                return std::make_shared<Tensor>(cached->slice(0, 0, rows));
-            };
-            k_out = mirror(k_out, m.k, m.k_filled);
-            v_out = mirror(v_out, m.v, m.v_filled);
+                        cached_filled = static_cast<int>(rows);
+                    }
+                    return std::make_shared<Tensor>(cached->slice(0, 0, rows));
+                };
+                k_out = mirror(k_out, m.k, m.k_filled);
+                v_out = mirror(v_out, m.v, m.v_filled);
             }
         }
     };
@@ -788,24 +792,22 @@ TensorPtr AttentionExecutor::attend(const TensorPtr& q, const ModelConfig& cfg, 
     TensorPtr sinks_on_dev;
     if (sinks && sinks->numel() > 0) {
         if (sinks->dtype() != DataType::FP32) {
-            throw std::runtime_error(
-                "AttentionExecutor::attend: sinks must be FP32 (got " +
-                dtype_name(sinks->dtype()) + ")");
+            throw std::runtime_error("AttentionExecutor::attend: sinks must be FP32 (got " +
+                                     dtype_name(sinks->dtype()) + ")");
         }
         if (sinks->numel() != (size_t)num_heads) {
-            throw std::runtime_error(
-                "AttentionExecutor::attend: sinks size (" + std::to_string(sinks->numel()) +
-                ") must equal num_heads (" + std::to_string(num_heads) + ")");
+            throw std::runtime_error("AttentionExecutor::attend: sinks size (" +
+                                     std::to_string(sinks->numel()) + ") must equal num_heads (" +
+                                     std::to_string(num_heads) + ")");
         }
         if (dev == DeviceType::CUDA && sinks->device() == DeviceType::CPU) {
             sinks_on_dev =
                 std::make_shared<Tensor>(DataType::FP32, sinks->shape(), DeviceType::CUDA);
             sinks_on_dev->copy_from(*sinks);
         } else if (sinks->device() != dev) {
-            throw std::runtime_error(
-                "AttentionExecutor::attend: sinks device mismatch (sinks=" +
-                std::to_string(int(sinks->device())) + ", attention dev=" +
-                std::to_string(int(dev)) + ")");
+            throw std::runtime_error("AttentionExecutor::attend: sinks device mismatch (sinks=" +
+                                     std::to_string(int(sinks->device())) +
+                                     ", attention dev=" + std::to_string(int(dev)) + ")");
         } else {
             sinks_on_dev = sinks;
         }
@@ -912,13 +914,12 @@ TensorPtr AttentionExecutor::attend(const TensorPtr& q, const ModelConfig& cfg, 
     if (problem.seq_len == 1 && getenv("FORGE_ATTN_DEBUG")) {
         static int nprint = 0;
         if (nprint++ < 8) {
-            std::fprintf(stderr, "[attn] layer=%d seq_len=%d kv_k=%s kv_v=%s "
-                                 "quantized=%d paged=%d -> %s\n",
-                         layer_idx, problem.seq_len,
-                         kv_cache_dtype_name(problem.kv_type_k),
-                         kv_cache_dtype_name(problem.kv_type_v),
-                         problem.has_quantized_kv ? 1 : 0, problem.paged ? 1 : 0,
-                         attention_path_name(path));
+            std::fprintf(stderr,
+                         "[attn] layer=%d seq_len=%d kv_k=%s kv_v=%s "
+                         "quantized=%d paged=%d -> %s\n",
+                         layer_idx, problem.seq_len, kv_cache_dtype_name(problem.kv_type_k),
+                         kv_cache_dtype_name(problem.kv_type_v), problem.has_quantized_kv ? 1 : 0,
+                         problem.paged ? 1 : 0, attention_path_name(path));
         }
     }
 
@@ -981,8 +982,7 @@ TensorPtr AttentionExecutor::attend(const TensorPtr& q, const ModelConfig& cfg, 
         cuda::launch_flash_attention_gqa_vectorized(
             static_cast<const float*>(q->data()), static_cast<const float*>(k_sliced->data()),
             static_cast<const float*>(v_sliced->data()), static_cast<float*>(attn_out->data()),
-            seq_len, total_len, num_heads, num_kv_heads, head_dim, mask_data, causal, 0,
-            sink_data);
+            seq_len, total_len, num_heads, num_kv_heads, head_dim, mask_data, causal, 0, sink_data);
 #else
         attn_out = ops::scaled_dot_product_attention_2d_gqa(q, k_sliced, v_sliced, seq_len,
                                                             total_len, num_heads, num_kv_heads,
@@ -990,26 +990,26 @@ TensorPtr AttentionExecutor::attend(const TensorPtr& q, const ModelConfig& cfg, 
 #endif
         break;
     }
-    // ---- Phase 2-B: fused quantized prefill (KV stays quantized) ----
-    FORGE_QUANT_PREFILL_CASE(AttentionPath::CUDA_FUSED_Q4_0_PREFILL, KVCacheDType::Q4_0,
-                             launch_fused_flash_attention_gqa_prefill_q4_0, false)
-    FORGE_QUANT_PREFILL_CASE(AttentionPath::CUDA_FUSED_F16_PREFILL, KVCacheDType::F16,
-                             launch_fused_flash_attention_gqa_prefill_f16, false)
-    FORGE_QUANT_PREFILL_CASE(AttentionPath::CUDA_FUSED_Q8_0_PREFILL, KVCacheDType::Q8_0,
-                             launch_fused_flash_attention_gqa_prefill_q8_0, false)
-    FORGE_QUANT_PREFILL_CASE(AttentionPath::CUDA_FUSED_FP8_E4M3_PREFILL, KVCacheDType::FP8_E4M3,
-                             launch_fused_flash_attention_gqa_prefill_fp8_e4m3, true)
-    FORGE_QUANT_PREFILL_CASE(AttentionPath::CUDA_FUSED_FP8_E5M2_PREFILL, KVCacheDType::FP8_E5M2,
-                             launch_fused_flash_attention_gqa_prefill_fp8_e5m2, true)
+        // ---- Phase 2-B: fused quantized prefill (KV stays quantized) ----
+        FORGE_QUANT_PREFILL_CASE(AttentionPath::CUDA_FUSED_Q4_0_PREFILL, KVCacheDType::Q4_0,
+                                 launch_fused_flash_attention_gqa_prefill_q4_0, false)
+        FORGE_QUANT_PREFILL_CASE(AttentionPath::CUDA_FUSED_F16_PREFILL, KVCacheDType::F16,
+                                 launch_fused_flash_attention_gqa_prefill_f16, false)
+        FORGE_QUANT_PREFILL_CASE(AttentionPath::CUDA_FUSED_Q8_0_PREFILL, KVCacheDType::Q8_0,
+                                 launch_fused_flash_attention_gqa_prefill_q8_0, false)
+        FORGE_QUANT_PREFILL_CASE(AttentionPath::CUDA_FUSED_FP8_E4M3_PREFILL, KVCacheDType::FP8_E4M3,
+                                 launch_fused_flash_attention_gqa_prefill_fp8_e4m3, true)
+        FORGE_QUANT_PREFILL_CASE(AttentionPath::CUDA_FUSED_FP8_E5M2_PREFILL, KVCacheDType::FP8_E5M2,
+                                 launch_fused_flash_attention_gqa_prefill_fp8_e5m2, true)
 
-    // ---- Phase 2-B: paged quantized prefill (rows via the page table) ----
-    FORGE_PAGED_PREFILL_CASE(AttentionPath::CUDA_PAGED_FP32_PREFILL, KVCacheDType::FP32,
-                             launch_paged_flash_attention_gqa_prefill_fp32)
-    FORGE_PAGED_PREFILL_CASE(AttentionPath::CUDA_PAGED_Q4_0_PREFILL, KVCacheDType::Q4_0,
-                             launch_paged_flash_attention_gqa_prefill_q4_0)
-    // Asymmetric K/V prefill. One case, dispatching on the dtype pair inside:
-    // six FORGE_PAGED_MIXED_PREFILL_CASE invocations would be six `case` labels
-    // on the same enumerator, which does not compile.
+        // ---- Phase 2-B: paged quantized prefill (rows via the page table) ----
+        FORGE_PAGED_PREFILL_CASE(AttentionPath::CUDA_PAGED_FP32_PREFILL, KVCacheDType::FP32,
+                                 launch_paged_flash_attention_gqa_prefill_fp32)
+        FORGE_PAGED_PREFILL_CASE(AttentionPath::CUDA_PAGED_Q4_0_PREFILL, KVCacheDType::Q4_0,
+                                 launch_paged_flash_attention_gqa_prefill_q4_0)
+        // Asymmetric K/V prefill. One case, dispatching on the dtype pair inside:
+        // six FORGE_PAGED_MIXED_PREFILL_CASE invocations would be six `case` labels
+        // on the same enumerator, which does not compile.
 #ifdef USE_CUDA
     case AttentionPath::CUDA_PAGED_MIXED_PREFILL: {
         attn_out = std::make_shared<Tensor>(
@@ -1025,8 +1025,8 @@ TensorPtr AttentionExecutor::attend(const TensorPtr& q, const ModelConfig& cfg, 
                 fn(static_cast<const float*>(q->data()), storage_->d_key_page_ptrs(layer_idx),
                    storage_->d_value_page_ptrs(layer_idx), d_page_ids,
                    static_cast<float*>(attn_out->data()), seq_len, total_len, num_heads,
-                   num_kv_heads, head_dim, storage_->page_size(), k_row_size, v_row_size,
-                   mask_data, causal, nullptr, nullptr, 0, ring_pages);
+                   num_kv_heads, head_dim, storage_->page_size(), k_row_size, v_row_size, mask_data,
+                   causal, nullptr, nullptr, 0, ring_pages);
             };
             if (tk == KVCacheDType::Q8_0 && tv == KVCacheDType::Q4_0)
                 run(cuda::launch_paged_flash_attention_gqa_prefill_q8_0_q4_0);
@@ -1053,20 +1053,20 @@ TensorPtr AttentionExecutor::attend(const TensorPtr& q, const ModelConfig& cfg, 
     case AttentionPath::CUDA_PAGED_MIXED_PREFILL: {
         TensorPtr k_paged, v_paged;
         get_kv_on_device(k_paged, v_paged);
-        attn_out = ops::scaled_dot_product_attention_2d_gqa(
-            q, k_paged, v_paged, seq_len, total_len, num_heads, num_kv_heads, head_dim, mask,
-            causal);
+        attn_out = ops::scaled_dot_product_attention_2d_gqa(q, k_paged, v_paged, seq_len, total_len,
+                                                            num_heads, num_kv_heads, head_dim, mask,
+                                                            causal);
         break;
     }
 #endif
-    FORGE_PAGED_PREFILL_CASE(AttentionPath::CUDA_PAGED_F16_PREFILL, KVCacheDType::F16,
-                             launch_paged_flash_attention_gqa_prefill_f16)
-    FORGE_PAGED_PREFILL_CASE(AttentionPath::CUDA_PAGED_Q8_0_PREFILL, KVCacheDType::Q8_0,
-                             launch_paged_flash_attention_gqa_prefill_q8_0)
-    FORGE_PAGED_PREFILL_CASE(AttentionPath::CUDA_PAGED_FP8_E4M3_PREFILL, KVCacheDType::FP8_E4M3,
-                             launch_paged_flash_attention_gqa_prefill_fp8_e4m3)
-    FORGE_PAGED_PREFILL_CASE(AttentionPath::CUDA_PAGED_FP8_E5M2_PREFILL, KVCacheDType::FP8_E5M2,
-                             launch_paged_flash_attention_gqa_prefill_fp8_e5m2)
+        FORGE_PAGED_PREFILL_CASE(AttentionPath::CUDA_PAGED_F16_PREFILL, KVCacheDType::F16,
+                                 launch_paged_flash_attention_gqa_prefill_f16)
+        FORGE_PAGED_PREFILL_CASE(AttentionPath::CUDA_PAGED_Q8_0_PREFILL, KVCacheDType::Q8_0,
+                                 launch_paged_flash_attention_gqa_prefill_q8_0)
+        FORGE_PAGED_PREFILL_CASE(AttentionPath::CUDA_PAGED_FP8_E4M3_PREFILL, KVCacheDType::FP8_E4M3,
+                                 launch_paged_flash_attention_gqa_prefill_fp8_e4m3)
+        FORGE_PAGED_PREFILL_CASE(AttentionPath::CUDA_PAGED_FP8_E5M2_PREFILL, KVCacheDType::FP8_E5M2,
+                                 launch_paged_flash_attention_gqa_prefill_fp8_e5m2)
 
     case AttentionPath::CUDA_FP32_DECODE: {
         TensorPtr k_sliced, v_sliced;
@@ -1081,8 +1081,7 @@ TensorPtr AttentionExecutor::attend(const TensorPtr& q, const ModelConfig& cfg, 
                         v_sliced->dtype());
         // 6-C-1: FP8 has no attention kernel on this path -- reject before the
         // float* reads (FP8 Q falls through the selector like BF16 did).
-        require_no_fp8("AttentionExecutor::CUDA_FP32_DECODE/q", OpType::FLASH_ATTN_GQA,
-                       q->dtype());
+        require_no_fp8("AttentionExecutor::CUDA_FP32_DECODE/q", OpType::FLASH_ATTN_GQA, q->dtype());
         require_no_fp8("AttentionExecutor::CUDA_FP32_DECODE/k", OpType::FLASH_ATTN_GQA,
                        k_sliced->dtype());
         require_no_fp8("AttentionExecutor::CUDA_FP32_DECODE/v", OpType::FLASH_ATTN_GQA,
@@ -1093,8 +1092,7 @@ TensorPtr AttentionExecutor::attend(const TensorPtr& q, const ModelConfig& cfg, 
         cuda::launch_flash_attention_gqa_decode(
             static_cast<const float*>(q->data()), static_cast<const float*>(k_sliced->data()),
             static_cast<const float*>(v_sliced->data()), static_cast<float*>(attn_out->data()),
-            total_len, num_heads, num_kv_heads, head_dim, mask_row, 0,
-            nullptr, sink_data);
+            total_len, num_heads, num_kv_heads, head_dim, mask_row, 0, nullptr, sink_data);
 #else
         attn_out = ops::scaled_dot_product_attention_2d_gqa(q, k_sliced, v_sliced, seq_len,
                                                             total_len, num_heads, num_kv_heads,
@@ -1398,10 +1396,14 @@ TensorPtr AttentionExecutor::attend(const TensorPtr& q, const ModelConfig& cfg, 
             const size_t v_row_size = KVCache::block_nbytes(kv_cfg.type_v, kv_dim);
             const auto fmt = [](KVCacheDType d) {
                 switch (d) {
-                case KVCacheDType::Q8_0: return 0;
-                case KVCacheDType::Q4_0: return 1;
-                case KVCacheDType::F16:  return 2;
-                default: return -1;
+                case KVCacheDType::Q8_0:
+                    return 0;
+                case KVCacheDType::Q4_0:
+                    return 1;
+                case KVCacheDType::F16:
+                    return 2;
+                default:
+                    return -1;
                 }
             };
             const bool ok = cuda::launch_fused_flash_attention_gqa_decode_mixed(
@@ -1414,8 +1416,8 @@ TensorPtr AttentionExecutor::attend(const TensorPtr& q, const ModelConfig& cfg, 
                 throw std::runtime_error(
                     std::string("fused mixed-dtype attention: launcher refused the requested "
                                 "combination (K=") +
-                    kv_cache_dtype_name(kv_cfg.type_k) + ", V=" +
-                    kv_cache_dtype_name(kv_cfg.type_v) +
+                    kv_cache_dtype_name(kv_cfg.type_k) +
+                    ", V=" + kv_cache_dtype_name(kv_cfg.type_v) +
                     ", head_dim=" + std::to_string(head_dim) + ")");
             }
         }
@@ -1495,18 +1497,22 @@ TensorPtr AttentionExecutor::attend(const TensorPtr& q, const ModelConfig& cfg, 
             const size_t v_row_size = KVCache::block_nbytes(tv, num_kv_heads * head_dim);
             const auto fmt = [](KVCacheDType d) {
                 switch (d) {
-                case KVCacheDType::Q8_0: return 0;
-                case KVCacheDType::Q4_0: return 1;
-                case KVCacheDType::F16:  return 2;
-                default: return -1;
+                case KVCacheDType::Q8_0:
+                    return 0;
+                case KVCacheDType::Q4_0:
+                    return 1;
+                case KVCacheDType::F16:
+                    return 2;
+                default:
+                    return -1;
                 }
             };
             const bool ok = cuda::launch_paged_flash_attention_gqa_decode_mixed(
                 static_cast<const float*>(q->data()), storage_->d_key_page_ptrs(layer_idx),
                 storage_->d_value_page_ptrs(layer_idx), d_page_ids,
-                static_cast<float*>(attn_out->data()), total_len, num_heads, num_kv_heads,
-                head_dim, storage_->page_size(), k_row_size, v_row_size, fmt(tk), fmt(tv),
-                mask_row, 0, ring_pages);
+                static_cast<float*>(attn_out->data()), total_len, num_heads, num_kv_heads, head_dim,
+                storage_->page_size(), k_row_size, v_row_size, fmt(tk), fmt(tv), mask_row, 0,
+                ring_pages);
             // The selector gated on coverage, so false here means the two
             // disagree. Fail loudly rather than emit an uninitialised output.
             if (!ok) {

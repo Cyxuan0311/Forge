@@ -7,7 +7,7 @@
 // fallback in arch/generic/kernels.h is used instead.
 
 #ifdef USE_NEON
-#include <arm_neon.h>
+#    include <arm_neon.h>
 #endif
 #include <cmath>
 
@@ -28,9 +28,9 @@ static inline void add_f32_vec(const float* a, const float* b, float* out, int n
         float32x4_t b1 = vld1q_f32(b + i + 4);
         float32x4_t b2 = vld1q_f32(b + i + 8);
         float32x4_t b3 = vld1q_f32(b + i + 12);
-        vst1q_f32(out + i,      vaddq_f32(a0, b0));
-        vst1q_f32(out + i + 4,  vaddq_f32(a1, b1));
-        vst1q_f32(out + i + 8,  vaddq_f32(a2, b2));
+        vst1q_f32(out + i, vaddq_f32(a0, b0));
+        vst1q_f32(out + i + 4, vaddq_f32(a1, b1));
+        vst1q_f32(out + i + 8, vaddq_f32(a2, b2));
         vst1q_f32(out + i + 12, vaddq_f32(a3, b3));
     }
     for (; i + 3 < n; i += 4) {
@@ -55,9 +55,9 @@ static inline void mul_f32_vec(const float* a, const float* b, float* out, int n
         float32x4_t b1 = vld1q_f32(b + i + 4);
         float32x4_t b2 = vld1q_f32(b + i + 8);
         float32x4_t b3 = vld1q_f32(b + i + 12);
-        vst1q_f32(out + i,      vmulq_f32(a0, b0));
-        vst1q_f32(out + i + 4,  vmulq_f32(a1, b1));
-        vst1q_f32(out + i + 8,  vmulq_f32(a2, b2));
+        vst1q_f32(out + i, vmulq_f32(a0, b0));
+        vst1q_f32(out + i + 4, vmulq_f32(a1, b1));
+        vst1q_f32(out + i + 8, vmulq_f32(a2, b2));
         vst1q_f32(out + i + 12, vmulq_f32(a3, b3));
     }
     for (; i + 3 < n; i += 4) {
@@ -75,13 +75,13 @@ static inline void mul_f32_vec(const float* a, const float* b, float* out, int n
 // Uses 6th-order polynomial for 2^f, f in [0,1).
 // Max relative error < 1e-6 for |x| <= 20. Matches the x86 AVX2 Cephes path.
 static inline float32x4_t cephes_exp_f32_neon(float32x4_t x) {
-    const float log2e     = 1.4426950408889634f;
-    const float c1        = 0.6931471805599453f;
-    const float c2        = 0.2402265069591007f;
-    const float c3        = 0.05549525927235975f;
-    const float c4        = 0.009608917886916534f;
-    const float c5        = 0.001333355814681543f;
-    const float c6        = 0.0001540353039338152f;
+    const float log2e = 1.4426950408889634f;
+    const float c1 = 0.6931471805599453f;
+    const float c2 = 0.2402265069591007f;
+    const float c3 = 0.05549525927235975f;
+    const float c4 = 0.009608917886916534f;
+    const float c5 = 0.001333355814681543f;
+    const float c6 = 0.0001540353039338152f;
 
     float32x4_t xl = vmulq_f32(x, vdupq_n_f32(log2e));
     // floor(xl) via: trunc + adjust for negative non-integers
@@ -89,7 +89,7 @@ static inline float32x4_t cephes_exp_f32_neon(float32x4_t x) {
     float32x4_t nf = vcvtq_f32_s32(n);
     uint32x4_t lt_mask = vcltq_f32(xl, nf);
     n = vsubq_s32(n, vreinterpretq_s32_u32(vandq_u32(lt_mask, vdupq_n_u32(1))));
-    float32x4_t f = vsubq_f32(xl, vcvtq_f32_s32(n));   // f in [0, 1)
+    float32x4_t f = vsubq_f32(xl, vcvtq_f32_s32(n));  // f in [0, 1)
 
     // 2^f ≈ 1 + f*(c1 + f*(c2 + f*(c3 + f*(c4 + f*(c5 + f*c6)))))
     float32x4_t poly = vdupq_n_f32(c6);
@@ -155,8 +155,7 @@ static inline void gelu_mul_f32_vec(const float* gate, const float* up, float* o
         float32x4_t tanh_z = vdivq_f32(vsubq_f32(e2z, one), vaddq_f32(e2z, one));
 
         // gelu = 0.5 * x * (1 + tanh(z))
-        float32x4_t gelu_val = vmulq_f32(vdupq_n_f32(half),
-            vmulq_f32(x, vaddq_f32(tanh_z, one)));
+        float32x4_t gelu_val = vmulq_f32(vdupq_n_f32(half), vmulq_f32(x, vaddq_f32(tanh_z, one)));
 
         vst1q_f32(out + i, vmulq_f32(gelu_val, u));
     }
@@ -167,7 +166,7 @@ static inline void gelu_mul_f32_vec(const float* gate, const float* up, float* o
     }
 }
 
-#endif // USE_NEON
+#endif  // USE_NEON
 
 }  // namespace cpu
 }  // namespace forge

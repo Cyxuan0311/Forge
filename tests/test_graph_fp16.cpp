@@ -117,8 +117,8 @@ std::unique_ptr<forge::ComputeGraph> build_chain_graph(const TensorPtr& x, const
     float eps = 1e-5f;
     std::memcpy(rms_params, &eps, sizeof(float));
 
-    int n0 = g->add_node("rms_norm", forge::OpType::RMS_NORM, {x_i, w_i}, rms_params,
-                         DeviceType::CUDA);
+    int n0 =
+        g->add_node("rms_norm", forge::OpType::RMS_NORM, {x_i, w_i}, rms_params, DeviceType::CUDA);
     int n1 = g->add_node("matmul", forge::OpType::MUL_MAT_TRANSB, {-n0 - 1, b_i}, nullptr,
                          DeviceType::CUDA);
     g->add_node("silu", forge::OpType::SILU, {-n1 - 1}, nullptr, DeviceType::CUDA);
@@ -183,10 +183,10 @@ void check_graph_chain(int M, int K, int N, std::mt19937& g) {
                 all_in_fp16 = false;
         CHECK(all_in_fp16);
         CHECK(r.output_dtype == DataType::FP16);  // no FP16 -> FP32 materialization
-        std::printf("    trace %-9s in=%s out=%s dst_injected=%d\n", r.name.c_str(),
-                    forge::dtype_name(r.input_dtypes.empty() ? DataType::FP16 : r.input_dtypes[0])
-                        .c_str(),
-                    forge::dtype_name(r.output_dtype).c_str(), r.dst_injected ? 1 : 0);
+        std::printf(
+            "    trace %-9s in=%s out=%s dst_injected=%d\n", r.name.c_str(),
+            forge::dtype_name(r.input_dtypes.empty() ? DataType::FP16 : r.input_dtypes[0]).c_str(),
+            forge::dtype_name(r.output_dtype).c_str(), r.dst_injected ? 1 : 0);
     }
     if (trace.size() == 3) {
         // 6-A-6.3: the dst-injected nodes wrote FP16 into the pre-allocated graph
@@ -280,8 +280,8 @@ void check_cuda_graph_fp16_capture(int M, int K, int N, std::mt19937& g) {
     CHECK(graph->last_output()->nbytes() == nbytesA);
 
     cudaStreamDestroy(cs);
-    std::printf("  cuda graph M=%d K=%d N=%d : capture+replay OK, buffer=%p size=%zu (FP16)\n",
-                M, K, N, bufA, nbytesA);
+    std::printf("  cuda graph M=%d K=%d N=%d : capture+replay OK, buffer=%p size=%zu (FP16)\n", M,
+                K, N, bufA, nbytesA);
 }
 
 }  // namespace

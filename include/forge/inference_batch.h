@@ -12,9 +12,9 @@ namespace forge {
 struct InferenceBatchItem {
     std::vector<int32_t> tokens;     // token IDs for this sequence
     std::vector<int64_t> positions;  // per-token positions (for MRoPE / position-dependent ops)
-    int64_t start_pos = 0;          // starting position in KV cache
-    int seq_id = 0;                 // sequence ID for KV cache isolation
-    bool logits = true;             // whether this sequence needs logits output
+    int64_t start_pos = 0;           // starting position in KV cache
+    int seq_id = 0;                  // sequence ID for KV cache isolation
+    bool logits = true;              // whether this sequence needs logits output
 
     // WP1 ②-a (multimodal / vision): precomputed [seq_len, H] hidden states that
     // REPLACE the token-embedding lookup for this item (ForwardRequest::

@@ -10,9 +10,9 @@
 #include "forge/kv_storage.h"
 #include "forge/kv_working_set.h"
 #include "forge/logger.h"
+#include "forge/model.h"
 #include "forge/prefix_cache.h"
 #include "forge/threads.h"
-#include "forge/model.h"
 
 namespace forge {
 namespace {
@@ -20,8 +20,8 @@ namespace {
 // -ngl accepts auto / all / a single N / N:M[:K] for a multi-GPU split. Shared
 // because forge-server used to call std::stoi on this, so "-ngl auto" threw
 // std::invalid_argument out of main() and terminated.
-ParseResult parse_gpu_layers(const std::string& value, int& n_gpu_layers,
-                             std::vector<int>& per_dev, std::string* err) {
+ParseResult parse_gpu_layers(const std::string& value, int& n_gpu_layers, std::vector<int>& per_dev,
+                             std::string* err) {
     if (value == "auto" || value == "-1") {
         n_gpu_layers = -1;
         per_dev.clear();
@@ -37,9 +37,8 @@ ParseResult parse_gpu_layers(const std::string& value, int& n_gpu_layers,
         size_t pos = 0;
         while (pos <= value.size()) {
             const size_t next = value.find(':', pos);
-            const std::string part = value.substr(pos, next == std::string::npos
-                                                         ? std::string::npos
-                                                         : next - pos);
+            const std::string part =
+                value.substr(pos, next == std::string::npos ? std::string::npos : next - pos);
             if (part.empty()) {
                 *err = "Error: --n-gpu-layers '" + value + "' has an empty slot";
                 return ParseResult::Error;
@@ -55,7 +54,8 @@ ParseResult parse_gpu_layers(const std::string& value, int& n_gpu_layers,
                 *err = "Error: --n-gpu-layers '" + value + "' is not a number list";
                 return ParseResult::Error;
             }
-            if (next == std::string::npos) break;
+            if (next == std::string::npos)
+                break;
             pos = next + 1;
         }
         n_gpu_layers = -1;
@@ -64,8 +64,8 @@ ParseResult parse_gpu_layers(const std::string& value, int& n_gpu_layers,
     try {
         n_gpu_layers = std::stoi(value);
     } catch (const std::exception&) {
-        *err = "Error: --n-gpu-layers '" + value +
-               "' is not a number (use auto, all, N, or N:M[:K])";
+        *err =
+            "Error: --n-gpu-layers '" + value + "' is not a number (use auto, all, N, or N:M[:K])";
         return ParseResult::Error;
     }
     per_dev.clear();
@@ -105,40 +105,77 @@ ParseResult parse_bool_flag(const std::string& arg, bool& out) {
 
 bool common_arg_takes_value(const std::string& arg) {
     static const char* kValued[] = {
-        "-m",       "--model",          "-ngl",           "--n-gpu-layers",
-        "-c",       "--ctx-size",       "-t",             "--threads",
-        "--kv-cache-dtype",            "-ctk",           "--cache-type-k",
-        "-ctv",     "--cache-type-v",   "--kvmem-budget", "--kvmem-sink",
-        "--kvmem-gen-reserve",         "--kvmem-retrieval", "--load-mode",
-        "--kv-write-policy",           "--kv-host-pool-bytes",
-        "--kv-async-backup",           "--kv-prefetch",
-        "--kv-l3-backend",             "--kv-l3-dir",
-        "--kv-l3-bytes",               "--kv-l3-segment-bytes",
+        "-m",
+        "--model",
+        "-ngl",
+        "--n-gpu-layers",
+        "-c",
+        "--ctx-size",
+        "-t",
+        "--threads",
+        "--kv-cache-dtype",
+        "-ctk",
+        "--cache-type-k",
+        "-ctv",
+        "--cache-type-v",
+        "--kvmem-budget",
+        "--kvmem-sink",
+        "--kvmem-gen-reserve",
+        "--kvmem-retrieval",
+        "--load-mode",
+        "--kv-write-policy",
+        "--kv-host-pool-bytes",
+        "--kv-async-backup",
+        "--kv-prefetch",
+        "--kv-l3-backend",
+        "--kv-l3-dir",
+        "--kv-l3-bytes",
+        "--kv-l3-segment-bytes",
     };
     for (const char* v : kValued) {
-        if (arg == v) return true;
+        if (arg == v)
+            return true;
     }
     return false;
 }
 
 std::vector<std::string> common_arg_names() {
-    return {"-m/--model",         "-ngl/--n-gpu-layers",   "-c/--ctx-size",
-            "-t/--threads",       "--kv-cache-dtype",       "-ctk/--cache-type-k",
-            "-ctv/--cache-type-v", "--kvo/--no-kv-offload",  "--paged-kv",
-            "--cuda-graph",       "--kvmem",                "--kvmem-budget",
-            "-rkq/--rope-k-quant",  "-nrkq/--no-rope-k-quant",
-            "--kvmem-sink",       "--kvmem-gen-reserve",    "--kvmem-retrieval",
-            "--load-mode",        "--offload-embedding",    "--no-prefetch",
-            "--kv-write-policy",  "--kv-host-pool-bytes",   "--kv-async-backup",
-            "--kv-prefetch",      "--kv-l3-backend",        "--kv-l3-dir",
-            "--kv-l3-bytes",      "--kv-l3-segment-bytes"};
+    return {"-m/--model",
+            "-ngl/--n-gpu-layers",
+            "-c/--ctx-size",
+            "-t/--threads",
+            "--kv-cache-dtype",
+            "-ctk/--cache-type-k",
+            "-ctv/--cache-type-v",
+            "--kvo/--no-kv-offload",
+            "--paged-kv",
+            "--cuda-graph",
+            "--kvmem",
+            "--kvmem-budget",
+            "-rkq/--rope-k-quant",
+            "-nrkq/--no-rope-k-quant",
+            "--kvmem-sink",
+            "--kvmem-gen-reserve",
+            "--kvmem-retrieval",
+            "--load-mode",
+            "--offload-embedding",
+            "--no-prefetch",
+            "--kv-write-policy",
+            "--kv-host-pool-bytes",
+            "--kv-async-backup",
+            "--kv-prefetch",
+            "--kv-l3-backend",
+            "--kv-l3-dir",
+            "--kv-l3-bytes",
+            "--kv-l3-segment-bytes"};
 }
 
-ParseResult parse_common_arg(const std::string& arg, int argc, char** argv, int& i,
-                             CommonArgs& out, std::string* err) {
+ParseResult parse_common_arg(const std::string& arg, int argc, char** argv, int& i, CommonArgs& out,
+                             std::string* err) {
     const auto need_value = [&]() -> const char* {
         if (i + 1 >= argc) {
-            if (err) *err = "Error: " + arg + " requires an argument";
+            if (err)
+                *err = "Error: " + arg + " requires an argument";
             return nullptr;
         }
         return argv[++i];
@@ -155,7 +192,8 @@ ParseResult parse_common_arg(const std::string& arg, int argc, char** argv, int&
     }
     if (arg == "-c" || arg == "--ctx-size" || arg == "--n-ctx") {
         const char* v = need_value();
-        if (!v) return ParseResult::Error;
+        if (!v)
+            return ParseResult::Error;
         try {
             out.ctx_size = std::stoi(v);
         } catch (const std::exception&) {
@@ -170,7 +208,8 @@ ParseResult parse_common_arg(const std::string& arg, int argc, char** argv, int&
     }
     if (arg == "-t" || arg == "--threads") {
         const char* v = need_value();
-        if (!v) return ParseResult::Error;
+        if (!v)
+            return ParseResult::Error;
         try {
             out.threads = std::stoi(v);
         } catch (const std::exception&) {
@@ -179,10 +218,11 @@ ParseResult parse_common_arg(const std::string& arg, int argc, char** argv, int&
         }
         return ParseResult::Ok;
     }
-    if (arg == "--kv-cache-dtype" || arg == "-ctk" || arg == "--cache-type-k" ||
-        arg == "-ctv" || arg == "--cache-type-v") {
+    if (arg == "--kv-cache-dtype" || arg == "-ctk" || arg == "--cache-type-k" || arg == "-ctv" ||
+        arg == "--cache-type-v") {
         const char* v = need_value();
-        if (!v) return ParseResult::Error;
+        if (!v)
+            return ParseResult::Error;
         KVCacheDType dt;
         std::string e;
         if (!parse_kv_cache_dtype(v, &dt, &e)) {
@@ -203,7 +243,8 @@ ParseResult parse_common_arg(const std::string& arg, int argc, char** argv, int&
     }
     if (arg == "--kvmem-budget" || arg == "--kvmem-sink" || arg == "--kvmem-gen-reserve") {
         const char* v = need_value();
-        if (!v) return ParseResult::Error;
+        if (!v)
+            return ParseResult::Error;
         int n = 0;
         try {
             n = std::stoi(v);
@@ -226,7 +267,8 @@ ParseResult parse_common_arg(const std::string& arg, int argc, char** argv, int&
     }
     if (arg == "--kvmem-retrieval") {
         const char* v = need_value();
-        if (!v) return ParseResult::Error;
+        if (!v)
+            return ParseResult::Error;
         if (std::string(v) != "recent" && std::string(v) != "embed") {
             *err = std::string("Error: --kvmem-retrieval must be 'recent' or 'embed', got '") + v +
                    "'";
@@ -237,7 +279,8 @@ ParseResult parse_common_arg(const std::string& arg, int argc, char** argv, int&
     }
     if (arg == "--load-mode") {
         const char* v = need_value();
-        if (!v) return ParseResult::Error;
+        if (!v)
+            return ParseResult::Error;
         const std::string m = v;
         if (m != "mmap" && m != "mlock" && m != "mmap_mlock") {
             *err = "Error: --load-mode must be 'mmap', 'mlock' or 'mmap_mlock', got '" + m + "'";
@@ -250,22 +293,24 @@ ParseResult parse_common_arg(const std::string& arg, int argc, char** argv, int&
     // ---- multi-level prefix residency (paged KV only; flags over env) ----
     if (arg == "--kv-write-policy") {
         const char* v = need_value();
-        if (!v) return ParseResult::Error;
+        if (!v)
+            return ParseResult::Error;
         // Fail loudly on a typo instead of silently downgrading to the default,
         // matching the strict-parse intent of kv_write_policy_from_string.
         if (!kv_write_policy_from_string(v, nullptr)) {
-            *err = std::string("Error: --kv-write-policy must be 'write_back', "
-                               "'write_through' or 'off', got '") +
+            *err = std::string(
+                       "Error: --kv-write-policy must be 'write_back', "
+                       "'write_through' or 'off', got '") +
                    v + "'";
             return ParseResult::Error;
         }
         out.kv_write_policy = v;
         return ParseResult::Ok;
     }
-    if (arg == "--kv-host-pool-bytes" || arg == "--kv-l3-bytes" ||
-        arg == "--kv-l3-segment-bytes") {
+    if (arg == "--kv-host-pool-bytes" || arg == "--kv-l3-bytes" || arg == "--kv-l3-segment-bytes") {
         const char* v = need_value();
-        if (!v) return ParseResult::Error;
+        if (!v)
+            return ParseResult::Error;
         long long n = 0;
         try {
             n = std::stoll(v);
@@ -287,7 +332,8 @@ ParseResult parse_common_arg(const std::string& arg, int argc, char** argv, int&
     }
     if (arg == "--kv-async-backup" || arg == "--kv-prefetch") {
         const char* v = need_value();
-        if (!v) return ParseResult::Error;
+        if (!v)
+            return ParseResult::Error;
         const std::string s = v;
         int n;
         if (s == "1" || s == "on" || s == "true" || s == "yes")
@@ -306,7 +352,8 @@ ParseResult parse_common_arg(const std::string& arg, int argc, char** argv, int&
     }
     if (arg == "--kv-l3-backend") {
         const char* v = need_value();
-        if (!v) return ParseResult::Error;
+        if (!v)
+            return ParseResult::Error;
         const std::string s = v;
         if (s != "file" && s != "off" && s != "none" && s != "0") {
             *err = "Error: --kv-l3-backend must be 'file' or 'off', got '" + s + "'";
@@ -337,7 +384,7 @@ ParseResult parse_common_arg(const std::string& arg, int argc, char** argv, int&
         // parser; forge-server only comes through here, hence the fix.
         out.paged_kv = true;
         return parse_bool_flag(arg, out.kvmem) == ParseResult::Ok ? ParseResult::Ok
-                                                                 : ParseResult::Error;
+                                                                  : ParseResult::Error;
     } else if (arg == "-rkq" || arg == "--rope-k-quant" || arg == "-nrkq" ||
                arg == "--no-rope-k-quant")
         b = &out.rope_k_quant;
@@ -345,7 +392,8 @@ ParseResult parse_common_arg(const std::string& arg, int argc, char** argv, int&
         b = &out.offload_embedding;
     else if (arg == "--prefetch" || arg == "--no-prefetch")
         b = &out.prefetch;
-    if (b) return parse_bool_flag(arg, *b);
+    if (b)
+        return parse_bool_flag(arg, *b);
     return ParseResult::NotMine;
 }
 
@@ -367,10 +415,12 @@ bool validate_common_args(const CommonArgs& a, std::string* err) {
 
 bool apply_common_args(const CommonArgs& a, Model* model, InferenceContext& ctx,
                        TransformerEngine* engine, std::string* err) {
-    if (!forge::validate_common_args(a, err)) return false;
+    if (!forge::validate_common_args(a, err))
+        return false;
 
     if (model) {
-        if (!a.load_mode.empty()) model->set_load_mode(a.load_mode);
+        if (!a.load_mode.empty())
+            model->set_load_mode(a.load_mode);
         model->set_offload_embedding(a.offload_embedding);
         model->set_prefetch(a.prefetch);
     }
@@ -388,7 +438,8 @@ bool apply_common_args(const CommonArgs& a, Model* model, InferenceContext& ctx,
     const bool paged = a.paged_kv || a.kvmem;
     params.kv_storage_mode = paged ? KVStorageMode::Paged : KVStorageMode::Contiguous;
 
-    if (!engine) return true;
+    if (!engine)
+        return true;
 
     // ---- KV cache types ----
     const KVCacheTypeConfig kv = a.kv_cache_types();
@@ -403,11 +454,13 @@ bool apply_common_args(const CommonArgs& a, Model* model, InferenceContext& ctx,
         *err = "Error: " + v.error;
         return false;
     }
-    if (!v.warning.empty()) LOG_WARN("KV cache: " + v.warning);
+    if (!v.warning.empty())
+        LOG_WARN("KV cache: " + v.warning);
     engine->set_rope_k_quant(a.rope_k_quant);
     engine->set_kv_cache_type_config(kv);
 
-    if (a.ctx_size > 0) engine->set_kv_cache_max_seq_len(a.ctx_size);
+    if (a.ctx_size > 0)
+        engine->set_kv_cache_max_seq_len(a.ctx_size);
 
     if (!a.gpu_layers_per_dev.empty()) {
         engine->set_gpu_layers(a.n_gpu_layers, a.gpu_layers_per_dev);
@@ -447,7 +500,8 @@ bool apply_common_args(const CommonArgs& a, Model* model, InferenceContext& ctx,
 void apply_prefix_cache_args(const CommonArgs& a, PrefixCache& cache, KVStorage& storage) {
     // Multi-level residency only exists on paged storage; on contiguous storage
     // (the default) every --kv-* flag here would be meaningless.
-    if (!storage.is_paged()) return;
+    if (!storage.is_paged())
+        return;
     // Flag over env over default, per knob.
     cache.set_policy(kv_write_policy_resolved(a.kv_write_policy));
     cache.set_async_backup(a.kv_async_backup >= 0 ? a.kv_async_backup != 0

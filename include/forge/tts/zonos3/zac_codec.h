@@ -43,16 +43,15 @@ public:
 
     // codes: [T,10] int32 in [0,4096); -1 in codebooks 1..9 means missing.
     // out: [T*2940] float PCM at 44.1 kHz (before output gain).
-    bool decode(const int32_t* codes, int T, std::vector<float>* out,
-                std::string* err = nullptr);
+    bool decode(const int32_t* codes, int T, std::vector<float>* out, std::string* err = nullptr);
 
     // Vector embedding for a voice/cloned speaker: [192] from a code prefix is
     // not needed when using built-in voice embeddings (handled by the engine).
 
 private:
     std::unordered_map<std::string, std::vector<float>> w_;
-    std::vector<float> mixer_;   // [fir_kernel, 2]
-    std::vector<float> resample_; // [kernel_len, rs_new]
+    std::vector<float> mixer_;     // [fir_kernel, 2]
+    std::vector<float> resample_;  // [kernel_len, rs_new]
     int fir_kernel_ = 0, rs_kernel_len_ = 0;
     int n_sem_ = 0, n_head_ = 0;
     std::vector<int> stage_layers_;  // layers per stage
@@ -61,8 +60,8 @@ private:
         auto it = w_.find(k);
         return it == w_.end() ? nullptr : it->second.data();
     }
-    static void layer_norm(const float* x, float* out, const float* g, const float* b,
-                           int n, float eps);
+    static void layer_norm(const float* x, float* out, const float* g, const float* b, int n,
+                           float eps);
 };
 
 }  // namespace zonos3

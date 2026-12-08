@@ -42,7 +42,8 @@ float time_ms(Fn&& fn, int iters) {
     fn();
     ck(cudaDeviceSynchronize(), "sync(warmup)");
     ck(cudaEventRecord(s), "record");
-    for (int i = 0; i < iters; ++i) fn();
+    for (int i = 0; i < iters; ++i)
+        fn();
     ck(cudaEventRecord(e), "record");
     ck(cudaDeviceSynchronize(), "sync");
     float ms = 0;
@@ -71,11 +72,14 @@ void run(int hd, int nh, int nkv, const Case& c, int rounds, std::mt19937& g) {
     std::uniform_real_distribution<float> d(-1.f, 1.f);
     auto to_u16 = [](float x) { return __half_as_ushort(__float2half(x)); };
     std::vector<uint16_t> tmp(std::max(nq, nkv_bytes));
-    for (size_t i = 0; i < nq; ++i) tmp[i] = to_u16(d(g));
+    for (size_t i = 0; i < nq; ++i)
+        tmp[i] = to_u16(d(g));
     ck(cudaMemcpy(q.p, tmp.data(), nq * 2, cudaMemcpyHostToDevice), "q H2D");
-    for (size_t i = 0; i < nkv_bytes; ++i) tmp[i] = to_u16(d(g));
+    for (size_t i = 0; i < nkv_bytes; ++i)
+        tmp[i] = to_u16(d(g));
     ck(cudaMemcpy(k.p, tmp.data(), nkv_bytes * 2, cudaMemcpyHostToDevice), "k H2D");
-    for (size_t i = 0; i < nkv_bytes; ++i) tmp[i] = to_u16(d(g));
+    for (size_t i = 0; i < nkv_bytes; ++i)
+        tmp[i] = to_u16(d(g));
     ck(cudaMemcpy(v.p, tmp.data(), nkv_bytes * 2, cudaMemcpyHostToDevice), "v H2D");
 
     auto base_fn = [&] {
@@ -96,18 +100,18 @@ void run(int hd, int nh, int nkv, const Case& c, int rounds, std::mt19937& g) {
     ck(cudaMemcpy(b.data(), o_mma.p, nq * 2, cudaMemcpyDeviceToHost), "o_mma D2H");
     float maxdiff = 0.f;
     for (size_t i = 0; i < nq; ++i)
-        maxdiff = std::max(maxdiff,
-                           std::fabs(__half2float(*reinterpret_cast<__half*>(&a[i])) -
-                                     __half2float(*reinterpret_cast<__half*>(&b[i]))));
+        maxdiff = std::max(maxdiff, std::fabs(__half2float(*reinterpret_cast<__half*>(&a[i])) -
+                                              __half2float(*reinterpret_cast<__half*>(&b[i]))));
 
     float best_base = 1e30f, best_mma = 1e30f;
     for (int r = 0; r < rounds; ++r) {  // interleaved to share clock state
         best_base = std::min(best_base, time_ms(base_fn, c.iters));
         best_mma = std::min(best_mma, time_ms(mma_fn, c.iters));
     }
-    std::printf("  hd=%-3d q=%-4d : vectorized %8.4f ms | wmma %8.4f ms | %.3fx  "
-                "(max|o_vec-o_mma|=%.2e)\n",
-                hd, c.q, best_base, best_mma, best_base / best_mma, maxdiff);
+    std::printf(
+        "  hd=%-3d q=%-4d : vectorized %8.4f ms | wmma %8.4f ms | %.3fx  "
+        "(max|o_vec-o_mma|=%.2e)\n",
+        hd, c.q, best_base, best_mma, best_base / best_mma, maxdiff);
 }
 
 }  // namespace
@@ -125,6 +129,7 @@ int main(int argc, char** argv) {
     const Case cases[] = {{64, 300}, {256, 100}, {1024, 30}};
     std::mt19937 g(0x51A7E);
     for (int hd : {96, 128})
-        for (const auto& c : cases) run(hd, 8, 2, c, rounds, g);
+        for (const auto& c : cases)
+            run(hd, 8, 2, c, rounds, g);
     return 0;
 }

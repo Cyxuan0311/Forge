@@ -7,26 +7,32 @@
 #include <cstdio>
 #include <cstring>
 #include <vector>
+
+#include "forge/quant_traits.h"
 #include "forge/tensor.h"
 #include "forge/types.h"
-#include "forge/quant_traits.h"
 using namespace forge;
 
 static int g_fail = 0;
 static void check(bool ok, const char* what) {
     std::printf("  [%s] %s\n", ok ? "PASS" : "FAIL", what);
-    if (!ok) ++g_fail;
+    if (!ok)
+        ++g_fail;
 }
 
 static void test_dtype(DataType dt, int N, int K, int split) {
     const int64_t bel = dtype_block_elements(dt);
-    if (bel <= 0 || K % bel != 0) { std::printf("skip dtype %u\n", (unsigned)dt); return; }
+    if (bel <= 0 || K % bel != 0) {
+        std::printf("skip dtype %u\n", (unsigned)dt);
+        return;
+    }
     const size_t row_bytes = compute_quantized_bytes(K, dt);
 
     // Build a tensor whose per-row bytes are valid quant blocks. Initialize
     // scales to sane fp16 values so dequant produces finite floats.
     std::vector<uint8_t> raw((size_t)N * row_bytes, 0);
-    for (size_t i = 0; i < raw.size(); ++i) raw[i] = (uint8_t)((i * 37 + 11) & 0xFF);
+    for (size_t i = 0; i < raw.size(); ++i)
+        raw[i] = (uint8_t)((i * 37 + 11) & 0xFF);
     // For all K-quants the first 2 bytes of each block are an fp16 scale.
     // 0x3800 = 1.0 in fp16.
     for (int r = 0; r < N; ++r) {
@@ -35,8 +41,8 @@ static void test_dtype(DataType dt, int N, int K, int split) {
             std::memcpy(&raw[(size_t)r * row_bytes + (size_t)b * dtype_block_size(dt)], &one, 2);
         }
     }
-    auto full = std::make_shared<Tensor>(Tensor::from_buffer(raw.data(), dt,
-                                        std::vector<int64_t>{N, K}));
+    auto full =
+        std::make_shared<Tensor>(Tensor::from_buffer(raw.data(), dt, std::vector<int64_t>{N, K}));
     check(full->nbytes() == (size_t)N * row_bytes, "full tensor byte size matches slice math");
 
     auto da = std::make_shared<Tensor>(dt, std::vector<int64_t>{split, K}, DeviceType::CPU);
@@ -47,20 +53,25 @@ static void test_dtype(DataType dt, int N, int K, int split) {
 
     auto deq = get_dequant_row_fn(dt);
     check(deq != nullptr, "dequant row fn available");
-    if (!deq) return;
+    if (!deq)
+        return;
 
     std::vector<float> f0(K), f1(K), s0(K), s1(K);
     bool ok_a = true, ok_b = true;
     for (int r = 0; r < split; ++r) {
         deq(s, f0.data(), K, 0);
         deq(static_cast<const uint8_t*>(da->data()) + (size_t)r * row_bytes, s0.data(), K, 0);
-        for (int i = 0; i < K; ++i) if (f0[i] != s0[i]) ok_a = false;
+        for (int i = 0; i < K; ++i)
+            if (f0[i] != s0[i])
+                ok_a = false;
         s += row_bytes;
     }
     for (int r = 0; r < N - split; ++r) {
         deq(s, f1.data(), K, 0);
         deq(static_cast<const uint8_t*>(db->data()) + (size_t)r * row_bytes, s1.data(), K, 0);
-        for (int i = 0; i < K; ++i) if (f1[i] != s1[i]) ok_b = false;
+        for (int i = 0; i < K; ++i)
+            if (f1[i] != s1[i])
+                ok_b = false;
         s += row_bytes;
     }
     char msg[128];

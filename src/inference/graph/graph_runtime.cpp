@@ -10,9 +10,9 @@
 #include "forge/backend_scheduler.h"
 #include "forge/cuda_graph_runner.h"
 #include "forge/engines/transformer_engine.h"
+#include "forge/inference/layers/qwen35_recurrent_memory.h"
 #include "forge/logger.h"
 #include "forge/op_enum.h"
-#include "forge/inference/layers/qwen35_recurrent_memory.h"
 
 #ifdef USE_CUDA
 #    include <cuda_runtime.h>
@@ -74,8 +74,8 @@ bool GraphRuntime::ensure_dyn_params() {
     if (dev_dyn_)
         return true;
     if (!host_dyn_) {
-        cudaError_t err = cudaHostAlloc(&host_dyn_, kNumDynParams * sizeof(int64_t),
-                                        cudaHostAllocDefault);
+        cudaError_t err =
+            cudaHostAlloc(&host_dyn_, kNumDynParams * sizeof(int64_t), cudaHostAllocDefault);
         if (err != cudaSuccess) {
             LOG_WARN("GraphRuntime: cudaHostAlloc for dyn params failed: " +
                      std::string(cudaGetErrorString(err)));
@@ -103,7 +103,8 @@ bool GraphRuntime::ensure_decode_input_buf(const TensorPtr& hidden, bool& graph_
                           decode_input_buf_->shape() == hidden->shape();
     if (ok_shape)
         return true;
-    decode_input_buf_ = std::make_shared<Tensor>(hidden->dtype(), hidden->shape(), DeviceType::CUDA);
+    decode_input_buf_ =
+        std::make_shared<Tensor>(hidden->dtype(), hidden->shape(), DeviceType::CUDA);
     graph_invalidated = true;
     return decode_input_buf_ != nullptr;
 }
@@ -131,8 +132,8 @@ void GraphRuntime::refresh_ple_staging() {
             return;
         }
         ple_host_staging_ = std::make_shared<Tensor>(Tensor::from_buffer(
-            p, DataType::FP32,
-            std::vector<int64_t>{static_cast<int64_t>(nbytes / sizeof(float))}, DeviceType::CPU,
+            p, DataType::FP32, std::vector<int64_t>{static_cast<int64_t>(nbytes / sizeof(float))},
+            DeviceType::CPU,
             /*own=*/false));
     }
     std::memcpy(ple_host_staging_->data(), ple_host_cache_->data(), nbytes);
@@ -148,8 +149,7 @@ void GraphRuntime::set_ple(const TensorPtr& host_cache, const TensorPtr& dev_buf
     // cache row count changes (prefill N rows -> decode 1 row). A graph built with
     // the old pointer would replay against the stale buffer, so rebuild whenever
     // the pointer changes.
-    const bool ptr_changed =
-        ple_dev_buf_ && dev_buf && ple_dev_buf_->data() != dev_buf->data();
+    const bool ptr_changed = ple_dev_buf_ && dev_buf && ple_dev_buf_->data() != dev_buf->data();
     ple_host_cache_ = host_cache;
     ple_dev_buf_ = dev_buf;
     if (ptr_changed)
@@ -203,17 +203,26 @@ void GraphRuntime::build(const TensorPtr& hidden, const ModelConfig& cfg, ModelW
     static const bool dump_graph = (std::getenv("FORGE_DUMP_GRAPH") != nullptr);
 
     for (int layer = 0; layer < cfg.num_layers; ++layer) {
-        DeviceType dev = (layer < static_cast<int>(layer_devices.size())) ? layer_devices[layer].type
-                                                                         : default_device;
+        DeviceType dev = (layer < static_cast<int>(layer_devices.size()))
+                             ? layer_devices[layer].type
+                             : default_device;
         // 第一层 hidden_idx=0 是 graph input; 后续层 cur_idx 是节点索引,
         // 必须用负数引用(ref)以免被 execute() 误当作 graph input。
         int hidden_ref = (layer == 0) ? cur_idx : -(cur_idx + 1);
-        GraphBuildContext bctx{*graph_,     cfg,   weights.layers[layer], kv_cache,
-                               runtime_state_, &start_pos_slots_,
-                               /*dev_dyn_params=*/{}, /*kv_write_layers=*/{},
+        GraphBuildContext bctx{*graph_,
+                               cfg,
+                               weights.layers[layer],
+                               kv_cache,
+                               runtime_state_,
+                               &start_pos_slots_,
+                               /*dev_dyn_params=*/{},
+                               /*kv_write_layers=*/{},
                                /*engine=*/engine_,
-                               hidden_ref, layer,
-                               seq_len,     dev,   recurrent_memory_};
+                               hidden_ref,
+                               layer,
+                               seq_len,
+                               dev,
+                               recurrent_memory_};
         bctx.dev_dyn_params = dev_dyn_;  // null → host-param fallback, no capture
         bctx.kv_write_layers = &kv_write_layers_;
         bctx.kv_memory = kv_memory_;
@@ -226,9 +235,7 @@ void GraphRuntime::build(const TensorPtr& hidden, const ModelConfig& cfg, ModelW
 
     // 输出段跟随最后一层设备: hidden 已驻留该设备, 落到别处会引入跨设备拷贝,
     // 且 CPU output_norm 会直接解引用 GPU 权重指针 (segmentation fault)。
-    DeviceType out_dev = (!layer_devices.empty())
-                             ? layer_devices.back().type
-                             : default_device;
+    DeviceType out_dev = (!layer_devices.empty()) ? layer_devices.back().type : default_device;
     // LM head row window: the graph's OUTPUT_PROJ node must project the same
     // vocab slice as the imperative path, otherwise capture/replay would emit
     // full-vocab logits while the sampler indexes a window-relative row (a
@@ -239,11 +246,13 @@ void GraphRuntime::build(const TensorPtr& hidden, const ModelConfig& cfg, ModelW
         const int start_req = engine_->lm_head_start();
         const int rows_req = engine_->lm_head_rows();
         auto slice_head = [start_req, rows_req](const TensorPtr& w) -> TensorPtr {
-            if (!w || w->shape().size() < 2) return w;
+            if (!w || w->shape().size() < 2)
+                return w;
             const int total = static_cast<int>(w->shape()[0]);
             const int start = std::min(start_req, total);
             const int rows = std::min(rows_req, total - start);
-            if (rows <= 0 || rows >= total) return w;
+            if (rows <= 0 || rows >= total)
+                return w;
             return std::make_shared<Tensor>(w->slice(0, start, start + rows));
         };
         graph_weights.output_weight = slice_head(graph_weights.output_weight);
@@ -271,10 +280,12 @@ void GraphRuntime::build(const TensorPtr& hidden, const ModelConfig& cfg, ModelW
 
     if (dump_graph) {
         auto shape_to_str = [](const TensorPtr& t) {
-            if (!t) return std::string("null");
+            if (!t)
+                return std::string("null");
             std::string s = "[";
             for (size_t i = 0; i < t->shape().size(); ++i) {
-                if (i) s += ",";
+                if (i)
+                    s += ",";
                 s += std::to_string(t->shape()[i]);
             }
             s += "]";
@@ -318,7 +329,8 @@ TensorPtr GraphRuntime::run(const TensorPtr& hidden, const ForwardRequest& req, 
                             const ModelConfig& cfg, ModelWeights& weights, KVCache& kv_cache,
                             const std::vector<DeviceTarget>& layer_devices,
                             DeviceType default_device) {
-    if (!builder_) return nullptr;
+    if (!builder_)
+        return nullptr;
 
     auto t0 = std::chrono::steady_clock::now();
 
@@ -334,7 +346,8 @@ TensorPtr GraphRuntime::run(const TensorPtr& hidden, const ForwardRequest& req, 
     const bool is_decode = !key.is_prefill;
     std::unique_ptr<ComputeGraph>& active_graph = is_decode ? decode_graph_ : graph_;
     GraphKey& active_cached_key = is_decode ? decode_cached_key_ : cached_key_;
-    std::vector<StartPosSlot>& active_slots = is_decode ? decode_start_pos_slots_ : start_pos_slots_;
+    std::vector<StartPosSlot>& active_slots =
+        is_decode ? decode_start_pos_slots_ : start_pos_slots_;
 
     // SSM typed 链把 conv/ssm 状态指针（按 seq_id 惰性分配）烤进 op_params。
     // seq 变化（新会话/分支）使烤死指针失效, 必须丢弃缓存图重建。
@@ -345,7 +358,8 @@ TensorPtr GraphRuntime::run(const TensorPtr& hidden, const ForwardRequest& req, 
         decode_cached_key_ = GraphKey{};
         ssm_baked_seq_ = -1;
 #ifdef USE_CUDA
-        if (cuda_graph_runner_) cuda_graph_runner_->invalidate();
+        if (cuda_graph_runner_)
+            cuda_graph_runner_->invalidate();
 #endif
     }
 
@@ -376,7 +390,8 @@ TensorPtr GraphRuntime::run(const TensorPtr& hidden, const ForwardRequest& req, 
             kv_write_layers_.clear();
         }
 #ifdef USE_CUDA
-        if (cuda_graph_runner_) cuda_graph_runner_->invalidate();
+        if (cuda_graph_runner_)
+            cuda_graph_runner_->invalidate();
 #endif
     }
 
@@ -389,8 +404,7 @@ TensorPtr GraphRuntime::run(const TensorPtr& hidden, const ForwardRequest& req, 
         // WP4 plan-B segmentation: compute islands+gap partition once per build.
         // Opt-in via FORGE_CUDA_GRAPH_ISLANDS; the all-or-nothing path is
         // unchanged when it is unset (decode_segments_ stays empty).
-        static const bool islands_enabled =
-            (std::getenv("FORGE_CUDA_GRAPH_ISLANDS") != nullptr);
+        static const bool islands_enabled = (std::getenv("FORGE_CUDA_GRAPH_ISLANDS") != nullptr);
         decode_segments_ =
             islands_enabled ? compute_capture_segments(*active_graph) : std::vector<GraphSegment>{};
 #endif
@@ -418,9 +432,8 @@ TensorPtr GraphRuntime::run(const TensorPtr& hidden, const ForwardRequest& req, 
     // Graphs with legacy-stream-only stage nodes must stay on stream 0: running
     // them on the capture stream would force an implicit sync at every stage.
     const bool legacy_stream_only = active_graph && active_graph->force_legacy_stream();
-    const bool try_cuda_graph =
-        is_decode && !no_capture && !legacy_stream_only && cuda_graph_runner_ &&
-        cuda_graph_runner_->enabled();
+    const bool try_cuda_graph = is_decode && !no_capture && !legacy_stream_only &&
+                                cuda_graph_runner_ && cuda_graph_runner_->enabled();
     if (try_cuda_graph) {
         // 6-A-6.4: capture/replay on the owned capture stream; the execute_fn
         // forwards the same stream so every kernel + D2D copy is capturable.
@@ -501,9 +514,8 @@ TensorPtr GraphRuntime::run(const TensorPtr& hidden, const ForwardRequest& req, 
                         execute_fn();
                     }
                 } else {
-                    used_cuda_graph =
-                        !warmup && cuda_graph_runner_->try_replay_or_capture(*active_graph,
-                                                                             execute_fn, cs);
+                    used_cuda_graph = !warmup && cuda_graph_runner_->try_replay_or_capture(
+                                                     *active_graph, execute_fn, cs);
                     if (!used_cuda_graph) {
                         // Warmup run, or capture not possible (incompatible graph /
                         // first-attempt failure): run for real on the capture stream.
@@ -570,16 +582,16 @@ TensorPtr GraphRuntime::run(const TensorPtr& hidden, const ForwardRequest& req, 
     double total_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
     std::string mode = reuse ? "reused" : "built";
-    if (used_cuda_graph) mode = "cuda_graph";
+    if (used_cuda_graph)
+        mode = "cuda_graph";
     // NOTE: must use active_graph, NOT graph_. On a decode build the freshly
     // created graph_ is std::move'd into decode_graph_, leaving graph_ null
     // (prefill is a self-move, which is why it survived). Reading graph_ here
     // dereferences a null unique_ptr -> SIGSEGV. The argument is only evaluated
     // when LOG_INFO is enabled, so the crash only showed up at
     // FORGE_LOG_LEVEL=info (and never in the default WARN build).
-    LOG_INFO(std::string("Forward (graph, ") + mode +
-             ") total: " + std::to_string((int)total_ms) + "ms (" + key.to_string() +
-             ", start_pos=" + std::to_string(req.start_pos) +
+    LOG_INFO(std::string("Forward (graph, ") + mode + ") total: " + std::to_string((int)total_ms) +
+             "ms (" + key.to_string() + ", start_pos=" + std::to_string(req.start_pos) +
              ", nodes=" + std::to_string(active_graph->num_nodes()) + ")");
 
     return result;

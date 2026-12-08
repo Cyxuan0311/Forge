@@ -13,8 +13,12 @@ namespace {
 int g_fail = 0;
 
 void check(bool ok, const char* what) {
-    if (ok) std::printf("ok   %s\n", what);
-    else { ++g_fail; std::printf("FAIL %s\n", what); }
+    if (ok)
+        std::printf("ok   %s\n", what);
+    else {
+        ++g_fail;
+        std::printf("FAIL %s\n", what);
+    }
 }
 
 std::vector<uint8_t> make_iq4_xs(int K, int N) {
@@ -63,19 +67,20 @@ bool close_range(const float* fused, const float* ref, int n, const char* what) 
 int main() {
     constexpr int K = 512, Nk = 64, Nv = 32;
     std::vector<float> a(K);
-    for (int i = 0; i < K; ++i) a[i] = std::sin(0.1f * i);
+    for (int i = 0; i < K; ++i)
+        a[i] = std::sin(0.1f * i);
     auto wk = make_iq4_xs(K, Nk);
     auto wv = make_q5_k(K, Nv);
 
-    auto x = std::make_shared<forge::Tensor>(forge::Tensor::from_buffer(
-        a.data(), forge::DataType::FP32, std::vector<int64_t>{1, K}, forge::DeviceType::CPU,
-        false));
-    auto tk = std::make_shared<forge::Tensor>(forge::Tensor::from_buffer(
-        wk.data(), forge::DataType::IQ4_XS, std::vector<int64_t>{Nk, K}, forge::DeviceType::CPU,
-        false));
-    auto tv = std::make_shared<forge::Tensor>(forge::Tensor::from_buffer(
-        wv.data(), forge::DataType::Q5_K, std::vector<int64_t>{Nv, K}, forge::DeviceType::CPU,
-        false));
+    auto x = std::make_shared<forge::Tensor>(
+        forge::Tensor::from_buffer(a.data(), forge::DataType::FP32, std::vector<int64_t>{1, K},
+                                   forge::DeviceType::CPU, false));
+    auto tk = std::make_shared<forge::Tensor>(
+        forge::Tensor::from_buffer(wk.data(), forge::DataType::IQ4_XS, std::vector<int64_t>{Nk, K},
+                                   forge::DeviceType::CPU, false));
+    auto tv = std::make_shared<forge::Tensor>(
+        forge::Tensor::from_buffer(wv.data(), forge::DataType::Q5_K, std::vector<int64_t>{Nv, K},
+                                   forge::DeviceType::CPU, false));
 
     auto fused = forge::ops::matmul_transB_fused_kv_iq4_xs_q5_k(x, tk, tv);
     auto k = forge::ops::matmul_transB(x, tk);

@@ -8,7 +8,7 @@
 // cephes_exp_f32_vsx is defined in elementwise_kernels.h.
 
 #ifdef USE_VSX
-#include <altivec.h>
+#    include <altivec.h>
 #endif
 #include <cmath>
 #include <cstring>
@@ -46,15 +46,24 @@ static inline int softcap_and_argmax_f32(float* logits, int n, float cap) {
         vec_xst(result, 0, (float*)(logits + i));
 
         // Find max within this vector
-        union { __vector float vf; float f[4]; } u;
+        union {
+            __vector float vf;
+            float f[4];
+        } u;
         u.vf = result;
         for (int j = 0; j < 4; ++j) {
-            if (u.f[j] > best_val) { best_val = u.f[j]; best = i + j; }
+            if (u.f[j] > best_val) {
+                best_val = u.f[j];
+                best = i + j;
+            }
         }
     }
     for (; i < n; ++i) {
         logits[i] = std::tanh(logits[i] / cap) * cap;
-        if (logits[i] > best_val) { best_val = logits[i]; best = i; }
+        if (logits[i] > best_val) {
+            best_val = logits[i];
+            best = i;
+        }
     }
     return best;
 }
@@ -71,24 +80,39 @@ static inline int argmax_f32(const float* data, int n) {
         // Check if any element in this vector exceeds current best
         float max_v;
         {
-            union { __vector float vf; float f[4]; } um;
+            union {
+                __vector float vf;
+                float f[4];
+            } um;
             um.vf = max_vec;
             max_v = um.f[0];
-            if (um.f[1] > max_v) max_v = um.f[1];
-            if (um.f[2] > max_v) max_v = um.f[2];
-            if (um.f[3] > max_v) max_v = um.f[3];
+            if (um.f[1] > max_v)
+                max_v = um.f[1];
+            if (um.f[2] > max_v)
+                max_v = um.f[2];
+            if (um.f[3] > max_v)
+                max_v = um.f[3];
         }
         if (max_v > best_val) {
             // Find the exact index within this vector
-            union { __vector float vf; float f[4]; } u;
+            union {
+                __vector float vf;
+                float f[4];
+            } u;
             u.vf = v;
             for (int j = 0; j < 4; ++j) {
-                if (u.f[j] > best_val) { best_val = u.f[j]; best = i + j; }
+                if (u.f[j] > best_val) {
+                    best_val = u.f[j];
+                    best = i + j;
+                }
             }
         }
     }
     for (; i < n; ++i) {
-        if (data[i] > best_val) { best_val = data[i]; best = i; }
+        if (data[i] > best_val) {
+            best_val = data[i];
+            best = i;
+        }
     }
     return best;
 }
@@ -101,14 +125,21 @@ static inline float max_f32(const float* data, int n) {
         __vector float v = vec_xl(0, (const float*)(data + i));
         max_v = vec_max(max_v, v);
     }
-    union { __vector float vf; float f[4]; } u;
+    union {
+        __vector float vf;
+        float f[4];
+    } u;
     u.vf = max_v;
     float result = u.f[0];
-    if (u.f[1] > result) result = u.f[1];
-    if (u.f[2] > result) result = u.f[2];
-    if (u.f[3] > result) result = u.f[3];
+    if (u.f[1] > result)
+        result = u.f[1];
+    if (u.f[2] > result)
+        result = u.f[2];
+    if (u.f[3] > result)
+        result = u.f[3];
     for (; i < n; ++i) {
-        if (data[i] > result) result = data[i];
+        if (data[i] > result)
+            result = data[i];
     }
     return result;
 }
@@ -128,15 +159,20 @@ static inline float softcap_and_max_f32(float* data, int n, float cap) {
         __vector float result = tanh_z * vec_splats(cap);
         vec_xst(result, 0, (float*)(data + i));
 
-        union { __vector float vf; float f[4]; } u;
+        union {
+            __vector float vf;
+            float f[4];
+        } u;
         u.vf = result;
         for (int j = 0; j < 4; ++j) {
-            if (u.f[j] > best_val) best_val = u.f[j];
+            if (u.f[j] > best_val)
+                best_val = u.f[j];
         }
     }
     for (; i < n; ++i) {
         data[i] = std::tanh(data[i] / cap) * cap;
-        if (data[i] > best_val) best_val = data[i];
+        if (data[i] > best_val)
+            best_val = data[i];
     }
     return best_val;
 }
@@ -146,8 +182,8 @@ static inline float softcap_and_max_f32(float* data, int n, float cap) {
 //   2^f ≈ 1 + f*(c1 + f*(c2 + f*c3))
 // where c1=0.693147, c2=0.240227, c3=0.055504
 // Matches the x86 AVX2 / ARM64 NEON fast-exp sampler path exactly.
-static inline float exp_and_sum_f32(const float* data, float* out, int n,
-                                    float max_val, float inv_temp) {
+static inline float exp_and_sum_f32(const float* data, float* out, int n, float max_val,
+                                    float inv_temp) {
     const float log2e = 1.4426950408889634f;
     const float c1 = 0.6931471805599453f;
     const float c2 = 0.2402265069591006f;
@@ -189,14 +225,18 @@ static inline float exp_and_sum_f32(const float* data, float* out, int n,
     }
 
     // Horizontal sum of the vector accumulator
-    union { __vector float vf; float f[4]; } us;
+    union {
+        __vector float vf;
+        float f[4];
+    } us;
     us.vf = sum_all;
     float sum = us.f[0] + us.f[1] + us.f[2] + us.f[3];
 
     for (; i < n; ++i) {
         float x = (data[i] - max_val) * inv_temp * log2e;
         int x_int = (int)x;
-        if (x < (float)x_int) x_int--;  // floor for negative
+        if (x < (float)x_int)
+            x_int--;  // floor for negative
         float f = x - (float)x_int;
         float poly = 1.0f + f * (c1 + f * (c2 + f * c3));
         // Scale by 2^x_int via integer bit addition
@@ -235,7 +275,7 @@ static inline void scale_normalize_f32(float* data, int n, float inv_sum) {
     }
 }
 
-#endif // USE_VSX
+#endif  // USE_VSX
 
 }  // namespace cpu
 }  // namespace forge

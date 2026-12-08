@@ -22,8 +22,8 @@ public:
     // Gated Delta Net 单 token 递推 (CPU)。state 原地更新。
     static void gated_delta_net_step(const float* q, const float* k, const float* v,
                                      const float* gate, const float* beta, float* state,
-                                     float* output, int head_k_dim, int head_v_dim,
-                                     int num_k_heads, int num_v_heads);
+                                     float* output, int head_k_dim, int head_v_dim, int num_k_heads,
+                                     int num_v_heads);
 
     // 带持久状态的 causal conv1d (CPU)。conv_state 原地更新。
     static void conv1d_cpu(const float* x_data, const float* weight_data, float* y_data,

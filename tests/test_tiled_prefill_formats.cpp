@@ -14,38 +14,38 @@
 //
 // The binary skips gracefully when no CUDA device is available.
 
-#include <cstdio>
-#include <cstring>
-#include <cmath>
-#include <cstdint>
-#include <random>
-#include <vector>
-
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <vector>
 
 #include "forge/cuda_kernels.h"
 #include "forge/fp8_utils.h"
 
-using forge::cuda::launch_flash_attention_gqa_vectorized;
 using forge::cuda::launch_flash_attention_gqa_decode;
+using forge::cuda::launch_flash_attention_gqa_vectorized;
+using forge::cuda::launch_fused_flash_attention_gqa_decode_f16;
+using forge::cuda::launch_fused_flash_attention_gqa_decode_fp8_e4m3;
+using forge::cuda::launch_fused_flash_attention_gqa_decode_fp8_e5m2;
+using forge::cuda::launch_fused_flash_attention_gqa_decode_q4_0;
+using forge::cuda::launch_fused_flash_attention_gqa_decode_q8_0;
 using forge::cuda::launch_fused_flash_attention_gqa_prefill_f16;
 using forge::cuda::launch_fused_flash_attention_gqa_prefill_fp32;
 using forge::cuda::launch_fused_flash_attention_gqa_prefill_fp8_e4m3;
 using forge::cuda::launch_fused_flash_attention_gqa_prefill_fp8_e5m2;
-using forge::cuda::launch_fused_flash_attention_gqa_prefill_q8_0;
 using forge::cuda::launch_fused_flash_attention_gqa_prefill_q4_0;
-using forge::cuda::launch_fused_flash_attention_gqa_decode_f16;
-using forge::cuda::launch_fused_flash_attention_gqa_decode_fp8_e4m3;
-using forge::cuda::launch_fused_flash_attention_gqa_decode_fp8_e5m2;
-using forge::cuda::launch_fused_flash_attention_gqa_decode_q8_0;
-using forge::cuda::launch_fused_flash_attention_gqa_decode_q4_0;
+using forge::cuda::launch_fused_flash_attention_gqa_prefill_q8_0;
 using forge::cuda::launch_paged_flash_attention_gqa_prefill_f16;
 using forge::cuda::launch_paged_flash_attention_gqa_prefill_fp32;
 using forge::cuda::launch_paged_flash_attention_gqa_prefill_fp8_e4m3;
 using forge::cuda::launch_paged_flash_attention_gqa_prefill_fp8_e5m2;
-using forge::cuda::launch_paged_flash_attention_gqa_prefill_q8_0;
 using forge::cuda::launch_paged_flash_attention_gqa_prefill_q4_0;
+using forge::cuda::launch_paged_flash_attention_gqa_prefill_q8_0;
 
 namespace {
 
@@ -53,13 +53,20 @@ enum class Fmt { Fp32, Q4_0, F16, Q8_0, Fp8E4M3, Fp8E5M2 };
 
 const char* fmt_name(Fmt f) {
     switch (f) {
-    case Fmt::Fp32:     return "FP32";
-    case Fmt::Q4_0:     return "Q4_0";
-    case Fmt::F16:      return "F16";
-    case Fmt::Q8_0:     return "Q8_0";
-    case Fmt::Fp8E4M3:  return "E4M3";
-    case Fmt::Fp8E5M2:  return "E5M2";
-    default:            return "?";
+    case Fmt::Fp32:
+        return "FP32";
+    case Fmt::Q4_0:
+        return "Q4_0";
+    case Fmt::F16:
+        return "F16";
+    case Fmt::Q8_0:
+        return "Q8_0";
+    case Fmt::Fp8E4M3:
+        return "E4M3";
+    case Fmt::Fp8E5M2:
+        return "E5M2";
+    default:
+        return "?";
     }
 }
 
@@ -71,13 +78,19 @@ int fmt_min_hd(Fmt f) {
 // Bytes per KV row for `nkv` heads of `hd` elements.
 size_t fmt_row_bytes(Fmt f, int nkv, int hd) {
     switch (f) {
-    case Fmt::Fp32:    return (size_t)nkv * hd * sizeof(float);
-    case Fmt::Q4_0:    return (size_t)((nkv * hd + 31) / 32) * 18;
-    case Fmt::F16:     return (size_t)nkv * hd * sizeof(__half);
-    case Fmt::Q8_0:    return (size_t)((nkv * hd + 31) / 32) * 34;
+    case Fmt::Fp32:
+        return (size_t)nkv * hd * sizeof(float);
+    case Fmt::Q4_0:
+        return (size_t)((nkv * hd + 31) / 32) * 18;
+    case Fmt::F16:
+        return (size_t)nkv * hd * sizeof(__half);
+    case Fmt::Q8_0:
+        return (size_t)((nkv * hd + 31) / 32) * 34;
     case Fmt::Fp8E4M3:
-    case Fmt::Fp8E5M2: return (size_t)nkv * hd;
-    default:           return 0;
+    case Fmt::Fp8E5M2:
+        return (size_t)nkv * hd;
+    default:
+        return 0;
     }
 }
 
@@ -111,7 +124,8 @@ void quantize(Fmt f, const std::vector<float>& src, int rows, int nkv, int hd,
             for (int b = 0; b < nblk; ++b) {
                 const float* blk = &src[(size_t)r * kv_dim + (size_t)b * 32];
                 float amax = 0.f;
-                for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(blk[i]));
+                for (int i = 0; i < 32; ++i)
+                    amax = std::max(amax, std::fabs(blk[i]));
                 const float s = (amax > 0.f) ? (amax / 8.0f) : 1.0f;
                 uint8_t* out = dst.data() + (size_t)r * rb + (size_t)b * 18;
                 __half hs = __float2half(s);
@@ -137,7 +151,8 @@ void quantize(Fmt f, const std::vector<float>& src, int rows, int nkv, int hd,
             for (int b = 0; b < nblk; ++b) {
                 const float* blk = &src[(size_t)r * kv_dim + (size_t)b * 32];
                 float amax = 0.f;
-                for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(blk[i]));
+                for (int i = 0; i < 32; ++i)
+                    amax = std::max(amax, std::fabs(blk[i]));
                 const float s = (amax > 0.f) ? (amax / 127.0f) : 1.0f;
                 uint8_t* out = dst.data() + (size_t)r * rb + (size_t)b * 34;
                 __half hs = __float2half(s);
@@ -156,14 +171,15 @@ void quantize(Fmt f, const std::vector<float>& src, int rows, int nkv, int hd,
         for (int kh = 0; kh < nkv; ++kh) {
             const float* row = &src[(size_t)r * kv_dim + (size_t)kh * hd];
             float amax = 0.f;
-            for (int d = 0; d < hd; ++d) amax = std::max(amax, std::fabs(row[d]));
+            for (int d = 0; d < hd; ++d)
+                amax = std::max(amax, std::fabs(row[d]));
             const float s = (amax > 0.f) ? (amax / amax_fmt) : 1.0f;
             k_scales[(size_t)r * nkv + kh] = s;
             uint8_t* out = dst.data() + (size_t)r * rb + (size_t)kh * hd;
             for (int d = 0; d < hd; ++d) {
                 float q = row[d] / s;
-                out[d] = (f == Fmt::Fp8E4M3) ? forge::fp32_to_fp8_e4m3(q)
-                                             : forge::fp32_to_fp8_e5m2(q);
+                out[d] =
+                    (f == Fmt::Fp8E4M3) ? forge::fp32_to_fp8_e4m3(q) : forge::fp32_to_fp8_e5m2(q);
             }
         }
     }
@@ -218,7 +234,8 @@ void dequantize(Fmt f, const std::vector<uint8_t>& src, int rows, int nkv, int h
                 std::memcpy(&hs, in, sizeof(__half));
                 const float s = __half2float(hs);
                 const int8_t* qs = reinterpret_cast<const int8_t*>(in + 2);
-                for (int i = 0; i < 32; ++i) dst[(size_t)r * kv_dim + (size_t)b * 32 + i] = qs[i] * s;
+                for (int i = 0; i < 32; ++i)
+                    dst[(size_t)r * kv_dim + (size_t)b * 32 + i] = qs[i] * s;
             }
         }
         return;
@@ -238,9 +255,9 @@ void dequantize(Fmt f, const std::vector<uint8_t>& src, int rows, int nkv, int h
 
 // ---- CPU naive GQA reference ------------------------------------------------
 
-void ref_gqa(const std::vector<float>& Q, const std::vector<float>& K,
-             const std::vector<float>& V, int q_len, int kv_len, int num_heads, int num_kv_heads,
-             int head_dim, bool causal, std::vector<float>& O) {
+void ref_gqa(const std::vector<float>& Q, const std::vector<float>& K, const std::vector<float>& V,
+             int q_len, int kv_len, int num_heads, int num_kv_heads, int head_dim, bool causal,
+             std::vector<float>& O) {
     O.assign((size_t)q_len * num_heads * head_dim, 0.f);
     const float scale = 1.f / std::sqrt((float)head_dim);
     const int kv_groups = num_heads / num_kv_heads;
@@ -252,17 +269,24 @@ void ref_gqa(const std::vector<float>& Q, const std::vector<float>& K,
             std::vector<float> sc(kv_len);
             float mx = -1e30f;
             for (int j = 0; j < kv_len; ++j) {
-                if (causal && j > q_pos) { sc[j] = -1e30f; continue; }
+                if (causal && j > q_pos) {
+                    sc[j] = -1e30f;
+                    continue;
+                }
                 const float* k = &K[(size_t)j * num_kv_heads * head_dim + kv_h * head_dim];
                 float dot = 0.f;
-                for (int d = 0; d < head_dim; ++d) dot += q[d] * k[d];
+                for (int d = 0; d < head_dim; ++d)
+                    dot += q[d] * k[d];
                 dot *= scale;
                 sc[j] = dot;
                 mx = std::max(mx, dot);
             }
             float sum = 0.f;
             for (int j = 0; j < kv_len; ++j) {
-                if (sc[j] <= -1e20f) { sc[j] = 0.f; continue; }
+                if (sc[j] <= -1e20f) {
+                    sc[j] = 0.f;
+                    continue;
+                }
                 float e = std::exp(sc[j] - mx);
                 sc[j] = e;
                 sum += e;
@@ -270,10 +294,12 @@ void ref_gqa(const std::vector<float>& Q, const std::vector<float>& K,
             const float inv = 1.f / (sum + 1e-20f);
             float* o = &O[(size_t)qi * num_heads * head_dim + h * head_dim];
             for (int j = 0; j < kv_len; ++j) {
-                if (sc[j] == 0.f) continue;
+                if (sc[j] == 0.f)
+                    continue;
                 const float* v = &V[(size_t)j * num_kv_heads * head_dim + kv_h * head_dim];
                 const float w = sc[j] * inv;
-                for (int d = 0; d < head_dim; ++d) o[d] += w * v[d];
+                for (int d = 0; d < head_dim; ++d)
+                    o[d] += w * v[d];
             }
         }
     }
@@ -291,7 +317,8 @@ double cosine(const std::vector<float>& a, const std::vector<float>& b) {
 
 double max_abs(const std::vector<float>& a, const std::vector<float>& b) {
     double m = 0;
-    for (size_t i = 0; i < a.size(); ++i) m = std::max(m, std::fabs((double)a[i] - (double)b[i]));
+    for (size_t i = 0; i < a.size(); ++i)
+        m = std::max(m, std::fabs((double)a[i] - (double)b[i]));
     return m;
 }
 
@@ -304,9 +331,12 @@ bool run_contiguous(Fmt fmt, int hd, int q_len, int kv_len, int nh, int nkv, boo
 
     std::vector<float> Q(q_elems), K(kv_elems), V(kv_elems);
     std::uniform_real_distribution<float> ur(-1.0f, 1.0f);
-    for (auto& v : Q) v = ur(rng);
-    for (auto& v : K) v = ur(rng);
-    for (auto& v : V) v = ur(rng);
+    for (auto& v : Q)
+        v = ur(rng);
+    for (auto& v : K)
+        v = ur(rng);
+    for (auto& v : V)
+        v = ur(rng);
 
     std::vector<uint8_t> qK, qV;
     std::vector<float> ks, vs, unused;
@@ -391,30 +421,41 @@ bool run_contiguous(Fmt fmt, int hd, int q_len, int kv_len, int nh, int nkv, boo
     const double cos_ref = cosine(o_fmt, o_ref);
     const bool ok = (cos_gold >= 0.9999) && (mabs <= 1e-3) && (cos_ref >= 0.999);
 
-    printf("  %-5s HD=%-3d q=%d kv=%d h=%d kvh=%d causal=%d  cos(gold)=%.6f maxabs=%.3e "
-           "cos(cpu)=%.6f  %s\n",
-           fmt_name(fmt), hd, q_len, kv_len, nh, nkv, (int)causal, cos_gold, mabs, cos_ref,
-           ok ? "ok" : "FAIL");
+    printf(
+        "  %-5s HD=%-3d q=%d kv=%d h=%d kvh=%d causal=%d  cos(gold)=%.6f maxabs=%.3e "
+        "cos(cpu)=%.6f  %s\n",
+        fmt_name(fmt), hd, q_len, kv_len, nh, nkv, (int)causal, cos_gold, mabs, cos_ref,
+        ok ? "ok" : "FAIL");
 
-    cudaFree(d_Q); cudaFree(d_Kd); cudaFree(d_Vd); cudaFree(d_ofmt); cudaFree(d_ogold);
-    cudaFree(d_qK); cudaFree(d_qV);
-    if (d_ks) cudaFree(d_ks);
-    if (d_vs) cudaFree(d_vs);
+    cudaFree(d_Q);
+    cudaFree(d_Kd);
+    cudaFree(d_Vd);
+    cudaFree(d_ofmt);
+    cudaFree(d_ogold);
+    cudaFree(d_qK);
+    cudaFree(d_qV);
+    if (d_ks)
+        cudaFree(d_ks);
+    if (d_vs)
+        cudaFree(d_vs);
     return ok;
 }
 
 // ---- Paged vs contiguous ----------------------------------------------------
 
-bool run_paged(Fmt fmt, int hd, int q_len, int kv_len, int nh, int nkv, int page_size,
-               bool causal, std::mt19937& rng) {
+bool run_paged(Fmt fmt, int hd, int q_len, int kv_len, int nh, int nkv, int page_size, bool causal,
+               std::mt19937& rng) {
     const size_t q_elems = (size_t)q_len * nh * hd;
     const size_t kv_elems = (size_t)kv_len * nkv * hd;
 
     std::vector<float> Q(q_elems), K(kv_elems), V(kv_elems);
     std::uniform_real_distribution<float> ur(-1.0f, 1.0f);
-    for (auto& v : Q) v = ur(rng);
-    for (auto& v : K) v = ur(rng);
-    for (auto& v : V) v = ur(rng);
+    for (auto& v : Q)
+        v = ur(rng);
+    for (auto& v : K)
+        v = ur(rng);
+    for (auto& v : V)
+        v = ur(rng);
 
     std::vector<uint8_t> qK, qV;
     std::vector<float> ks, vs, unused;
@@ -427,7 +468,8 @@ bool run_paged(Fmt fmt, int hd, int q_len, int kv_len, int nh, int nkv, int page
 
     // Host-side page table: page p holds rows [p*page_size, (p+1)*page_size).
     std::vector<int32_t> page_ids(n_pages);
-    for (int p = 0; p < n_pages; ++p) page_ids[p] = p;
+    for (int p = 0; p < n_pages; ++p)
+        page_ids[p] = p;
 
     // Device: allocate each page, fill it, and collect the device pointers.
     std::vector<void*> h_kpages(n_pages), h_vpages(n_pages);
@@ -558,32 +600,45 @@ bool run_paged(Fmt fmt, int hd, int q_len, int kv_len, int nh, int nkv, int page
         // Raw (unscaled) FP8 values reach 240 (E4M3) / 57344 (E5M2), so the
         // absolute error must be judged against the output magnitude.
         double ref_scale = 0;
-        for (float v : o_ref) ref_scale = std::max(ref_scale, std::fabs((double)v));
+        for (float v : o_ref)
+            ref_scale = std::max(ref_scale, std::fabs((double)v));
         ok = (cos >= 0.9999) && (mabs <= 1e-3 * (ref_scale + 1e-6));
-        printf("  %-5s HD=%-3d paged q=%d kv=%d page=%d causal=%d  cos(cpu,scale=1)=%.6f "
-               "maxabs=%.3e ref_scale=%.3e  %s\n",
-               fmt_name(fmt), hd, q_len, kv_len, page_size, (int)causal, cos, mabs, ref_scale,
-               ok ? "ok" : "FAIL");
+        printf(
+            "  %-5s HD=%-3d paged q=%d kv=%d page=%d causal=%d  cos(cpu,scale=1)=%.6f "
+            "maxabs=%.3e ref_scale=%.3e  %s\n",
+            fmt_name(fmt), hd, q_len, kv_len, page_size, (int)causal, cos, mabs, ref_scale,
+            ok ? "ok" : "FAIL");
     } else {
         cos = cosine(o_paged, o_cont);
         mabs = max_abs(o_paged, o_cont);
         ok = (cos >= 0.9999) && (mabs <= 1e-6);
-        printf("  %-5s HD=%-3d paged q=%d kv=%d page=%d causal=%d  cos(contig)=%.6f "
-               "maxabs=%.3e  %s\n",
-               fmt_name(fmt), hd, q_len, kv_len, page_size, (int)causal, cos, mabs,
-               ok ? "ok" : "FAIL");
+        printf(
+            "  %-5s HD=%-3d paged q=%d kv=%d page=%d causal=%d  cos(contig)=%.6f "
+            "maxabs=%.3e  %s\n",
+            fmt_name(fmt), hd, q_len, kv_len, page_size, (int)causal, cos, mabs,
+            ok ? "ok" : "FAIL");
     }
 
     for (int p = 0; p < n_pages; ++p) {
         cudaFree(h_kpages[p]);
         cudaFree(h_vpages[p]);
     }
-    cudaFree(d_kpages); cudaFree(d_vpages); cudaFree(d_ids);
-    cudaFree(d_Q); cudaFree(d_opaged); cudaFree(d_ocont); cudaFree(d_qK); cudaFree(d_qV);
-    if (d_ks) cudaFree(d_ks);
-    if (d_vs) cudaFree(d_vs);
-    if (d_Kd) cudaFree(d_Kd);
-    if (d_Vd) cudaFree(d_Vd);
+    cudaFree(d_kpages);
+    cudaFree(d_vpages);
+    cudaFree(d_ids);
+    cudaFree(d_Q);
+    cudaFree(d_opaged);
+    cudaFree(d_ocont);
+    cudaFree(d_qK);
+    cudaFree(d_qV);
+    if (d_ks)
+        cudaFree(d_ks);
+    if (d_vs)
+        cudaFree(d_vs);
+    if (d_Kd)
+        cudaFree(d_Kd);
+    if (d_Vd)
+        cudaFree(d_Vd);
     return ok;
 }
 
@@ -606,8 +661,8 @@ bool run_paged(Fmt fmt, int hd, int q_len, int kv_len, int nh, int nkv, int page
 // Both paged prefill kernels are exercised: hd % 32 == 0 takes the query-tiled
 // v2 path (which stages ALL j including masked ones, so the ring index must be
 // valid for every j), hd % 32 != 0 falls back to the per-(query,head) kernel.
-bool run_paged_ring(Fmt fmt, int hd, int nh, int nkv, int page_size, int ring_pages,
-                    int kv_len, std::mt19937& rng) {
+bool run_paged_ring(Fmt fmt, int hd, int nh, int nkv, int page_size, int ring_pages, int kv_len,
+                    std::mt19937& rng) {
     const int q_len = kv_len;  // full-sequence prefill
     const int window = ring_pages * page_size;
     const int win_start = kv_len - window;
@@ -619,9 +674,12 @@ bool run_paged_ring(Fmt fmt, int hd, int nh, int nkv, int page_size, int ring_pa
 
     std::vector<float> Q(q_elems), K((size_t)kv_len * kv_dim), V((size_t)kv_len * kv_dim);
     std::uniform_real_distribution<float> ur(-1.0f, 1.0f);
-    for (auto& v : Q) v = ur(rng);
-    for (auto& v : K) v = ur(rng);
-    for (auto& v : V) v = ur(rng);
+    for (auto& v : Q)
+        v = ur(rng);
+    for (auto& v : K)
+        v = ur(rng);
+    for (auto& v : V)
+        v = ur(rng);
 
     std::vector<uint8_t> qK, qV;
     std::vector<float> ks, vs, unused;
@@ -631,7 +689,8 @@ bool run_paged_ring(Fmt fmt, int hd, int nh, int nkv, int page_size, int ring_pa
     // SWA band mask: hide j < win_start (evicted from the ring) and j > qi.
     std::vector<float> h_mask((size_t)q_len * kv_len, -1e30f);
     for (int i = 0; i < q_len; ++i)
-        for (int j = win_start; j <= i; ++j) h_mask[(size_t)i * kv_len + j] = 0.0f;
+        for (int j = win_start; j <= i; ++j)
+            h_mask[(size_t)i * kv_len + j] = 0.0f;
 
     // CPU reference over the surviving window rows. Paged FP8 KV is read
     // unscaled by the kernel, so its reference uses unit scales (same as
@@ -717,24 +776,24 @@ bool run_paged_ring(Fmt fmt, int hd, int nh, int nkv, int page_size, int ring_pa
                       int ring) {
         switch (fmt) {
         case Fmt::Fp32:
-            launch_paged_flash_attention_gqa_prefill_fp32(
-                d_Q, kpg, vpg, ids, out, q_len, kv_len, nh, nkv, hd, page_size, rb, d_mask, false,
-                nullptr, nullptr, 0, ring);
+            launch_paged_flash_attention_gqa_prefill_fp32(d_Q, kpg, vpg, ids, out, q_len, kv_len,
+                                                          nh, nkv, hd, page_size, rb, d_mask, false,
+                                                          nullptr, nullptr, 0, ring);
             break;
         case Fmt::Q4_0:
-            launch_paged_flash_attention_gqa_prefill_q4_0(
-                d_Q, kpg, vpg, ids, out, q_len, kv_len, nh, nkv, hd, page_size, rb, d_mask, false,
-                nullptr, nullptr, 0, ring);
+            launch_paged_flash_attention_gqa_prefill_q4_0(d_Q, kpg, vpg, ids, out, q_len, kv_len,
+                                                          nh, nkv, hd, page_size, rb, d_mask, false,
+                                                          nullptr, nullptr, 0, ring);
             break;
         case Fmt::F16:
-            launch_paged_flash_attention_gqa_prefill_f16(
-                d_Q, kpg, vpg, ids, out, q_len, kv_len, nh, nkv, hd, page_size, rb, d_mask, false,
-                nullptr, nullptr, 0, ring);
+            launch_paged_flash_attention_gqa_prefill_f16(d_Q, kpg, vpg, ids, out, q_len, kv_len, nh,
+                                                         nkv, hd, page_size, rb, d_mask, false,
+                                                         nullptr, nullptr, 0, ring);
             break;
         case Fmt::Q8_0:
-            launch_paged_flash_attention_gqa_prefill_q8_0(
-                d_Q, kpg, vpg, ids, out, q_len, kv_len, nh, nkv, hd, page_size, rb, d_mask, false,
-                nullptr, nullptr, 0, ring);
+            launch_paged_flash_attention_gqa_prefill_q8_0(d_Q, kpg, vpg, ids, out, q_len, kv_len,
+                                                          nh, nkv, hd, page_size, rb, d_mask, false,
+                                                          nullptr, nullptr, 0, ring);
             break;
         case Fmt::Fp8E4M3:
             launch_paged_flash_attention_gqa_prefill_fp8_e4m3(
@@ -749,7 +808,7 @@ bool run_paged_ring(Fmt fmt, int hd, int nh, int nkv, int page_size, int ring_pa
         }
     };
 
-    launch(d_kabs, d_vabs, d_ids_abs, d_oabs, 0);            // legacy absolute table
+    launch(d_kabs, d_vabs, d_ids_abs, d_oabs, 0);               // legacy absolute table
     launch(d_kring, d_vring, d_ids_ring, d_oring, ring_pages);  // SWA ring table
     cudaDeviceSynchronize();
     const cudaError_t err = cudaGetLastError();
@@ -768,16 +827,30 @@ bool run_paged_ring(Fmt fmt, int hd, int nh, int nkv, int page_size, int ring_pa
     // their usual dequant/softmax accumulation error (see run_contiguous, which
     // likewise gates on cosine rather than max_abs), so m_ref is diagnostic.
     const bool ok = err == cudaSuccess && m_ab <= 1e-6 && c_ref >= 0.999;
-    printf("  %-5s HD=%-3d ring q=%d kv=%d page=%d ring_pages=%d  |abs-ring|=%.3e "
-           "cos(cpu)=%.6f |cpu|=%.3e  %s\n",
-           fmt_name(fmt), hd, q_len, kv_len, page_size, ring_pages, m_ab, c_ref, m_ref,
-           ok ? "ok" : "FAIL");
+    printf(
+        "  %-5s HD=%-3d ring q=%d kv=%d page=%d ring_pages=%d  |abs-ring|=%.3e "
+        "cos(cpu)=%.6f |cpu|=%.3e  %s\n",
+        fmt_name(fmt), hd, q_len, kv_len, page_size, ring_pages, m_ab, c_ref, m_ref,
+        ok ? "ok" : "FAIL");
 
-    for (int p = 0; p < n_pages; ++p) { cudaFree(h_kabs[p]); cudaFree(h_vabs[p]); }
-    for (int s = 0; s < ring_pages; ++s) { cudaFree(h_kring[s]); cudaFree(h_vring[s]); }
-    cudaFree(d_kabs); cudaFree(d_vabs); cudaFree(d_ids_abs);
-    cudaFree(d_kring); cudaFree(d_vring); cudaFree(d_ids_ring);
-    cudaFree(d_Q); cudaFree(d_mask); cudaFree(d_oabs); cudaFree(d_oring);
+    for (int p = 0; p < n_pages; ++p) {
+        cudaFree(h_kabs[p]);
+        cudaFree(h_vabs[p]);
+    }
+    for (int s = 0; s < ring_pages; ++s) {
+        cudaFree(h_kring[s]);
+        cudaFree(h_vring[s]);
+    }
+    cudaFree(d_kabs);
+    cudaFree(d_vabs);
+    cudaFree(d_ids_abs);
+    cudaFree(d_kring);
+    cudaFree(d_vring);
+    cudaFree(d_ids_ring);
+    cudaFree(d_Q);
+    cudaFree(d_mask);
+    cudaFree(d_oabs);
+    cudaFree(d_oring);
     return ok;
 }
 
@@ -794,9 +867,12 @@ bool run_decode(Fmt fmt, int hd, int kv_len, int nh, int nkv, std::mt19937& rng)
 
     std::vector<float> Q(q_elems), K(kv_elems), V(kv_elems);
     std::uniform_real_distribution<float> ur(-1.0f, 1.0f);
-    for (auto& v : Q) v = ur(rng);
-    for (auto& v : K) v = ur(rng);
-    for (auto& v : V) v = ur(rng);
+    for (auto& v : Q)
+        v = ur(rng);
+    for (auto& v : K)
+        v = ur(rng);
+    for (auto& v : V)
+        v = ur(rng);
 
     std::vector<uint8_t> qK, qV;
     std::vector<float> ks, vs, unused;
@@ -858,14 +934,14 @@ bool run_decode(Fmt fmt, int hd, int kv_len, int nh, int nkv, std::mt19937& rng)
                                                      rb, nullptr, 0);
         break;
     case Fmt::Fp8E4M3:
-        launch_fused_flash_attention_gqa_prefill_fp8_e4m3(d_Q, d_qK, d_qV, d_onew, 1, kv_len, nh,
-                                                          nkv, hd, rb, nullptr, false, d_ks, d_vs, 0);
+        launch_fused_flash_attention_gqa_prefill_fp8_e4m3(
+            d_Q, d_qK, d_qV, d_onew, 1, kv_len, nh, nkv, hd, rb, nullptr, false, d_ks, d_vs, 0);
         launch_fused_flash_attention_gqa_decode_fp8_e4m3(d_Q, d_qK, d_qV, d_oold, kv_len, nh, nkv,
                                                          hd, rb, nullptr, d_ks, d_vs, 0);
         break;
     case Fmt::Fp8E5M2:
-        launch_fused_flash_attention_gqa_prefill_fp8_e5m2(d_Q, d_qK, d_qV, d_onew, 1, kv_len, nh,
-                                                          nkv, hd, rb, nullptr, false, d_ks, d_vs, 0);
+        launch_fused_flash_attention_gqa_prefill_fp8_e5m2(
+            d_Q, d_qK, d_qV, d_onew, 1, kv_len, nh, nkv, hd, rb, nullptr, false, d_ks, d_vs, 0);
         launch_fused_flash_attention_gqa_decode_fp8_e5m2(d_Q, d_qK, d_qV, d_oold, kv_len, nh, nkv,
                                                          hd, rb, nullptr, d_ks, d_vs, 0);
         break;
@@ -884,14 +960,22 @@ bool run_decode(Fmt fmt, int hd, int kv_len, int nh, int nkv, std::mt19937& rng)
     const double cos_ref = cosine(o_new, o_ref);
     const bool ok = (cos_old >= 0.9999) && (mabs <= 1e-4) && (cos_ref >= 0.999);
 
-    printf("  %-5s HD=%-3d kv=%d h=%d kvh=%d  cos(vs legacy decode)=%.6f maxabs=%.3e "
-           "cos(cpu)=%.6f  %s\n",
-           fmt_name(fmt), hd, kv_len, nh, nkv, cos_old, mabs, cos_ref, ok ? "ok" : "FAIL");
+    printf(
+        "  %-5s HD=%-3d kv=%d h=%d kvh=%d  cos(vs legacy decode)=%.6f maxabs=%.3e "
+        "cos(cpu)=%.6f  %s\n",
+        fmt_name(fmt), hd, kv_len, nh, nkv, cos_old, mabs, cos_ref, ok ? "ok" : "FAIL");
 
-    cudaFree(d_Q); cudaFree(d_Kd); cudaFree(d_Vd); cudaFree(d_onew); cudaFree(d_oold);
-    cudaFree(d_qK); cudaFree(d_qV);
-    if (d_ks) cudaFree(d_ks);
-    if (d_vs) cudaFree(d_vs);
+    cudaFree(d_Q);
+    cudaFree(d_Kd);
+    cudaFree(d_Vd);
+    cudaFree(d_onew);
+    cudaFree(d_oold);
+    cudaFree(d_qK);
+    cudaFree(d_qV);
+    if (d_ks)
+        cudaFree(d_ks);
+    if (d_vs)
+        cudaFree(d_vs);
     return ok;
 }
 
@@ -909,7 +993,8 @@ int main() {
     printf("[contiguous]\n");
     for (Fmt f : {Fmt::Fp32, Fmt::Q4_0, Fmt::F16, Fmt::Q8_0, Fmt::Fp8E4M3, Fmt::Fp8E5M2}) {
         for (int hd : {32, 64, 128}) {
-            if (hd < fmt_min_hd(f)) continue;
+            if (hd < fmt_min_hd(f))
+                continue;
             for (bool causal : {false, true}) {
                 all_ok &= run_contiguous(f, hd, 32, 128, 8, 2, causal, rng);
             }
@@ -931,9 +1016,11 @@ int main() {
     printf("[SWA ring paged prefill]\n");
     for (Fmt f : {Fmt::Fp32, Fmt::Q4_0, Fmt::F16, Fmt::Q8_0, Fmt::Fp8E4M3, Fmt::Fp8E5M2}) {
         for (int hd : {64, 72}) {
-            if (hd < fmt_min_hd(f)) continue;
+            if (hd < fmt_min_hd(f))
+                continue;
             // Q4_0/Q8_0 quantize in 32-element blocks: hd must be a multiple of 32.
-            if ((f == Fmt::Q4_0 || f == Fmt::Q8_0) && hd % 32 != 0) continue;
+            if ((f == Fmt::Q4_0 || f == Fmt::Q8_0) && hd % 32 != 0)
+                continue;
             all_ok &= run_paged_ring(f, hd, 8, 2, 4, 3, 20, rng);
         }
     }
@@ -941,7 +1028,8 @@ int main() {
     printf("[tiled decode vs legacy decode kernel]\n");
     for (Fmt f : {Fmt::Fp32, Fmt::Q4_0, Fmt::F16, Fmt::Q8_0, Fmt::Fp8E4M3, Fmt::Fp8E5M2}) {
         for (int hd : {64, 128}) {
-            if (hd < fmt_min_hd(f)) continue;
+            if (hd < fmt_min_hd(f))
+                continue;
             for (int kv_len : {128, 2048}) {
                 all_ok &= run_decode(f, hd, kv_len, 8, 2, rng);
             }

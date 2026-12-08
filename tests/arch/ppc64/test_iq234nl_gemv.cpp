@@ -13,20 +13,19 @@
  *   qemu-ppc64le ./test_iq234nl_gemv_vsx
  */
 
-#include "gemv.h"
 #include "gemm.h"
-#include "quants.h"
-#include "quant_tables.h"
-
+#include "gemv.h"
 #include "iq234nl_common.inc"
+#include "quant_tables.h"
+#include "quants.h"
 
 static int errors = 0;
 
 // Scalar reference: out[m][n] = dot(row_n, q8(m))
 template <typename RefFn>
 static void ref_gemv(RefFn dot, const uint8_t* w, int block_size,
-                     const std::vector<forge::cpu::block_q8_K>& q8_all,
-                     int M, int K, int N, float* out) {
+                     const std::vector<forge::cpu::block_q8_K>& q8_all, int M, int K, int N,
+                     float* out) {
     const int nb = (K + 255) / 256;
     for (int n = 0; n < N; ++n) {
         const uint8_t* row = w + (size_t)n * nb * block_size;
@@ -40,8 +39,8 @@ static void check(const char* name, int M, int K, int N, const float* got, const
         float abs_err = std::fabs(got[i] - want[i]);
         float rel = std::fabs(want[i]) > 1e-30f ? abs_err / std::fabs(want[i]) : abs_err;
         if (rel > 1e-3f) {
-            printf("FAIL %s M=%d K=%d N=%d i=%d got=%.6f want=%.6f\n",
-                   name, M, K, N, i, got[i], want[i]);
+            printf("FAIL %s M=%d K=%d N=%d i=%d got=%.6f want=%.6f\n", name, M, K, N, i, got[i],
+                   want[i]);
             ++errors;
             return;
         }
@@ -57,9 +56,11 @@ int main() {
         std::vector<uint8_t> w((size_t)N * 82);
         make_iq2s_row(w.data(), 1, 0x1111u);
         std::vector<float> act(M * K);
-        for (int m = 0; m < M; ++m) make_act(act.data() + (size_t)m * K, K, 0x2222u + m);
+        for (int m = 0; m < M; ++m)
+            make_act(act.data() + (size_t)m * K, K, 0x2222u + m);
         std::vector<forge::cpu::block_q8_K> q8_all((size_t)M);
-        for (int m = 0; m < M; ++m) quantize_row_q8_K_local(act.data() + (size_t)m * K, &q8_all[m], K);
+        for (int m = 0; m < M; ++m)
+            quantize_row_q8_K_local(act.data() + (size_t)m * K, &q8_all[m], K);
 
         std::vector<float> got(M * N), want(M * N);
         forge::cpu::gemv_iq2_s_q8k_transB_vsx(act.data(), w.data(), got.data(), M, K, N);
@@ -72,9 +73,11 @@ int main() {
         std::vector<uint8_t> w((size_t)N * 74);
         make_iq2xs_row(w.data(), 1, 0x3333u);
         std::vector<float> act(M * K);
-        for (int m = 0; m < M; ++m) make_act(act.data() + (size_t)m * K, K, 0x4444u + m);
+        for (int m = 0; m < M; ++m)
+            make_act(act.data() + (size_t)m * K, K, 0x4444u + m);
         std::vector<forge::cpu::block_q8_K> q8_all((size_t)M);
-        for (int m = 0; m < M; ++m) quantize_row_q8_K_local(act.data() + (size_t)m * K, &q8_all[m], K);
+        for (int m = 0; m < M; ++m)
+            quantize_row_q8_K_local(act.data() + (size_t)m * K, &q8_all[m], K);
 
         std::vector<float> got(M * N), want(M * N);
         forge::cpu::gemv_iq2_xs_q8k_transB_vsx(act.data(), w.data(), got.data(), M, K, N);
@@ -87,9 +90,11 @@ int main() {
         std::vector<uint8_t> w((size_t)N * 8 * 18);
         make_iq4nl_row(w.data(), 1, 0x5555u);
         std::vector<float> act(M * K);
-        for (int m = 0; m < M; ++m) make_act(act.data() + (size_t)m * K, K, 0x6666u + m);
+        for (int m = 0; m < M; ++m)
+            make_act(act.data() + (size_t)m * K, K, 0x6666u + m);
         std::vector<forge::cpu::block_q8_K> q8_all((size_t)M);
-        for (int m = 0; m < M; ++m) quantize_row_q8_K_local(act.data() + (size_t)m * K, &q8_all[m], K);
+        for (int m = 0; m < M; ++m)
+            quantize_row_q8_K_local(act.data() + (size_t)m * K, &q8_all[m], K);
 
         std::vector<float> got(M * N), want(M * N);
         forge::cpu::gemv_iq4_nl_q8k_transB_vsx(act.data(), w.data(), got.data(), M, K, N);
@@ -97,7 +102,10 @@ int main() {
         check("iq4_nl_gemv", M, K, N, got.data(), want.data());
     }
 
-    if (errors) { printf("FAILED (%d)\n", errors); return 1; }
+    if (errors) {
+        printf("FAILED (%d)\n", errors);
+        return 1;
+    }
     printf("ALL PASSED\n");
     return 0;
 }

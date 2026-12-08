@@ -6,15 +6,9 @@
 namespace forge {
 namespace cuda {
 
-__global__ void logit_softcap_kernel(
-    float* __restrict__ logits,
-    float cap,
-    bool apply_softcap,
-    const int* __restrict__ suppress_tokens,
-    int num_suppress,
-    int vocab_size,
-    float scale)
-{
+__global__ void logit_softcap_kernel(float* __restrict__ logits, float cap, bool apply_softcap,
+                                     const int* __restrict__ suppress_tokens, int num_suppress,
+                                     int vocab_size, float scale) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
 
     // Apply output scale then softcapping: cap * tanh((logit * scale) / cap)
@@ -35,11 +29,8 @@ __global__ void logit_softcap_kernel(
     }
 }
 
-void launch_logit_softcap(
-    float* logits, float cap, bool apply_softcap,
-    const int* suppress_tokens, int num_suppress,
-    int vocab_size, cudaStream_t stream, float scale)
-{
+void launch_logit_softcap(float* logits, float cap, bool apply_softcap, const int* suppress_tokens,
+                          int num_suppress, int vocab_size, cudaStream_t stream, float scale) {
     stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     int threads = 256;
     int blocks = (vocab_size + threads - 1) / threads;

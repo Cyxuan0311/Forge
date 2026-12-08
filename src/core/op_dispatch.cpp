@@ -47,8 +47,7 @@ bool OpDispatch::has_dst_kernel(OpType op, DeviceType dev) const {
 }
 
 CapabilityResult OpDispatch::supports(OpType op, const std::vector<TensorPtr>& inputs,
-                                      const TensorPtr& dst,
-                                      const BackendCapabilities& caps) const {
+                                      const TensorPtr& dst, const BackendCapabilities& caps) const {
     const std::string op_name = op_type_name(op);
 
     if (!has_kernel(op, caps.device)) {
@@ -88,13 +87,11 @@ CapabilityResult OpDispatch::supports(OpType op, const std::vector<TensorPtr>& i
 
     if (dst) {
         if (dst->device() != caps.device) {
-            return CapabilityResult::no(op_name + ": dst lives on " +
-                                        device_type_name(dst->device()) + " but backend is " +
-                                        device_type_name(caps.device) +
-                                        " (cross-device fallback disabled)");
+            return CapabilityResult::no(
+                op_name + ": dst lives on " + device_type_name(dst->device()) + " but backend is " +
+                device_type_name(caps.device) + " (cross-device fallback disabled)");
         }
-        if (!inputs.empty() && inputs[0] && dst->numel() < inputs[0]->numel() &&
-            can_inplace(op)) {
+        if (!inputs.empty() && inputs[0] && dst->numel() < inputs[0]->numel() && can_inplace(op)) {
             return CapabilityResult::no(op_name + ": dst has " + std::to_string(dst->numel()) +
                                         " elements, smaller than input 0 (" +
                                         std::to_string(inputs[0]->numel()) + ")");

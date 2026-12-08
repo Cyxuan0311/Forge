@@ -80,8 +80,7 @@ constexpr int kAttnKvLenOffset = 5;
 // 时推进位置的通道：op_params 本身被烤死，host 侧 record_start_pos_slot 补丁对已捕获
 // 的图无效，漏传会让 decode 每步复用捕获时的位置（输出退化）。null = host 补丁回退。
 void pack_rope_params(int32_t* p, int is_q, int num_h, int head_dim, int seq_len, float theta,
-                      bool use_neox, DeviceType dev, int n_rot = 0,
-                      const void* dev_dyn = nullptr);
+                      bool use_neox, DeviceType dev, int n_rot = 0, const void* dev_dyn = nullptr);
 
 // 添加一个 RoPE 节点并登记 start_pos 回填槽（漏登记会导致 decode 每步
 // 复用构建时的位置 -> 输出退化）。

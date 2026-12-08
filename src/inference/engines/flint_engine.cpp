@@ -11,13 +11,15 @@
 #ifdef USE_AVX2
 #    include "cpu/arch/x86/repack.h"  // ops::get_repacked_q4_K/q6_K
 #endif
-#include "cuda/cuda_gemv.h"  // grouped IQ MoE (gateup/down _dt) + moe_accumulate (cuda_gdn.h)
+#include <string_view>
+
 #include "cuda/cuda_gdn.h"
+#include "cuda/cuda_gemv.h"  // grouped IQ MoE (gateup/down _dt) + moe_accumulate (cuda_gdn.h)
 #include "forge/cuda_kernels.h"
 #include "forge/cuda_mem_pool.h"
 #include "forge/inference/graph/batch_graph_hooks.h"
-#include "forge/inference/layers/per_head_norm.h"
 #include "forge/inference/layers/paged_decode_batch.h"
+#include "forge/inference/layers/per_head_norm.h"
 #include "forge/inference/tensor_device_utils.h"
 #include "forge/inference_batch.h"
 #include "forge/kv_storage.h"
@@ -25,10 +27,8 @@
 #include "forge/operators.h"
 #include "forge/perf_profiler.h"
 
-#include <string_view>
-
 #ifdef USE_CUDA
-#include <cuda_runtime.h>
+#    include <cuda_runtime.h>
 #endif
 
 namespace forge {
@@ -72,27 +72,40 @@ bool moe_slots_dt_supported(DataType dt) {
 void moe_slots_gateup(DataType dt, const float* x, const void* q_gate, const void* q_up,
                       float* out_gate, float* out_up, const int* expert_indices, int K, int N,
                       int n_expert, int n_expert_used, int n_tokens, bool use_rp) {
-#define FORGE_MOE_GATEUP_CASE(DT)                                                                  \
-    do {                                                                                           \
-        if (use_rp)                                                                                \
-            cuda::launch_moe_expert_gateup_slots_rp<DT>(                                           \
-                x, q_gate, q_up, out_gate, out_up, expert_indices, K, N, n_expert, n_expert_used,  \
-                n_tokens, 0);                                                                      \
-        else                                                                                       \
-            cuda::launch_moe_expert_gateup_slots<DT>(x, q_gate, q_up, out_gate, out_up,            \
-                                                     expert_indices, K, N, n_expert,               \
-                                                     n_expert_used, n_tokens, 0);                  \
-    } while (0)
+#    define FORGE_MOE_GATEUP_CASE(DT)                                                          \
+        do {                                                                                   \
+            if (use_rp)                                                                        \
+                cuda::launch_moe_expert_gateup_slots_rp<DT>(x, q_gate, q_up, out_gate, out_up, \
+                                                            expert_indices, K, N, n_expert,    \
+                                                            n_expert_used, n_tokens, 0);       \
+            else                                                                               \
+                cuda::launch_moe_expert_gateup_slots<DT>(x, q_gate, q_up, out_gate, out_up,    \
+                                                         expert_indices, K, N, n_expert,       \
+                                                         n_expert_used, n_tokens, 0);          \
+        } while (0)
     switch (dt) {
-    case DataType::Q4_0: FORGE_MOE_GATEUP_CASE(DataType::Q4_0); break;
-    case DataType::Q5_0: FORGE_MOE_GATEUP_CASE(DataType::Q5_0); break;
-    case DataType::Q4_K: FORGE_MOE_GATEUP_CASE(DataType::Q4_K); break;
-    case DataType::Q5_K: FORGE_MOE_GATEUP_CASE(DataType::Q5_K); break;
-    case DataType::Q6_K: FORGE_MOE_GATEUP_CASE(DataType::Q6_K); break;
-    case DataType::Q8_0: FORGE_MOE_GATEUP_CASE(DataType::Q8_0); break;
-    default: break;
+    case DataType::Q4_0:
+        FORGE_MOE_GATEUP_CASE(DataType::Q4_0);
+        break;
+    case DataType::Q5_0:
+        FORGE_MOE_GATEUP_CASE(DataType::Q5_0);
+        break;
+    case DataType::Q4_K:
+        FORGE_MOE_GATEUP_CASE(DataType::Q4_K);
+        break;
+    case DataType::Q5_K:
+        FORGE_MOE_GATEUP_CASE(DataType::Q5_K);
+        break;
+    case DataType::Q6_K:
+        FORGE_MOE_GATEUP_CASE(DataType::Q6_K);
+        break;
+    case DataType::Q8_0:
+        FORGE_MOE_GATEUP_CASE(DataType::Q8_0);
+        break;
+    default:
+        break;
     }
-#undef FORGE_MOE_GATEUP_CASE
+#    undef FORGE_MOE_GATEUP_CASE
 }
 
 // slot 语义 down: 同一 token 的 top-k 专家按 slot 序加权累加到 out[token, :]。
@@ -101,26 +114,40 @@ void moe_slots_gateup(DataType dt, const float* x, const void* q_gate, const voi
 void moe_slots_down(DataType dt, const float* x, const void* q_down, float* out, float* part,
                     const int* expert_indices, const float* expert_weights, int K, int N,
                     int n_expert, int n_expert_used, int n_tokens, bool use_v3) {
-#define FORGE_MOE_DOWN_CASE(DT)                                                                    \
-    do {                                                                                           \
-        if (use_v3)                                                                                \
-            cuda::launch_moe_expert_down_slots_v3<DT>(x, q_down, out, part, expert_indices,        \
-                                                      expert_weights, K, N, n_expert,              \
-                                                      n_expert_used, n_tokens, 0);                 \
-        else                                                                                       \
-            cuda::launch_moe_expert_down_slots<DT>(x, q_down, out, expert_indices, expert_weights, \
-                                                   K, N, n_expert, n_expert_used, n_tokens, 0);    \
-    } while (0)
+#    define FORGE_MOE_DOWN_CASE(DT)                                                             \
+        do {                                                                                    \
+            if (use_v3)                                                                         \
+                cuda::launch_moe_expert_down_slots_v3<DT>(x, q_down, out, part, expert_indices, \
+                                                          expert_weights, K, N, n_expert,       \
+                                                          n_expert_used, n_tokens, 0);          \
+            else                                                                                \
+                cuda::launch_moe_expert_down_slots<DT>(x, q_down, out, expert_indices,          \
+                                                       expert_weights, K, N, n_expert,          \
+                                                       n_expert_used, n_tokens, 0);             \
+        } while (0)
     switch (dt) {
-    case DataType::Q4_0: FORGE_MOE_DOWN_CASE(DataType::Q4_0); break;
-    case DataType::Q5_0: FORGE_MOE_DOWN_CASE(DataType::Q5_0); break;
-    case DataType::Q4_K: FORGE_MOE_DOWN_CASE(DataType::Q4_K); break;
-    case DataType::Q5_K: FORGE_MOE_DOWN_CASE(DataType::Q5_K); break;
-    case DataType::Q6_K: FORGE_MOE_DOWN_CASE(DataType::Q6_K); break;
-    case DataType::Q8_0: FORGE_MOE_DOWN_CASE(DataType::Q8_0); break;
-    default: break;
+    case DataType::Q4_0:
+        FORGE_MOE_DOWN_CASE(DataType::Q4_0);
+        break;
+    case DataType::Q5_0:
+        FORGE_MOE_DOWN_CASE(DataType::Q5_0);
+        break;
+    case DataType::Q4_K:
+        FORGE_MOE_DOWN_CASE(DataType::Q4_K);
+        break;
+    case DataType::Q5_K:
+        FORGE_MOE_DOWN_CASE(DataType::Q5_K);
+        break;
+    case DataType::Q6_K:
+        FORGE_MOE_DOWN_CASE(DataType::Q6_K);
+        break;
+    case DataType::Q8_0:
+        FORGE_MOE_DOWN_CASE(DataType::Q8_0);
+        break;
+    default:
+        break;
     }
-#undef FORGE_MOE_DOWN_CASE
+#    undef FORGE_MOE_DOWN_CASE
 }
 #endif  // USE_CUDA
 
@@ -139,13 +166,16 @@ FlintEngine::FlintEngine(Model& model, InferenceContext& ctx)
         throw std::runtime_error("FlintEngine: failed to initialize weights");
 }
 
-bool FlintEngine::init_weights() { return weights_.init(model_.weights(), model_.config()); }
+bool FlintEngine::init_weights() {
+    return weights_.init(model_.weights(), model_.config());
+}
 
-std::shared_ptr<FlintEngine::PrepackedExperts>
-FlintEngine::get_prepacked_experts(const LayerWeights& lw, int layer_idx) {
+std::shared_ptr<FlintEngine::PrepackedExperts> FlintEngine::get_prepacked_experts(
+    const LayerWeights& lw, int layer_idx) {
     std::lock_guard<std::mutex> lock(prepack_mutex_);
     auto it = prepack_cache_.find(layer_idx);
-    if (it != prepack_cache_.end()) return it->second;
+    if (it != prepack_cache_.end())
+        return it->second;
 
     auto cache = std::make_shared<PrepackedExperts>();
 #ifdef USE_AVX2
@@ -155,17 +185,16 @@ FlintEngine::get_prepacked_experts(const LayerWeights& lw, int layer_idx) {
     if (gate && up && down && gate->device() == DeviceType::CPU &&
         up->device() == DeviceType::CPU && down->device() == DeviceType::CPU &&
         gate->dtype() == DataType::Q4_K && up->dtype() == DataType::Q4_K &&
-        (down->dtype() == DataType::Q4_K || down->dtype() == DataType::Q6_K) &&
-        gate->ndim() == 3 && up->ndim() == 3 && down->ndim() == 3) {
+        (down->dtype() == DataType::Q4_K || down->dtype() == DataType::Q6_K) && gate->ndim() == 3 &&
+        up->ndim() == 3 && down->ndim() == 3) {
         const int n_expert = static_cast<int>(gate->shape()[0]);
         // gate/up: [n_expert, n_ff, hidden]; down: [n_expert, hidden, n_ff].
         const int N = static_cast<int>(gate->shape()[1]);
         const int K = static_cast<int>(gate->shape()[2]);
         const int down_N = static_cast<int>(down->shape()[1]);
         const int down_K = static_cast<int>(down->shape()[2]);
-        if (N > 0 && K % 256 == 0 && N % 16 == 0 && n_expert > 0 &&
-            up->shape()[0] == n_expert && down->shape()[0] == n_expert &&
-            up->shape()[1] == N && up->shape()[2] == K &&
+        if (N > 0 && K % 256 == 0 && N % 16 == 0 && n_expert > 0 && up->shape()[0] == n_expert &&
+            down->shape()[0] == n_expert && up->shape()[1] == N && up->shape()[2] == K &&
             down_N > 0 && down_N % 8 == 0 && down_K == N) {
             cache->valid = true;
             cache->K = K;
@@ -194,7 +223,8 @@ FlintEngine::get_prepacked_experts(const LayerWeights& lw, int layer_idx) {
 
 bool FlintEngine::ensure_prepacked_expert(const std::shared_ptr<PrepackedExperts>& cache, int e) {
 #ifdef USE_AVX2
-    if (!cache || !cache->valid || e < 0 || e >= cache->n_expert) return false;
+    if (!cache || !cache->valid || e < 0 || e >= cache->n_expert)
+        return false;
     if (cache->gate[e].load(std::memory_order_acquire) &&
         cache->up[e].load(std::memory_order_acquire) &&
         cache->down[e].load(std::memory_order_acquire))
@@ -206,24 +236,25 @@ bool FlintEngine::ensure_prepacked_expert(const std::shared_ptr<PrepackedExperts
             auto gv = ops::expert_quant_view(cache->gate_w, e, n_expert);
             auto uv = ops::expert_quant_view(cache->up_w, e, n_expert);
             auto dv = ops::expert_quant_view(cache->down_w, e, n_expert);
-            if (!gv || !uv || !dv) return false;
+            if (!gv || !uv || !dv)
+                return false;
             cache->gate[e].store(ops::get_repacked_q4_K(gv->data(), cache->K, cache->N),
                                  std::memory_order_release);
             cache->up[e].store(ops::get_repacked_q4_K(uv->data(), cache->K, cache->N),
                                std::memory_order_release);
-            cache->down[e].store(cache->down_dtype == DataType::Q4_K
-                                     ? ops::get_repacked_q4_K(dv->data(), cache->down_K,
-                                                              cache->down_N)
-                                     : ops::get_repacked_q6_K(dv->data(), cache->down_K,
-                                                              cache->down_N),
-                                 std::memory_order_release);
+            cache->down[e].store(
+                cache->down_dtype == DataType::Q4_K
+                    ? ops::get_repacked_q4_K(dv->data(), cache->down_K, cache->down_N)
+                    : ops::get_repacked_q6_K(dv->data(), cache->down_K, cache->down_N),
+                std::memory_order_release);
         }
     }
     return cache->gate[e].load(std::memory_order_acquire) &&
            cache->up[e].load(std::memory_order_acquire) &&
            cache->down[e].load(std::memory_order_acquire);
 #else
-    (void)cache; (void)e;
+    (void)cache;
+    (void)e;
     return false;
 #endif
 }
@@ -235,13 +266,13 @@ bool FlintEngine::ensure_prepacked_expert(const std::shared_ptr<PrepackedExperts
 TensorPtr FlintEngine::forward_layer(const TensorPtr& hidden, const LayerExecutionContext& lctx) {
     const auto& cfg = lctx.config;
     const auto& lw = lctx.weights;
-    const int seq_len = lctx.seq_len();    const int num_heads = cfg.num_heads;
+    const int seq_len = lctx.seq_len();
+    const int num_heads = cfg.num_heads;
     const int num_kv_heads = cfg.num_kv_heads;
     const int head_dim = cfg.head_dim;
 
-    bool is_swa =
-        (lctx.layer_idx < static_cast<int>(cfg.swa_layers.size())) &&
-        cfg.swa_layers[lctx.layer_idx] == 1;
+    bool is_swa = (lctx.layer_idx < static_cast<int>(cfg.swa_layers.size())) &&
+                  cfg.swa_layers[lctx.layer_idx] == 1;
     (void)is_swa;  // SWA 窗口语义在 KV cache ring (基类) 内实现
 
     // ---- Attention ----
@@ -255,7 +286,8 @@ TensorPtr FlintEngine::forward_layer(const TensorPtr& hidden, const LayerExecuti
 
     auto stage_stats = [&](const TensorPtr& t, const char* tag) {
         const char* env = getenv("FORGE_DEBUG_STAGES");
-        if (!env || atoi(env) != lctx.layer_idx || !t) return;
+        if (!env || atoi(env) != lctx.layer_idx || !t)
+            return;
         auto h = ensure_cpu(t);
         const float* p = static_cast<const float*>(h->data());
         const int64_t n = h->numel();
@@ -268,9 +300,9 @@ TensorPtr FlintEngine::forward_layer(const TensorPtr& hidden, const LayerExecuti
         LOG_ERROR("[stage] il=" + std::to_string(lctx.layer_idx) + " " + tag +
                   " meanabs=" + std::to_string(sum / (double)n) + " absmax=" + std::to_string(mx) +
                   " p=[" + std::to_string(p[0]) + ", " + std::to_string(p[1]) + ", " +
-                  std::to_string(p[2]) + ", " + std::to_string(p[3]) + ", " +
-                  std::to_string(p[4]) + ", " + std::to_string(p[5]) + ", " +
-                  std::to_string(p[6]) + ", " + std::to_string(p[7]) + "]");
+                  std::to_string(p[2]) + ", " + std::to_string(p[3]) + ", " + std::to_string(p[4]) +
+                  ", " + std::to_string(p[5]) + ", " + std::to_string(p[6]) + ", " +
+                  std::to_string(p[7]) + "]");
     };
 
     TensorPtr q, k, v;
@@ -308,8 +340,8 @@ TensorPtr FlintEngine::forward_layer(const TensorPtr& hidden, const LayerExecuti
             auto k_norm_w = restore_device(lw.attn_k_norm(), DeviceType::CUDA);
             cuda::launch_rms_norm(static_cast<const float*>(k->data()),
                                   static_cast<const float*>(k_norm_w->data()),
-                                  static_cast<float*>(k->data()), seq_len * num_kv_heads,
-                                  head_dim, cfg.rms_norm_eps, stream);
+                                  static_cast<float*>(k->data()), seq_len * num_kv_heads, head_dim,
+                                  cfg.rms_norm_eps, stream);
         }
 #endif
     } else {
@@ -320,8 +352,8 @@ TensorPtr FlintEngine::forward_layer(const TensorPtr& hidden, const LayerExecuti
         if (lw.attn_q_norm()) {
             q_norm_w_h = ensure_cpu(lw.attn_q_norm());
             per_head_rms_norm_cpu(static_cast<float*>(q->data()),
-                                  static_cast<const float*>(q_norm_w_h->data()), seq_len,
-                                  num_heads, head_dim, cfg.rms_norm_eps);
+                                  static_cast<const float*>(q_norm_w_h->data()), seq_len, num_heads,
+                                  head_dim, cfg.rms_norm_eps);
         }
         if (lw.attn_k_norm()) {
             k_norm_w_h = ensure_cpu(lw.attn_k_norm());
@@ -388,9 +420,8 @@ TensorPtr FlintEngine::forward_layer(const TensorPtr& hidden, const LayerExecuti
             // standard half-split plain 数学, q_scale=1, 无 freq factors。
             cuda::launch_rope_gemma4_gqa_rows(
                 static_cast<const float*>(q->data()), static_cast<const float*>(k->data()),
-                static_cast<float*>(q_rope->data()), static_cast<float*>(k_rope->data()),
-                num_heads, num_kv_heads, head_dim, rows, cfg.rope_theta, nullptr, 1.0f,
-                d_positions, 0);
+                static_cast<float*>(q_rope->data()), static_cast<float*>(k_rope->data()), num_heads,
+                num_kv_heads, head_dim, rows, cfg.rope_theta, nullptr, 1.0f, d_positions, 0);
         }
 #endif  // USE_CUDA
     } else if (cfg.has_rope(lctx.layer_idx)) {
@@ -404,22 +435,22 @@ TensorPtr FlintEngine::forward_layer(const TensorPtr& hidden, const LayerExecuti
     // 批量 decode 跳过: KV 写由批式 attention 助手完成(图模式 scatter +
     // runner 两相记账; 非图 write_kv 逐行)。
     if (!batch_decode) {
-    if (kv_memory_) {
-        if (!kv_memory_->write_kv(lctx.layer_idx, lctx.seq_id(), lctx.start_pos(), seq_len, k_rope,
-                                  v)) {
-            throw std::runtime_error("flint: KV write failed at layer " +
-                                     std::to_string(lctx.layer_idx) +
-                                     " (paged page pool exhausted or invalid seq)");
+        if (kv_memory_) {
+            if (!kv_memory_->write_kv(lctx.layer_idx, lctx.seq_id(), lctx.start_pos(), seq_len,
+                                      k_rope, v)) {
+                throw std::runtime_error("flint: KV write failed at layer " +
+                                         std::to_string(lctx.layer_idx) +
+                                         " (paged page pool exhausted or invalid seq)");
+            }
+        } else {
+            if (kv_cache_.update(lctx.layer_idx, lctx.seq_id(), lctx.start_pos(), k_rope, v,
+                                 seq_len) < 0) {
+                throw std::runtime_error("flint: KV cache overflow at layer " +
+                                         std::to_string(lctx.layer_idx) +
+                                         ": write_pos=" + std::to_string(lctx.start_pos()) +
+                                         " seq_len=" + std::to_string(seq_len));
+            }
         }
-    } else {
-        if (kv_cache_.update(lctx.layer_idx, lctx.seq_id(), lctx.start_pos(), k_rope, v,
-                             seq_len) < 0) {
-            throw std::runtime_error("flint: KV cache overflow at layer " +
-                                     std::to_string(lctx.layer_idx) + ": write_pos=" +
-                                     std::to_string(lctx.start_pos()) + " seq_len=" +
-                                     std::to_string(seq_len));
-        }
-    }
     }
 
     stage_stats(q_rope, "q_rope");
@@ -434,11 +465,10 @@ TensorPtr FlintEngine::forward_layer(const TensorPtr& hidden, const LayerExecuti
         // per-seq paged 路径(基类 attend)不施加 SWA 窗口 → 批式路径同样
         // 全因果段(kv_start_half=0), 与 flat/图两路一致。
         BatchKvWindow window;
-        window.sinks =
-            batch_sinks_dev_
-                ? static_cast<const float*>(batch_sinks_dev_->data()) +
-                      static_cast<size_t>(lctx.layer_idx) * static_cast<size_t>(num_heads)
-                : nullptr;
+        window.sinks = batch_sinks_dev_ ? static_cast<const float*>(batch_sinks_dev_->data()) +
+                                              static_cast<size_t>(lctx.layer_idx) *
+                                                  static_cast<size_t>(num_heads)
+                                        : nullptr;
         attn_out = paged_kv_write_and_attend_rows(
             kv_memory_.get(), kv_memory_->storage(), lctx.layer_idx, q_rope, k_rope, v,
             *lctx.request.batch, lctx.request.batch_graph, seq_len, num_heads, num_kv_heads,
@@ -454,9 +484,8 @@ TensorPtr FlintEngine::forward_layer(const TensorPtr& hidden, const LayerExecuti
             attn_.set_storage(kv_memory_->is_paged() ? &kv_memory_->storage() : nullptr);
         }
         PERF_SCOPE("layer/attention");
-        attn_out =
-            attn_.attend(q_rope, cfg, lctx.layer_idx, seq_len, dev, nullptr, lctx.seq_id(),
-                         /*causal=*/true, 0, lw.attn_sinks());
+        attn_out = attn_.attend(q_rope, cfg, lctx.layer_idx, seq_len, dev, nullptr, lctx.seq_id(),
+                                /*causal=*/true, 0, lw.attn_sinks());
     }
 
     stage_stats(attn_out, "attn_raw");
@@ -497,10 +526,13 @@ TensorPtr FlintEngine::forward_layer(const TensorPtr& hidden, const LayerExecuti
 
     auto debug_stats = [&](const TensorPtr& t, const char* tag) {
         const char* env = getenv("FORGE_DEBUG_LAYER");
-        if (!env || !t) return;
+        if (!env || !t)
+            return;
         const bool all = std::strcmp(env, "all") == 0;
-        if (!all && atoi(env) != lctx.layer_idx) return;
-        if (all && std::strcmp(tag, "post_attn") == 0) return;
+        if (!all && atoi(env) != lctx.layer_idx)
+            return;
+        if (all && std::strcmp(tag, "post_attn") == 0)
+            return;
         auto h = ensure_cpu(t);
         const float* p = static_cast<const float*>(h->data());
         const int64_t n = h->numel();
@@ -511,10 +543,10 @@ TensorPtr FlintEngine::forward_layer(const TensorPtr& hidden, const LayerExecuti
             mx = std::max(mx, std::fabs(p[i]));
         }
         LOG_ERROR("[dbg] layer " + std::to_string(lctx.layer_idx) + " " + tag +
-                 " n=" + std::to_string(n) + " meanabs=" + std::to_string(sum / (double)n) +
-                 " absmax=" + std::to_string(mx) + " head=[" + std::to_string(p[0]) + ", " +
-                 std::to_string(p[1]) + ", " + std::to_string(p[2]) + ", " +
-                 std::to_string(p[3]) + "]");
+                  " n=" + std::to_string(n) + " meanabs=" + std::to_string(sum / (double)n) +
+                  " absmax=" + std::to_string(mx) + " head=[" + std::to_string(p[0]) + ", " +
+                  std::to_string(p[1]) + ", " + std::to_string(p[2]) + ", " + std::to_string(p[3]) +
+                  "]");
     };
     debug_stats(attn_residual, "post_attn");
 
@@ -601,15 +633,15 @@ TensorPtr FlintEngine::apply_moe_ffn(const TensorPtr& x, const LayerExecutionCon
 
     const int n_ids = seq_len * n_expert_used;
     if (!moe_.idx_h || moe_.idx_h->numel() < n_ids) {
-        moe_.idx_h = std::make_shared<Tensor>(DataType::INT32,
-                                              std::vector<int64_t>{n_ids}, DeviceType::CPU);
-        moe_.w_h = std::make_shared<Tensor>(DataType::FP32,
-                                            std::vector<int64_t>{n_ids}, DeviceType::CPU);
+        moe_.idx_h =
+            std::make_shared<Tensor>(DataType::INT32, std::vector<int64_t>{n_ids}, DeviceType::CPU);
+        moe_.w_h =
+            std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{n_ids}, DeviceType::CPU);
         if (on_cuda) {
-            moe_.idx_d = std::make_shared<Tensor>(DataType::INT32,
-                                                  std::vector<int64_t>{n_ids}, DeviceType::CUDA);
-            moe_.w_d = std::make_shared<Tensor>(DataType::FP32,
-                                                std::vector<int64_t>{n_ids}, DeviceType::CUDA);
+            moe_.idx_d = std::make_shared<Tensor>(DataType::INT32, std::vector<int64_t>{n_ids},
+                                                  DeviceType::CUDA);
+            moe_.w_d = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{n_ids},
+                                                DeviceType::CUDA);
         }
     }
 
@@ -623,9 +655,9 @@ TensorPtr FlintEngine::apply_moe_ffn(const TensorPtr& x, const LayerExecutionCon
         gate3d && up3d && gate3d->device() == DeviceType::CUDA &&
         up3d->device() == DeviceType::CUDA && gate3d->dtype() == up3d->dtype() &&
         (moe_dt_supported(gate3d->dtype()) || moe_slots_dt_supported(gate3d->dtype()));
-    const bool down_fusable = down3d && down3d->device() == DeviceType::CUDA &&
-                              (moe_dt_supported(down3d->dtype()) ||
-                               moe_slots_dt_supported(down3d->dtype()));
+    const bool down_fusable =
+        down3d && down3d->device() == DeviceType::CUDA &&
+        (moe_dt_supported(down3d->dtype()) || moe_slots_dt_supported(down3d->dtype()));
     // K-quant 的 slot 分组内核只在小 M (decode) 下优于逐专家批量 GEMV;
     // prefill 的 M 较大时保留逐专家 matmul_transB。
     const bool kq_slot_ok = seq_len <= 8;
@@ -635,17 +667,16 @@ TensorPtr FlintEngine::apply_moe_ffn(const TensorPtr& x, const LayerExecutionCon
     static const bool gateup_rp = (std::getenv("FORGE_MOE_GATEUP_RP") != nullptr);
     const bool use_rp = kq_slot_ok && gateup_rp;
     const bool fused = on_cuda && gu_fusable && down_fusable &&
-                       (moe_dt_supported(gate3d->dtype()) || kq_slot_ok) &&
-                       !moe_fuse_disabled();
+                       (moe_dt_supported(gate3d->dtype()) || kq_slot_ok) && !moe_fuse_disabled();
 
 #ifdef USE_CUDA
     // 混合 offload (-ngl 部分) 时首个层可能是 CPU: host scratch 已建, CUDA scratch
     // 未必 — 走融合路径前补建 (grow 复用)。
     if (on_cuda && (!moe_.idx_d || moe_.idx_d->numel() < n_ids)) {
-        moe_.idx_d = std::make_shared<Tensor>(DataType::INT32,
-                                              std::vector<int64_t>{n_ids}, DeviceType::CUDA);
-        moe_.w_d = std::make_shared<Tensor>(DataType::FP32,
-                                            std::vector<int64_t>{n_ids}, DeviceType::CUDA);
+        moe_.idx_d = std::make_shared<Tensor>(DataType::INT32, std::vector<int64_t>{n_ids},
+                                              DeviceType::CUDA);
+        moe_.w_d =
+            std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{n_ids}, DeviceType::CUDA);
     }
 #endif
 
@@ -655,12 +686,12 @@ TensorPtr FlintEngine::apply_moe_ffn(const TensorPtr& x, const LayerExecutionCon
         // 设备端路由: sigmoid + 无分组 top-k + renorm + scale, n_group=0。
         cuda::launch_moe_router_sigmoid(
             static_cast<const float*>(router_logits->data()), bias_dev,
-            static_cast<int*>(moe_.idx_d->data()), static_cast<float*>(moe_.w_d->data()),
-            n_expert, n_expert_used, 0, 0, cfg.moe_weights_norm ? 1 : 0, cfg.moe_weights_scale,
-            seq_len, 0);
+            static_cast<int*>(moe_.idx_d->data()), static_cast<float*>(moe_.w_d->data()), n_expert,
+            n_expert_used, 0, 0, cfg.moe_weights_norm ? 1 : 0, cfg.moe_weights_scale, seq_len, 0);
 
         const int n_ff = static_cast<int>(gate3d->shape()[1]);
-        const size_t n_gated = static_cast<size_t>(n_ids) * n_ff;        if (!moe_.gate_out || static_cast<size_t>(moe_.gate_out->numel()) < n_gated) {
+        const size_t n_gated = static_cast<size_t>(n_ids) * n_ff;
+        if (!moe_.gate_out || static_cast<size_t>(moe_.gate_out->numel()) < n_gated) {
             std::vector<int64_t> shp{n_ids, n_ff};
             moe_.gate_out = std::make_shared<Tensor>(DataType::FP32, shp, DeviceType::CUDA);
             moe_.up_out = std::make_shared<Tensor>(DataType::FP32, shp, DeviceType::CUDA);
@@ -678,8 +709,8 @@ TensorPtr FlintEngine::apply_moe_ffn(const TensorPtr& x, const LayerExecutionCon
             PERF_SCOPE("moe/gateup");
             if (moe_dt_supported(gate3d->dtype())) {
                 cuda::launch_moe_expert_iq_gateup_dt(
-                    gate3d->dtype(), static_cast<const float*>(ffn_normed->data()),
-                    gate3d->data(), up3d->data(), static_cast<float*>(moe_.gate_out->data()),
+                    gate3d->dtype(), static_cast<const float*>(ffn_normed->data()), gate3d->data(),
+                    up3d->data(), static_cast<float*>(moe_.gate_out->data()),
                     static_cast<float*>(moe_.up_out->data()),
                     static_cast<const int*>(moe_.idx_d->data()), hidden_dim, n_ff, n_expert,
                     n_expert_used, seq_len, 0);
@@ -713,15 +744,13 @@ TensorPtr FlintEngine::apply_moe_ffn(const TensorPtr& x, const LayerExecutionCon
                 const size_t part_n = static_cast<size_t>(n_ids) * hidden_dim;
                 if (!moe_.down_part || static_cast<size_t>(moe_.down_part->numel()) < part_n)
                     moe_.down_part = std::make_shared<Tensor>(
-                        DataType::FP32, std::vector<int64_t>{n_ids, hidden_dim},
-                        DeviceType::CUDA);
-                moe_slots_down(
-                    down3d->dtype(), static_cast<const float*>(moe_.gated_out->data()),
-                    down3d->data(), static_cast<float*>(moe_.expert_out->data()),
-                    static_cast<float*>(moe_.down_part->data()),
-                    static_cast<const int*>(moe_.idx_d->data()),
-                    static_cast<const float*>(moe_.w_d->data()), n_ff, hidden_dim, n_expert,
-                    n_expert_used, seq_len, kq_slot_ok);
+                        DataType::FP32, std::vector<int64_t>{n_ids, hidden_dim}, DeviceType::CUDA);
+                moe_slots_down(down3d->dtype(), static_cast<const float*>(moe_.gated_out->data()),
+                               down3d->data(), static_cast<float*>(moe_.expert_out->data()),
+                               static_cast<float*>(moe_.down_part->data()),
+                               static_cast<const int*>(moe_.idx_d->data()),
+                               static_cast<const float*>(moe_.w_d->data()), n_ff, hidden_dim,
+                               n_expert, n_expert_used, seq_len, kq_slot_ok);
             }
         }
 
@@ -749,11 +778,11 @@ TensorPtr FlintEngine::apply_moe_ffn(const TensorPtr& x, const LayerExecutionCon
         for (int e = 0; e < n_expert; ++e)
             idx[e] = e;
         // 降序 stable top-k (平局取小 index, 顺序扫描严格 > 即保持)。
-        std::partial_sort(idx.begin(), idx.begin() + n_expert_used, idx.end(),
-                          [&](int a, int b) {
-                              if (sel[a] != sel[b]) return sel[a] > sel[b];
-                              return a < b;
-                          });
+        std::partial_sort(idx.begin(), idx.begin() + n_expert_used, idx.end(), [&](int a, int b) {
+            if (sel[a] != sel[b])
+                return sel[a] > sel[b];
+            return a < b;
+        });
         float topk_sum = 0.0f;
         for (int k = 0; k < n_expert_used; ++k)
             topk_sum += probs[idx[k]];
@@ -777,9 +806,9 @@ TensorPtr FlintEngine::apply_moe_ffn(const TensorPtr& x, const LayerExecutionCon
     }
 
     // 逐专家回退: route 结果读 h_idx/h_w。
-    auto expert_out = std::make_shared<Tensor>(
-        DataType::FP32, std::vector<int64_t>{seq_len, hidden_dim},
-        on_cuda ? DeviceType::CUDA : DeviceType::CPU);
+    auto expert_out =
+        std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{seq_len, hidden_dim},
+                                 on_cuda ? DeviceType::CUDA : DeviceType::CPU);
     float* eo = static_cast<float*>(expert_out->data());
     if (on_cuda) {
 #ifdef USE_CUDA
@@ -803,9 +832,8 @@ TensorPtr FlintEngine::apply_moe_ffn(const TensorPtr& x, const LayerExecutionCon
         for (int s = 0; s < seq_len; ++s) {
             float* orow = eo + static_cast<int64_t>(s) * hidden_dim;
             // 同一 token 的所有专家共用同一行输入: 只分配/拷贝一次。
-            TensorPtr th = std::make_shared<Tensor>(DataType::FP32,
-                                                    std::vector<int64_t>{1, hidden_dim},
-                                                    DeviceType::CPU);
+            TensorPtr th = std::make_shared<Tensor>(
+                DataType::FP32, std::vector<int64_t>{1, hidden_dim}, DeviceType::CPU);
             std::memcpy(th->data(),
                         static_cast<const char*>(ffn_normed->data()) +
                             static_cast<int64_t>(s) * hidden_dim * sizeof(float),
@@ -813,7 +841,8 @@ TensorPtr FlintEngine::apply_moe_ffn(const TensorPtr& x, const LayerExecutionCon
 
             cpu::parallel_for_dynamic(n_workers, 1, [&](int w) {
                 cpu::SerialRegion serial;
-                const int k0 = static_cast<int>(static_cast<int64_t>(n_expert_used) * w / n_workers);
+                const int k0 =
+                    static_cast<int>(static_cast<int64_t>(n_expert_used) * w / n_workers);
                 const int k1 =
                     static_cast<int>(static_cast<int64_t>(n_expert_used) * (w + 1) / n_workers);
                 for (int k = k0; k < k1; ++k) {
@@ -826,29 +855,33 @@ TensorPtr FlintEngine::apply_moe_ffn(const TensorPtr& x, const LayerExecutionCon
                         // Expert weights are already [n_expert, rows, cols] contiguous;
                         // do NOT flatten_rows() here — extract_expert() needs the
                         // per-expert shape.
-                        if (!gw) gw = ops::expert_quant_view(gate3d, e, n_expert);
-                        if (!uw) uw = ops::expert_quant_view(up3d, e, n_expert);
-                        if (!dw) dw = ops::expert_quant_view(down3d, e, n_expert);
+                        if (!gw)
+                            gw = ops::expert_quant_view(gate3d, e, n_expert);
+                        if (!uw)
+                            uw = ops::expert_quant_view(up3d, e, n_expert);
+                        if (!dw)
+                            dw = ops::expert_quant_view(down3d, e, n_expert);
                     };
 
                     TensorPtr gated, er;
-                    const bool use_prepacked = prepacked && prepacked->valid && e >= 0 &&
-                                               e < prepacked->n_expert;
+                    const bool use_prepacked =
+                        prepacked && prepacked->valid && e >= 0 && e < prepacked->n_expert;
                     if (use_prepacked && ensure_prepacked_expert(prepacked, e)) {
                         const uint8_t* gp = prepacked->gate[e].load(std::memory_order_acquire);
                         const uint8_t* up = prepacked->up[e].load(std::memory_order_acquire);
                         const uint8_t* dp = prepacked->down[e].load(std::memory_order_acquire);
-                        auto g = ops::matmul_transB_prepacked_q4_k(th, gp, prepacked->K,
-                                                                   prepacked->N);
-                        auto u = ops::matmul_transB_prepacked_q4_k(th, up, prepacked->K,
-                                                                   prepacked->N);
-                        if (g && u) gated = ops::silu_multiply(g, u);
+                        auto g =
+                            ops::matmul_transB_prepacked_q4_k(th, gp, prepacked->K, prepacked->N);
+                        auto u =
+                            ops::matmul_transB_prepacked_q4_k(th, up, prepacked->K, prepacked->N);
+                        if (g && u)
+                            gated = ops::silu_multiply(g, u);
                         if (gated) {
                             er = prepacked->down_dtype == DataType::Q4_K
-                                ? ops::matmul_transB_prepacked_q4_k(
-                                      gated, dp, prepacked->down_K, prepacked->down_N)
-                                : ops::matmul_transB_prepacked_q6_k(
-                                      gated, dp, prepacked->down_K, prepacked->down_N);
+                                     ? ops::matmul_transB_prepacked_q4_k(
+                                           gated, dp, prepacked->down_K, prepacked->down_N)
+                                     : ops::matmul_transB_prepacked_q6_k(
+                                           gated, dp, prepacked->down_K, prepacked->down_N);
                         }
                     }
                     if (!gated || !er) {
@@ -862,7 +895,8 @@ TensorPtr FlintEngine::apply_moe_ffn(const TensorPtr& x, const LayerExecutionCon
                             TensorPtr u = ops::matmul_transB(th, uw);
                             gated = ops::silu_multiply(g, u);
                         }
-                        if (!er) er = ops::matmul_transB(gated, dw);
+                        if (!er)
+                            er = ops::matmul_transB(gated, dw);
                     }
                     const float* erd = static_cast<const float*>(er->data());
                     for (int d = 0; d < hidden_dim; ++d)
@@ -896,14 +930,12 @@ TensorPtr FlintEngine::apply_moe_ffn(const TensorPtr& x, const LayerExecutionCon
 
                 // 每 token 输入行: CUDA 模式下在设备内做 D2D 拷贝, 让专家 GEMM
                 // 全部留在 GPU (专家权重也在设备上)。
-                TensorPtr th = std::make_shared<Tensor>(DataType::FP32,
-                                                        std::vector<int64_t>{1, hidden_dim},
-                                                        DeviceType::CUDA);
+                TensorPtr th = std::make_shared<Tensor>(
+                    DataType::FP32, std::vector<int64_t>{1, hidden_dim}, DeviceType::CUDA);
                 {
                     PERF_SCOPE("moe/expert_prep");
-                    const char* row_src =
-                        static_cast<const char*>(ffn_normed->data()) +
-                        static_cast<int64_t>(s) * hidden_dim * sizeof(float);
+                    const char* row_src = static_cast<const char*>(ffn_normed->data()) +
+                                          static_cast<int64_t>(s) * hidden_dim * sizeof(float);
 #ifdef USE_CUDA
                     cudaMemcpy(th->data(), row_src, hidden_dim * sizeof(float),
                                cudaMemcpyDeviceToDevice);
@@ -964,8 +996,7 @@ void FlintEngine::ensure_batch_sinks_dev() {
             throw std::runtime_error("flint batch: layer " + std::to_string(l) +
                                      " missing attn_sinks");
         auto s = ensure_cpu(lw.attn_sinks());
-        std::memcpy(dst + static_cast<size_t>(l) * num_heads, s->data(),
-                    sizeof(float) * num_heads);
+        std::memcpy(dst + static_cast<size_t>(l) * num_heads, s->data(), sizeof(float) * num_heads);
     }
     batch_sinks_dev_ = std::make_shared<Tensor>(
         DataType::FP32, std::vector<int64_t>{cfg.num_layers, num_heads}, DeviceType::CUDA);
@@ -1007,9 +1038,8 @@ bool FlintEngine::batch_graph_extra_gates(const InferenceBatch& batch) const {
         auto d3 = lw.ffn_down_exps();
         if (i >= cfg.leading_dense_block_count && g3) {
             auto u3 = lw.ffn_up_exps();
-            if (!u3 || g3->device() != DeviceType::CUDA ||
-                g3->dtype() != u3->dtype() || !moe_dt_supported(g3->dtype()) ||
-                !d3 || d3->device() != DeviceType::CUDA ||
+            if (!u3 || g3->device() != DeviceType::CUDA || g3->dtype() != u3->dtype() ||
+                !moe_dt_supported(g3->dtype()) || !d3 || d3->device() != DeviceType::CUDA ||
                 !moe_dt_supported(d3->dtype()))
                 return false;
         } else if (d3 && d3->device() == DeviceType::CUDA) {

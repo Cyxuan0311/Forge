@@ -5,6 +5,8 @@
 // Build: cmake --build build --target cuda-op-bench
 // Run:   ./build/cuda-op-bench
 
+#include <cuda_runtime.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -13,8 +15,6 @@
 #include <functional>
 #include <string>
 #include <vector>
-
-#include <cuda_runtime.h>
 
 #include "forge/cuda_kernels.h"
 
@@ -50,8 +50,7 @@ uint8_t* dev_bytes(size_t n) {
     return p;
 }
 
-float time_launch(const char* name, int reps, const std::function<void()>& fn,
-                  double bytes = 0.0) {
+float time_launch(const char* name, int reps, const std::function<void()>& fn, double bytes = 0.0) {
     cudaEvent_t t0, t1;
     cudaEventCreate(&t0);
     cudaEventCreate(&t1);
@@ -60,7 +59,8 @@ float time_launch(const char* name, int reps, const std::function<void()>& fn,
     float best = 1e30f;
     for (int i = 0; i < 3; ++i) {
         cudaEventRecord(t0, 0);
-        for (int r = 0; r < reps; ++r) fn();
+        for (int r = 0; r < reps; ++r)
+            fn();
         cudaEventRecord(t1, 0);
         cudaEventSynchronize(t1);
         float ms = 0.0f;
@@ -97,11 +97,12 @@ __global__ void bench_stream_kernel(const uint4* __restrict__ w, size_t total_u4
         acc.z ^= v.z;
         acc.w ^= v.w;
     }
-    if ((acc.x ^ acc.y ^ acc.z ^ acc.w) == 0xdeadbeefu) atomicAdd(sink, 1u);
+    if ((acc.x ^ acc.y ^ acc.z ^ acc.w) == 0xdeadbeefu)
+        atomicAdd(sink, 1u);
 }
 
-__global__ void bench_raw_dot_kernel(const uint8_t* __restrict__ w, float* __restrict__ out,
-                                     int K, int N) {
+__global__ void bench_raw_dot_kernel(const uint8_t* __restrict__ w, float* __restrict__ out, int K,
+                                     int N) {
     constexpr int BLK_B = 28;
     constexpr int WARPS_PER_BLOCK = 8;
     constexpr int RPW = 2;
@@ -109,7 +110,8 @@ __global__ void bench_raw_dot_kernel(const uint8_t* __restrict__ w, float* __res
     const int warp = threadIdx.x / 32;
     const int lane = threadIdx.x & 31;
     const int n0 = (blockIdx.x * WARPS_PER_BLOCK + warp) * RPW;
-    if (n0 >= N) return;
+    if (n0 >= N)
+        return;
     const int nr = (N - n0 < RPW) ? (N - n0) : RPW;
     const uint8_t* row0 = w + (size_t)n0 * num_wblocks * BLK_B;
     const uint8_t* row1 = row0 + (size_t)num_wblocks * BLK_B;
@@ -127,14 +129,16 @@ __global__ void bench_raw_dot_kernel(const uint8_t* __restrict__ w, float* __res
     s0 += __shfl_down_sync(0xFFFFFFFFu, s0, 4);
     s0 += __shfl_down_sync(0xFFFFFFFFu, s0, 2);
     s0 += __shfl_down_sync(0xFFFFFFFFu, s0, 1);
-    if (lane == 0) out[n0] = (float)s0;
+    if (lane == 0)
+        out[n0] = (float)s0;
     if (nr > 1) {
         s1 += __shfl_down_sync(0xFFFFFFFFu, s1, 16);
         s1 += __shfl_down_sync(0xFFFFFFFFu, s1, 8);
         s1 += __shfl_down_sync(0xFFFFFFFFu, s1, 4);
         s1 += __shfl_down_sync(0xFFFFFFFFu, s1, 2);
         s1 += __shfl_down_sync(0xFFFFFFFFu, s1, 1);
-        if (lane == 0) out[n0 + 1] = (float)s1;
+        if (lane == 0)
+            out[n0 + 1] = (float)s1;
     }
 }
 
@@ -148,8 +152,8 @@ int main() {
     constexpr int num_v_heads = 48;
     constexpr int num_k_heads = 16;
     constexpr int head_dim = 128;
-    constexpr int key_dim = num_k_heads * head_dim;   // 2048
-    constexpr int value_dim = num_v_heads * head_dim; // 6144
+    constexpr int key_dim = num_k_heads * head_dim;    // 2048
+    constexpr int value_dim = num_v_heads * head_dim;  // 6144
     constexpr int conv_channels = 2 * key_dim + value_dim;
     constexpr int d_conv = 4;
 
@@ -181,22 +185,21 @@ int main() {
     auto* w_head = dev_bytes((size_t)N_HEAD * K * 28 / 128);
 
     std::printf("\n[matmul_transB PTQ1_0]\n");
-    time_launch("gemv decode M=1 N=17408 (FFN gate/up)", 20, [&] {
-        forge::cuda::launch_gemv_ptq1_0(x1, w_ffn, y1, K, N_FFN, 0);
-    }, (double)N_FFN * K * 28 / 128);
-    time_launch("batch gemv M=8 N=17408", 10, [&] {
-        forge::cuda::launch_gemv_ptq1_0_batch(x8, w_ffn, y8, 8, K, N_FFN, 0);
-    });
-    time_launch("mmq M=8 N=17408", 10, [&] {
-        forge::cuda::launch_mmq_ptq1_0(x8, w_ffn, y8, 8, K, N_FFN, 0);
-    });
-    time_launch("mmq M=141 N=17408", 5, [&] {
-        forge::cuda::launch_mmq_ptq1_0(x141, w_ffn, y8, 141, K, N_FFN, 0);
-    });
+    time_launch(
+        "gemv decode M=1 N=17408 (FFN gate/up)", 20,
+        [&] { forge::cuda::launch_gemv_ptq1_0(x1, w_ffn, y1, K, N_FFN, 0); },
+        (double)N_FFN * K * 28 / 128);
+    time_launch("batch gemv M=8 N=17408", 10,
+                [&] { forge::cuda::launch_gemv_ptq1_0_batch(x8, w_ffn, y8, 8, K, N_FFN, 0); });
+    time_launch("mmq M=8 N=17408", 10,
+                [&] { forge::cuda::launch_mmq_ptq1_0(x8, w_ffn, y8, 8, K, N_FFN, 0); });
+    time_launch("mmq M=141 N=17408", 5,
+                [&] { forge::cuda::launch_mmq_ptq1_0(x141, w_ffn, y8, 141, K, N_FFN, 0); });
     auto* y_head = dev_floats(N_HEAD);
-    time_launch("output head gemv M=1 N=248320", 10, [&] {
-        forge::cuda::launch_gemv_ptq1_0(x1, w_head, y_head, K, N_HEAD, 0);
-    }, (double)N_HEAD * K * 28 / 128);
+    time_launch(
+        "output head gemv M=1 N=248320", 10,
+        [&] { forge::cuda::launch_gemv_ptq1_0(x1, w_head, y_head, K, N_HEAD, 0); },
+        (double)N_HEAD * K * 28 / 128);
 
     // FFN up (gate+up) is the largest single weight read per layer. Compare the
     // fused gate+up kernel against two back-to-back generic GEMVs on the real
@@ -206,13 +209,17 @@ int main() {
     auto* y_gate = dev_floats(N_FFN);
     auto* y_up = dev_floats(N_FFN);
     auto* y_fused = dev_floats(N_FFN);
-    time_launch("ffn_up_fused N=17408 (2 weights)", 20, [&] {
-        forge::cuda::launch_ffn_up_fused_ptq1_0(x1, w_ffn, w_up2, y_fused, K, N_FFN, 0);
-    }, 2.0 * ffn_w_bytes);
-    time_launch("2x gemv N=17408 (gate+up)", 20, [&] {
-        forge::cuda::launch_gemv_ptq1_0(x1, w_ffn, y_gate, K, N_FFN, 0);
-        forge::cuda::launch_gemv_ptq1_0(x1, w_up2, y_up, K, N_FFN, 0);
-    }, 2.0 * ffn_w_bytes);
+    time_launch(
+        "ffn_up_fused N=17408 (2 weights)", 20,
+        [&] { forge::cuda::launch_ffn_up_fused_ptq1_0(x1, w_ffn, w_up2, y_fused, K, N_FFN, 0); },
+        2.0 * ffn_w_bytes);
+    time_launch(
+        "2x gemv N=17408 (gate+up)", 20,
+        [&] {
+            forge::cuda::launch_gemv_ptq1_0(x1, w_ffn, y_gate, K, N_FFN, 0);
+            forge::cuda::launch_gemv_ptq1_0(x1, w_up2, y_up, K, N_FFN, 0);
+        },
+        2.0 * ffn_w_bytes);
 
     // DRAM-scale variant: the N=17408 numbers above re-read a 19.5 MB weight
     // set that partly stays resident in L2, so they overstate sustained
@@ -224,12 +231,15 @@ int main() {
         auto* w_big_a = dev_bytes((size_t)N_BIG * K * 28 / 128);
         auto* w_big_b = dev_bytes((size_t)N_BIG * K * 28 / 128);
         auto* y_big = dev_floats(N_BIG);
-        time_launch("ffn_up_fused N=69632 (2x78MB, DRAM)", 8, [&] {
-            forge::cuda::launch_ffn_up_fused_ptq1_0(x1, w_big_a, w_big_b, y_big, K, N_BIG, 0);
-        }, 2.0 * big_w);
-        time_launch("gemv N=69632 (78MB, DRAM)", 8, [&] {
-            forge::cuda::launch_gemv_ptq1_0(x1, w_big_a, y_big, K, N_BIG, 0);
-        }, big_w);
+        time_launch(
+            "ffn_up_fused N=69632 (2x78MB, DRAM)", 8,
+            [&] {
+                forge::cuda::launch_ffn_up_fused_ptq1_0(x1, w_big_a, w_big_b, y_big, K, N_BIG, 0);
+            },
+            2.0 * big_w);
+        time_launch(
+            "gemv N=69632 (78MB, DRAM)", 8,
+            [&] { forge::cuda::launch_gemv_ptq1_0(x1, w_big_a, y_big, K, N_BIG, 0); }, big_w);
         cudaFree(w_big_a);
         cudaFree(w_big_b);
         cudaFree(y_big);
@@ -267,16 +277,23 @@ int main() {
         unsigned* sink = nullptr;
         cudaMalloc(&sink, sizeof(unsigned));
         cudaMemset(sink, 0, sizeof(unsigned));
-        time_launch("stream uint4 (contiguous)", 8, [&] {
-            bench_stream_kernel<<<1024, 256, 0, 0>>>(
-                reinterpret_cast<const uint4*>(wb), (size_t)N_BIG * K * 28 / 128 / 16, sink);
-        }, big_w);
-        time_launch("raw dot (same pattern, no trits)", 8, [&] {
-            bench_raw_dot_kernel<<<(N_BIG + 8 * 2 - 1) / (8 * 2), 256, 0, 0>>>(wb, yb2, K, N_BIG);
-        }, big_w);
-        time_launch("real gemv (trit decode)", 8, [&] {
-            forge::cuda::launch_gemv_ptq1_0(x1, wb, yb2, K, N_BIG, 0);
-        }, big_w);
+        time_launch(
+            "stream uint4 (contiguous)", 8,
+            [&] {
+                bench_stream_kernel<<<1024, 256, 0, 0>>>(reinterpret_cast<const uint4*>(wb),
+                                                         (size_t)N_BIG * K * 28 / 128 / 16, sink);
+            },
+            big_w);
+        time_launch(
+            "raw dot (same pattern, no trits)", 8,
+            [&] {
+                bench_raw_dot_kernel<<<(N_BIG + 8 * 2 - 1) / (8 * 2), 256, 0, 0>>>(wb, yb2, K,
+                                                                                   N_BIG);
+            },
+            big_w);
+        time_launch(
+            "real gemv (trit decode)", 8,
+            [&] { forge::cuda::launch_gemv_ptq1_0(x1, wb, yb2, K, N_BIG, 0); }, big_w);
         cudaFree(sink);
         cudaFree(wb);
         cudaFree(yb2);
@@ -299,12 +316,13 @@ int main() {
             auto* yws = dev_floats(max_rows);
             for (double gb : {0.078, 0.5, 1.0, 2.0, 3.0, 4.0, 4.9}) {
                 int n = static_cast<int>(gb * 1e9 / bytes_per_row);
-                if (n > max_rows) n = max_rows;
+                if (n > max_rows)
+                    n = max_rows;
                 char nm[80];
                 std::snprintf(nm, sizeof(nm), "gemv ws=%.3f GB (N=%d)", gb, n);
-                time_launch(nm, 4,
-                            [&] { forge::cuda::launch_gemv_ptq1_0(x1, wws, yws, K, n, 0); },
-                            static_cast<double>(n) * bytes_per_row);
+                time_launch(
+                    nm, 4, [&] { forge::cuda::launch_gemv_ptq1_0(x1, wws, yws, K, n, 0); },
+                    static_cast<double>(n) * bytes_per_row);
             }
             cudaFree(yws);
             cudaFree(wws);
@@ -323,8 +341,9 @@ int main() {
             auto* yn = dev_floats(n);
             char nm[64];
             std::snprintf(nm, sizeof(nm), "gemv N=%d", n);
-            time_launch(nm, 50, [&] { forge::cuda::launch_gemv_ptq1_0(x1, wn, yn, K, n, 0); },
-                        (double)n * K * 28 / 128);
+            time_launch(
+                nm, 50, [&] { forge::cuda::launch_gemv_ptq1_0(x1, wn, yn, K, n, 0); },
+                (double)n * K * 28 / 128);
             cudaFree(wn);
             cudaFree(yn);
         }
@@ -336,15 +355,19 @@ int main() {
     auto* x_down = dev_floats(K_DOWN);
     auto* w_down = dev_bytes((size_t)N_DOWN * K_DOWN * 28 / 128);
     auto* y_down = dev_floats(N_DOWN);
-    time_launch("ffn_down gemv N=5120 K=17408", 20, [&] {
-        forge::cuda::launch_gemv_ptq1_0(x_down, w_down, y_down, K_DOWN, N_DOWN, 0);
-    }, (double)N_DOWN * K_DOWN * 28 / 128);
+    time_launch(
+        "ffn_down gemv N=5120 K=17408", 20,
+        [&] { forge::cuda::launch_gemv_ptq1_0(x_down, w_down, y_down, K_DOWN, N_DOWN, 0); },
+        (double)N_DOWN * K_DOWN * 28 / 128);
     auto* resid = dev_floats(N_DOWN);
     auto* y_dn_fused = dev_floats(N_DOWN);
-    time_launch("ffn_down_fused N=5120 K=17408", 20, [&] {
-        forge::cuda::launch_ffn_down_fused_ptq1_0(x_down, w_down, resid, y_dn_fused, K_DOWN,
-                                                 N_DOWN, 0);
-    }, (double)N_DOWN * K_DOWN * 28 / 128);
+    time_launch(
+        "ffn_down_fused N=5120 K=17408", 20,
+        [&] {
+            forge::cuda::launch_ffn_down_fused_ptq1_0(x_down, w_down, resid, y_dn_fused, K_DOWN,
+                                                      N_DOWN, 0);
+        },
+        (double)N_DOWN * K_DOWN * 28 / 128);
 
     std::printf("\n[SSM kernels, seq_len=1]\n");
     auto* alpha = dev_floats(num_v_heads);
@@ -364,25 +387,25 @@ int main() {
     auto* dn_out = dev_floats(value_dim);
 
     time_launch("ssm/preprocess", 100, [&] {
-        forge::cuda::launch_ssm_preprocess(alpha, beta, dt_bias, ssm_a, gate, beta_out,
-                                           1, num_v_heads, 0);
+        forge::cuda::launch_ssm_preprocess(alpha, beta, dt_bias, ssm_a, gate, beta_out, 1,
+                                           num_v_heads, 0);
     });
     time_launch("ssm/conv1d", 100, [&] {
-        forge::cuda::launch_ssm_conv1d(qkv, conv_w, conv_state, conv_out,
-                                       1, conv_channels, d_conv, 0);
+        forge::cuda::launch_ssm_conv1d(qkv, conv_w, conv_state, conv_out, 1, conv_channels, d_conv,
+                                       0);
     });
     time_launch("ssm/silu_split", 100, [&] {
-        forge::cuda::launch_ssm_silu_split(conv_out, q_conv, k_conv, v_conv,
-                                           1, key_dim, value_dim, 0);
+        forge::cuda::launch_ssm_silu_split(conv_out, q_conv, k_conv, v_conv, 1, key_dim, value_dim,
+                                           0);
     });
     time_launch("ssm/l2norm (q + k)", 100, [&] {
         forge::cuda::launch_ssm_per_head_l2norm(q_conv, 1, num_k_heads, head_dim, 1e-6f, 0);
         forge::cuda::launch_ssm_per_head_l2norm(k_conv, 1, num_k_heads, head_dim, 1e-6f, 0);
     });
     time_launch("ssm/gdn", 100, [&] {
-        forge::cuda::launch_ssm_gated_delta_net(q_conv, k_conv, v_conv, gate, beta_out,
-                                                ssm_state, dn_out, 1, head_dim, head_dim,
-                                                num_k_heads, num_v_heads, 0);
+        forge::cuda::launch_ssm_gated_delta_net(q_conv, k_conv, v_conv, gate, beta_out, ssm_state,
+                                                dn_out, 1, head_dim, head_dim, num_k_heads,
+                                                num_v_heads, 0);
     });
     auto* norm_w = dev_floats(head_dim);
     auto* z = dev_floats(value_dim);
@@ -456,9 +479,8 @@ int main() {
     std::printf("\n[sampler]\n");
     int32_t* argmax = nullptr;
     cudaMalloc(&argmax, sizeof(int32_t));
-    time_launch("argmax N=248320", 100, [&] {
-        forge::cuda::launch_argmax(y_head, argmax, N_HEAD, 0);
-    });
+    time_launch("argmax N=248320", 100,
+                [&] { forge::cuda::launch_argmax(y_head, argmax, N_HEAD, 0); });
 
     std::printf("\nDone.\n");
     return 0;

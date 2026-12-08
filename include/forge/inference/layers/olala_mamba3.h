@@ -7,10 +7,11 @@
 // State is held by OlalaMamba3Memory (per seq/layer). The math is a direct
 // port of the validated NumPy reference (docs/reference/olala_mamba3_numpy.py).
 
+#include <unordered_map>
+
 #include "forge/inference/layer_execution_context.h"
 #include "forge/inference/layers/olala_mamba3_memory.h"
 #include "forge/model.h"
-#include <unordered_map>
 
 namespace forge {
 

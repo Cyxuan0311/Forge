@@ -10,10 +10,11 @@
 // The transform is in-place on a contiguous [rows, ..., order] view, applied
 // independently to every `order`-wide sub-chunk of the last dimension.
 
+#include <cuda_runtime.h>
+
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <cuda_runtime.h>
 
 #include "forge/cuda_kernels.h"
 

@@ -6,11 +6,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 #include "cpu/common/thread_pool.h"
-#include "forge/cuda_kernels.h"
 #include "cuda/cuda_gemv.h"  // gemv_prepare_shared_x_i8x2 (q/k/v share one quantization)
+#include "forge/cuda_kernels.h"
 #include "forge/cuda_mem_pool.h"
 #include "forge/inference/graph/batch_graph_hooks.h"
 #include "forge/inference/layers/mellum_moe.h"
@@ -25,10 +26,8 @@
 #include "forge/operators.h"
 #include "forge/perf_profiler.h"
 
-#include <string_view>
-
 #ifdef USE_CUDA
-#include <cuda_runtime.h>
+#    include <cuda_runtime.h>
 #endif
 
 namespace forge {
@@ -37,9 +36,9 @@ namespace {
 
 // Partial RoPE (Maple): rotate the first n_rot dims with half-split pairs and
 // copy the [n_rot, head_dim) tail unchanged. Matches cuda::launch_rope_gqa_partial.
-void apply_rope_partial_qk(const float* q, const float* k, float* q_out, float* k_out,
-                           int seq_len, int num_heads, int num_kv_heads, int head_dim,
-                           int n_rot, int64_t start_pos, float theta) {
+void apply_rope_partial_qk(const float* q, const float* k, float* q_out, float* k_out, int seq_len,
+                           int num_heads, int num_kv_heads, int head_dim, int n_rot,
+                           int64_t start_pos, float theta) {
     auto apply = [&](const float* x, float* out, int heads) {
         const int half = n_rot / 2;
         const int stride = heads * head_dim;
@@ -120,7 +119,8 @@ namespace {
 size_t available_memory_bytes() {
 #if defined(__linux__)
     std::FILE* f = std::fopen("/proc/meminfo", "r");
-    if (!f) return 0;
+    if (!f)
+        return 0;
     char line[256];
     unsigned long long kb = 0;
     while (std::fgets(line, sizeof(line), f)) {
@@ -182,8 +182,9 @@ bool MellumEngine::init_weights() {
                     ++tensors;
                 }
             }
-            const double ms = std::chrono::duration<double, std::milli>(
-                                  std::chrono::steady_clock::now() - t0).count();
+            const double ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
+                    .count();
             LOG_INFO("mellum: prewarmed TQ1_0 2-bit repack for " + std::to_string(tensors) +
                      " tensors (" + std::to_string(repack_bytes >> 20) + " MB) in " +
                      std::to_string(static_cast<long long>(ms)) + " ms");
@@ -229,7 +230,8 @@ TensorPtr MellumEngine::forward_layer(const TensorPtr& hidden, const LayerExecut
     const int num_kv_heads = cfg.num_kv_heads;
     const int head_dim = cfg.head_dim;
 
-    bool is_swa = (lctx.layer_idx < (int)cfg.swa_layers.size()) && cfg.swa_layers[lctx.layer_idx] == 1;
+    bool is_swa =
+        (lctx.layer_idx < (int)cfg.swa_layers.size()) && cfg.swa_layers[lctx.layer_idx] == 1;
 
     // ---- Attention ----
     TensorPtr normed;
@@ -264,8 +266,8 @@ TensorPtr MellumEngine::forward_layer(const TensorPtr& hidden, const LayerExecut
             auto k_norm_w = restore_device(lw.attn_k_norm(), DeviceType::CUDA);
             cuda::launch_rms_norm(static_cast<const float*>(k->data()),
                                   static_cast<const float*>(k_norm_w->data()),
-                                  static_cast<float*>(k->data()), seq_len * num_kv_heads,
-                                  head_dim, cfg.rms_norm_eps, stream);
+                                  static_cast<float*>(k->data()), seq_len * num_kv_heads, head_dim,
+                                  cfg.rms_norm_eps, stream);
         }
 #endif
     } else {
@@ -348,9 +350,9 @@ TensorPtr MellumEngine::forward_layer(const TensorPtr& hidden, const LayerExecut
             // yarn 批式内核: 数学与 launch_rope_gqa_yarn 逐位一致, 位置逐行。
             cuda::launch_rope_gqa_yarn_rows(
                 static_cast<const float*>(q->data()), static_cast<const float*>(k->data()),
-                static_cast<float*>(q_rope->data()), static_cast<float*>(k_rope->data()),
-                num_heads, num_kv_heads, head_dim, rows, cfg.rope_theta, yarn_pair_s_dev_ptr(),
-                yarn_mscale_, d_positions, 0);
+                static_cast<float*>(q_rope->data()), static_cast<float*>(k_rope->data()), num_heads,
+                num_kv_heads, head_dim, rows, cfg.rope_theta, yarn_pair_s_dev_ptr(), yarn_mscale_,
+                d_positions, 0);
         }
 #endif  // USE_CUDA
     } else if (is_swa || !cfg.rope_yarn_enabled) {
@@ -363,42 +365,38 @@ TensorPtr MellumEngine::forward_layer(const TensorPtr& hidden, const LayerExecut
                     static_cast<float*>(q_rope->data()), static_cast<float*>(k_rope->data()),
                     num_heads, num_kv_heads, head_dim, n_rot, seq_len, lctx.rope_pos(), theta);
             } else {
-                cuda::launch_rope_gqa(static_cast<const float*>(q->data()),
-                                      static_cast<const float*>(k->data()),
-                                      static_cast<float*>(q_rope->data()),
-                                      static_cast<float*>(k_rope->data()), num_heads, num_kv_heads,
-                                      head_dim, seq_len, lctx.rope_pos(), theta);
+                cuda::launch_rope_gqa(
+                    static_cast<const float*>(q->data()), static_cast<const float*>(k->data()),
+                    static_cast<float*>(q_rope->data()), static_cast<float*>(k_rope->data()),
+                    num_heads, num_kv_heads, head_dim, seq_len, lctx.rope_pos(), theta);
             }
 #endif
         } else if (partial_rope) {
-            apply_rope_partial_qk(static_cast<const float*>(q->data()),
-                                  static_cast<const float*>(k->data()),
-                                  static_cast<float*>(q_rope->data()),
-                                  static_cast<float*>(k_rope->data()), seq_len, num_heads,
-                                  num_kv_heads, head_dim, n_rot, lctx.rope_pos(), theta);
+            apply_rope_partial_qk(
+                static_cast<const float*>(q->data()), static_cast<const float*>(k->data()),
+                static_cast<float*>(q_rope->data()), static_cast<float*>(k_rope->data()), seq_len,
+                num_heads, num_kv_heads, head_dim, n_rot, lctx.rope_pos(), theta);
         } else {
-            apply_rope_standard(static_cast<const float*>(q->data()),
-                                static_cast<const float*>(k->data()),
-                                static_cast<float*>(q_rope->data()),
-                                static_cast<float*>(k_rope->data()), seq_len, num_heads,
-                                num_kv_heads, head_dim, lctx.rope_pos(), theta);
+            apply_rope_standard(
+                static_cast<const float*>(q->data()), static_cast<const float*>(k->data()),
+                static_cast<float*>(q_rope->data()), static_cast<float*>(k_rope->data()), seq_len,
+                num_heads, num_kv_heads, head_dim, lctx.rope_pos(), theta);
         }
     } else {
         if (dev == DeviceType::CUDA) {
 #ifdef USE_CUDA
             cuda::launch_rope_gqa_yarn(
                 static_cast<const float*>(q->data()), static_cast<const float*>(k->data()),
-                static_cast<float*>(q_rope->data()), static_cast<float*>(k_rope->data()),
-                num_heads, num_kv_heads, head_dim, seq_len, lctx.rope_pos(), cfg.rope_theta,
+                static_cast<float*>(q_rope->data()), static_cast<float*>(k_rope->data()), num_heads,
+                num_kv_heads, head_dim, seq_len, lctx.rope_pos(), cfg.rope_theta,
                 yarn_pair_s_dev_ptr(), yarn_mscale_);
 #endif
         } else {
-            apply_rope_yarn_cpu(static_cast<const float*>(q->data()),
-                                static_cast<const float*>(k->data()),
-                                static_cast<float*>(q_rope->data()),
-                                static_cast<float*>(k_rope->data()), seq_len, num_heads,
-                                num_kv_heads, head_dim, lctx.rope_pos(), cfg.rope_theta,
-                                yarn_pair_s_.data(), yarn_mscale_);
+            apply_rope_yarn_cpu(
+                static_cast<const float*>(q->data()), static_cast<const float*>(k->data()),
+                static_cast<float*>(q_rope->data()), static_cast<float*>(k_rope->data()), seq_len,
+                num_heads, num_kv_heads, head_dim, lctx.rope_pos(), cfg.rope_theta,
+                yarn_pair_s_.data(), yarn_mscale_);
         }
     }
 
@@ -406,22 +404,22 @@ TensorPtr MellumEngine::forward_layer(const TensorPtr& hidden, const LayerExecut
     // 批量 decode 跳过: KV 写由批式 attention 助手完成(图模式 scatter +
     // runner 两相记账; 非图 write_kv 逐行)。
     if (!batch_decode) {
-    if (kv_memory_) {
-        if (!kv_memory_->write_kv(lctx.layer_idx, lctx.seq_id(), lctx.start_pos(), seq_len, k_rope,
-                                  v)) {
-            throw std::runtime_error("mellum: KV write failed at layer " +
-                                     std::to_string(lctx.layer_idx) +
-                                     " (paged page pool exhausted or invalid seq)");
+        if (kv_memory_) {
+            if (!kv_memory_->write_kv(lctx.layer_idx, lctx.seq_id(), lctx.start_pos(), seq_len,
+                                      k_rope, v)) {
+                throw std::runtime_error("mellum: KV write failed at layer " +
+                                         std::to_string(lctx.layer_idx) +
+                                         " (paged page pool exhausted or invalid seq)");
+            }
+        } else {
+            if (kv_cache_.update(lctx.layer_idx, lctx.seq_id(), lctx.start_pos(), k_rope, v,
+                                 seq_len) < 0) {
+                throw std::runtime_error("mellum: KV cache overflow at layer " +
+                                         std::to_string(lctx.layer_idx) +
+                                         ": write_pos=" + std::to_string(lctx.start_pos()) +
+                                         " seq_len=" + std::to_string(seq_len));
+            }
         }
-    } else {
-        if (kv_cache_.update(lctx.layer_idx, lctx.seq_id(), lctx.start_pos(), k_rope, v,
-                             seq_len) < 0) {
-            throw std::runtime_error("mellum: KV cache overflow at layer " +
-                                     std::to_string(lctx.layer_idx) + ": write_pos=" +
-                                     std::to_string(lctx.start_pos()) + " seq_len=" +
-                                     std::to_string(seq_len));
-        }
-    }
     }
 
     // ---- Attention ----
@@ -440,8 +438,7 @@ TensorPtr MellumEngine::forward_layer(const TensorPtr& hidden, const LayerExecut
             swa_starts.resize(static_cast<size_t>(seq_len));
             for (int i = 0; i < seq_len; ++i) {
                 const auto& item = lctx.request.batch->items[static_cast<size_t>(i)];
-                const int64_t pos =
-                    item.positions.empty() ? item.start_pos : item.positions[0];
+                const int64_t pos = item.positions.empty() ? item.start_pos : item.positions[0];
                 swa_starts[static_cast<size_t>(i)] =
                     static_cast<int32_t>(std::max<int64_t>(0, pos + 1 - cfg.n_swa));
             }
@@ -465,9 +462,8 @@ TensorPtr MellumEngine::forward_layer(const TensorPtr& hidden, const LayerExecut
             attn_.set_storage(kv_memory_->is_paged() ? &kv_memory_->storage() : nullptr);
         }
         PERF_SCOPE("layer/attention");
-        attn_out =
-            attn_.attend(q_rope, cfg, lctx.layer_idx, seq_len, dev, nullptr, lctx.seq_id(),
-                         /*causal=*/true);
+        attn_out = attn_.attend(q_rope, cfg, lctx.layer_idx, seq_len, dev, nullptr, lctx.seq_id(),
+                                /*causal=*/true);
     }
 
     // ---- wo 投影 + 残差 ----
@@ -531,8 +527,7 @@ bool MellumEngine::batch_graph_extra_gates(const InferenceBatch& batch) const {
             !moe_kernel_supported(u3->dtype(), ctx_.params().n_batch) ||
             !moe_kernel_supported(d3->dtype(), ctx_.params().n_batch))
             return false;
-        if (!expert_axis_outermost(g3, cfg.n_expert) ||
-            !expert_axis_outermost(u3, cfg.n_expert) ||
+        if (!expert_axis_outermost(g3, cfg.n_expert) || !expert_axis_outermost(u3, cfg.n_expert) ||
             !expert_axis_outermost(d3, cfg.n_expert))
             return false;
         // per-head Q/K norm 权重必须已在 CUDA: restore_device 的惰性 H2D

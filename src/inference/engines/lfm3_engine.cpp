@@ -33,13 +33,14 @@ static bool env_flag(const char* name) {
 // sigmoid(gate[s, h]). Same math as Spark-X2.5's gate (llama.cpp lfm3.cpp
 // ggml_mul(attn_3d, sigmoid(gate_3d)) with the gate input being the normalized
 // attention input).
-void lfm3_headwise_sigmoid_gate_mul_cpu(float* attn, const float* gate, int seq_len,
-                                        int num_heads, int head_dim) {
+void lfm3_headwise_sigmoid_gate_mul_cpu(float* attn, const float* gate, int seq_len, int num_heads,
+                                        int head_dim) {
     for (int s = 0; s < seq_len; ++s) {
         for (int h = 0; h < num_heads; ++h) {
             float g = 1.0f / (1.0f + std::exp(-gate[s * num_heads + h]));
             float* head = attn + (size_t)s * num_heads * head_dim + h * head_dim;
-            for (int d = 0; d < head_dim; ++d) head[d] *= g;
+            for (int d = 0; d < head_dim; ++d)
+                head[d] *= g;
         }
     }
 }
@@ -51,8 +52,8 @@ void lfm3_headwise_sigmoid_gate_mul_cpu(float* attn, const float* gate, int seq_
 // drive freq ~ 0 => those dims stay frozen; SWA layers pass nullptr (full
 // rotation with rope_theta_swa).
 void rope_lfm3_cpu(const float* q_data, const float* k_data, float* q_out, float* k_out,
-                   int seq_len, int num_heads, int num_kv_heads, int head_dim,
-                   int64_t start_pos, float theta, const float* freq_factors) {
+                   int seq_len, int num_heads, int num_kv_heads, int head_dim, int64_t start_pos,
+                   float theta, const float* freq_factors) {
     const int half_dim = head_dim / 2;
     const int q_stride = num_heads * head_dim;
     const int k_stride = num_kv_heads * head_dim;
@@ -61,7 +62,8 @@ void rope_lfm3_cpu(const float* q_data, const float* k_data, float* q_out, float
         for (int h = 0; h < num_heads; ++h) {
             for (int d = 0; d < half_dim; ++d) {
                 float freq = 1.0f / std::pow(theta, 2.0f * d / static_cast<float>(head_dim));
-                if (freq_factors) freq /= freq_factors[d];
+                if (freq_factors)
+                    freq /= freq_factors[d];
                 float angle = static_cast<float>(pos) * freq;
                 float c = std::cos(angle);
                 float sn = std::sin(angle);
@@ -96,14 +98,16 @@ bool Lfm3Engine::is_swa_layer(int layer_idx) const {
 }
 
 const float* Lfm3Engine::freq_factors_cpu() {
-    if (!rope_freqs_) return nullptr;
+    if (!rope_freqs_)
+        return nullptr;
     rope_freqs_cpu_ = ensure_cpu(rope_freqs_);
     return static_cast<const float*>(rope_freqs_cpu_->data());
 }
 
 #ifdef USE_CUDA
 const float* Lfm3Engine::freq_factors_cuda(const TensorPtr& ref) {
-    if (!rope_freqs_) return nullptr;
+    if (!rope_freqs_)
+        return nullptr;
     if (rope_freqs_->device() == DeviceType::CUDA)
         return static_cast<const float*>(rope_freqs_->data());
     return nullptr;  // host factors: caller falls back to the CPU rope path
@@ -127,7 +131,6 @@ TensorPtr Lfm3Engine::forward_layer(const TensorPtr& hidden, const LayerExecutio
     }
 
     auto normed = ops::rms_norm(hidden, lw.attn_norm(), cfg.rms_norm_eps);
-
 
     TensorPtr attn_out;
     if (lw.layer_type == LayerType::FullAttention) {
@@ -181,8 +184,8 @@ TensorPtr Lfm3Engine::apply_ffn(const TensorPtr& hidden_after_attn,
     TensorPtr ffn_out;
     {
         PERF_SCOPE("layer/ffn");
-        ffn_out = FfnExecutor::apply(ffn_input, hidden_after_attn, cfg, lw, seq_len,
-                                     lctx.device.type);
+        ffn_out =
+            FfnExecutor::apply(ffn_input, hidden_after_attn, cfg, lw, seq_len, lctx.device.type);
     }
 
     // Down-proj+residual fused kernels add the residual themselves; otherwise
@@ -255,13 +258,12 @@ TensorPtr Lfm3Engine::attention_cpu(const TensorPtr& normed, const LayerExecutio
         PERF_SCOPE("layer/rope");
         const bool swa = is_swa_layer(layer_idx);
         const float theta = swa ? cfg.rope_theta_swa : cfg.rope_theta;
-        if (!swa && !rope_freqs_) rope_freqs_ = model_.weights().get("rope_freqs");
+        if (!swa && !rope_freqs_)
+            rope_freqs_ = model_.weights().get("rope_freqs");
         const float* factors =
             (!swa && !env_flag("FORGE_LFM3_NO_FACTORS")) ? freq_factors_cpu() : nullptr;
-        auto q_rope =
-            std::make_shared<Tensor>(DataType::FP32, q->shape(), DeviceType::CPU);
-        auto k_rope =
-            std::make_shared<Tensor>(DataType::FP32, k->shape(), DeviceType::CPU);
+        auto q_rope = std::make_shared<Tensor>(DataType::FP32, q->shape(), DeviceType::CPU);
+        auto k_rope = std::make_shared<Tensor>(DataType::FP32, k->shape(), DeviceType::CPU);
         rope_lfm3_cpu(static_cast<const float*>(q->data()), static_cast<const float*>(k->data()),
                       static_cast<float*>(q_rope->data()), static_cast<float*>(k_rope->data()),
                       seq_len, num_heads, num_kv_heads, head_dim, lctx.rope_pos(), theta, factors);
@@ -272,24 +274,23 @@ TensorPtr Lfm3Engine::attention_cpu(const TensorPtr& normed, const LayerExecutio
     // ---- KV write (storage-aware: paged PagedKVStorage or contiguous KVCache) ----
     if (kv_memory_) {
         if (!kv_memory_->write_kv(layer_idx, lctx.seq_id(), lctx.start_pos(), seq_len, k, v)) {
-            throw std::runtime_error("lfm3: KV write failed at layer " +
-                                     std::to_string(layer_idx) +
+            throw std::runtime_error("lfm3: KV write failed at layer " + std::to_string(layer_idx) +
                                      " (paged page pool exhausted or invalid seq)");
         }
     } else {
         if (kv_cache_.update(layer_idx, lctx.seq_id(), lctx.start_pos(), k, v, seq_len) < 0) {
             throw std::runtime_error("lfm3: KV cache overflow at layer " +
-                                     std::to_string(layer_idx) + ": write_pos=" +
-                                     std::to_string(lctx.start_pos()) + " seq_len=" +
-                                     std::to_string(seq_len));
+                                     std::to_string(layer_idx) +
+                                     ": write_pos=" + std::to_string(lctx.start_pos()) +
+                                     " seq_len=" + std::to_string(seq_len));
         }
     }
 
     TensorPtr attn_out;
     {
         PERF_SCOPE("layer/attention");
-        attn_out = attn_.attend(q, cfg, layer_idx, seq_len, DeviceType::CPU, nullptr,
-                                lctx.seq_id(), /*causal=*/true);
+        attn_out = attn_.attend(q, cfg, layer_idx, seq_len, DeviceType::CPU, nullptr, lctx.seq_id(),
+                                /*causal=*/true);
     }
 
     // ---- Per-head sigmoid output gate (gate input = normalized attn input) ----
@@ -305,8 +306,8 @@ TensorPtr Lfm3Engine::attention_cpu(const TensorPtr& normed, const LayerExecutio
             static bool dumped = false;
             static bool dumped_prefill = false;
             bool& slot = seq_len == 1 ? dumped : dumped_prefill;
-            const char* path = seq_len == 1 ? "/tmp/opencode/lfm3_gate.bin" :
-                                              "/tmp/opencode/lfm3_gate_prefill.bin";
+            const char* path = seq_len == 1 ? "/tmp/opencode/lfm3_gate.bin"
+                                            : "/tmp/opencode/lfm3_gate_prefill.bin";
             if (!slot && layer_idx == 2) {
                 slot = true;
                 FILE* f = std::fopen(path, "wb");
@@ -367,9 +368,9 @@ TensorPtr Lfm3Engine::attention_cuda(const TensorPtr& normed, const LayerExecuti
         PERF_SCOPE("layer/rope");
         const bool swa = is_swa_layer(layer_idx);
         const float theta = swa ? cfg.rope_theta_swa : cfg.rope_theta;
-        if (!swa && !rope_freqs_) rope_freqs_ = model_.weights().get("rope_freqs");
-        const bool use_gpu_factors = !swa && rope_freqs_ &&
-                                     !env_flag("FORGE_LFM3_NO_FACTORS") &&
+        if (!swa && !rope_freqs_)
+            rope_freqs_ = model_.weights().get("rope_freqs");
+        const bool use_gpu_factors = !swa && rope_freqs_ && !env_flag("FORGE_LFM3_NO_FACTORS") &&
                                      rope_freqs_->device() == DeviceType::CUDA;
         if (env_flag("FORGE_LFM3_DUMP_FACTORS") && !swa && rope_freqs_) {
             auto rf_host = ensure_cpu(rope_freqs_);
@@ -386,9 +387,8 @@ TensorPtr Lfm3Engine::attention_cuda(const TensorPtr& normed, const LayerExecuti
             auto k_rope = std::make_shared<Tensor>(DataType::FP32, k->shape(), DeviceType::CUDA);
             forge::cuda::launch_rope_lfm3_gqa(
                 static_cast<const float*>(q->data()), static_cast<const float*>(k->data()),
-                static_cast<float*>(q_rope->data()), static_cast<float*>(k_rope->data()),
-                num_heads, num_kv_heads, head_dim, seq_len, lctx.rope_pos(), theta, d_factors,
-                stream);
+                static_cast<float*>(q_rope->data()), static_cast<float*>(k_rope->data()), num_heads,
+                num_kv_heads, head_dim, seq_len, lctx.rope_pos(), theta, d_factors, stream);
             q = q_rope;
             k = k_rope;
         } else {
@@ -398,9 +398,8 @@ TensorPtr Lfm3Engine::attention_cuda(const TensorPtr& normed, const LayerExecuti
             auto k_rope = std::make_shared<Tensor>(DataType::FP32, k->shape(), DeviceType::CUDA);
             forge::cuda::launch_rope_lfm3_gqa(
                 static_cast<const float*>(q->data()), static_cast<const float*>(k->data()),
-                static_cast<float*>(q_rope->data()), static_cast<float*>(k_rope->data()),
-                num_heads, num_kv_heads, head_dim, seq_len, lctx.rope_pos(), theta, nullptr,
-                stream);
+                static_cast<float*>(q_rope->data()), static_cast<float*>(k_rope->data()), num_heads,
+                num_kv_heads, head_dim, seq_len, lctx.rope_pos(), theta, nullptr, stream);
             q = q_rope;
             k = k_rope;
         }
@@ -409,16 +408,15 @@ TensorPtr Lfm3Engine::attention_cuda(const TensorPtr& normed, const LayerExecuti
     // ---- KV write (storage-aware: paged PagedKVStorage or contiguous KVCache) ----
     if (kv_memory_) {
         if (!kv_memory_->write_kv(layer_idx, lctx.seq_id(), lctx.start_pos(), seq_len, k, v)) {
-            throw std::runtime_error("lfm3: KV write failed at layer " +
-                                     std::to_string(layer_idx) +
+            throw std::runtime_error("lfm3: KV write failed at layer " + std::to_string(layer_idx) +
                                      " (paged page pool exhausted or invalid seq)");
         }
     } else {
         if (kv_cache_.update(layer_idx, lctx.seq_id(), lctx.start_pos(), k, v, seq_len) < 0) {
             throw std::runtime_error("lfm3: KV cache overflow at layer " +
-                                     std::to_string(layer_idx) + ": write_pos=" +
-                                     std::to_string(lctx.start_pos()) + " seq_len=" +
-                                     std::to_string(seq_len));
+                                     std::to_string(layer_idx) +
+                                     ": write_pos=" + std::to_string(lctx.start_pos()) +
+                                     " seq_len=" + std::to_string(seq_len));
         }
     }
 
@@ -437,13 +435,14 @@ TensorPtr Lfm3Engine::attention_cuda(const TensorPtr& normed, const LayerExecuti
             forge::cuda::launch_headwise_sigmoid_gate_mul(static_cast<float*>(attn_out->data()),
                                                           static_cast<const float*>(gate->data()),
                                                           seq_len, num_heads, head_dim, stream);
-            if (env_flag("FORGE_LFM3_SYNC_GATE")) cudaStreamSynchronize(stream);
+            if (env_flag("FORGE_LFM3_SYNC_GATE"))
+                cudaStreamSynchronize(stream);
         } else {
             auto attn_cpu = ensure_cpu(attn_out);
             auto gate_cpu = ensure_cpu(gate);
             lfm3_headwise_sigmoid_gate_mul_cpu(static_cast<float*>(attn_cpu->data()),
-                                               static_cast<const float*>(gate_cpu->data()),
-                                               seq_len, num_heads, head_dim);
+                                               static_cast<const float*>(gate_cpu->data()), seq_len,
+                                               num_heads, head_dim);
             attn_out = restore_device(attn_cpu, DeviceType::CUDA);
         }
     }

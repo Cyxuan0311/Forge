@@ -15,7 +15,8 @@ std::string opt(const TtsRunConfig& cfg, const char* key, const std::string& fal
 
 float opt_f(const TtsRunConfig& cfg, const char* key, float fallback) {
     auto it = cfg.family_options.find(key);
-    return it == cfg.family_options.end() ? fallback : static_cast<float>(std::atof(it->second.c_str()));
+    return it == cfg.family_options.end() ? fallback
+                                          : static_cast<float>(std::atof(it->second.c_str()));
 }
 
 int opt_i(const TtsRunConfig& cfg, const char* key, int fallback) {
@@ -24,8 +25,10 @@ int opt_i(const TtsRunConfig& cfg, const char* key, int fallback) {
 }
 
 IndexTtsBackend backend_from(const std::string& s) {
-    if (s == "cpu") return IndexTtsBackend::CPU;
-    if (s == "cuda") return IndexTtsBackend::CUDA;
+    if (s == "cpu")
+        return IndexTtsBackend::CPU;
+    if (s == "cuda")
+        return IndexTtsBackend::CUDA;
     return IndexTtsBackend::Auto;
 }
 
@@ -40,7 +43,8 @@ IndexTtsConfig IndexTtsConfig::from(const TtsPaths& paths, const TtsRunConfig& c
     c.emo_audio = opt(cfg, "emo_audio");
     c.emo_alpha = opt_f(cfg, "emo_alpha", 1.0f);
     c.diffusion_steps = opt_i(cfg, "steps", 25);
-    if (c.diffusion_steps < 1) c.diffusion_steps = 25;
+    if (c.diffusion_steps < 1)
+        c.diffusion_steps = 25;
     c.cfg_rate = opt_f(cfg, "cfg_rate", 0.7f);
     c.tokenizer_path = cfg.tokenizer_path;
     c.text_tokens = cfg.text_tokens;

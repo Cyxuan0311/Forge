@@ -26,7 +26,7 @@ class Tokenizer;
 // A tool call emitted by a previous assistant turn, replayed into the prompt
 // so native tool templates (MiniCPM/Qwen XML dialects) can re-render it.
 struct ChatTemplateToolCall {
-    std::string id;              // OpenAI call id (synthesized when empty)
+    std::string id;  // OpenAI call id (synthesized when empty)
     std::string name;
     std::string arguments_json;  // JSON object text; "{}" when absent
 };

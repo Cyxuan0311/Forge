@@ -151,11 +151,11 @@ private:
     TensorPtr context_feature_;      // cached encoder output [seq, hidden]
     bool decode_noncausal_ = false;  // query-block decode uses non-causal attention
     bool is_dspark_ = false;
-    std::unordered_map<const Tensor*, TensorPtr> dflash2_f32_;  // conv/selector weights → FP32
+    std::unordered_map<const Tensor*, TensorPtr> dflash2_f32_;      // conv/selector weights → FP32
     std::unordered_map<const Tensor*, TensorPtr> dflash2_f32_cpu_;  // selector weights → host FP32
-    TensorPtr dflash2_lattice_;  // last decode()'s selector lattice (CPU FP32)
+    TensorPtr dflash2_lattice_;     // last decode()'s selector lattice (CPU FP32)
     TensorPtr last_hidden_states_;  // last decode()'s draft hidden states (CPU)
-    TensorPtr dummy_q_;  // cached K-only RoPE placeholder, reused across layers
+    TensorPtr dummy_q_;             // cached K-only RoPE placeholder, reused across layers
 };
 
 // DSPark sequential Markov sampling (pure, deterministic, testable).
@@ -183,13 +183,12 @@ private:
 // draft to the longest high-confidence prefix (vLLM adaptive verification, single
 // request form). hidden_rows must be aligned 1:1 with `rows`.
 std::vector<int32_t> dspark_sequential_sample(const std::vector<const float*>& rows, int vocab,
-                                              const std::vector<const float*>& hidden_rows, int hidden_dim,
-                                              const float* markov_embed, int markov_d,
-                                              const float* markov_bias, const int32_t* draft_id_map,
-                                              int32_t anchor_token, int n,
-                                              int cand_top_k,
-                                              const float* conf_weight, const float* conf_bias,
-                                              float conf_threshold);
+                                              const std::vector<const float*>& hidden_rows,
+                                              int hidden_dim, const float* markov_embed,
+                                              int markov_d, const float* markov_bias,
+                                              const int32_t* draft_id_map, int32_t anchor_token,
+                                              int n, int cand_top_k, const float* conf_weight,
+                                              const float* conf_bias, float conf_threshold);
 
 // DFlash2 block-causal dynamic depthwise conv (llama.cpp build_dflash2_conv,
 // row-major port; exposed for unit tests). Applied twice per attn/ffn sublayer:

@@ -27,8 +27,10 @@ uint16_t f32_to_f16(float f) {
     const uint32_t sign = (x >> 16) & 0x8000u;
     int32_t exp = static_cast<int32_t>((x >> 23) & 0xFFu) - 127 + 15;
     const uint32_t man = x & 0x7FFFFFu;
-    if (exp <= 0) return static_cast<uint16_t>(sign);
-    if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+    if (exp <= 0)
+        return static_cast<uint16_t>(sign);
+    if (exp >= 31)
+        return static_cast<uint16_t>(sign | 0x7C00u);
     return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (man >> 13));
 }
 float f16_to_f32(uint16_t h) {
@@ -48,14 +50,15 @@ float f16_to_f32(uint16_t h) {
 // get_int_b2: bytes [4*i, 4*i+4) little-endian (llama.cpp/Forge semantics).
 int32_t get_int_b2(const uint8_t* x, int i) {
     return static_cast<int32_t>(x[4 * i + 0]) | (static_cast<int32_t>(x[4 * i + 1]) << 8) |
-           (static_cast<int32_t>(x[4 * i + 2]) << 16) |
-           (static_cast<int32_t>(x[4 * i + 3]) << 24);
+           (static_cast<int32_t>(x[4 * i + 2]) << 16) | (static_cast<int32_t>(x[4 * i + 3]) << 24);
 }
 
 int8_t sat_sub4(int32_t v) {  // __vsubss4(v, 4) per byte lane, inputs in [-128,127]
     int32_t r = v - 4;
-    if (r > 127) r = 127;
-    if (r < -128) r = -128;
+    if (r > 127)
+        r = 127;
+    if (r < -128)
+        r = -128;
     return static_cast<int8_t>(r);
 }
 
@@ -67,7 +70,8 @@ int main() {
 
     // Random-but-valid Q3_K block: hmask[32] qs[64] scales[12] d(fp16).
     std::vector<uint8_t> blk(110);
-    for (auto& b : blk) b = static_cast<uint8_t>(rng() & 0xFF);
+    for (auto& b : blk)
+        b = static_cast<uint8_t>(rng() & 0xFF);
 
     // ---- Golden: Forge CPU dequant ---------------------------------------
     std::vector<float> gold(K);
@@ -117,8 +121,7 @@ int main() {
     int8_t kern_q[256];  // raw biased values before scale/d, for diagnostics
     for (int kqsx = 0; kqsx < 16; ++kqsx) {
         const int32_t ql0 = get_int_b2(qs, kqsx);
-        const int32_t qh0 =
-            get_int_b2(hm, kqsx % 8) >> (4 * (kqsx / 8));
+        const int32_t qh0 = get_int_b2(hm, kqsx % 8) >> (4 * (kqsx / 8));
         for (int l = 0; l < 4; ++l) {
             const int slot = (kqsx / 8) * 32 + l * 8 + kqsx % 8;
             for (int t = 0; t < 4; ++t) {
@@ -138,7 +141,8 @@ int main() {
     // First: does the kernel's scale unpack agree with the CPU aux-shuffle?
     {
         std::printf("raw scales bytes:");
-        for (int i = 0; i < 12; ++i) std::printf(" %02x", sc_raw[i]);
+        for (int i = 0; i < 12; ++i)
+            std::printf(" %02x", sc_raw[i]);
         std::printf("\n");
         uint32_t aux[4];
         std::memcpy(aux, sc_raw, 12);
@@ -150,11 +154,14 @@ int main() {
         int8_t cpu_sc[16];
         std::memcpy(cpu_sc, aux, 16);
         std::printf("scale bytes  idx:");
-        for (int i = 0; i < 16; ++i) std::printf("%4d", i);
+        for (int i = 0; i < 16; ++i)
+            std::printf("%4d", i);
         std::printf("\n  cpu (-32):");
-        for (int i = 0; i < 16; ++i) std::printf("%4d", static_cast<int>(cpu_sc[i]) - 32);
+        for (int i = 0; i < 16; ++i)
+            std::printf("%4d", static_cast<int>(cpu_sc[i]) - 32);
         std::printf("\n  kern      :");
-        for (int i = 0; i < 16; ++i) std::printf("%4d", static_cast<int>(sc_byte[i]));
+        for (int i = 0; i < 16; ++i)
+            std::printf("%4d", static_cast<int>(sc_byte[i]));
         // Third decoder: llama.cpp get_scale_min_k4-style scalar reference,
         // independent of the aux-shuffle (validates WHICH convention is true).
         // For Q3_K the canonical per-sub-block scale/min come from the SAME
@@ -162,9 +169,11 @@ int main() {
         // the aux result bit-exactly above, so instead cross-check the
         // low-nibble sources: print nibble decomposition of bytes 0..11.
         std::printf("\n  lo-nibs b0-7 :");
-        for (int i = 0; i < 8; ++i) std::printf(" %x", sc_raw[i] & 0xF);
+        for (int i = 0; i < 8; ++i)
+            std::printf(" %x", sc_raw[i] & 0xF);
         std::printf("\n  hi-nibs b0-7 :");
-        for (int i = 0; i < 8; ++i) std::printf(" %x", sc_raw[i] >> 4);
+        for (int i = 0; i < 8; ++i)
+            std::printf(" %x", sc_raw[i] >> 4);
         std::printf("\n  2bit fields b8-11 (LE int, per ksc shift):\n");
         const int32_t w8_11 = get_int_b2(sc_raw, 2);
         for (int k = 0; k < 4; ++k)
@@ -181,11 +190,11 @@ int main() {
         if (gold[e] != kern[e]) {
             ++mismatches;
             if (mismatches <= 16) {
-                std::printf("MISMATCH e=%3d (slot=%2d t=%d grp=%d): gold=%.1f kern=%.1f "
-                            "kern_code=%d kern_sc=%d\n",
-                            e, e / 4, e % 4, e / 16, gold[e], kern[e],
-                            static_cast<int>(kern_q[e]),
-                            static_cast<int>(sc_byte[e / 16]));
+                std::printf(
+                    "MISMATCH e=%3d (slot=%2d t=%d grp=%d): gold=%.1f kern=%.1f "
+                    "kern_code=%d kern_sc=%d\n",
+                    e, e / 4, e % 4, e / 16, gold[e], kern[e], static_cast<int>(kern_q[e]),
+                    static_cast<int>(sc_byte[e / 16]));
             }
         }
     }

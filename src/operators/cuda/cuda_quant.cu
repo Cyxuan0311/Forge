@@ -1,16 +1,16 @@
 #include <atomic>
-#include <type_traits>
 #include <cstdint>
 #include <mutex>
+#include <type_traits>
 #include <unordered_map>
 
+#include "../cpu/common/quant_tables_iq13.h"  // forge::ops::iq1s_grid (host table)      // Q8_1 block layout + vec_dot infra (dp4a)
 #include "cuda_common.h"
+#include "cuda_gemv_common.cuh"
 #include "forge/cuda_kernels.h"
+#include "forge/cuda_stream_route.h"  // CUDA Graph capture stream routing
 #include "forge/fp8_utils.h"
 #include "forge/quant_traits.h"
-#include "forge/cuda_stream_route.h"  // CUDA Graph capture stream routing
-#include "cuda_gemv_common.cuh"
-#include "../cpu/common/quant_tables_iq13.h"  // forge::ops::iq1s_grid (host table)      // Q8_1 block layout + vec_dot infra (dp4a)
 
 namespace forge {
 
@@ -162,7 +162,8 @@ __global__ void dequant_q4_0_matrix_kernel(const uint8_t* __restrict__ q_data,
     // Avoids int division by K (non-power-of-two, e.g. 2304) per element.
     int row = blockIdx.y;
     int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= K || row >= N) return;
+    if (col >= K || row >= N)
+        return;
     int idx = row * K + col;
 
     int bi = col / BLOCK_ELEMS;
@@ -200,7 +201,8 @@ __global__ void dequant_q4_0_matrix_fp16_kernel(const uint8_t* __restrict__ q_da
     // Avoids int division by K (non-power-of-two, e.g. 2304) per element.
     int row = blockIdx.y;
     int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= K || row >= N) return;
+    if (col >= K || row >= N)
+        return;
     int idx = row * K + col;
 
     int bi = col / BLOCK_ELEMS;
@@ -239,7 +241,8 @@ __global__ void dequant_q4_1_matrix_kernel(const uint8_t* __restrict__ q_data,
     // Avoids int division by K (non-power-of-two, e.g. 2304) per element.
     int row = blockIdx.y;
     int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= K || row >= N) return;
+    if (col >= K || row >= N)
+        return;
     int idx = row * K + col;
 
     int bi = col / BLOCK_ELEMS;
@@ -279,7 +282,8 @@ __global__ void dequant_q4_k_matrix_kernel(const uint8_t* __restrict__ q_data,
     // Avoids int division by K (non-power-of-two, e.g. 2304) per element.
     int row = blockIdx.y;
     int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= K || row >= N) return;
+    if (col >= K || row >= N)
+        return;
     int idx = row * K + col;
 
     int bi = col / QK_K;
@@ -337,7 +341,8 @@ __global__ void dequant_q4_k_matrix_fp16_kernel(const uint8_t* __restrict__ q_da
     // Avoids int division by K (non-power-of-two, e.g. 2304) per element.
     int row = blockIdx.y;
     int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= K || row >= N) return;
+    if (col >= K || row >= N)
+        return;
     int idx = row * K + col;
 
     int bi = col / QK_K;
@@ -400,7 +405,8 @@ __global__ void dequant_q5_k_matrix_kernel(const uint8_t* __restrict__ q_data,
     // Avoids int division by K (non-power-of-two, e.g. 2304) per element.
     int row = blockIdx.y;
     int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= K || row >= N) return;
+    if (col >= K || row >= N)
+        return;
     int idx = row * K + col;
 
     int bi = col / QK_K;
@@ -468,7 +474,8 @@ __global__ void dequant_q5_k_matrix_fp16_kernel(const uint8_t* __restrict__ q_da
     // Avoids int division by K (non-power-of-two, e.g. 2304) per element.
     int row = blockIdx.y;
     int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= K || row >= N) return;
+    if (col >= K || row >= N)
+        return;
     int idx = row * K + col;
 
     int bi = col / QK_K;
@@ -535,7 +542,8 @@ __global__ void dequant_q6_k_matrix_kernel(const uint8_t* __restrict__ q_data,
     // Avoids int division by K (non-power-of-two, e.g. 2304) per element.
     int row = blockIdx.y;
     int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= K || row >= N) return;
+    if (col >= K || row >= N)
+        return;
     int idx = row * K + col;
 
     int bi = col / QK_K;
@@ -599,7 +607,8 @@ __global__ void dequant_q6_k_matrix_fp16_kernel(const uint8_t* __restrict__ q_da
     // Avoids int division by K (non-power-of-two, e.g. 2304) per element.
     int row = blockIdx.y;
     int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= K || row >= N) return;
+    if (col >= K || row >= N)
+        return;
     int idx = row * K + col;
 
     int bi = col / QK_K;
@@ -665,7 +674,8 @@ __global__ void dequant_q2_k_matrix_kernel(const uint8_t* __restrict__ q_data,
     // Avoids int division by K (non-power-of-two, e.g. 2304) per element.
     int row = blockIdx.y;
     int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= K || row >= N) return;
+    if (col >= K || row >= N)
+        return;
     int idx = row * K + col;
 
     int bi = col / QK_K;
@@ -706,7 +716,6 @@ void launch_dequant_q2_k_matrix(const void* q_data, float* out, int N, int K, cu
                                                                out, N, K);
 }
 
-
 // ============================================================================
 // IQ1_S matrix dequantization for inkling2 MoE gate/up experts.
 // 50 bytes / 64 elements: fp16 d + qs[32] + qh[8 x uint16].
@@ -715,7 +724,8 @@ void launch_dequant_q2_k_matrix(const void* q_data, float* out, int N, int K, cu
 __constant__ uint64_t c_iq1s_grid[2048];
 static bool iq1s_table_uploaded = false;
 static void ensure_iq1s_table() {
-    if (iq1s_table_uploaded) return;
+    if (iq1s_table_uploaded)
+        return;
     cudaMemcpyToSymbol(c_iq1s_grid, forge::ops::iq1s_grid, sizeof(forge::ops::iq1s_grid));
     iq1s_table_uploaded = true;
 }
@@ -728,17 +738,19 @@ __global__ void dequant_iq1_s_matrix_kernel(const uint8_t* __restrict__ q_data,
     // Avoids int division by K (non-power-of-two, e.g. 2304) per element.
     int row = blockIdx.y;
     int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= K || row >= N) return;
+    if (col >= K || row >= N)
+        return;
     int idx = row * K + col;
     int bi = col / QK_K, j = col % QK_K;
     const uint8_t* bp = q_data + (size_t)row * blocks_per_row * BLK_BYTES + bi * BLK_BYTES;
-    uint16_t d_bits; memcpy(&d_bits, bp, 2);
+    uint16_t d_bits;
+    memcpy(&d_bits, bp, 2);
     float d = __half2float(reinterpret_cast<const __half&>(d_bits));
     const uint8_t* qs = bp + 2;
     const uint16_t* qh = reinterpret_cast<const uint16_t*>(bp + 2 + 32);
-    int sib = j >> 5;          // 0..7
-    int l = (j >> 3) & 3;      // 0..3
-    int sub = j & 7;           // 0..7 (8 values per grid)
+    int sib = j >> 5;      // 0..7
+    int l = (j >> 3) & 3;  // 0..3
+    int sub = j & 7;       // 0..7 (8 values per grid)
     float dl = d * (2.f * (float)((qh[sib] >> 12) & 7) + 1.f);
     float delta = (qh[sib] & 0x8000) ? -0.125f : 0.125f;
     int grid = qs[4 * sib + l] | (((qh[sib] >> (3 * l)) & 7) << 8);
@@ -747,12 +759,13 @@ __global__ void dequant_iq1_s_matrix_kernel(const uint8_t* __restrict__ q_data,
     out[idx] = dl * ((float)gv + delta);
 }
 
-void launch_dequant_iq1_s_matrix(const void* q_data, float* out, int N, int K, cudaStream_t stream) {
+void launch_dequant_iq1_s_matrix(const void* q_data, float* out, int N, int K,
+                                 cudaStream_t stream) {
     ensure_iq1s_table();
     int threads = 256;
     dim3 blocks((K + threads - 1) / threads, N);
-    dequant_iq1_s_matrix_kernel<<<blocks, threads, 0, stream>>>(
-        static_cast<const uint8_t*>(q_data), out, N, K);
+    dequant_iq1_s_matrix_kernel<<<blocks, threads, 0, stream>>>(static_cast<const uint8_t*>(q_data),
+                                                                out, N, K);
 }
 
 // ============================================================================
@@ -761,16 +774,14 @@ void launch_dequant_iq1_s_matrix(const void* q_data, float* out, int N, int K, c
 // NVFP4: 36 bytes / 64 elements = 4 UE4M3 scales + 32 bytes E2M1 nibbles.
 // ============================================================================
 
-__constant__ float c_kvalues_fp4[16] = {
-    0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f,
-    0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f
-};
+__constant__ float c_kvalues_fp4[16] = {0.0f, 1.0f,  2.0f,  3.0f,  4.0f,  6.0f,  8.0f,  12.0f,
+                                        0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f};
 
 __device__ __forceinline__ float ue4m3_to_fp32_cuda(uint8_t x) {
-    if (x == 0 || x == 0x7F) return 0.0f;
+    if (x == 0 || x == 0x7F)
+        return 0.0f;
     int e = (x >> 3) & 0xF, m = x & 0x7;
-    float raw = (e == 0) ? ldexpf((float)m, -9)
-                         : ldexpf(1.0f + (float)m/8.0f, e - 7);
+    float raw = (e == 0) ? ldexpf((float)m, -9) : ldexpf(1.0f + (float)m / 8.0f, e - 7);
     return raw * 0.5f;
 }
 
@@ -782,11 +793,13 @@ __global__ void dequant_q2_0_matrix_kernel(const uint8_t* __restrict__ q_data,
     // Avoids int division by K (non-power-of-two, e.g. 2304) per element.
     int row = blockIdx.y;
     int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= K || row >= N) return;
+    if (col >= K || row >= N)
+        return;
     int idx = row * K + col;
     int bi = col / BLK, j = col % BLK;
     const uint8_t* bp = q_data + (size_t)row * blocks_per_row * BLK_BYTES + bi * BLK_BYTES;
-    uint16_t d_bits; memcpy(&d_bits, bp, 2);
+    uint16_t d_bits;
+    memcpy(&d_bits, bp, 2);
     float d = __half2float(reinterpret_cast<const __half&>(d_bits));
     const uint8_t* qs = bp + 2;
     int code = (qs[j >> 2] >> ((j & 3) * 2)) & 3;
@@ -801,17 +814,18 @@ __global__ void dequant_nvfp4_matrix_kernel(const uint8_t* __restrict__ q_data,
     // Avoids int division by K (non-power-of-two, e.g. 2304) per element.
     int row = blockIdx.y;
     int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= K || row >= N) return;
+    if (col >= K || row >= N)
+        return;
     int idx = row * K + col;
     int bi = col / BLK, j = col % BLK;
     const uint8_t* bp = q_data + (size_t)row * blocks_per_row * BLK_BYTES + bi * BLK_BYTES;
     // 4 sub-blocks of 16 elements; sub-block s covers cols [s*16, s*16+16)
-    int s = j >> 4;              // 0..3
-    int jj = j & 15;             // 0..15 within sub-block
+    int s = j >> 4;   // 0..3
+    int jj = j & 15;  // 0..15 within sub-block
     float d = ue4m3_to_fp32_cuda(bp[s]);
     // qs packed: byte q holds elements (s*8+q) low nibble and (s*8+q+8) high nibble
     int qbyte = jj & 7;
-    uint8_t qv = bp[4 + s*8 + qbyte];
+    uint8_t qv = bp[4 + s * 8 + qbyte];
     uint8_t nib = (jj < 8) ? (qv & 0xF) : (qv >> 4);
     out[idx] = d * c_kvalues_fp4[nib];
 }
@@ -849,25 +863,27 @@ __global__ void dequant_tq1_0_matrix_kernel(const uint8_t* __restrict__ q_data,
     out[(size_t)row * K + col] = d * static_cast<float>(trit);
 }
 
-void launch_dequant_tq1_0_matrix(const void* q_data, float* out, int N, int K, cudaStream_t stream) {
+void launch_dequant_tq1_0_matrix(const void* q_data, float* out, int N, int K,
+                                 cudaStream_t stream) {
     int threads = 256;
     dim3 blocks((K + threads - 1) / threads, N);
-    dequant_tq1_0_matrix_kernel<<<blocks, threads, 0, stream>>>(
-        static_cast<const uint8_t*>(q_data), out, N, K);
+    dequant_tq1_0_matrix_kernel<<<blocks, threads, 0, stream>>>(static_cast<const uint8_t*>(q_data),
+                                                                out, N, K);
 }
 
 void launch_dequant_q2_0_matrix(const void* q_data, float* out, int N, int K, cudaStream_t stream) {
     int threads = 256;
     dim3 blocks((K + threads - 1) / threads, N);
-    dequant_q2_0_matrix_kernel<<<blocks, threads, 0, stream>>>(
-        static_cast<const uint8_t*>(q_data), out, N, K);
+    dequant_q2_0_matrix_kernel<<<blocks, threads, 0, stream>>>(static_cast<const uint8_t*>(q_data),
+                                                               out, N, K);
 }
 
-void launch_dequant_nvfp4_matrix(const void* q_data, float* out, int N, int K, cudaStream_t stream) {
+void launch_dequant_nvfp4_matrix(const void* q_data, float* out, int N, int K,
+                                 cudaStream_t stream) {
     int threads = 256;
     dim3 blocks((K + threads - 1) / threads, N);
-    dequant_nvfp4_matrix_kernel<<<blocks, threads, 0, stream>>>(
-        static_cast<const uint8_t*>(q_data), out, N, K);
+    dequant_nvfp4_matrix_kernel<<<blocks, threads, 0, stream>>>(static_cast<const uint8_t*>(q_data),
+                                                                out, N, K);
 }
 
 // ---- Q3_K Matrix Dequantization ----
@@ -883,7 +899,8 @@ __global__ void dequant_q3_k_matrix_kernel(const uint8_t* __restrict__ q_data,
     // Avoids int division by K (non-power-of-two, e.g. 2304) per element.
     int row = blockIdx.y;
     int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= K || row >= N) return;
+    if (col >= K || row >= N)
+        return;
     int idx = row * K + col;
 
     int bi = col / QK_K;
@@ -948,7 +965,8 @@ __global__ void dequant_q3_k_matrix_fp16_kernel(const uint8_t* __restrict__ q_da
     // Avoids int division by K (non-power-of-two, e.g. 2304) per element.
     int row = blockIdx.y;
     int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= K || row >= N) return;
+    if (col >= K || row >= N)
+        return;
     int idx = row * K + col;
 
     int bi = col / QK_K;
@@ -1007,7 +1025,8 @@ __global__ void dequant_q5_0_matrix_kernel(const uint8_t* __restrict__ q_data,
     // Avoids int division by K (non-power-of-two, e.g. 2304) per element.
     int row = blockIdx.y;
     int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= K || row >= N) return;
+    if (col >= K || row >= N)
+        return;
     int idx = row * K + col;
 
     int bi = col / BLOCK_ELEMS;
@@ -1056,7 +1075,8 @@ __global__ void dequant_q5_1_matrix_kernel(const uint8_t* __restrict__ q_data,
     // Avoids int division by K (non-power-of-two, e.g. 2304) per element.
     int row = blockIdx.y;
     int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= K || row >= N) return;
+    if (col >= K || row >= N)
+        return;
     int idx = row * K + col;
 
     int bi = col / BLOCK_ELEMS;
@@ -1496,8 +1516,8 @@ void launch_cublas_gemm_bf16_fp32(const float* A, const void* B, float* C, int M
 // for storage. Line-by-line mirror of launch_cublas_gemm_fp16 above -- the only
 // difference is CUDA_R_16F -> CUDA_R_16BF. A BF16 weight that already lives as
 // Tensor::BF16 flows straight into cuBLAS with no FP32 detour.
-void launch_cublas_gemm_bf16(const __nv_bfloat16* A, const __nv_bfloat16* B, __nv_bfloat16* C, int M,
-                             int K, int N, bool transB, cudaStream_t stream) {
+void launch_cublas_gemm_bf16(const __nv_bfloat16* A, const __nv_bfloat16* B, __nv_bfloat16* C,
+                             int M, int K, int N, bool transB, cudaStream_t stream) {
     stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
 #if FORGE_USE_CUBLAS
     cublasHandle_t handle = get_cublas_handle(stream);
@@ -1560,9 +1580,8 @@ bool launch_cublas_gemm_quant_fp16(DataType dt, const float* A, const void* B_q,
     // keeps the pre-cache graph behaviour. Otherwise reuse a cached dequant.
     void* b_fp16 = nullptr;
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-    const bool capturing =
-        (cudaStreamIsCapturing(stream, &cap) == cudaSuccess &&
-         cap == cudaStreamCaptureStatusActive);
+    const bool capturing = (cudaStreamIsCapturing(stream, &cap) == cudaSuccess &&
+                            cap == cudaStreamCaptureStatusActive);
 
     bool dequant_needed = false;
     if (!capturing) {
@@ -1668,7 +1687,8 @@ void set_dequant_cache_budget_mb(long mb) {
 
 long dequant_cache_budget_mb() {
     long o = g_dequant_cache_mb_override.load(std::memory_order_relaxed);
-    if (o >= 0) return o;
+    if (o >= 0)
+        return o;
     const char* e = std::getenv("FORGE_DEQUANT_CACHE_MB");
     return e ? std::atol(e) : 1024L;
 }
@@ -1690,10 +1710,18 @@ size_t dequant_cache_budget_bytes() {
 size_t g_dequant_scratch_peak = 0;
 size_t g_dequant_total_fp16 = 0;
 
-void set_dequant_scratch_peak_bytes(size_t bytes) { g_dequant_scratch_peak = bytes; }
-size_t dequant_scratch_peak_bytes() { return g_dequant_scratch_peak; }
-void set_dequant_total_fp16_bytes(size_t bytes) { g_dequant_total_fp16 = bytes; }
-size_t dequant_total_fp16_bytes() { return g_dequant_total_fp16; }
+void set_dequant_scratch_peak_bytes(size_t bytes) {
+    g_dequant_scratch_peak = bytes;
+}
+size_t dequant_scratch_peak_bytes() {
+    return g_dequant_scratch_peak;
+}
+void set_dequant_total_fp16_bytes(size_t bytes) {
+    g_dequant_total_fp16 = bytes;
+}
+size_t dequant_total_fp16_bytes() {
+    return g_dequant_total_fp16;
+}
 size_t dequant_required_bytes() {
     // The cache can hold at most the whole-model FP16 dequant; beyond that it is
     // bounded by its own budget cap. The working set is that cache contribution
@@ -1753,7 +1781,9 @@ void dequant_cache_clear() {
     g_dequant_cache_bytes = 0;
 }
 
-size_t dequant_cache_current_bytes() { return g_dequant_cache_bytes; }
+size_t dequant_cache_current_bytes() {
+    return g_dequant_cache_bytes;
+}
 
 size_t dequant_cache_trim_to(size_t budget_bytes) {
     std::lock_guard<std::mutex> lk(g_dequant_cache_mu);
@@ -1838,13 +1868,26 @@ void* dequant_cache_acquire(DataType dt, const void* key, int N, int K, cudaStre
         return nullptr;
 
     switch (dt) {
-    case DataType::Q4_0:  launch_dequant_q4_0_matrix_fp16(key, ptr, N, K, stream); break;
-    case DataType::Q4_K:  launch_dequant_q4_k_matrix_fp16(key, ptr, N, K, stream); break;
-    case DataType::Q6_K:  launch_dequant_q6_k_matrix_fp16(key, ptr, N, K, stream); break;
-    case DataType::Q5_K:  launch_dequant_q5_k_matrix_fp16(key, ptr, N, K, stream); break;
-    case DataType::Q8_0:  launch_dequant_q8_0_matrix_fp16(key, ptr, N, K, stream); break;
-    case DataType::Q3_K:  launch_dequant_q3_k_matrix_fp16(key, ptr, N, K, stream); break;
-    default: break;
+    case DataType::Q4_0:
+        launch_dequant_q4_0_matrix_fp16(key, ptr, N, K, stream);
+        break;
+    case DataType::Q4_K:
+        launch_dequant_q4_k_matrix_fp16(key, ptr, N, K, stream);
+        break;
+    case DataType::Q6_K:
+        launch_dequant_q6_k_matrix_fp16(key, ptr, N, K, stream);
+        break;
+    case DataType::Q5_K:
+        launch_dequant_q5_k_matrix_fp16(key, ptr, N, K, stream);
+        break;
+    case DataType::Q8_0:
+        launch_dequant_q8_0_matrix_fp16(key, ptr, N, K, stream);
+        break;
+    case DataType::Q3_K:
+        launch_dequant_q3_k_matrix_fp16(key, ptr, N, K, stream);
+        break;
+    default:
+        break;
     }
 
     g_dequant_cache[key] = DequantCacheEntry{ptr, need, ++g_dequant_cache_epoch, N, K};
@@ -1887,8 +1930,7 @@ void launch_quantize_f16_matrix(const float* data, void* q_data, int num_rows, i
 // to be narrowed to match before cuBLAS will take the Tensor Core route.
 
 __global__ void cast_bf16_matrix_kernel(const float* __restrict__ data,
-                                        uint16_t* __restrict__ q_data, int num_rows,
-                                        int row_len) {
+                                        uint16_t* __restrict__ q_data, int num_rows, int row_len) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     int total = num_rows * row_len;
     if (idx >= total)
@@ -1902,7 +1944,7 @@ void launch_cast_bf16_matrix(const float* data, void* q_data, int num_rows, int 
     int threads = 256;
     int blocks = (total + threads - 1) / threads;
     cast_bf16_matrix_kernel<<<blocks, threads, 0, stream>>>(data, static_cast<uint16_t*>(q_data),
-                                                           num_rows, row_len);
+                                                            num_rows, row_len);
 }
 
 // ---- FP8 Quantize (FP32 → FP8, per-element, 1 byte/element) ----
@@ -2210,7 +2252,8 @@ __global__ void dequant_q8_0_matrix_fp16_kernel(const uint8_t* __restrict__ q_da
     // Avoids int division by K (non-power-of-two, e.g. 2304) per element.
     int row = blockIdx.y;
     int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= K || row >= N) return;
+    if (col >= K || row >= N)
+        return;
     int idx = row * K + col;
 
     int bi = col / BLOCK_ELEMS;
@@ -2326,8 +2369,7 @@ __global__ void quantize_q4_k_matrix_kernel(const float* __restrict__ data,
         uint8_t* qs = bp + 16;
         for (int g = 0; g < 4; ++g) {
             for (int l = 0; l < 32; ++l)
-                qs[g * 32 + l] = static_cast<uint8_t>(L[g * 64 + l] |
-                                                      (L[g * 64 + 32 + l] << 4));
+                qs[g * 32 + l] = static_cast<uint8_t>(L[g * 64 + l] | (L[g * 64 + 32 + l] << 4));
         }
     }
 }
@@ -2450,7 +2492,8 @@ __global__ void dequant_iq2_xxs_matrix_kernel(const uint8_t* __restrict__ q_data
 
     int row = blockIdx.y;
     int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= K || row >= N) return;
+    if (col >= K || row >= N)
+        return;
     int64_t idx = (int64_t)row * K + col;
 
     int bi = col / QK_K;
@@ -2520,7 +2563,8 @@ __global__ void dequant_iq2_s_matrix_kernel(const uint8_t* __restrict__ q_data,
 
     int row = blockIdx.y;
     int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= K || row >= N) return;
+    if (col >= K || row >= N)
+        return;
     int64_t idx = (int64_t)row * K + col;
 
     int bi = col / QK_K;
@@ -2561,8 +2605,8 @@ void launch_dequant_iq2_s_matrix(const void* q_data, float* out, int N, int K,
     ensure_iq2_s_tables();
     int threads = 256;
     dim3 blocks((int)((K + threads - 1) / threads), N);
-    dequant_iq2_s_matrix_kernel<<<blocks, threads, 0, stream>>>(
-        static_cast<const uint8_t*>(q_data), out, N, K);
+    dequant_iq2_s_matrix_kernel<<<blocks, threads, 0, stream>>>(static_cast<const uint8_t*>(q_data),
+                                                                out, N, K);
 }
 
 // =========================================================================
@@ -2593,7 +2637,8 @@ __global__ void dequant_iq2_xs_matrix_kernel(const uint8_t* __restrict__ q_data,
 
     int row = blockIdx.y;
     int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= K || row >= N) return;
+    if (col >= K || row >= N)
+        return;
     int64_t idx = (int64_t)row * K + col;
 
     int bi = col / QK_K;
@@ -2660,7 +2705,8 @@ __global__ void dequant_iq3_s_matrix_kernel(const uint8_t* __restrict__ q_data,
 
     int row = blockIdx.y;
     int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= K || row >= N) return;
+    if (col >= K || row >= N)
+        return;
     int64_t idx = (int64_t)row * K + col;
 
     int bi = col / QK_K;
@@ -2712,17 +2758,16 @@ void launch_dequant_iq3_s_matrix(const void* q_data, float* out, int N, int K,
     ensure_iq3_s_tables();
     int threads = 256;
     dim3 blocks((int)((K + threads - 1) / threads), N);
-    dequant_iq3_s_matrix_kernel<<<blocks, threads, 0, stream>>>(
-        static_cast<const uint8_t*>(q_data), out, N, K);
+    dequant_iq3_s_matrix_kernel<<<blocks, threads, 0, stream>>>(static_cast<const uint8_t*>(q_data),
+                                                                out, N, K);
 }
 
 // Embedding row gather: same per-element IQ3_S block math as the matrix kernel
 // above, but the row index comes from `indices` instead of idx/K. Runs fully on
 // device — no blocking D2H of the indices, no host dequant, no H2D copy-back.
 __global__ void embedding_iq3_s_kernel(const uint8_t* __restrict__ q_weight,
-                                       const int32_t* __restrict__ indices,
-                                       float* __restrict__ out, int num_indices,
-                                       int embed_dim, int vocab_size, int row_len,
+                                       const int32_t* __restrict__ indices, float* __restrict__ out,
+                                       int num_indices, int embed_dim, int vocab_size, int row_len,
                                        bool transposed) {
     const int QK_K = 256;
     const int IQ3_S_BLOCK_SIZE = 110;
@@ -2785,16 +2830,16 @@ __global__ void embedding_iq3_s_kernel(const uint8_t* __restrict__ q_weight,
 }
 
 void launch_embedding_iq3_s(const void* q_weight, const int32_t* indices, float* out,
-                            int num_indices, int embed_dim, int vocab_size,
-                            bool transposed, cudaStream_t stream) {
+                            int num_indices, int embed_dim, int vocab_size, bool transposed,
+                            cudaStream_t stream) {
     ensure_iq3_s_tables();
     const int row_len = transposed ? vocab_size : embed_dim;
     int64_t total = (int64_t)num_indices * embed_dim;
     int threads = 256;
     int64_t blocks = (total + threads - 1) / threads;
-    embedding_iq3_s_kernel<<<blocks, threads, 0, stream>>>(
-        static_cast<const uint8_t*>(q_weight), indices, out, num_indices, embed_dim,
-        vocab_size, row_len, transposed);
+    embedding_iq3_s_kernel<<<blocks, threads, 0, stream>>>(static_cast<const uint8_t*>(q_weight),
+                                                           indices, out, num_indices, embed_dim,
+                                                           vocab_size, row_len, transposed);
 }
 
 // =========================================================================
@@ -2826,7 +2871,8 @@ __global__ void dequant_iq4_nl_matrix_kernel(const uint8_t* __restrict__ q_data,
     // Avoids int division by K (non-power-of-two, e.g. 2304) per element.
     int row = blockIdx.y;
     int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= K || row >= N) return;
+    if (col >= K || row >= N)
+        return;
     int idx = row * K + col;
 
     int bi = col / 32;
@@ -2908,7 +2954,8 @@ __global__ void kv_rows_write_f32_kernel(const float* __restrict__ k_row,
     // row = pos % max_rows: 非 ring 层 max_rows = 总容量 > pos（恒等于 pos）；
     // ring 层 max_rows = 窗口大小，写行环绕 —— 捕获安全（max_rows 在构建期烘焙）。
     int64_t row = dev_row ? *dev_row : host_row;
-    if (max_rows > 0) row %= max_rows;
+    if (max_rows > 0)
+        row %= max_rows;
     k_store[row * kv_dim + i] = k_row[i];
     v_store[row * kv_dim + i] = v_row[i];
 }
@@ -2923,7 +2970,8 @@ __global__ void kv_rows_write_f16_kernel(const float* __restrict__ k_row,
     if (i >= kv_dim)
         return;
     int64_t row = dev_row ? *dev_row : host_row;
-    if (max_rows > 0) row %= max_rows;
+    if (max_rows > 0)
+        row %= max_rows;
     const __half kh = __float2half(k_row[i]);
     const __half vh = __float2half(v_row[i]);
     k_store[row * kv_dim + i] = kh;
@@ -2945,9 +2993,11 @@ __device__ __forceinline__ void kv_q4_0_write_block(const float* __restrict__ sr
                                                     uint8_t* __restrict__ blk,
                                                     float* __restrict__ deq) {
     float amax = 0.0f;
-    for (int i = 0; i < n; ++i) amax = fmaxf(amax, fabsf(src[i]));
+    for (int i = 0; i < n; ++i)
+        amax = fmaxf(amax, fabsf(src[i]));
     float d = amax / -8.0f;
-    if (d == 0.0f) d = -1.0f;
+    if (d == 0.0f)
+        d = -1.0f;
     const float id = 1.0f / d;
     __half scale_half = __float2half(d);
     uint16_t s;
@@ -2964,22 +3014,21 @@ __device__ __forceinline__ void kv_q4_0_write_block(const float* __restrict__ sr
     // Dequantize the bytes we just wrote (NOT `d`): the imperative reader
     // decodes the rounded fp16 scale from the store, so mirror must too.
     const float scale = __half2float(reinterpret_cast<const __half&>(s));
-    for (int j = 0; j < n; ++j) deq[j] = static_cast<float>(q4_unpack(qs, j)) * scale;
+    for (int j = 0; j < n; ++j)
+        deq[j] = static_cast<float>(q4_unpack(qs, j)) * scale;
 }
 
-__global__ void kv_rows_write_q4_0_kernel(const float* __restrict__ k_row,
-                                          const float* __restrict__ v_row,
-                                          uint8_t* __restrict__ k_store,
-                                          uint8_t* __restrict__ v_store,
-                                          float* __restrict__ k_mirror,
-                                          float* __restrict__ v_mirror, int kv_dim, int max_rows,
-                                          const int64_t* __restrict__ dev_row, int64_t host_row) {
+__global__ void kv_rows_write_q4_0_kernel(
+    const float* __restrict__ k_row, const float* __restrict__ v_row, uint8_t* __restrict__ k_store,
+    uint8_t* __restrict__ v_store, float* __restrict__ k_mirror, float* __restrict__ v_mirror,
+    int kv_dim, int max_rows, const int64_t* __restrict__ dev_row, int64_t host_row) {
     constexpr int kBlockElems = 32;
     constexpr int kBlockBytes = 18;  // fp16 scale + 16 packed nibbles
     const int num_blocks_row = (kv_dim + kBlockElems - 1) / kBlockElems;
 
     int64_t row = dev_row ? *dev_row : host_row;
-    if (max_rows > 0) row %= max_rows;
+    if (max_rows > 0)
+        row %= max_rows;
 
     uint8_t* kq_row = k_store + row * static_cast<int64_t>(num_blocks_row) * kBlockBytes;
     uint8_t* vq_row = v_store + row * static_cast<int64_t>(num_blocks_row) * kBlockBytes;
@@ -3010,8 +3059,8 @@ void launch_kv_rows_write(const float* k_row, const float* v_row, void* k_store,
     case 1:  // KVCacheDType::F16
         kv_rows_write_f16_kernel<<<blocks, threads, 0, stream>>>(
             k_row, v_row, static_cast<__half*>(k_store), static_cast<__half*>(v_store),
-            static_cast<float*>(k_mirror), static_cast<float*>(v_mirror), kv_dim, max_rows,
-            dev_pos, host_row);
+            static_cast<float*>(k_mirror), static_cast<float*>(v_mirror), kv_dim, max_rows, dev_pos,
+            host_row);
         break;
     case 3:  // KVCacheDType::Q4_0
         if (!k_mirror || !v_mirror) {
@@ -3022,12 +3071,13 @@ void launch_kv_rows_write(const float* k_row, const float* v_row, void* k_store,
         // (a q4_0 row is only a few hundred bytes; more blocks buys nothing).
         kv_rows_write_q4_0_kernel<<<1, threads, 0, stream>>>(
             k_row, v_row, static_cast<uint8_t*>(k_store), static_cast<uint8_t*>(v_store),
-            static_cast<float*>(k_mirror), static_cast<float*>(v_mirror), kv_dim, max_rows,
-            dev_pos, host_row);
+            static_cast<float*>(k_mirror), static_cast<float*>(v_mirror), kv_dim, max_rows, dev_pos,
+            host_row);
         break;
     default:
-        fprintf(stderr, "[ERROR] launch_kv_rows_write: unsupported KV dtype_code=%d "
-                        "(dst KV write supports FP32/F16/Q4_0 stores)\n",
+        fprintf(stderr,
+                "[ERROR] launch_kv_rows_write: unsupported KV dtype_code=%d "
+                "(dst KV write supports FP32/F16/Q4_0 stores)\n",
                 dtype_code);
         break;
     }
@@ -3071,8 +3121,7 @@ void launch_ring_gather(const float* src, float* dst, int kv_dim, int window,
     int64_t total = static_cast<int64_t>(window) * kv_dim;
     int threads = 256;
     int blocks = static_cast<int>((total + threads - 1) / threads);
-    ring_gather_kernel<<<blocks, threads, 0, stream>>>(src, dst, kv_dim, window, dev_pos,
-                                                      host_row);
+    ring_gather_kernel<<<blocks, threads, 0, stream>>>(src, dst, kv_dim, window, dev_pos, host_row);
 }
 
 // ---- Ring/linear KV gather (SWA layers, decode graph path) ----
@@ -3118,7 +3167,7 @@ void launch_window_gather(const float* src, float* dst, int kv_dim, int window, 
     int threads = 256;
     int blocks = static_cast<int>((total + threads - 1) / threads);
     window_gather_kernel<<<blocks, threads, 0, stream>>>(src, dst, kv_dim, window, src_rows,
-                                                       dev_pos, host_row);
+                                                         dev_pos, host_row);
 }
 
 // ---- PTQ1_0 (Prism private ternary, GGUF type 143) ----
@@ -3127,10 +3176,8 @@ void launch_window_gather(const float* src, float* dst, int kv_dim, int window, 
 // apply the explicit sign vector and the 1/sqrt(1024) normalization. This
 // undoes the rotation Prism folded into the stored weights, so every caller
 // can treat the result as a plain FP32 weight matrix.
-__global__ void dequant_ptq1_0_matrix_kernel(const uint8_t* __restrict__ q,
-                                             float* __restrict__ out,
-                                             const int32_t* __restrict__ signs,
-                                             int N, int K) {
+__global__ void dequant_ptq1_0_matrix_kernel(const uint8_t* __restrict__ q, float* __restrict__ out,
+                                             const int32_t* __restrict__ signs, int N, int K) {
     constexpr int H = 1024;
     constexpr int B_BYTES = 28;
     constexpr int BLK = 128;
@@ -3209,10 +3256,8 @@ static int32_t* ptq1_device_signs() {
         int n_all = 0;
         const int32_t* h_all = forge::ops::ptq1_0_hadamard_all(&n_all);
         if (h_all && n_all > 0) {
-            if (cudaMalloc(&d_signs, static_cast<size_t>(n_all) * sizeof(int32_t)) ==
-                cudaSuccess) {
-                cudaMemcpy(d_signs, h_all,
-                           static_cast<size_t>(n_all) * sizeof(int32_t),
+            if (cudaMalloc(&d_signs, static_cast<size_t>(n_all) * sizeof(int32_t)) == cudaSuccess) {
+                cudaMemcpy(d_signs, h_all, static_cast<size_t>(n_all) * sizeof(int32_t),
                            cudaMemcpyHostToDevice);
             } else {
                 d_signs = nullptr;
@@ -3230,8 +3275,8 @@ void launch_dequant_ptq1_0_matrix(const void* q_data, float* out, int N, int K,
     if (K % 1024 != 0)
         return;
     dim3 grid(N, K / 1024);
-    dequant_ptq1_0_matrix_kernel<<<grid, 256, 0, stream>>>(
-        static_cast<const uint8_t*>(q_data), out, signs_dev, N, K);
+    dequant_ptq1_0_matrix_kernel<<<grid, 256, 0, stream>>>(static_cast<const uint8_t*>(q_data), out,
+                                                           signs_dev, N, K);
 }
 
 // ---- Fused PTQ1_0 GEMV with ACTIVATION-SIDE WHT ----
@@ -3261,9 +3306,8 @@ static float* ptq1_device_rx(size_t need_bytes, size_t* have_bytes) {
 
 // rx = (GDN perm inverse of x) . sign   (no WHT / no scaling yet)
 __global__ void ptq1_0_perm_sign_kernel(const float* __restrict__ x,
-                                        const int32_t* __restrict__ signs,
-                                        float* __restrict__ rx, int K,
-                                        int no_gdn_perm) {
+                                        const int32_t* __restrict__ signs, float* __restrict__ rx,
+                                        int K, int no_gdn_perm) {
     const int k = blockIdx.x * blockDim.x + threadIdx.x;
     const int m = blockIdx.y;
     if (k >= K)
@@ -3288,8 +3332,7 @@ __global__ void ptq1_0_wht_kernel(float* __restrict__ rx, int K) {
     constexpr int H = 1024;
     const int m = blockIdx.y;
     const int hb = blockIdx.x;
-    const size_t off =
-        static_cast<size_t>(m) * K + static_cast<size_t>(hb) * H;
+    const size_t off = static_cast<size_t>(m) * K + static_cast<size_t>(hb) * H;
     __shared__ float s[H];
     const int tid = threadIdx.x;
     for (int e = tid; e < H; e += blockDim.x)
@@ -3319,8 +3362,7 @@ __global__ void ptq1_0_wht_kernel(float* __restrict__ rx, int K) {
 }
 
 // M == 1 ternary dot: y[row] = sum d * trit * rx[natural index]
-__global__ void ptq1_0_gemv_act_kernel(const uint8_t* __restrict__ q,
-                                       const float* __restrict__ rx,
+__global__ void ptq1_0_gemv_act_kernel(const uint8_t* __restrict__ q, const float* __restrict__ rx,
                                        float* __restrict__ y, int N, int K) {
     constexpr int BLK = 128, B_BYTES = 28;
     const int row = blockIdx.x;
@@ -3368,9 +3410,8 @@ __global__ void ptq1_0_gemv_act_kernel(const uint8_t* __restrict__ q,
 
 // M > 1 ternary dot (prefill): one block per (output row, batch row).
 __global__ void ptq1_0_gemv_act_batch_kernel(const uint8_t* __restrict__ q,
-                                             const float* __restrict__ rx,
-                                             float* __restrict__ y, int M, int K,
-                                             int N) {
+                                             const float* __restrict__ rx, float* __restrict__ y,
+                                             int M, int K, int N) {
     constexpr int BLK = 128, B_BYTES = 28;
     const int row = blockIdx.x;
     const int m = blockIdx.y;
@@ -3429,8 +3470,7 @@ __global__ void gemv_ptq1_0_q8_1_kernel_legacy(const block_q8_1_gemv* __restrict
     const int lane = threadIdx.x % 32;
     if (warp_id >= N)
         return;
-    const uint8_t* row_ptr =
-        q_weight + static_cast<size_t>(warp_id) * num_wblocks * BLK_B;
+    const uint8_t* row_ptr = q_weight + static_cast<size_t>(warp_id) * num_wblocks * BLK_B;
     float sum = 0.0f;
     const int blocks_per_thread = (num_wblocks + 31) / 32;
     for (int b = 0; b < blocks_per_thread; ++b) {
@@ -3462,8 +3502,7 @@ __global__ void gemv_ptq1_0_q8_1_kernel_legacy(const block_q8_1_gemv* __restrict
 template <int RPW>
 __global__ void gemv_ptq1_0_q8_1_kernel(const block_q8_1_gemv* __restrict__ x_q8,
                                         const uint8_t* __restrict__ q_weight,
-                                        float* __restrict__ out, int K, int N,
-                                        int row_u4) {
+                                        float* __restrict__ out, int K, int N, int row_u4) {
     constexpr int BLK_E = 128, BLK_B = 28, Q8S = 4;
     constexpr int WARPS_PER_BLOCK = 8;
     const int num_wblocks = K / BLK_E;
@@ -3495,8 +3534,7 @@ __global__ void gemv_ptq1_0_q8_1_kernel(const block_q8_1_gemv* __restrict__ x_q8
 #pragma unroll
         for (int r = 0; r < RPW; ++r) {
             if (r < nr)
-                sum[r] += vec_dot_ptq1_0_q8_1(
-                    row_smem + (size_t)r * row_bytes + bi * BLK_B, xb);
+                sum[r] += vec_dot_ptq1_0_q8_1(row_smem + (size_t)r * row_bytes + bi * BLK_B, xb);
         }
     }
 #pragma unroll
@@ -3521,8 +3559,8 @@ __global__ void gemv_ptq1_0_q8_1_kernel(const block_q8_1_gemv* __restrict__ x_q8
 // near 68 GB/s, so both forms are kept and benchmarked.
 template <int RPW>
 __global__ void gemv_ptq1_0_q8_1_kernel_direct(const block_q8_1_gemv* __restrict__ x_q8,
-                                              const uint8_t* __restrict__ q_weight,
-                                              float* __restrict__ out, int K, int N) {
+                                               const uint8_t* __restrict__ q_weight,
+                                               float* __restrict__ out, int K, int N) {
     constexpr int BLK_E = 128, BLK_B = 28, Q8S = 4;
     constexpr int WARPS_PER_BLOCK = 8;
     const int num_wblocks = K / BLK_E;
@@ -3560,9 +3598,9 @@ __global__ void gemv_ptq1_0_q8_1_kernel_direct(const block_q8_1_gemv* __restrict
 }
 
 // M > 1 dp4a GEMV (prefill): one warp per (output row, batch row).
-__global__ void gemv_ptq1_0_q8_1_batch_kernel(
-    const block_q8_1_gemv* __restrict__ x_q8, const uint8_t* __restrict__ q_weight,
-    float* __restrict__ out, int M, int K, int N) {
+__global__ void gemv_ptq1_0_q8_1_batch_kernel(const block_q8_1_gemv* __restrict__ x_q8,
+                                              const uint8_t* __restrict__ q_weight,
+                                              float* __restrict__ out, int M, int K, int N) {
     constexpr int BLK_E = 128, BLK_B = 28, Q8S = 4;
     const int num_wblocks = K / BLK_E;
     const int num_q8_row = K / 32;
@@ -3574,8 +3612,7 @@ __global__ void gemv_ptq1_0_q8_1_batch_kernel(
     const int m = warp_id / N;
     const int n = warp_id % N;
     const block_q8_1_gemv* x_row = x_q8 + static_cast<size_t>(m) * num_q8_row;
-    const uint8_t* w_row =
-        q_weight + static_cast<size_t>(n) * num_wblocks * BLK_B;
+    const uint8_t* w_row = q_weight + static_cast<size_t>(n) * num_wblocks * BLK_B;
     float sum = 0.0f;
     const int blocks_per_thread = (num_wblocks + 31) / 32;
     for (int b = 0; b < blocks_per_thread; ++b) {
@@ -3597,8 +3634,8 @@ __global__ void gemv_ptq1_0_q8_1_batch_kernel(
 // "activation-side WHT" path), then either the exact FP32 ternary-dot
 // (FORGE_PTQ1_FP32) or the Q8_1 + dp4a dot. The Q8_1 quantization of rx is what
 // lets the ternary dot use integer (dp4a) throughput instead of scalar FP32 MACs.
-static void ptq1_launch_gemv(const float* x, const void* q_weight, float* out,
-                             int M, int K, int N, cudaStream_t stream) {
+static void ptq1_launch_gemv(const float* x, const void* q_weight, float* out, int M, int K, int N,
+                             cudaStream_t stream) {
     const int32_t* d_signs = ptq1_device_signs();
     const int off = forge::ops::ptq1_0_hadamard_offset(K);
     const int32_t* signs_dev = (d_signs && off >= 0) ? d_signs + off : nullptr;
@@ -3612,8 +3649,8 @@ static void ptq1_launch_gemv(const float* x, const void* q_weight, float* out,
     if (!rx)
         return;
     const int num_hb = K / 1024;
-    ptq1_0_perm_sign_kernel<<<dim3((K + 255) / 256, M), 256, 0, stream>>>(
-        x, signs_dev, rx, K, no_gdn);
+    ptq1_0_perm_sign_kernel<<<dim3((K + 255) / 256, M), 256, 0, stream>>>(x, signs_dev, rx, K,
+                                                                          no_gdn);
     if (!no_wht)
         ptq1_0_wht_kernel<<<dim3(num_hb, M), 256, 0, stream>>>(rx, K);
 
@@ -3675,8 +3712,8 @@ static void ptq1_launch_gemv(const float* x, const void* q_weight, float* out,
 // eight activation rows in the tile, instead of re-reading the ternary weight
 // for every (m, n) pair in the batched GEMV path.
 __global__ void mmq_ptq1_0_kernel(const block_q8_1_gemv* __restrict__ x_q8,
-                                  const uint8_t* __restrict__ q_weight,
-                                  float* __restrict__ out, int M, int K, int N) {
+                                  const uint8_t* __restrict__ q_weight, float* __restrict__ out,
+                                  int M, int K, int N) {
     constexpr int BLK_E = 128, BLK_B = 28, Q8S = 4;
     constexpr int ROWS_PER_BLOCK = 4;
     const int num_wblocks = K / BLK_E;
@@ -3719,18 +3756,17 @@ void launch_mmq_ptq1_0(const float* x, const void* q_weight, float* out, int M, 
     float* rx = ptq1_device_rx((size_t)M * K * sizeof(float), &have);
     if (!rx)
         return;
-    ptq1_0_perm_sign_kernel<<<dim3((K + 255) / 256, M), 256, 0, stream>>>(
-        x, signs_dev, rx, K, no_gdn);
+    ptq1_0_perm_sign_kernel<<<dim3((K + 255) / 256, M), 256, 0, stream>>>(x, signs_dev, rx, K,
+                                                                          no_gdn);
     if (!no_wht)
         ptq1_0_wht_kernel<<<dim3(K / 1024, M), 256, 0, stream>>>(rx, K);
     block_q8_1_gemv* x_q8 = gemv_take_x_q8(rx, K, M, stream);
     if (!x_q8)
         return;
     constexpr int rows_per_block = 4;  // keep in sync with ROWS_PER_BLOCK
-    dim3 grid((N + rows_per_block - 1) / rows_per_block,
-              (M + rows_per_block - 1) / rows_per_block);
-    mmq_ptq1_0_kernel<<<grid, 256, 0, stream>>>(
-        x_q8, static_cast<const uint8_t*>(q_weight), out, M, K, N);
+    dim3 grid((N + rows_per_block - 1) / rows_per_block, (M + rows_per_block - 1) / rows_per_block);
+    mmq_ptq1_0_kernel<<<grid, 256, 0, stream>>>(x_q8, static_cast<const uint8_t*>(q_weight), out, M,
+                                                K, N);
 }
 
 // Fused PTQ1_0 FFN gate+up for decode: one activation transform (perm+sign+
@@ -3840,8 +3876,8 @@ void launch_ffn_down_fused_ptq1_0(const float* x, const void* w_down, const floa
         return;
     const int warps_per_block = 8;
     const int rows_per_warp = 2;  // keep in sync with RPW in the kernel
-    const int grid_blocks = (N + warps_per_block * rows_per_warp - 1) /
-                            (warps_per_block * rows_per_warp);
+    const int grid_blocks =
+        (N + warps_per_block * rows_per_warp - 1) / (warps_per_block * rows_per_warp);
     ffn_down_fused_ptq1_0_kernel<<<grid_blocks, warps_per_block * 32, 0, stream>>>(
         x_q8, static_cast<const uint8_t*>(w_down), residual, out, K, N);
 }
@@ -3850,9 +3886,8 @@ void launch_ffn_down_fused_ptq1_0(const float* x, const void* w_down, const floa
 // transform (qkv+z in linear attention, q+k in full attention).
 __global__ void ptq1_0_pair_gemv_kernel(const block_q8_1_gemv* __restrict__ x_q8,
                                         const uint8_t* __restrict__ w1,
-                                        const uint8_t* __restrict__ w2,
-                                        float* __restrict__ out1, float* __restrict__ out2,
-                                        int K, int N1, int N2) {
+                                        const uint8_t* __restrict__ w2, float* __restrict__ out1,
+                                        float* __restrict__ out2, int K, int N1, int N2) {
     constexpr int BLK_E = 128, BLK_B = 28, Q8S = 4;
     const int num_wblocks = K / BLK_E;
     const int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
@@ -3867,8 +3902,10 @@ __global__ void ptq1_0_pair_gemv_kernel(const block_q8_1_gemv* __restrict__ x_q8
         const int bi = b * 32 + lane;
         if (bi >= num_wblocks)
             break;
-        if (r1) s1 += vec_dot_ptq1_0_q8_1(r1 + bi * BLK_B, x_q8 + bi * Q8S);
-        if (r2) s2 += vec_dot_ptq1_0_q8_1(r2 + bi * BLK_B, x_q8 + bi * Q8S);
+        if (r1)
+            s1 += vec_dot_ptq1_0_q8_1(r1 + bi * BLK_B, x_q8 + bi * Q8S);
+        if (r2)
+            s2 += vec_dot_ptq1_0_q8_1(r2 + bi * BLK_B, x_q8 + bi * Q8S);
     }
     if (r1) {
         s1 += __shfl_down_sync(0xFFFFFFFFu, s1, 16);
@@ -3876,7 +3913,8 @@ __global__ void ptq1_0_pair_gemv_kernel(const block_q8_1_gemv* __restrict__ x_q8
         s1 += __shfl_down_sync(0xFFFFFFFFu, s1, 4);
         s1 += __shfl_down_sync(0xFFFFFFFFu, s1, 2);
         s1 += __shfl_down_sync(0xFFFFFFFFu, s1, 1);
-        if (lane == 0) out1[warp_id] = s1;
+        if (lane == 0)
+            out1[warp_id] = s1;
     }
     if (r2) {
         s2 += __shfl_down_sync(0xFFFFFFFFu, s2, 16);
@@ -3884,7 +3922,8 @@ __global__ void ptq1_0_pair_gemv_kernel(const block_q8_1_gemv* __restrict__ x_q8
         s2 += __shfl_down_sync(0xFFFFFFFFu, s2, 4);
         s2 += __shfl_down_sync(0xFFFFFFFFu, s2, 2);
         s2 += __shfl_down_sync(0xFFFFFFFFu, s2, 1);
-        if (lane == 0) out2[warp_id] = s2;
+        if (lane == 0)
+            out2[warp_id] = s2;
     }
 }
 
@@ -3912,8 +3951,8 @@ void launch_gemv_ptq1_0_pair(const float* x, const void* w1, const void* w2, flo
     const int n_max = N1 > N2 ? N1 : N2;
     const int grid_blocks = (n_max + warps_per_block - 1) / warps_per_block;
     ptq1_0_pair_gemv_kernel<<<grid_blocks, warps_per_block * 32, 0, stream>>>(
-        x_q8, static_cast<const uint8_t*>(w1), static_cast<const uint8_t*>(w2), out1, out2, K,
-        N1, N2);
+        x_q8, static_cast<const uint8_t*>(w1), static_cast<const uint8_t*>(w2), out1, out2, K, N1,
+        N2);
 }
 
 void launch_ffn_up_fused_ptq1_0(const float* x, const void* w_gate, const void* w_up, float* out,
@@ -3942,13 +3981,13 @@ void launch_ffn_up_fused_ptq1_0(const float* x, const void* w_gate, const void* 
         x_q8, static_cast<const uint8_t*>(w_gate), static_cast<const uint8_t*>(w_up), out, K, N);
 }
 
-void launch_gemv_ptq1_0(const float* x, const void* q_weight, float* out, int K,
-                        int N, cudaStream_t stream) {
+void launch_gemv_ptq1_0(const float* x, const void* q_weight, float* out, int K, int N,
+                        cudaStream_t stream) {
     ptq1_launch_gemv(x, q_weight, out, 1, K, N, stream);
 }
 
-void launch_gemv_ptq1_0_batch(const float* x, const void* q_weight, float* out,
-                              int M, int K, int N, cudaStream_t stream) {
+void launch_gemv_ptq1_0_batch(const float* x, const void* q_weight, float* out, int M, int K, int N,
+                              cudaStream_t stream) {
     ptq1_launch_gemv(x, q_weight, out, M, K, N, stream);
 }
 

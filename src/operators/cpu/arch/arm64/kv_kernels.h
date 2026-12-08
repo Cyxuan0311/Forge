@@ -4,7 +4,7 @@
 // kv_groups = num_heads / num_kv_heads.
 
 #ifdef USE_NEON
-#include <arm_neon.h>
+#    include <arm_neon.h>
 #endif
 #include <cstring>
 
@@ -13,9 +13,8 @@ namespace cpu {
 
 #ifdef USE_NEON
 
-static inline void expand_kv_heads_f32(const float* kv_data, float* out_data,
-                                       int seq_len, int num_heads, int num_kv_heads,
-                                       int head_dim) {
+static inline void expand_kv_heads_f32(const float* kv_data, float* out_data, int seq_len,
+                                       int num_heads, int num_kv_heads, int head_dim) {
     int kv_groups = num_heads / num_kv_heads;
     int kv_stride = num_kv_heads * head_dim;
     int out_stride = num_heads * head_dim;
@@ -33,9 +32,9 @@ static inline void expand_kv_heads_f32(const float* kv_data, float* out_data,
                 float32x4_t v1 = vld1q_f32(src + d + 4);
                 float32x4_t v2 = vld1q_f32(src + d + 8);
                 float32x4_t v3 = vld1q_f32(src + d + 12);
-                vst1q_f32(dst + d,      v0);
-                vst1q_f32(dst + d + 4,  v1);
-                vst1q_f32(dst + d + 8,  v2);
+                vst1q_f32(dst + d, v0);
+                vst1q_f32(dst + d + 4, v1);
+                vst1q_f32(dst + d + 8, v2);
                 vst1q_f32(dst + d + 12, v3);
             }
             for (; d + 3 < head_dim; d += 4) {
@@ -49,7 +48,7 @@ static inline void expand_kv_heads_f32(const float* kv_data, float* out_data,
     }
 }
 
-#endif // USE_NEON
+#endif  // USE_NEON
 
 }  // namespace cpu
 }  // namespace forge

@@ -123,8 +123,7 @@ void ReasoningFilter::feed_byte(char c, std::string* visible, std::string* reaso
     flush_hold(visible, reasoning);
 }
 
-void ReasoningFilter::feed(const std::string& delta, std::string* visible,
-                           std::string* reasoning) {
+void ReasoningFilter::feed(const std::string& delta, std::string* visible, std::string* reasoning) {
     for (char c : delta)
         feed_byte(c, visible, reasoning);
 }
@@ -150,8 +149,8 @@ void ReasoningFilter::flush(std::string* visible, std::string* reasoning) {
     hold_.clear();
 }
 
-void ReasoningFilter::strip(const std::string& text, std::string* visible,
-                            std::string* reasoning, bool start_in_think) {
+void ReasoningFilter::strip(const std::string& text, std::string* visible, std::string* reasoning,
+                            bool start_in_think) {
     static const std::string open = kOpenTag;
     static const std::string close = kCloseTag;
     std::string vis;

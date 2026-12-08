@@ -67,7 +67,10 @@ public:
         return map_.emplace(id, std::move(s)).first->second;
     }
 
-    void drop(const std::string& id) { released_.push_back(map_[id].seq_id); map_.erase(id); }
+    void drop(const std::string& id) {
+        released_.push_back(map_[id].seq_id);
+        map_.erase(id);
+    }
     size_t size() const { return map_.size(); }
     bool has(const std::string& id) const { return map_.count(id) != 0; }
     int64_t released_count() const { return static_cast<int64_t>(released_.size()); }
@@ -167,7 +170,6 @@ void test_session_count_matches_inserts() {
     check(t.size() == 5, "repeat requests do not create sessions");
 }
 
-
 // ---- Incremental history assembly ----
 // The server keeps the conversation so a client can send only what is new. These
 // mirror the rules in ServerState::chat_completion: full `messages` replaces,
@@ -175,8 +177,8 @@ void test_session_count_matches_inserts() {
 // the conversation keeps alternating (a delta client cannot know our reply, and
 // cannot reproduce a tool_calls reply byte-for-byte).
 struct Wire {
-    std::vector<std::string> messages;      // full-history turns
-    std::vector<std::string> delta;         // incremental turns
+    std::vector<std::string> messages;  // full-history turns
+    std::vector<std::string> delta;     // incremental turns
 };
 
 std::vector<std::string> assemble(const Wire& w, const std::string& stored_reply) {

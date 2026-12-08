@@ -121,8 +121,10 @@ static std::vector<float> read_cuda_convention(const std::vector<uint8_t>& q, in
         const int start = b * 32, end = std::min(start + 32, n);
         for (int i = 0; i < 16; ++i) {
             const int i0 = start + i, i1 = start + i + 16;
-            if (i0 < end) out[i0] = static_cast<float>(static_cast<int>(qs[i] & 0x0F) - 8) * d;
-            if (i1 < end) out[i1] = static_cast<float>(static_cast<int>((qs[i] >> 4) & 0x0F) - 8) * d;
+            if (i0 < end)
+                out[i0] = static_cast<float>(static_cast<int>(qs[i] & 0x0F) - 8) * d;
+            if (i1 < end)
+                out[i1] = static_cast<float>(static_cast<int>((qs[i] >> 4) & 0x0F) - 8) * d;
         }
     }
     return out;
@@ -188,8 +190,8 @@ int main() {
             bool same = qc.size() == qg.size();
             for (size_t i = 0; same && i < qc.size(); ++i)
                 same = qc[i] == qg[i];
-            std::snprintf(buf, sizeof(buf), "n=%3d scale=%6.2f  CPU writer bytes == CUDA writer bytes", n,
-                          scale);
+            std::snprintf(buf, sizeof(buf),
+                          "n=%3d scale=%6.2f  CPU writer bytes == CUDA writer bytes", n, scale);
             check(same, buf);
 
             // 2. All four (writer, reader) combinations agree.
@@ -198,8 +200,9 @@ int main() {
             const double d_cc = max_abs_diff(c_cpu, c_cpu);
             const double d_gc = max_abs_diff(c_gpu, via_cpu);
             const double d_gg = max_abs_diff(c_gpu, via_cuda_conv);
-            std::snprintf(buf, sizeof(buf), "n=%3d scale=%6.2f  all 4 writer/reader combos agree "
-                                            "(max diff %.2e)",
+            std::snprintf(buf, sizeof(buf),
+                          "n=%3d scale=%6.2f  all 4 writer/reader combos agree "
+                          "(max diff %.2e)",
                           n, scale, std::max(d_gc, d_gg));
             check(d_gc < 1e-6 && d_gg < 1e-6, buf);
 
@@ -223,7 +226,8 @@ int main() {
                 float amax = 0;
                 for (int i = b * 32; i < std::min(b * 32 + 32, n); ++i)
                     amax = std::max(amax, std::fabs(v[i]));
-                if (amax <= 0) continue;
+                if (amax <= 0)
+                    continue;
                 const float d =
                     std::fabs(fp16_to_f32(*reinterpret_cast<const uint16_t*>(qc.data() + b * 18)));
                 // In-range values land within half a step; the saturated negative
@@ -266,7 +270,8 @@ int main() {
         const std::vector<uint8_t> q = write_cpu(z);
         const std::vector<float> back = read_cpu(q, 64);
         double m = 0;
-        for (float f : back) m = std::max<double>(m, std::fabs(f));
+        for (float f : back)
+            m = std::max<double>(m, std::fabs(f));
         check(m == 0.0, "an all-zero block round trips to exactly zero (not a constant offset)");
     }
 
@@ -319,7 +324,8 @@ int main() {
     // extension and offset-by-8 diverge most.
     {
         std::vector<float> neg(32);
-        for (int i = 0; i < 32; ++i) neg[i] = -static_cast<float>(i + 1);
+        for (int i = 0; i < 32; ++i)
+            neg[i] = -static_cast<float>(i + 1);
         const std::vector<uint8_t> q = write_cpu(neg);
         const std::vector<float> back = read_cpu(q, 32);
         const std::vector<float> conv = read_cuda_convention(q, 32);

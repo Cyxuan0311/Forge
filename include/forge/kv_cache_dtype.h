@@ -53,6 +53,6 @@ struct KVCacheTypeValidation {
 // per-head dimensions of the K and V caches; for MLA these are the same tensor
 // and the pair must match. `arch` is used only to identify MLA-style models.
 KVCacheTypeValidation validate_kv_cache_types(const KVCacheTypeConfig& cfg, int head_dim_k,
-                                             int head_dim_v, const std::string& arch);
+                                              int head_dim_v, const std::string& arch);
 
 }  // namespace forge

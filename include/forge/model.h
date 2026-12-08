@@ -36,13 +36,13 @@ struct ModelConfig {
     // YaRN rope scaling (llama.cpp: rope_ext + yarn_attn_factor_adjust).
     // rope_yarn_enabled == false means plain rope (freq_scale 1, mscale 1).
     bool rope_yarn_enabled = false;
-    float rope_yarn_freq_scale = 1.0f;  // 1 / rope.scaling.factor
-    float rope_yarn_ext_factor = 0.0f;  // 1 when scaling type is yarn
-    float rope_yarn_attn_factor = 1.0f; // cparams.yarn_attn_factor
+    float rope_yarn_freq_scale = 1.0f;   // 1 / rope.scaling.factor
+    float rope_yarn_ext_factor = 0.0f;   // 1 when scaling type is yarn
+    float rope_yarn_attn_factor = 1.0f;  // cparams.yarn_attn_factor
     float rope_yarn_beta_fast = 32.0f;
     float rope_yarn_beta_slow = 1.0f;
-    float rope_yarn_log_mul = 0.0f;     // mscale_all_dim (1.0 for xing4_0)
-    int rope_yarn_orig_ctx = 0;         // rope.scaling.original_context_length
+    float rope_yarn_log_mul = 0.0f;  // mscale_all_dim (1.0 for xing4_0)
+    int rope_yarn_orig_ctx = 0;      // rope.scaling.original_context_length
 
     float rms_norm_eps = 1e-6f;
     float layer_norm_eps = 1e-12f;
@@ -121,7 +121,7 @@ struct ModelConfig {
     // AFTER RoPE instead of before it (unlike Qwen3). When true, GenericEngine
     // runs RoPE first and applies the Q/K norms to the rotated tensors.
     bool qk_norm_after_rope = false;
-    int head_dim_swa = 0;           // head dimension for SWA layers (0 = same as head_dim)
+    int head_dim_swa = 0;      // head dimension for SWA layers (0 = same as head_dim)
     int num_heads_swa = 0;     // number of attention heads for SWA layers (0 = same as num_heads)
     int num_kv_heads_swa = 0;  // number of KV heads for SWA layers (0 = same as num_kv_heads)
     std::vector<int> num_kv_heads_per_layer;  // per-layer KV head count (Gemma4
@@ -142,7 +142,8 @@ struct ModelConfig {
     // every layer ropes (plain transformer behavior).
     std::vector<int> rope_pattern;
     bool has_rope(int layer) const {
-        if (layer < 0 || layer >= static_cast<int>(rope_pattern.size())) return true;
+        if (layer < 0 || layer >= static_cast<int>(rope_pattern.size()))
+            return true;
         return rope_pattern[layer] != 0;
     }
 
@@ -200,67 +201,67 @@ struct ModelConfig {
     float dspark_confidence_threshold = 0.5f;
 
     // ---- BailingMoE3 (Ling 3.0) hybrid MoE + MLA + SSM/KDA ----
-    int kda_head_dim = 0;               // attention.key_length (576) for the SSM/linear branch
-    int kda_value_dim = 0;              // attention.value_length (128)
-    int mla_key_dim = 0;                // attention.key_length_mla (192)
-    int mla_value_dim = 0;              // attention.value_length_mla (128)
-    int moe_group_count = 0;            // expert_group_count (8)
-    int moe_group_used_count = 0;       // expert_group_used_count (4)
-    int moe_gating_func = 0;            // expert_gating_func (2)
-    float moe_weights_scale = 0.0f;     // expert_weights_scale (2.5)
-    bool moe_weights_norm = false;      // expert_weights_norm
-    float swiglu_clamp_exp = 0.0f;      // Maple: MoE SwiGLU gate/up clamp (7.0)
+    int kda_head_dim = 0;                // attention.key_length (576) for the SSM/linear branch
+    int kda_value_dim = 0;               // attention.value_length (128)
+    int mla_key_dim = 0;                 // attention.key_length_mla (192)
+    int mla_value_dim = 0;               // attention.value_length_mla (128)
+    int moe_group_count = 0;             // expert_group_count (8)
+    int moe_group_used_count = 0;        // expert_group_used_count (4)
+    int moe_gating_func = 0;             // expert_gating_func (2)
+    float moe_weights_scale = 0.0f;      // expert_weights_scale (2.5)
+    bool moe_weights_norm = false;       // expert_weights_norm
+    float swiglu_clamp_exp = 0.0f;       // Maple: MoE SwiGLU gate/up clamp (7.0)
     int expert_feed_forward_length = 0;  // expert_feed_forward_length (512)
-    int expert_shared_feed_forward_length = 0; // expert_shared_feed_forward_length (512)
-    int leading_dense_block_count = 0;   // leading_dense_block_count (1)
-    bool has_routing_bias = false;      // exp_probs_b bias present
-    float kda_safe_gate = 0.0f;         // kda.safe_gate (-5.0)
-    float kda_gate_lower_bound = 0.0f;  // kda.gate_lower_bound
-    std::vector<int32_t> head_count_kv; // per-layer KV heads: 0 => SSM/linear branch, >0 => MLA
+    int expert_shared_feed_forward_length = 0;  // expert_shared_feed_forward_length (512)
+    int leading_dense_block_count = 0;          // leading_dense_block_count (1)
+    bool has_routing_bias = false;              // exp_probs_b bias present
+    float kda_safe_gate = 0.0f;                 // kda.safe_gate (-5.0)
+    float kda_gate_lower_bound = 0.0f;          // kda.gate_lower_bound
+    std::vector<int32_t> head_count_kv;  // per-layer KV heads: 0 => SSM/linear branch, >0 => MLA
     int expert_shared_count = 0;         // shared expert count (derived; usually 1)
 
     // ---- Olala 7A1B (Mamba3-MIMO 'M' + Diff-TPA-V2 'V' + latent MoE + geodesic) ----
-    std::string layer_types;            // per-layer 'M' (Mamba3) / 'V' (attention)
-    int mamba_mimo_dim = 0;             // mamba_mimo_dim (R=4)
-    int mamba_headdim = 0;              // mamba_headdim (64, = ssm dt_rank)
-    int num_signal_heads = 0;           // signal attention heads (36)
-    int num_noise_heads = 0;            // noise/KV attention heads (12)
-    int num_rope_angles = 0;            // Mamba3 rotary angle count (32)
-    int tpa_rank = 0;                   // Diff-TPA low rank (4)
-    int moe_latent_size = 0;            // latent MoE projection dim (384)
-    float attn_logit_softcapping = 0.0f; // scalable-softmax softcap (150)
-    float gate_bias = 0.0f;             // gdn/attn gate bias (1.15)
-    bool zero_centered_gamma = false;   // RMSNorm zero-centered gamma
-    bool final_norm = true;             // Olala has no final norm
+    std::string layer_types;              // per-layer 'M' (Mamba3) / 'V' (attention)
+    int mamba_mimo_dim = 0;               // mamba_mimo_dim (R=4)
+    int mamba_headdim = 0;                // mamba_headdim (64, = ssm dt_rank)
+    int num_signal_heads = 0;             // signal attention heads (36)
+    int num_noise_heads = 0;              // noise/KV attention heads (12)
+    int num_rope_angles = 0;              // Mamba3 rotary angle count (32)
+    int tpa_rank = 0;                     // Diff-TPA low rank (4)
+    int moe_latent_size = 0;              // latent MoE projection dim (384)
+    float attn_logit_softcapping = 0.0f;  // scalable-softmax softcap (150)
+    float gate_bias = 0.0f;               // gdn/attn gate bias (1.15)
+    bool zero_centered_gamma = false;     // RMSNorm zero-centered gamma
+    bool final_norm = true;               // Olala has no final norm
 
     // ---- Xing4.0 mHC (Manifold-Constrained Hyper-Connections) ----
     // 4-way residual stream: each layer runs hc_pre -> norm -> body -> hc_post
     // twice (attn + ffn); streams are averaged before the output head.
-    int hc_count = 0;                   // residual stream count (4); 0 = no mHC
-    int hc_sinkhorn_iters = 20;         // hyper_connection.sinkhorn_iterations
-    float hc_epsilon = 1e-6f;           // hyper_connection.epsilon (denominators only)
-    float hc_magnitude = 2.0f;          // hyper_connection.magnitude (post gate factor)
+    int hc_count = 0;            // residual stream count (4); 0 = no mHC
+    int hc_sinkhorn_iters = 20;  // hyper_connection.sinkhorn_iterations
+    float hc_epsilon = 1e-6f;    // hyper_connection.epsilon (denominators only)
+    float hc_magnitude = 2.0f;   // hyper_connection.magnitude (post gate factor)
     // qwen4exp low-rank hyper-connection (hc_*_{norm,up,down_inject}): the
     // 4-stream residual is compressed to hc_low_rank before the injection
     // projections. 0 = no low-rank mHC (xing4_0's full mixing).
     int hc_low_rank = 0;
 
     // ---- qwen4exp sparse-attention indexer + per-layer n-gram embeddings ----
-    int indexer_head_count = 0;   // attention.indexer.head_count (4)
-    int indexer_key_length = 0;   // attention.indexer.key_length (128)
-    int indexer_top_k = 0;        // attention.indexer.top_k (2048)
-    int ple_embedding_length = 0; // embedding_length_per_layer_input (128)
-    int ple_ngram_size = 0;       // ple.ngram_size (3)
-    int ple_heads_per_ngram = 0;  // ple.heads_per_ngram (8)
-    int ple_conv_kernel = 0;      // ple.conv_kernel (4)
-    std::vector<int> ple_layers;  // ple.layers (e.g. [1])
+    int indexer_head_count = 0;    // attention.indexer.head_count (4)
+    int indexer_key_length = 0;    // attention.indexer.key_length (128)
+    int indexer_top_k = 0;         // attention.indexer.top_k (2048)
+    int ple_embedding_length = 0;  // embedding_length_per_layer_input (128)
+    int ple_ngram_size = 0;        // ple.ngram_size (3)
+    int ple_heads_per_ngram = 0;   // ple.heads_per_ngram (8)
+    int ple_conv_kernel = 0;       // ple.conv_kernel (4)
+    std::vector<int> ple_layers;   // ple.layers (e.g. [1])
     // Hashed n-gram embedding table (per_layer_token_embd.weight):
     // head h owns rows [head_offsets[h], head_offsets[h]+head_vocab_sizes[h]).
     // layer_multipliers[o] mixes the o-th token of an n-gram into the hash.
     std::vector<int64_t> ple_head_offsets;
     std::vector<int64_t> ple_head_vocab_sizes;
     std::vector<int64_t> ple_layer_multipliers;
-    int ple_eos_token_id = -1;    // padding token for truncated n-grams
+    int ple_eos_token_id = -1;  // padding token for truncated n-grams
     int ple_image_token_id = -1;
     float situ_beta = 4.0f;             // activation.situ_beta (gate tanh scale)
     float situ_linear_beta = 25.0f;     // activation.situ_linear_beta (up tanh scale)
@@ -278,7 +279,7 @@ struct ModelConfig {
     int mhc_iterations = 20;
     float mhc_pre_scale = 1.0f;
     bool mhc_fixed_identity = false;
-    std::vector<int> mhc_layer_kinds;   // size = num_layers + n_nextn_layers
+    std::vector<int> mhc_layer_kinds;  // size = num_layers + n_nextn_layers
     // Per-layer attention type: 1 = recurrent (GDN/linear), 0 = full attention.
     // Empty => derive from full_attention_interval.
     std::vector<int> recurrent_layers;
@@ -287,15 +288,16 @@ struct ModelConfig {
     int loop_shift = 0;
 
     // ---- Inkling2: relative-position attention + looped core ----
-    float qk_clip = 0.0f;             // attention.qk_clip (L2 clip on Q/K)
-    float relative_clip = 0.0f;       // attention.relative_clip (L2 clip on R)
-    int relative_length = 0;          // attention.relative_length (R dim per head)
-    int relative_extent = 0;          // attention.relative_extent (bias table rows)
-    float log_scale_alpha = 0.0f;     // attention.log_scale_alpha
-    float log_scale_floor = 0.0f;     // attention.log_scale_floor
-    int attn_res_block_size = 0;      // attn_res.block_size
-    int loop_gate_rank = 0;           // loop.gate_rank
-    int loop_phys_layers = 0;         // number of physical layers (0 = no loop); execution layers = num_layers
+    float qk_clip = 0.0f;          // attention.qk_clip (L2 clip on Q/K)
+    float relative_clip = 0.0f;    // attention.relative_clip (L2 clip on R)
+    int relative_length = 0;       // attention.relative_length (R dim per head)
+    int relative_extent = 0;       // attention.relative_extent (bias table rows)
+    float log_scale_alpha = 0.0f;  // attention.log_scale_alpha
+    float log_scale_floor = 0.0f;  // attention.log_scale_floor
+    int attn_res_block_size = 0;   // attn_res.block_size
+    int loop_gate_rank = 0;        // loop.gate_rank
+    int loop_phys_layers =
+        0;  // number of physical layers (0 = no loop); execution layers = num_layers
 };
 
 class WeightStore {

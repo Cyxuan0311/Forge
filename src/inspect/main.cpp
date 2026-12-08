@@ -1,7 +1,7 @@
-#include <chrono>
-#include <cstdio>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <string>
@@ -9,9 +9,9 @@
 #include <vector>
 
 #ifdef _WIN32
-#define NOMINMAX
-#include <windows.h>
-#undef NOMINMAX
+#    define NOMINMAX
+#    include <windows.h>
+#    undef NOMINMAX
 #endif
 
 #include "arch_ops.h"
@@ -43,10 +43,10 @@ struct Options {
     std::string kv_dtype;  // --kv-dtype NAME (empty = f16)
     bool memory = false;
     bool validate = false;
-    bool tensor_diff = false;   // -d, --tensor-diff
-    std::string filter;         // --filter: substring of the tensor name
-    std::string tensor;         // --tensor: exact name
-    int threads = 0;       // 0 = auto
+    bool tensor_diff = false;  // -d, --tensor-diff
+    std::string filter;        // --filter: substring of the tensor name
+    std::string tensor;        // --tensor: exact name
+    int threads = 0;           // 0 = auto
     std::string out_file;
     forge::inspect::col::Mode color = forge::inspect::col::Mode::Auto;
     bool help = false;
@@ -265,22 +265,21 @@ bool parse_args(int argc, char** argv, Options& opt) {
             if (!take_value(a.c_str()))
                 return false;
             if (!forge::inspect::format_from_name(args[++i], opt.format)) {
-                std::fprintf(stderr, "forge-inspect: unknown format '%s'\n",
-                             args[i].c_str());
+                std::fprintf(stderr, "forge-inspect: unknown format '%s'\n", args[i].c_str());
                 return false;
             }
         } else if (a.rfind("--format=", 0) == 0) {
             if (!forge::inspect::format_from_name(a.substr(9), opt.format)) {
-                std::fprintf(stderr, "forge-inspect: unknown format '%s'\n",
-                             a.substr(9).c_str());
+                std::fprintf(stderr, "forge-inspect: unknown format '%s'\n", a.substr(9).c_str());
                 return false;
             }
         } else if (a == "-j" || a == "--threads") {
             if (!take_value(a.c_str()))
                 return false;
             if (!parse_int_arg(args[++i].c_str(), &opt.threads) || opt.threads <= 0) {
-                std::fprintf(stderr, "forge-inspect: --threads expects a positive integer, "
-                                     "got '%s'\n",
+                std::fprintf(stderr,
+                             "forge-inspect: --threads expects a positive integer, "
+                             "got '%s'\n",
                              args[i].c_str());
                 return false;
             }
@@ -373,8 +372,8 @@ int main(int argc, char** argv) {
 
     // json and yaml can hold several models, so they are loaded and rendered
     // together rather than rejected. The rest really are one-record formats.
-    const bool multi_ok = opt.format == forge::inspect::Format::Json ||
-                          opt.format == forge::inspect::Format::Yaml;
+    const bool multi_ok =
+        opt.format == forge::inspect::Format::Json || opt.format == forge::inspect::Format::Yaml;
     const bool multi_ok_with_others = multi_ok && !opt.others.empty();
     if (is_plain(opt.format) && !opt.others.empty() && !multi_ok) {
         std::fprintf(stderr,
@@ -408,7 +407,7 @@ int main(int argc, char** argv) {
     const double stats_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
 
     LoadedModel primary{opt.path, std::move(snap), std::move(stats), std::move(arch),
-                        parse_ms, stats_ms, threads};
+                        parse_ms, stats_ms,        threads};
 
     // ------ machine-readable single-model formats ------
     // json/yaml with several paths render everything together further down.
@@ -423,23 +422,23 @@ int main(int argc, char** argv) {
         ro.peaks = opt.peaks;
         std::string out;
         switch (opt.format) {
-            case forge::inspect::Format::Json:
-                out = forge::inspect::render_json(primary, ro);
-                break;
-            case forge::inspect::Format::Yaml:
-                out = forge::inspect::render_yaml(primary, ro);
-                break;
-            case forge::inspect::Format::Markdown:
-                out = forge::inspect::render_markdown(primary, ro);
-                break;
-            case forge::inspect::Format::Csv:
-                out = forge::inspect::render_csv(primary, ro);
-                break;
-            case forge::inspect::Format::Ini:
-                out = forge::inspect::render_ini(primary, ro);
-                break;
-            default:
-                break;
+        case forge::inspect::Format::Json:
+            out = forge::inspect::render_json(primary, ro);
+            break;
+        case forge::inspect::Format::Yaml:
+            out = forge::inspect::render_yaml(primary, ro);
+            break;
+        case forge::inspect::Format::Markdown:
+            out = forge::inspect::render_markdown(primary, ro);
+            break;
+        case forge::inspect::Format::Csv:
+            out = forge::inspect::render_csv(primary, ro);
+            break;
+        case forge::inspect::Format::Ini:
+            out = forge::inspect::render_ini(primary, ro);
+            break;
+        default:
+            break;
         }
         return write_output(out, opt.out_file);
     }
@@ -468,7 +467,8 @@ int main(int argc, char** argv) {
         auto worker = [&]() {
             for (;;) {
                 const size_t i = next.fetch_add(1);
-                if (i >= n) return;
+                if (i >= n)
+                    return;
                 const auto t0 = std::chrono::steady_clock::now();
                 snaps[i] = forge::inspect::load_gguf(opt.others[i], threads);
                 const auto t1 = std::chrono::steady_clock::now();
@@ -518,10 +518,9 @@ int main(int argc, char** argv) {
         mo.validate = opt.validate;
         mo.peaks = opt.peaks;
         mo.top_layers = opt.top_layers;
-        const std::string mout =
-            opt.format == forge::inspect::Format::Json
-                ? forge::inspect::render_multi_json(models, mo)
-                : forge::inspect::render_multi_yaml(models, mo);
+        const std::string mout = opt.format == forge::inspect::Format::Json
+                                     ? forge::inspect::render_multi_json(models, mo)
+                                     : forge::inspect::render_multi_yaml(models, mo);
         // --validate still gates the exit code, same as the human path.
         if (opt.validate) {
             for (const auto& lm : models) {
@@ -545,8 +544,8 @@ int main(int argc, char** argv) {
     using forge::inspect::col::paint;
     using forge::inspect::col::Style;
 
-    bool want_summary = opt.summary || opt.all ||
-                        (!opt.tree && !opt.chart && !opt.metadata && !opt.pipeline);
+    bool want_summary =
+        opt.summary || opt.all || (!opt.tree && !opt.chart && !opt.metadata && !opt.pipeline);
 
     std::string out;
     out += forge::inspect::render_header_line(m.path, m.snap);
@@ -558,9 +557,10 @@ int main(int argc, char** argv) {
     std::string parse_s = tbuf;
     std::snprintf(tbuf, sizeof(tbuf), "%.1f", m.stats_ms);
     std::string stats_s = tbuf;
-    out += "  " + paint("parsed in " + parse_s + " ms (" + std::to_string(threads) +
-                            " threads) + " + stats_s + " ms stats",
-                        Style::Dim) +
+    out += "  " +
+           paint("parsed in " + parse_s + " ms (" + std::to_string(threads) + " threads) + " +
+                     stats_s + " ms stats",
+                 Style::Dim) +
            "\n";
 
     if (want_summary) {
@@ -594,34 +594,39 @@ int main(int argc, char** argv) {
     if (opt.memory) {
         // --vram is in MiB; the rest of the tool is byte-based.
         const int64_t budget = opt.vram > 0 ? opt.vram * 1024 * 1024 : -1;
-        const auto me = forge::inspect::estimate_memory(m.snap, m.arch, opt.ctx, opt.kv_dtype,
-                                                        budget);
+        const auto me =
+            forge::inspect::estimate_memory(m.snap, m.arch, opt.ctx, opt.kv_dtype, budget);
         out += "\n  " + paint("memory estimate", Style::BoldCyan) + "\n";
         out += forge::inspect::render_memory(m.snap, m.arch, me);
     }
     if (opt.top_layers) {
-        out += "\n  " + paint("layer sizes (top " + std::to_string(opt.top_layers) + ")",
-                              Style::BoldCyan) + "\n";
+        out += "\n  " +
+               paint("layer sizes (top " + std::to_string(opt.top_layers) + ")", Style::BoldCyan) +
+               "\n";
         out += forge::inspect::render_layer_table(m.stats, opt.top_layers);
     }
     if (opt.peaks || !opt.filter.empty()) {
         const int limit = opt.peaks > 0 ? opt.peaks : 20;
-        out += "\n  " + paint(opt.filter.empty()
-                                   ? "largest tensors (top " + std::to_string(limit) + ")"
-                                   : "tensors matching '" + opt.filter + "' (top " +
-                                         std::to_string(limit) + ")",
-                              Style::BoldCyan) + "\n";
+        out += "\n  " +
+               paint(opt.filter.empty() ? "largest tensors (top " + std::to_string(limit) + ")"
+                                        : "tensors matching '" + opt.filter + "' (top " +
+                                              std::to_string(limit) + ")",
+                     Style::BoldCyan) +
+               "\n";
         int matched = 0;
         out += forge::inspect::render_peak_tensors(m.snap, limit, opt.filter, &matched);
         if (!opt.filter.empty())
-            out += "  " + paint(std::to_string(matched) + " of " +
-                                    std::to_string(m.snap.tensors.size()) + " tensors match",
-                                Style::Dim) +
+            out += "  " +
+                   paint(std::to_string(matched) + " of " + std::to_string(m.snap.tensors.size()) +
+                             " tensors match",
+                         Style::Dim) +
                    "\n";
     }
     if (opt.tree || opt.all) {
-        out += "\n  " + paint("tensor tree (depth " + std::to_string(opt.tree_depth) + ")",
-                              Style::BoldCyan) + "\n";
+        out +=
+            "\n  " +
+            paint("tensor tree (depth " + std::to_string(opt.tree_depth) + ")", Style::BoldCyan) +
+            "\n";
         out += forge::inspect::render_tree(m.snap, m.stats, opt.tree_depth);
     }
     if (opt.chart || opt.all) {
@@ -629,8 +634,7 @@ int main(int argc, char** argv) {
         out += forge::inspect::render_chart(m.stats);
     }
     if (opt.pipeline || opt.all) {
-        out += "\n  " + paint("operator pipeline (" + m.arch.arch + ")", Style::BoldCyan) +
-               "\n";
+        out += "\n  " + paint("operator pipeline (" + m.arch.arch + ")", Style::BoldCyan) + "\n";
         out += forge::inspect::render_op_pipeline(m.arch);
     }
     if (opt.metadata || opt.all) {

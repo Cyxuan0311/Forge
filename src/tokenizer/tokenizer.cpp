@@ -391,8 +391,9 @@ bool Tokenizer::load_from_gguf(const std::string& path) {
             unk_id_ = it->second;
     }
 
-    LOG_INFO("Tokenizer loaded: model=" + tok_model + " pre=" + (pre_type_.empty() ? "<unspecified>" : pre_type_) +
-             " vocab_size=" + std::to_string(vocab_.tokens.size()) + " bos=" + std::to_string(bos_id_) +
+    LOG_INFO("Tokenizer loaded: model=" + tok_model +
+             " pre=" + (pre_type_.empty() ? "<unspecified>" : pre_type_) + " vocab_size=" +
+             std::to_string(vocab_.tokens.size()) + " bos=" + std::to_string(bos_id_) +
              " eos=" + std::to_string(eos_id_) + " merges=" + std::to_string(tok_merges.size()));
 
     loaded_ = true;
@@ -444,8 +445,7 @@ void Tokenizer::ensure_special_tokens_cached() const {
 
         // 3. Skip byte tokens (type 6) and pure whitespace tokens
         if (is_special) {
-            if (i < static_cast<int32_t>(vocab_.token_types.size()) &&
-                vocab_.token_types[i] == 6) {
+            if (i < static_cast<int32_t>(vocab_.token_types.size()) && vocab_.token_types[i] == 6) {
                 continue;  // skip byte tokens
             }
             // Skip pure whitespace tokens
@@ -869,101 +869,153 @@ namespace {
 enum class UC : int { WS, DIGIT, LETTER, PUNCT, SYMBOL, ACCENT, CJK, OTHER };
 
 static bool u_is_han(uint32_t c) {
-    return (c>=0x4E00&&c<=0x9FFF) || (c>=0x3400&&c<=0x4DBF) ||
-           (c>=0x20000&&c<=0x2A6DF) || (c>=0x2A700&&c<=0x2B73F) ||
-           (c>=0x2B740&&c<=0x2B81F) || (c>=0x2B820&&c<=0x2CEAF) ||
-           (c>=0x2CEB0&&c<=0x2EBEF) || (c>=0xF900&&c<=0xFAFF) ||
-           (c>=0x2F800&&c<=0x2FA1F);
+    return (c >= 0x4E00 && c <= 0x9FFF) || (c >= 0x3400 && c <= 0x4DBF) ||
+           (c >= 0x20000 && c <= 0x2A6DF) || (c >= 0x2A700 && c <= 0x2B73F) ||
+           (c >= 0x2B740 && c <= 0x2B81F) || (c >= 0x2B820 && c <= 0x2CEAF) ||
+           (c >= 0x2CEB0 && c <= 0x2EBEF) || (c >= 0xF900 && c <= 0xFAFF) ||
+           (c >= 0x2F800 && c <= 0x2FA1F);
 }
-static bool u_is_hira(uint32_t c) { return c>=0x3040 && c<=0x309F; }
-static bool u_is_kana(uint32_t c) { return c>=0x30A0 && c<=0x30FF; }
+static bool u_is_hira(uint32_t c) {
+    return c >= 0x3040 && c <= 0x309F;
+}
+static bool u_is_kana(uint32_t c) {
+    return c >= 0x30A0 && c <= 0x30FF;
+}
 static bool u_is_hangul(uint32_t c) {
-    return (c>=0xAC00&&c<=0xD7A3) || (c>=0x1100&&c<=0x11FF) || (c>=0x3130&&c<=0x318F);
+    return (c >= 0xAC00 && c <= 0xD7A3) || (c >= 0x1100 && c <= 0x11FF) ||
+           (c >= 0x3130 && c <= 0x318F);
 }
 static bool u_is_accent(uint32_t c) {
-    if (c>=0x0300&&c<=0x036F) return true;
-    if (c>=0x0483&&c<=0x0489) return true;
-    if (c>=0x0591&&c<=0x05BD) return true;
-    if (c>=0x0610&&c<=0x061A) return true;
-    if (c>=0x064B&&c<=0x065F) return true;
-    if (c>=0x1AB0&&c<=0x1AFF) return true;
-    if (c>=0x1DC0&&c<=0x1DFF) return true;
-    if (c>=0x20D0&&c<=0x20FF) return true;
-    if (c>=0xFE20&&c<=0xFE2F) return true;
+    if (c >= 0x0300 && c <= 0x036F)
+        return true;
+    if (c >= 0x0483 && c <= 0x0489)
+        return true;
+    if (c >= 0x0591 && c <= 0x05BD)
+        return true;
+    if (c >= 0x0610 && c <= 0x061A)
+        return true;
+    if (c >= 0x064B && c <= 0x065F)
+        return true;
+    if (c >= 0x1AB0 && c <= 0x1AFF)
+        return true;
+    if (c >= 0x1DC0 && c <= 0x1DFF)
+        return true;
+    if (c >= 0x20D0 && c <= 0x20FF)
+        return true;
+    if (c >= 0xFE20 && c <= 0xFE2F)
+        return true;
     return false;
 }
 static bool u_is_digit(uint32_t c) {
-    if (c>='0' && c<='9') return true;
-    static const std::pair<uint32_t,uint32_t> nd[] = {
-        {0x0660,0x0669},{0x06F0,0x06F9},{0x07C0,0x07C9},{0x0966,0x096F},
-        {0x09E6,0x09EF},{0x0A66,0x0A6F},{0x0AE6,0x0AEF},{0x0B66,0x0B6F},
-        {0x0BE6,0x0BEF},{0x0C66,0x0C6F},{0x0CE6,0x0CEF},{0x0D66,0x0D6F},
-        {0x0E50,0x0E59},{0x0ED0,0x0ED9},{0x0F20,0x0F29},{0x1040,0x1049},
-        {0x17E0,0x17E9},{0x1810,0x1819},{0x1946,0x194F},{0x19D0,0x19D9},
-        {0x1A80,0x1A89},{0x1A90,0x1A99},{0x1B50,0x1B59},{0x1BB0,0x1BB9},
-        {0xA620,0xA629},{0xA8D0,0xA8D9},{0xA900,0xA909},{0xA9D0,0xA9D9},
-        {0xAA50,0xAA59},{0xABF0,0xABF9},{0xFF10,0xFF19},
+    if (c >= '0' && c <= '9')
+        return true;
+    static const std::pair<uint32_t, uint32_t> nd[] = {
+        {0x0660, 0x0669}, {0x06F0, 0x06F9}, {0x07C0, 0x07C9}, {0x0966, 0x096F}, {0x09E6, 0x09EF},
+        {0x0A66, 0x0A6F}, {0x0AE6, 0x0AEF}, {0x0B66, 0x0B6F}, {0x0BE6, 0x0BEF}, {0x0C66, 0x0C6F},
+        {0x0CE6, 0x0CEF}, {0x0D66, 0x0D6F}, {0x0E50, 0x0E59}, {0x0ED0, 0x0ED9}, {0x0F20, 0x0F29},
+        {0x1040, 0x1049}, {0x17E0, 0x17E9}, {0x1810, 0x1819}, {0x1946, 0x194F}, {0x19D0, 0x19D9},
+        {0x1A80, 0x1A89}, {0x1A90, 0x1A99}, {0x1B50, 0x1B59}, {0x1BB0, 0x1BB9}, {0xA620, 0xA629},
+        {0xA8D0, 0xA8D9}, {0xA900, 0xA909}, {0xA9D0, 0xA9D9}, {0xAA50, 0xAA59}, {0xABF0, 0xABF9},
+        {0xFF10, 0xFF19},
     };
-    for (const auto& r : nd) if (c>=r.first && c<=r.second) return true;
+    for (const auto& r : nd)
+        if (c >= r.first && c <= r.second)
+            return true;
     return false;
 }
 static bool u_is_punct(uint32_t c) {
-    if (c>=0x200B && c<=0x200F) return true;
-    if (c>=0x2010 && c<=0x2027) return true;
-    if (c>=0x202A && c<=0x202E) return true;
-    if (c>=0x2030 && c<=0x205E) return true;
-    if (c>=0x205F && c<=0x206F) return true;
-    if (c>=0x2E00 && c<=0x2E7F) return true;
-    if (c>=0x3001 && c<=0x303F) return true;
-    if (c>=0xFE30 && c<=0xFE4F) return true;
-    if (c>=0xFE50 && c<=0xFE6B) return true;
+    if (c >= 0x200B && c <= 0x200F)
+        return true;
+    if (c >= 0x2010 && c <= 0x2027)
+        return true;
+    if (c >= 0x202A && c <= 0x202E)
+        return true;
+    if (c >= 0x2030 && c <= 0x205E)
+        return true;
+    if (c >= 0x205F && c <= 0x206F)
+        return true;
+    if (c >= 0x2E00 && c <= 0x2E7F)
+        return true;
+    if (c >= 0x3001 && c <= 0x303F)
+        return true;
+    if (c >= 0xFE30 && c <= 0xFE4F)
+        return true;
+    if (c >= 0xFE50 && c <= 0xFE6B)
+        return true;
     return false;
 }
 static bool u_is_symbol(uint32_t c) {
-    if (c>=0x20A0 && c<=0x20B8) return true;
-    if (c>=0x2100 && c<=0x214F) return true;
-    if (c>=0x2150 && c<=0x218F) return true;
-    if (c>=0x2190 && c<=0x21FF) return true;
-    if (c>=0x2200 && c<=0x22FF) return true;
-    if (c>=0x2300 && c<=0x23FF) return true;
-    if (c>=0x2400 && c<=0x243F) return true;
-    if (c>=0x2460 && c<=0x24FF) return true;
-    if (c>=0x2500 && c<=0x25FF) return true;
-    if (c>=0x2600 && c<=0x26FF) return true;
-    if (c>=0x2700 && c<=0x27BF) return true;
-    if (c>=0x27C0 && c<=0x27EF) return true;
-    if (c>=0x2B00 && c<=0x2BFF) return true;
-    if (c>=0x1F100 && c<=0x1F1FF) return true;
+    if (c >= 0x20A0 && c <= 0x20B8)
+        return true;
+    if (c >= 0x2100 && c <= 0x214F)
+        return true;
+    if (c >= 0x2150 && c <= 0x218F)
+        return true;
+    if (c >= 0x2190 && c <= 0x21FF)
+        return true;
+    if (c >= 0x2200 && c <= 0x22FF)
+        return true;
+    if (c >= 0x2300 && c <= 0x23FF)
+        return true;
+    if (c >= 0x2400 && c <= 0x243F)
+        return true;
+    if (c >= 0x2460 && c <= 0x24FF)
+        return true;
+    if (c >= 0x2500 && c <= 0x25FF)
+        return true;
+    if (c >= 0x2600 && c <= 0x26FF)
+        return true;
+    if (c >= 0x2700 && c <= 0x27BF)
+        return true;
+    if (c >= 0x27C0 && c <= 0x27EF)
+        return true;
+    if (c >= 0x2B00 && c <= 0x2BFF)
+        return true;
+    if (c >= 0x1F100 && c <= 0x1F1FF)
+        return true;
     return false;
 }
 
 static UC u_class(uint32_t c) {
     if (c < 0x80) {
-        if (c==' '||c=='\t'||c=='\n'||c=='\r'||c=='\f'||c=='\v') return UC::WS;
-        if (c>='0'&&c<='9') return UC::DIGIT;
-        if ((c>='A'&&c<='Z')||(c>='a'&&c<='z')) return UC::LETTER;
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v')
+            return UC::WS;
+        if (c >= '0' && c <= '9')
+            return UC::DIGIT;
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))
+            return UC::LETTER;
         static const char* ps = "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~";
-        if (strchr(ps, (char)c)) return UC::PUNCT;
+        if (strchr(ps, (char)c))
+            return UC::PUNCT;
         return UC::OTHER;
     }
-    if (c>=0xFF00 && c<=0xFFEF) {  // fullwidth / halfwidth forms
-        if (c>=0xFF10 && c<=0xFF19) return UC::DIGIT;
-        if ((c>=0xFF21&&c<=0xFF3A)||(c>=0xFF41&&c<=0xFF5A)) return UC::LETTER;
-        if (c>=0xFF01 && c<=0xFF60) return UC::PUNCT;  // fullwidth ASCII punctuation
+    if (c >= 0xFF00 && c <= 0xFFEF) {  // fullwidth / halfwidth forms
+        if (c >= 0xFF10 && c <= 0xFF19)
+            return UC::DIGIT;
+        if ((c >= 0xFF21 && c <= 0xFF3A) || (c >= 0xFF41 && c <= 0xFF5A))
+            return UC::LETTER;
+        if (c >= 0xFF01 && c <= 0xFF60)
+            return UC::PUNCT;  // fullwidth ASCII punctuation
         return UC::OTHER;
     }
-    if (c==0x0085||c==0x00A0||c==0x1680||(c>=0x2000&&c<=0x200A)||c==0x2028||c==0x2029||c==0x202F||c==0x205F||c==0x3000)
+    if (c == 0x0085 || c == 0x00A0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 ||
+        c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000)
         return UC::WS;
-    if (u_is_han(c)||u_is_hira(c)||u_is_kana(c)) return UC::CJK;
-    if (u_is_hangul(c)) return UC::LETTER;
-    if (u_is_accent(c)) return UC::ACCENT;
-    if (u_is_punct(c)) return UC::PUNCT;
-    if (u_is_symbol(c)) return UC::SYMBOL;
+    if (u_is_han(c) || u_is_hira(c) || u_is_kana(c))
+        return UC::CJK;
+    if (u_is_hangul(c))
+        return UC::LETTER;
+    if (u_is_accent(c))
+        return UC::ACCENT;
+    if (u_is_punct(c))
+        return UC::PUNCT;
+    if (u_is_symbol(c))
+        return UC::SYMBOL;
     return UC::LETTER;  // unknown non-ASCII scripts treated as letters
 }
 
 static bool u_is_ascii_letter(uint32_t c) {
-    return (c>='A'&&c<='Z')||(c>='a'&&c<='z');
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
 }
 static const char* k_ascii_punctsym = "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~";
 static bool u_is_ascii_punctsym(uint32_t c) {
@@ -1013,7 +1065,8 @@ std::vector<std::string> Tokenizer::bpe_pre_tokenize(const std::string& text) co
         while (i < text.size()) {
             bool is_nl = (text[i] == '\n');
             size_t j = i;
-            while (j < text.size() && (text[j] == '\n') == is_nl) ++j;
+            while (j < text.size() && (text[j] == '\n') == is_nl)
+                ++j;
             chunks.push_back(text.substr(i, j - i));
             i = j;
         }
@@ -1071,12 +1124,14 @@ std::vector<std::string> Tokenizer::bpe_pre_tokenize_spark25(const std::string& 
         if (cl == UC::DIGIT) {
             // alt1: \p{N}{1,3}
             size_t j = i;
-            while (j < n && u_class(cpts[j]) == UC::DIGIT && (j - i) < 3) ++j;
+            while (j < n && u_class(cpts[j]) == UC::DIGIT && (j - i) < 3)
+                ++j;
             consume = j - i;
         } else if (cl == UC::CJK) {
             // alt2: [CJK]+
             size_t j = i;
-            while (j < n && u_class(cpts[j]) == UC::CJK) ++j;
+            while (j < n && u_class(cpts[j]) == UC::CJK)
+                ++j;
             consume = j - i;
         } else {
             bool matched = false;
@@ -1084,27 +1139,35 @@ std::vector<std::string> Tokenizer::bpe_pre_tokenize_spark25(const std::string& 
             if (!matched && u_is_ascii_punctsym(cp) && i + 1 < n &&
                 u_is_ascii_letter(cpts[i + 1])) {
                 size_t j = i + 1;
-                while (j < n && u_is_ascii_letter(cpts[j])) ++j;
-                consume = j - i; matched = true;
+                while (j < n && u_is_ascii_letter(cpts[j]))
+                    ++j;
+                consume = j - i;
+                matched = true;
             }
             // alt3b: [^\r\n\L\P\S]? [\L\M]+
             // NOTE: in llama.cpp CJK (Han/Hira/Kata) are Unicode *letters* (\p{L}),
             // so the word rule also covers them. We treat CJK as word-like here
             // (alt2 already grabbed any standalone CJK run at this position).
             if (!matched) {
-                auto wordish = [](UC c) { return c == UC::LETTER || c == UC::ACCENT || c == UC::CJK; };
+                auto wordish = [](UC c) {
+                    return c == UC::LETTER || c == UC::ACCENT || c == UC::CJK;
+                };
                 bool is_letterish = wordish(cl);
-                bool prefix_ok = (cp != '\r' && cp != '\n' && !wordish(cl) &&
-                                  cl != UC::PUNCT && cl != UC::SYMBOL);
+                bool prefix_ok = (cp != '\r' && cp != '\n' && !wordish(cl) && cl != UC::PUNCT &&
+                                  cl != UC::SYMBOL);
                 bool letter_after = (i + 1 < n) && wordish(u_class(cpts[i + 1]));
                 if (is_letterish) {
                     size_t j = i;
-                    while (j < n && wordish(u_class(cpts[j]))) ++j;
-                    consume = j - i; matched = true;
+                    while (j < n && wordish(u_class(cpts[j])))
+                        ++j;
+                    consume = j - i;
+                    matched = true;
                 } else if (prefix_ok && letter_after) {
                     size_t j = i + 1;
-                    while (j < n && wordish(u_class(cpts[j]))) ++j;
-                    consume = j - i; matched = true;
+                    while (j < n && wordish(u_class(cpts[j])))
+                        ++j;
+                    consume = j - i;
+                    matched = true;
                 }
             }
             // alt3c:  ? [\P\S]+
@@ -1112,32 +1175,52 @@ std::vector<std::string> Tokenizer::bpe_pre_tokenize_spark25(const std::string& 
                 bool ps = (cl == UC::PUNCT || cl == UC::SYMBOL);
                 if (ps) {
                     size_t j = i;
-                    while (j < n && (u_class(cpts[j]) == UC::PUNCT || u_class(cpts[j]) == UC::SYMBOL)) ++j;
-                    consume = j - i; matched = true;
+                    while (j < n &&
+                           (u_class(cpts[j]) == UC::PUNCT || u_class(cpts[j]) == UC::SYMBOL))
+                        ++j;
+                    consume = j - i;
+                    matched = true;
                 } else if (cp == ' ' && i + 1 < n &&
-                           (u_class(cpts[i + 1]) == UC::PUNCT || u_class(cpts[i + 1]) == UC::SYMBOL)) {
+                           (u_class(cpts[i + 1]) == UC::PUNCT ||
+                            u_class(cpts[i + 1]) == UC::SYMBOL)) {
                     size_t j = i + 1;
-                    while (j < n && (u_class(cpts[j]) == UC::PUNCT || u_class(cpts[j]) == UC::SYMBOL)) ++j;
-                    consume = j - i; matched = true;
+                    while (j < n &&
+                           (u_class(cpts[j]) == UC::PUNCT || u_class(cpts[j]) == UC::SYMBOL))
+                        ++j;
+                    consume = j - i;
+                    matched = true;
                 }
             }
             // alt3d: [\r\n]
-            if (!matched && (cp == '\r' || cp == '\n')) { consume = 1; matched = true; }
+            if (!matched && (cp == '\r' || cp == '\n')) {
+                consume = 1;
+                matched = true;
+            }
             // alt3e: \s+(?!\S)
             if (!matched && cl == UC::WS) {
                 size_t j = i;
-                while (j < n && u_class(cpts[j]) == UC::WS) ++j;
-                if (j == n) { consume = j - i; matched = true; }       // trailing whitespace
-                else if ((j - i) >= 2) { consume = (j - i) - 1; matched = true; } // keep 1 for next token
+                while (j < n && u_class(cpts[j]) == UC::WS)
+                    ++j;
+                if (j == n) {
+                    consume = j - i;
+                    matched = true;
+                }  // trailing whitespace
+                else if ((j - i) >= 2) {
+                    consume = (j - i) - 1;
+                    matched = true;
+                }  // keep 1 for next token
             }
             // alt3f: \s+
             if (!matched && cl == UC::WS) {
                 size_t j = i;
-                while (j < n && u_class(cpts[j]) == UC::WS) ++j;
-                consume = j - i; matched = true;
+                while (j < n && u_class(cpts[j]) == UC::WS)
+                    ++j;
+                consume = j - i;
+                matched = true;
             }
             // fallback: a single codepoint
-            if (!matched) consume = 1;
+            if (!matched)
+                consume = 1;
         }
         emit(i, consume);
         i += consume;
@@ -1181,8 +1264,10 @@ std::vector<std::string> Tokenizer::bpe_pre_tokenize_hunyuan(const std::string& 
     auto letterish = [](UC c) { return c == UC::LETTER || c == UC::ACCENT || c == UC::CJK; };
     auto punctish = [&letterish](uint32_t cp, UC c) {
         // [^\s\p{L}\p{N}]: not whitespace, not a letter, not a digit.
-        if (c == UC::WS) return false;
-        if (cp == '\r' || cp == '\n') return false;
+        if (c == UC::WS)
+            return false;
+        if (cp == '\r' || cp == '\n')
+            return false;
         return !letterish(c) && !u_is_digit(cp);
     };
 
@@ -1196,7 +1281,9 @@ std::vector<std::string> Tokenizer::bpe_pre_tokenize_hunyuan(const std::string& 
         // alt1: (?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])
         if (!matched && cp == '\'' && i + 1 < n) {
             uint32_t p1 = cpts[i + 1];
-            auto ci = [](uint32_t c, char a) { return c == (uint32_t)a || c == (uint32_t)(a - 32); };
+            auto ci = [](uint32_t c, char a) {
+                return c == (uint32_t)a || c == (uint32_t)(a - 32);
+            };
             if (ci(p1, 's') || ci(p1, 't') || ci(p1, 'm') || ci(p1, 'd')) {
                 consume = 2;
                 matched = true;
@@ -1214,14 +1301,16 @@ std::vector<std::string> Tokenizer::bpe_pre_tokenize_hunyuan(const std::string& 
         if (!matched) {
             if (letterish(cl)) {
                 size_t j = i;
-                while (j < n && letterish(u_class(cpts[j]))) ++j;
+                while (j < n && letterish(u_class(cpts[j])))
+                    ++j;
                 consume = j - i;
                 matched = true;
             } else {
                 bool prefix_ok = cp != '\r' && cp != '\n' && !letterish(cl) && !u_is_digit(cp);
                 if (prefix_ok && i + 1 < n && letterish(u_class(cpts[i + 1]))) {
                     size_t j = i + 1;
-                    while (j < n && letterish(u_class(cpts[j]))) ++j;
+                    while (j < n && letterish(u_class(cpts[j])))
+                        ++j;
                     consume = j - i;
                     matched = true;
                 }
@@ -1246,7 +1335,8 @@ std::vector<std::string> Tokenizer::bpe_pre_tokenize_hunyuan(const std::string& 
                 any = true;
             }
             if (any) {
-                while (j < n && (cpts[j] == '\r' || cpts[j] == '\n')) ++j;  // [\r\n]*
+                while (j < n && (cpts[j] == '\r' || cpts[j] == '\n'))
+                    ++j;  // [\r\n]*
                 consume = j - start;
                 matched = true;
             }
@@ -1256,10 +1346,12 @@ std::vector<std::string> Tokenizer::bpe_pre_tokenize_hunyuan(const std::string& 
         // to the last \r/\n).
         if (!matched && cl == UC::WS) {
             size_t j = i;
-            while (j < n && u_class(cpts[j]) == UC::WS) ++j;
+            while (j < n && u_class(cpts[j]) == UC::WS)
+                ++j;
             size_t m = 0;  // largest m in (i, j] with cpts[m-1] in {\r, \n}
             for (size_t t = i; t < j; ++t) {
-                if (cpts[t] == '\r' || cpts[t] == '\n') m = t + 1;
+                if (cpts[t] == '\r' || cpts[t] == '\n')
+                    m = t + 1;
             }
             if (m > i) {
                 consume = m - i;
@@ -1270,7 +1362,8 @@ std::vector<std::string> Tokenizer::bpe_pre_tokenize_hunyuan(const std::string& 
         // whole run at EOF, else all but the last whitespace char.
         if (!matched && cl == UC::WS) {
             size_t j = i;
-            while (j < n && u_class(cpts[j]) == UC::WS) ++j;
+            while (j < n && u_class(cpts[j]) == UC::WS)
+                ++j;
             if (j == n) {
                 consume = j - i;
                 matched = true;
@@ -1282,12 +1375,14 @@ std::vector<std::string> Tokenizer::bpe_pre_tokenize_hunyuan(const std::string& 
         // alt7: \s+
         if (!matched && cl == UC::WS) {
             size_t j = i;
-            while (j < n && u_class(cpts[j]) == UC::WS) ++j;
+            while (j < n && u_class(cpts[j]) == UC::WS)
+                ++j;
             consume = j - i;
             matched = true;
         }
         // fallback: a single codepoint
-        if (!matched) consume = 1;
+        if (!matched)
+            consume = 1;
         emit(i, consume);
         i += consume;
     }
@@ -1336,8 +1431,10 @@ std::vector<std::string> Tokenizer::bpe_pre_tokenize_raon(const std::string& tex
     auto markish = [](uint32_t c) { return u_class(c) == UC::ACCENT; };
     auto punctish = [&](uint32_t cp, UC c) {
         // [^\s\p{L}\p{N}]: not whitespace, not a letter, not a digit.
-        if (c == UC::WS) return false;
-        if (cp == '\r' || cp == '\n') return false;
+        if (c == UC::WS)
+            return false;
+        if (cp == '\r' || cp == '\n')
+            return false;
         return !letterish(cp) && !u_is_digit(cp);
     };
 
@@ -1351,9 +1448,11 @@ std::vector<std::string> Tokenizer::bpe_pre_tokenize_raon(const std::string& tex
         // alt1: ' ?[一-龥぀-ゟ゠-ヿ]+'
         if (!matched) {
             size_t j = i;
-            if (cpts[j] == ' ') ++j;
+            if (cpts[j] == ' ')
+                ++j;
             size_t start = j;
-            while (j < n && excl(cpts[j])) ++j;
+            while (j < n && excl(cpts[j]))
+                ++j;
             if (j > start) {
                 consume = j - i;
                 matched = true;
@@ -1362,14 +1461,16 @@ std::vector<std::string> Tokenizer::bpe_pre_tokenize_raon(const std::string& tex
         // alt2: ' ?(?:(?:(?!CJK)\p{L})\p{M}*)+(?: (?:(?:(?!CJK)\p{L})\p{M}*)+)*'
         if (!matched) {
             size_t j = i;
-            if (cpts[j] == ' ' && j + 1 < n && letterish(cpts[j + 1])) ++j;
+            if (cpts[j] == ' ' && j + 1 < n && letterish(cpts[j + 1]))
+                ++j;
             size_t start = j;
             size_t groups = 0;
             auto scan_group = [&](size_t& p) {
                 size_t cnt = 0;
                 while (p < n && letterish(cpts[p])) {
                     ++p;
-                    while (p < n && markish(cpts[p])) ++p;  // \p{M}* after the letter
+                    while (p < n && markish(cpts[p]))
+                        ++p;  // \p{M}* after the letter
                     ++cnt;
                 }
                 return cnt;
@@ -1394,7 +1495,8 @@ std::vector<std::string> Tokenizer::bpe_pre_tokenize_raon(const std::string& tex
         // alt3: \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))
         if (!matched && u_is_digit(cp)) {
             size_t j = i;
-            while (j < n && u_is_digit(cpts[j])) ++j;
+            while (j < n && u_is_digit(cpts[j]))
+                ++j;
             const size_t len = j - i;
             consume = ((len - 1) % 3) + 1;  // right-aligned groups of 3
             matched = true;
@@ -1413,7 +1515,8 @@ std::vector<std::string> Tokenizer::bpe_pre_tokenize_raon(const std::string& tex
                 any = true;
             }
             if (any) {
-                while (j < n && (cpts[j] == '\r' || cpts[j] == '\n' || cpts[j] == '/')) ++j;  // [\r\n/]*
+                while (j < n && (cpts[j] == '\r' || cpts[j] == '\n' || cpts[j] == '/'))
+                    ++j;  // [\r\n/]*
                 consume = j - start;
                 matched = true;
             }
@@ -1421,10 +1524,12 @@ std::vector<std::string> Tokenizer::bpe_pre_tokenize_raon(const std::string& tex
         // alt5: \s*[\r\n]+  — whitespace run ending at the last newline of the run
         if (!matched && cl == UC::WS) {
             size_t j = i;
-            while (j < n && u_class(cpts[j]) == UC::WS) ++j;
+            while (j < n && u_class(cpts[j]) == UC::WS)
+                ++j;
             size_t m = 0;
             for (size_t t = i; t < j; ++t) {
-                if (cpts[t] == '\r' || cpts[t] == '\n') m = t + 1;
+                if (cpts[t] == '\r' || cpts[t] == '\n')
+                    m = t + 1;
             }
             if (m > i) {
                 consume = m - i;
@@ -1434,7 +1539,8 @@ std::vector<std::string> Tokenizer::bpe_pre_tokenize_raon(const std::string& tex
         // alt6: \s+(?!\S)  — whole run at EOF, else all but the last whitespace char
         if (!matched && cl == UC::WS) {
             size_t j = i;
-            while (j < n && u_class(cpts[j]) == UC::WS) ++j;
+            while (j < n && u_class(cpts[j]) == UC::WS)
+                ++j;
             if (j == n) {
                 consume = j - i;
                 matched = true;
@@ -1446,12 +1552,14 @@ std::vector<std::string> Tokenizer::bpe_pre_tokenize_raon(const std::string& tex
         // alt7: \s+
         if (!matched && cl == UC::WS) {
             size_t j = i;
-            while (j < n && u_class(cpts[j]) == UC::WS) ++j;
+            while (j < n && u_class(cpts[j]) == UC::WS)
+                ++j;
             consume = j - i;
             matched = true;
         }
         // fallback: a single codepoint
-        if (!matched) consume = 1;
+        if (!matched)
+            consume = 1;
         emit(i, consume);
         i += consume;
     }
@@ -1464,23 +1572,30 @@ std::vector<std::string> Tokenizer::bpe_pre_tokenize_zonos3(const std::string& t
     // A regex_iterator emits matched spans and the gaps between them as
     // separate words (unicode_regex_split_stl). Reproduce that over UTF-8
     // codepoints.
-    struct CP { uint32_t c; size_t b, n; };
+    struct CP {
+        uint32_t c;
+        size_t b, n;
+    };
     std::vector<CP> cps;
     for (size_t off = 0; off < text.size();) {
         size_t b = off;
         uint32_t c = utf8_to_unicode(text, off);
         cps.push_back({c, b, off - b});
     }
-    auto is_num    = [](uint32_t c) { return u_is_digit(c); };
-    auto is_ws     = [](uint32_t c) { return u_class(c) == UC::WS; };
-    auto is_letter = [](uint32_t c) { auto k=u_class(c); return k==UC::LETTER||k==UC::CJK||k==UC::ACCENT; };
-    auto is_other  = [&](uint32_t c) { return !is_ws(c) && !is_letter(c) && !is_num(c); };
-    auto is_rnl    = [](uint32_t c) { return c=='\r'||c=='\n'||c=='/'; };
+    auto is_num = [](uint32_t c) { return u_is_digit(c); };
+    auto is_ws = [](uint32_t c) { return u_class(c) == UC::WS; };
+    auto is_letter = [](uint32_t c) {
+        auto k = u_class(c);
+        return k == UC::LETTER || k == UC::CJK || k == UC::ACCENT;
+    };
+    auto is_other = [&](uint32_t c) { return !is_ws(c) && !is_letter(c) && !is_num(c); };
+    auto is_rnl = [](uint32_t c) { return c == '\r' || c == '\n' || c == '/'; };
 
     std::vector<std::string> chunks;
     auto emit = [&](size_t a, size_t b) {
-        if (b <= a) return;
-        size_t ba = cps[a].b, bb = cps[b-1].b + cps[b-1].n;
+        if (b <= a)
+            return;
+        size_t ba = cps[a].b, bb = cps[b - 1].b + cps[b - 1].n;
         chunks.push_back(text.substr(ba, bb - ba));
     };
     size_t i = 0, last = 0;
@@ -1490,36 +1605,47 @@ std::vector<std::string> Tokenizer::bpe_pre_tokenize_zonos3(const std::string& t
         // alt 1: \p{N}{1,3}
         if (is_num(cps[i].c)) {
             j = i;
-            while (j < cps.size() && j - i < 3 && is_num(cps[j].c)) ++j;
+            while (j < cps.size() && j - i < 3 && is_num(cps[j].c))
+                ++j;
             matched = true;
         }
         // alt 2: ' ?[^\s\p{L}\p{N}]{2,}[\r\n/]*'
         if (!matched) {
             size_t k = i;
-            if (k < cps.size() && cps[k].c == ' ') ++k;
+            if (k < cps.size() && cps[k].c == ' ')
+                ++k;
             size_t o = k;
-            while (o < cps.size() && is_other(cps[o].c)) ++o;
+            while (o < cps.size() && is_other(cps[o].c))
+                ++o;
             if (o - k >= 2) {
-                while (o < cps.size() && is_rnl(cps[o].c)) ++o;
-                j = o; matched = true;
+                while (o < cps.size() && is_rnl(cps[o].c))
+                    ++o;
+                j = o;
+                matched = true;
             }
         }
         // alt 3: ' +(?!\S)' — greedy spaces with next char not a non-space
         if (!matched && cps[i].c == ' ') {
             size_t k = i;
-            while (k < cps.size() && cps[k].c == ' ') ++k;
+            while (k < cps.size() && cps[k].c == ' ')
+                ++k;
             size_t m = k;
             while (m > i) {
                 bool next_nonspace = (m < cps.size() && !is_ws(cps[m].c));
-                if (!next_nonspace) break;
+                if (!next_nonspace)
+                    break;
                 --m;
             }
-            if (m > i) { j = m; matched = true; }
+            if (m > i) {
+                j = m;
+                matched = true;
+            }
         }
         if (matched) {
             emit(last, i);  // gap before match
             emit(i, j);     // the match itself
-            last = j; i = j;
+            last = j;
+            i = j;
         } else {
             ++i;
         }
@@ -1719,8 +1845,7 @@ std::string Tokenizer::decode(const std::vector<int32_t>& ids, bool skip_special
     // Convert SPM ▁ to space and <0xHH> byte tokens to characters.
     // gemma4 tokens are raw UTF-8 with escaped spaces (no byte encoding), so
     // they decode the same way as SPM (minus the dummy-prefix strip).
-    bool spm_style_decode =
-        (model_type_ == TokenizerModelType::SPM || pre_type_ == "gemma4");
+    bool spm_style_decode = (model_type_ == TokenizerModelType::SPM || pre_type_ == "gemma4");
     if (spm_style_decode) {
         std::string decoded;
         decoded.reserve(result.size());

@@ -103,8 +103,8 @@ void run_case(const char* tag, int rows, int cols, bool with_weight, bool with_b
             v = dist(rng);
     }
 
-    auto h_x = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{rows, cols},
-                                        DeviceType::CPU);
+    auto h_x =
+        std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{rows, cols}, DeviceType::CPU);
     std::memcpy(h_x->data(), x.data(), x.size() * sizeof(float));
     auto d_x = std::make_shared<Tensor>(DataType::FP32, h_x->shape(), DeviceType::CUDA);
     d_x->copy_from(*h_x);
@@ -112,9 +112,8 @@ void run_case(const char* tag, int rows, int cols, bool with_weight, bool with_b
     auto make_param = [&](const std::vector<float>& v, DeviceType dev) -> TensorPtr {
         if (v.empty())
             return nullptr;
-        auto h = std::make_shared<Tensor>(DataType::FP32,
-                                          std::vector<int64_t>{static_cast<int64_t>(v.size())},
-                                          DeviceType::CPU);
+        auto h = std::make_shared<Tensor>(
+            DataType::FP32, std::vector<int64_t>{static_cast<int64_t>(v.size())}, DeviceType::CPU);
         std::memcpy(h->data(), v.data(), v.size() * sizeof(float));
         if (dev == DeviceType::CPU)
             return h;
@@ -157,13 +156,13 @@ void micro_bench(int rows, int cols) {
         x[i] = static_cast<float>((i % 97) - 48) * 0.01f;
     std::vector<float> w(cols, 1.0f), b(cols, 0.0f);
 
-    auto h_x = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{rows, cols},
-                                        DeviceType::CPU);
+    auto h_x =
+        std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{rows, cols}, DeviceType::CPU);
     std::memcpy(h_x->data(), x.data(), x.size() * sizeof(float));
     auto d_x = std::make_shared<Tensor>(DataType::FP32, h_x->shape(), DeviceType::CUDA);
     d_x->copy_from(*h_x);
-    auto h_w = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{cols},
-                                        DeviceType::CUDA);
+    auto h_w =
+        std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{cols}, DeviceType::CUDA);
     h_w->zero_();
     auto d_w = std::make_shared<Tensor>(DataType::FP32, h_w->shape(), DeviceType::CUDA);
     d_w->copy_from(*h_w);

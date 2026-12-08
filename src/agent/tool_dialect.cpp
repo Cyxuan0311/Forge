@@ -21,9 +21,8 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
-#include <sstream>
-
 #include <nlohmann/json.hpp>
+#include <sstream>
 
 namespace forge {
 
@@ -57,8 +56,7 @@ std::string normalize_tool_name(const std::string& s) {
 
 // Resolve a (possibly mangled) model-emitted name against the registered
 // catalogue. Returns the registered spelling, or "" when unresolvable.
-std::string resolve_tool_name(const std::string& emitted,
-                              const std::vector<std::string>* allowed) {
+std::string resolve_tool_name(const std::string& emitted, const std::vector<std::string>* allowed) {
     if (!allowed || allowed->empty())
         return emitted;
     const std::string norm = normalize_tool_name(emitted);
@@ -143,8 +141,8 @@ std::string repair_json_invalid_escapes(const std::string& s) {
                 bool valid = false;
                 if (i + 1 < s.size()) {
                     char n = s[i + 1];
-                    valid = (n == '"' || n == '\\' || n == '/' || n == 'b' ||
-                             n == 'f' || n == 'n' || n == 'r' || n == 't');
+                    valid = (n == '"' || n == '\\' || n == '/' || n == 'b' || n == 'f' ||
+                             n == 'n' || n == 'r' || n == 't');
                     if (n == 'u' && i + 5 < s.size() &&
                         std::isxdigit(static_cast<unsigned char>(s[i + 2])) &&
                         std::isxdigit(static_cast<unsigned char>(s[i + 3])) &&
@@ -194,8 +192,7 @@ bool parse_call_payload(const std::string& inner, ToolCall& tc) {
             try {
                 j = nlohmann::json::parse(repaired.substr(b, e - b + 1));
                 parsed = true;
-            } catch (...) {
-            }
+            } catch (...) {}
         }
     }
     if (parsed && j.is_object()) {
@@ -251,8 +248,7 @@ std::string quote_bare_keys(const std::string& s) {
         while (j < s.size() && std::isspace(static_cast<unsigned char>(s[j])))
             ++j;
         size_t k = j;
-        while (k < s.size() &&
-               (std::isalnum(static_cast<unsigned char>(s[k])) || s[k] == '_'))
+        while (k < s.size() && (std::isalnum(static_cast<unsigned char>(s[k])) || s[k] == '_'))
             ++k;
         if (k > j && k < s.size()) {
             size_t m = k;
@@ -297,8 +293,8 @@ bool parse_name_prefixed(const std::string& payload, ToolCall& tc) {
     tc.name = name;
     const std::string args = payload.substr(brace, end - brace + 1);
     try {
-        tc.arguments = nlohmann::json::parse(quote_bare_keys(repair_json_invalid_escapes(args)))
-                           .dump();
+        tc.arguments =
+            nlohmann::json::parse(quote_bare_keys(repair_json_invalid_escapes(args))).dump();
     } catch (...) {
         tc.arguments = args;  // keep the raw tolerant form
     }
@@ -331,8 +327,8 @@ std::string extract_attr(const std::string& tag, const std::string& attr) {
         return tag.substr(v + 1, e - v - 1);
     }
     size_t e = v;
-    while (e < tag.size() && !std::isspace(static_cast<unsigned char>(tag[e])) &&
-           tag[e] != '>' && tag[e] != '/')
+    while (e < tag.size() && !std::isspace(static_cast<unsigned char>(tag[e])) && tag[e] != '>' &&
+           tag[e] != '/')
         ++e;
     return tag.substr(v, e - v);
 }
@@ -464,7 +460,8 @@ public:
                                  const std::string& tool_choice) const override {
         std::string p =
             "You have access to tools. To call one, respond with exactly one block of the form:\n"
-            "<function name=\"<tool_name>\"><param name=\"<param_name>\">value</param>...</function>\n"
+            "<function name=\"<tool_name>\"><param "
+            "name=\"<param_name>\">value</param>...</function>\n"
             "Only call a tool when it is genuinely needed to answer the user.";
         if (!tool_choice.empty() && tool_choice != "auto")
             p += " You MUST call the requested tool.";

@@ -1,4 +1,3 @@
-#include "cpu/common/thread_pool.h"
 #include "forge/inference/layers/qwen35_linear_attention.h"
 
 #include <algorithm>
@@ -9,6 +8,7 @@
 #include <limits>
 #include <vector>
 
+#include "cpu/common/thread_pool.h"
 #include "forge/cuda_kernels.h"
 #include "forge/inference/tensor_device_utils.h"
 #include "forge/logger.h"
@@ -106,7 +106,7 @@ void Qwen35LinearAttention::gated_delta_net_step(const float* q, const float* k,
             }
             o[i] = sum * scale;
         }
-        });
+    });
 }
 
 void Qwen35LinearAttention::conv1d_cpu(const float* x_data, const float* weight_data, float* y_data,
@@ -135,7 +135,7 @@ void Qwen35LinearAttention::conv1d_cpu(const float* x_data, const float* weight_
                 conv_state[k * conv_channels + c] = conv_state[(k + 1) * conv_channels + c];
             }
             conv_state[(state_len - 1) * conv_channels + c] = x_row[c];
-            });
+        });
     }
 }
 
@@ -207,16 +207,17 @@ TensorPtr Qwen35LinearAttention::apply_cpu(const TensorPtr& normed,
     } else {
         // FP32 GDN projections: fuse 4 separate GEMV bursts into one thread-pool
         // region (each was ~1ms of wake/barrier overhead in CPU decode).
-        bool all_fp32 = seq_len == 1 && lw.attn_qkv() && lw.attn_gate() &&
-                        lw.ssm_alpha() && lw.ssm_beta() &&
-                        lw.attn_qkv()->dtype()==DataType::FP32 &&
-                        lw.attn_gate()->dtype()==DataType::FP32 &&
-                        lw.ssm_alpha()->dtype()==DataType::FP32 &&
-                        lw.ssm_beta()->dtype()==DataType::FP32;
+        bool all_fp32 =
+            seq_len == 1 && lw.attn_qkv() && lw.attn_gate() && lw.ssm_alpha() && lw.ssm_beta() &&
+            lw.attn_qkv()->dtype() == DataType::FP32 && lw.attn_gate()->dtype() == DataType::FP32 &&
+            lw.ssm_alpha()->dtype() == DataType::FP32 && lw.ssm_beta()->dtype() == DataType::FP32;
         if (all_fp32 && !std::getenv("INK_NO_FUSED_FP32_GDN")) {
             auto fused = ops::matmul_transB_fused_qkv_z_ab_fp32(
                 ensure_cpu(normed), lw.attn_qkv(), lw.attn_gate(), lw.ssm_alpha(), lw.ssm_beta());
-            qkv_mixed = fused.qkv; z = fused.z; alpha = fused.alpha; beta = fused.beta;
+            qkv_mixed = fused.qkv;
+            z = fused.z;
+            alpha = fused.alpha;
+            beta = fused.beta;
         } else {
             qkv_mixed = ensure_cpu(ops::matmul_transB(normed, lw.attn_qkv()));
             z = ensure_cpu(ops::matmul_transB(normed, lw.attn_gate()));
@@ -288,22 +289,22 @@ TensorPtr Qwen35LinearAttention::apply_cpu(const TensorPtr& normed,
 
     // per-head L2 normalize Q/K
     cpu::parallel_for2(seq_len, num_k_heads, [&](int s, int h) {
-            float* q_head = q_conv_data + s * key_dim + h * head_k_dim;
-            float norm = 0.0f;
-            for (int d = 0; d < head_k_dim; ++d)
-                norm += q_head[d] * q_head[d];
-            float inv_norm = 1.0f / std::sqrt(norm + cfg.rms_norm_eps);
-            for (int d = 0; d < head_k_dim; ++d)
-                q_head[d] *= inv_norm;
+        float* q_head = q_conv_data + s * key_dim + h * head_k_dim;
+        float norm = 0.0f;
+        for (int d = 0; d < head_k_dim; ++d)
+            norm += q_head[d] * q_head[d];
+        float inv_norm = 1.0f / std::sqrt(norm + cfg.rms_norm_eps);
+        for (int d = 0; d < head_k_dim; ++d)
+            q_head[d] *= inv_norm;
 
-            float* k_head = k_conv_data + s * key_dim + h * head_k_dim;
-            norm = 0.0f;
-            for (int d = 0; d < head_k_dim; ++d)
-                norm += k_head[d] * k_head[d];
-            inv_norm = 1.0f / std::sqrt(norm + cfg.rms_norm_eps);
-            for (int d = 0; d < head_k_dim; ++d)
-                k_head[d] *= inv_norm;
-        });
+        float* k_head = k_conv_data + s * key_dim + h * head_k_dim;
+        norm = 0.0f;
+        for (int d = 0; d < head_k_dim; ++d)
+            norm += k_head[d] * k_head[d];
+        inv_norm = 1.0f / std::sqrt(norm + cfg.rms_norm_eps);
+        for (int d = 0; d < head_k_dim; ++d)
+            k_head[d] *= inv_norm;
+    });
 
     // Gated Delta Net 逐 token 递推
     auto delta_net_out = std::make_shared<Tensor>(
@@ -311,13 +312,15 @@ TensorPtr Qwen35LinearAttention::apply_cpu(const TensorPtr& normed,
     float* dn_out_data = static_cast<float*>(delta_net_out->data());
     float* state = memory_.ssm_state_cpu(seq_id, layer_idx);
 
-    { PERF_SCOPE("gdn/recurrence_only");
-      for (int s = 0; s < seq_len; ++s) {
-          gated_delta_net_step(q_conv_data + s * key_dim, k_conv_data + s * key_dim,
-                               v_conv_data + s * value_dim, alpha_data + s * num_v_heads,
-                               beta_data + s * num_v_heads, state, dn_out_data + s * value_dim,
-                               head_k_dim, head_v_dim, num_k_heads, num_v_heads);
-      } }
+    {
+        PERF_SCOPE("gdn/recurrence_only");
+        for (int s = 0; s < seq_len; ++s) {
+            gated_delta_net_step(q_conv_data + s * key_dim, k_conv_data + s * key_dim,
+                                 v_conv_data + s * value_dim, alpha_data + s * num_v_heads,
+                                 beta_data + s * num_v_heads, state, dn_out_data + s * value_dim,
+                                 head_k_dim, head_v_dim, num_k_heads, num_v_heads);
+        }
+    }
 
     // gated norm: per-head RMSNorm + SiLU(z)
     const float* z_data = static_cast<const float*>(z->data());
@@ -330,22 +333,22 @@ TensorPtr Qwen35LinearAttention::apply_cpu(const TensorPtr& normed,
     }
 
     cpu::parallel_for2(seq_len, num_v_heads, [&](int s, int h) {
-            float* out_head = dn_out_data + s * value_dim + h * head_v_dim;
-            const float* z_head = z_data + s * value_dim + h * head_v_dim;
+        float* out_head = dn_out_data + s * value_dim + h * head_v_dim;
+        const float* z_head = z_data + s * value_dim + h * head_v_dim;
 
-            float norm_sq = 0.0f;
-            for (int d = 0; d < head_v_dim; ++d)
-                norm_sq += out_head[d] * out_head[d];
-            float inv_rms = 1.0f / std::sqrt(norm_sq / head_v_dim + cfg.rms_norm_eps);
-            for (int d = 0; d < head_v_dim; ++d)
-                out_head[d] *= inv_rms * ssm_norm_w[d];
+        float norm_sq = 0.0f;
+        for (int d = 0; d < head_v_dim; ++d)
+            norm_sq += out_head[d] * out_head[d];
+        float inv_rms = 1.0f / std::sqrt(norm_sq / head_v_dim + cfg.rms_norm_eps);
+        for (int d = 0; d < head_v_dim; ++d)
+            out_head[d] *= inv_rms * ssm_norm_w[d];
 
-            for (int d = 0; d < head_v_dim; ++d) {
-                const float sig = 1.0f / (1.0f + std::exp(-z_head[d]));
-                const float gz = cfg.gdn_sigmoid_output_gate ? sig : z_head[d] * sig;
-                out_head[d] *= gz;
-            }
-        });
+        for (int d = 0; d < head_v_dim; ++d) {
+            const float sig = 1.0f / (1.0f + std::exp(-z_head[d]));
+            const float gz = cfg.gdn_sigmoid_output_gate ? sig : z_head[d] * sig;
+            out_head[d] *= gz;
+        }
+    });
 
     auto attn_out = ops::matmul_transB(restore_device(delta_net_out, lctx.device), lw.ssm_out());
     return attn_out;
@@ -372,19 +375,17 @@ TensorPtr Qwen35LinearAttention::apply_cuda(const TensorPtr& normed,
 
     TensorPtr qkv_mixed, z;
     if (seq_len == 1 && lw.attn_qkv()->dtype() == DataType::PTQ1_0 &&
-        lw.attn_gate()->dtype() == DataType::PTQ1_0 &&
-        !std::getenv("FORGE_NO_FUSED_PTQ1_QKVZ")) {
+        lw.attn_gate()->dtype() == DataType::PTQ1_0 && !std::getenv("FORGE_NO_FUSED_PTQ1_QKVZ")) {
         const int Kproj = static_cast<int>(lw.attn_qkv()->shape()[1]);
         const int Nqkv = static_cast<int>(lw.attn_qkv()->shape()[0]);
         const int Nz = static_cast<int>(lw.attn_gate()->shape()[0]);
         qkv_mixed = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, Nqkv},
-                                              DeviceType::CUDA);
-        z = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, Nz},
-                                     DeviceType::CUDA);
-        forge::cuda::launch_gemv_ptq1_0_pair(
-            static_cast<const float*>(normed->data()), lw.attn_qkv()->data(),
-            lw.attn_gate()->data(), static_cast<float*>(qkv_mixed->data()),
-            static_cast<float*>(z->data()), Kproj, Nqkv, Nz);
+                                             DeviceType::CUDA);
+        z = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, Nz}, DeviceType::CUDA);
+        forge::cuda::launch_gemv_ptq1_0_pair(static_cast<const float*>(normed->data()),
+                                             lw.attn_qkv()->data(), lw.attn_gate()->data(),
+                                             static_cast<float*>(qkv_mixed->data()),
+                                             static_cast<float*>(z->data()), Kproj, Nqkv, Nz);
     } else {
         qkv_mixed = ops::matmul_transB(normed, lw.attn_qkv());
         z = ops::matmul_transB(normed, lw.attn_gate());
@@ -435,23 +436,21 @@ TensorPtr Qwen35LinearAttention::apply_cuda(const TensorPtr& normed,
         seq_len == 1 && head_k_dim == head_v_dim && head_k_dim <= 256 &&
         head_k_dim == key_dim / num_k_heads && head_k_dim == value_dim / num_v_heads &&
         head_k_dim >= num_v_heads && d_conv >= 2 && d_conv <= 8 &&
-        conv_channels == 2 * key_dim + value_dim &&
-        !std::getenv("FORGE_NO_FUSED_SSM_PROLOGUE");
+        conv_channels == 2 * key_dim + value_dim && !std::getenv("FORGE_NO_FUSED_SSM_PROLOGUE");
     if (fuse_prologue) {
         PERF_SCOPE("ssm/prologue_fused");
         forge::cuda::launch_ssm_pre_conv_fused(
             static_cast<const float*>(qkv_mixed->data()), conv_weight,
             memory_.conv_state_gpu(seq_id, layer_idx), conv_out_data,
             static_cast<const float*>(alpha->data()), static_cast<const float*>(beta->data()),
-            dt_bias, ssm_a_ptr, gate_out_data, beta_out_data, q_conv_data, k_conv_data,
-            v_conv_data, num_k_heads, num_v_heads, head_k_dim, key_dim, value_dim, d_conv,
-            conv_channels, cfg.rms_norm_eps, stream);
+            dt_bias, ssm_a_ptr, gate_out_data, beta_out_data, q_conv_data, k_conv_data, v_conv_data,
+            num_k_heads, num_v_heads, head_k_dim, key_dim, value_dim, d_conv, conv_channels,
+            cfg.rms_norm_eps, stream);
     } else {
         PERF_SCOPE("ssm/preprocess");
-        forge::cuda::launch_ssm_preprocess(static_cast<const float*>(alpha->data()),
-                                           static_cast<const float*>(beta->data()), dt_bias,
-                                           ssm_a_ptr, gate_out_data, beta_out_data, seq_len,
-                                           num_v_heads, stream);
+        forge::cuda::launch_ssm_preprocess(
+            static_cast<const float*>(alpha->data()), static_cast<const float*>(beta->data()),
+            dt_bias, ssm_a_ptr, gate_out_data, beta_out_data, seq_len, num_v_heads, stream);
 
         PERF_SCOPE("ssm/conv1d");
         forge::cuda::launch_ssm_conv1d(static_cast<const float*>(qkv_mixed->data()), conv_weight,

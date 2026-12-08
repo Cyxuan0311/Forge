@@ -1,11 +1,11 @@
+#include <cstring>
+#include <mutex>
+
 #include "forge/engine.h"
 #include "forge/inference/execution_plan.h"
 #include "forge/inference_batch.h"
 #include "forge/logger.h"
 #include "forge/model.h"
-
-#include <cstring>
-#include <mutex>
 
 namespace forge {
 
@@ -63,7 +63,7 @@ void EngineRegistry::register_engine(const std::string& arch, EngineCreator crea
 }
 
 std::unique_ptr<InferenceEngine> EngineRegistry::create(const std::string& arch, Model& model,
-                                                       InferenceContext& ctx) {
+                                                        InferenceContext& ctx) {
     static std::once_flag plan_flag;
     std::call_once(plan_flag, ensure_plans_valid);
 
@@ -116,32 +116,32 @@ TensorPtr InferenceEngine::forward_batch(const InferenceBatch& batch) {
     std::vector<TensorPtr> all_logits;
     for (const auto& item : batch.items) {
         int seq_len = static_cast<int>(item.tokens.size());
-        auto input_ids =
-            std::make_shared<Tensor>(DataType::INT32, std::vector<int64_t>{seq_len}, DeviceType::CPU);
+        auto input_ids = std::make_shared<Tensor>(DataType::INT32, std::vector<int64_t>{seq_len},
+                                                  DeviceType::CPU);
         std::memcpy(input_ids->data(), item.tokens.data(), seq_len * sizeof(int32_t));
-        all_logits.push_back(forward_request(ForwardRequest::from_ids(input_ids, item.start_pos, item.seq_id)));
+        all_logits.push_back(
+            forward_request(ForwardRequest::from_ids(input_ids, item.start_pos, item.seq_id)));
     }
 
     int n_seq = static_cast<int>(all_logits.size());
     int vocab_size = static_cast<int>(all_logits[0]->shape().back());
 
     // Stack last-token logits from each sequence into [n_seq, vocab_size] on CPU
-    auto result = std::make_shared<Tensor>(DataType::FP32,
-                                            std::vector<int64_t>{n_seq, vocab_size},
-                                            DeviceType::CPU);
+    auto result = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{n_seq, vocab_size},
+                                           DeviceType::CPU);
 
     for (int i = 0; i < n_seq; i++) {
         int seq_len_i = static_cast<int>(all_logits[i]->shape()[0]);
         // Bring to CPU if needed
         TensorPtr logits_cpu = all_logits[i];
         if (all_logits[i]->device() == DeviceType::CUDA) {
-            logits_cpu = std::make_shared<Tensor>(DataType::FP32, all_logits[i]->shape(),
-                                                   DeviceType::CPU);
+            logits_cpu =
+                std::make_shared<Tensor>(DataType::FP32, all_logits[i]->shape(), DeviceType::CPU);
             logits_cpu->copy_from(*all_logits[i]);
         }
         // Copy last row into result row i
-        const float* src = static_cast<const float*>(logits_cpu->data()) +
-                           (seq_len_i - 1) * vocab_size;
+        const float* src =
+            static_cast<const float*>(logits_cpu->data()) + (seq_len_i - 1) * vocab_size;
         float* dst = static_cast<float*>(result->data()) + i * vocab_size;
         std::memcpy(dst, src, vocab_size * sizeof(float));
     }

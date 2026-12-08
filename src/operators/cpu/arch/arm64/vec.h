@@ -5,10 +5,10 @@
 // so loop counts are doubled compared to x86 counterparts.
 
 #ifdef USE_NEON
-#include <arm_neon.h>
+#    include <arm_neon.h>
 #endif
-#include <cstring>
 #include <cmath>
+#include <cstring>
 
 namespace forge {
 namespace cpu {
@@ -22,7 +22,7 @@ static inline float hsum_f32x4(float32x4_t v) {
 
 // ---- fp16 to fp32 scalar (software, identical to x86) ----
 static inline float fp16_to_fp32_scalar(uint16_t bits) {
-    uint32_t sign     = (bits >> 15) & 1;
+    uint32_t sign = (bits >> 15) & 1;
     uint32_t exponent = (bits >> 10) & 0x1F;
     uint32_t mantissa = bits & 0x3FF;
     float value;
@@ -44,7 +44,7 @@ static inline float32x4_t fp16_to_fp32_broadcast_neon(uint16_t fp16_val) {
     return vdupq_n_f32(f);
 }
 
-#endif // USE_NEON
+#endif  // USE_NEON
 
 }  // namespace cpu
 }  // namespace forge

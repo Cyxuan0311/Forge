@@ -11,11 +11,17 @@ int g_pass = 0;
 int g_fail = 0;
 
 void check(bool ok, const char* what) {
-    if (ok) ++g_pass;
-    else { ++g_fail; std::printf("FAIL: %s\n", what); }
+    if (ok)
+        ++g_pass;
+    else {
+        ++g_fail;
+        std::printf("FAIL: %s\n", what);
+    }
 }
 
-bool close(float a, float b) { return std::fabs(a - b) < 1e-5f; }
+bool close(float a, float b) {
+    return std::fabs(a - b) < 1e-5f;
+}
 
 }  // namespace
 

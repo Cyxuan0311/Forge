@@ -20,7 +20,8 @@ void fft_radix2(float* re, float* im, int n, bool invert) {
     // bit-reversal permutation
     for (int i = 1, j = 0; i < n; ++i) {
         int bit = n >> 1;
-        for (; j & bit; bit >>= 1) j ^= bit;
+        for (; j & bit; bit >>= 1)
+            j ^= bit;
         j ^= bit;
         if (i < j) {
             std::swap(re[i], re[j]);
@@ -63,7 +64,9 @@ inline float mel_to_hz(float m) {
 }
 
 // Kaldi mel scale (NOT the HTK 2595*log10 formula): 1127 * ln(1 + f / 700).
-inline double kaldi_mel_scale(double f) { return 1127.0 * std::log(1.0 + f / 700.0); }
+inline double kaldi_mel_scale(double f) {
+    return 1127.0 * std::log(1.0 + f / 700.0);
+}
 
 }  // namespace
 
@@ -71,7 +74,8 @@ bool read_wav(const std::string& path, std::vector<float>& samples, int& sample_
               std::string* err) {
     std::FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) {
-        if (err) *err = "cannot open wav: " + path;
+        if (err)
+            *err = "cannot open wav: " + path;
         return false;
     }
     char riff[4], wave[4];
@@ -85,25 +89,32 @@ bool read_wav(const std::string& path, std::vector<float>& samples, int& sample_
 
     auto rd16 = [&](uint16_t& v) {
         unsigned char b[2];
-        if (std::fread(b, 1, 2, f) != 2) return false;
+        if (std::fread(b, 1, 2, f) != 2)
+            return false;
         v = (uint16_t)(b[0] | (b[1] << 8));
         return true;
     };
     auto rd32 = [&](uint32_t& v) {
         unsigned char b[4];
-        if (std::fread(b, 1, 4, f) != 4) return false;
+        if (std::fread(b, 1, 4, f) != 4)
+            return false;
         v = (uint32_t)(b[0] | (b[1] << 8) | (b[2] << 16) | ((uint32_t)b[3] << 24));
         return true;
     };
 
-    if (std::fread(riff, 1, 4, f) != 4 || std::memcmp(riff, "RIFF", 4) != 0) goto fail;
-    if (!rd32(chunk_size)) goto fail;
-    if (std::fread(wave, 1, 4, f) != 4 || std::memcmp(wave, "WAVE", 4) != 0) goto fail;
+    if (std::fread(riff, 1, 4, f) != 4 || std::memcmp(riff, "RIFF", 4) != 0)
+        goto fail;
+    if (!rd32(chunk_size))
+        goto fail;
+    if (std::fread(wave, 1, 4, f) != 4 || std::memcmp(wave, "WAVE", 4) != 0)
+        goto fail;
     while (true) {
         char cid[4];
         uint32_t sz = 0;
-        if (std::fread(cid, 1, 4, f) != 4) break;
-        if (!rd32(sz)) break;
+        if (std::fread(cid, 1, 4, f) != 4)
+            break;
+        if (!rd32(sz))
+            break;
         long pos = std::ftell(f);
         if (std::memcmp(cid, "fmt ", 4) == 0) {
             if (!rd16(audio_fmt) || !rd16(channels) || !rd32(rate) || !rd32(byte_rate) ||
@@ -118,16 +129,19 @@ bool read_wav(const std::string& path, std::vector<float>& samples, int& sample_
         }
         std::fseek(f, pos + sz + (sz & 1), SEEK_SET);
     }
-    if (!have_fmt || !have_data || channels == 0 || bits == 0) goto fail;
+    if (!have_fmt || !have_data || channels == 0 || bits == 0)
+        goto fail;
     if (audio_fmt != 1) {
-        if (err) *err = "unsupported wav format (only PCM)";
+        if (err)
+            *err = "unsupported wav format (only PCM)";
         goto fail;
     }
     {
         std::fseek(f, data_off, SEEK_SET);
         const size_t n_samples = data_size / (bits / 8);
         std::vector<unsigned char> raw(data_size);
-        if (std::fread(raw.data(), 1, data_size, f) != data_size) goto fail;
+        if (std::fread(raw.data(), 1, data_size, f) != data_size)
+            goto fail;
         const size_t frames = n_samples / channels;
         samples.assign(frames, 0.0f);
         if (bits == 16) {
@@ -154,7 +168,8 @@ bool read_wav(const std::string& path, std::vector<float>& samples, int& sample_
                 samples[i] = s / (channels * 128.0f);
             }
         } else {
-            if (err) *err = "unsupported bit depth";
+            if (err)
+                *err = "unsupported bit depth";
             goto fail;
         }
     }
@@ -163,7 +178,8 @@ bool read_wav(const std::string& path, std::vector<float>& samples, int& sample_
     return true;
 fail:
     std::fclose(f);
-    if (err) *err = "malformed wav: " + path;
+    if (err)
+        *err = "malformed wav: " + path;
     return false;
 }
 
@@ -171,12 +187,14 @@ std::vector<float> resample_linear(const float* src, size_t n, int src_rate, int
     if (n == 0 || src_rate == dst_rate)
         return std::vector<float>(src, src + n);
     const size_t out_n = static_cast<size_t>(static_cast<double>(n) * dst_rate / src_rate);
-    if (out_n == 0) return {};
+    if (out_n == 0)
+        return {};
     // Matches the golden generator: np.interp(np.linspace(0, n-1, out_n), arange(n), src)
     const double span = static_cast<double>(n - 1);
     std::vector<float> out(out_n);
     for (size_t i = 0; i < out_n; ++i) {
-        const double pos = out_n > 1 ? span * static_cast<double>(i) / static_cast<double>(out_n - 1) : 0.0;
+        const double pos =
+            out_n > 1 ? span * static_cast<double>(i) / static_cast<double>(out_n - 1) : 0.0;
         const size_t i0 = static_cast<size_t>(pos);
         const size_t i1 = std::min(i0 + 1, n - 1);
         const float frac = static_cast<float>(pos - i0);
@@ -212,14 +230,14 @@ std::vector<float> mel_filterbank(const MelParams& p) {
         }
         // slaney normalization (librosa mel norm)
         const float enorm = 2.0f / (hz[i + 2] - hz[i]);
-        for (int k = 0; k < n_freqs; ++k) row[k] *= enorm;
+        for (int k = 0; k < n_freqs; ++k)
+            row[k] *= enorm;
     }
     return fb;
 }
 
-void mel_spectrogram(const float* audio, size_t n, const MelParams& p,
-                     std::vector<float>& mel, int& frames,
-                     std::vector<float>* spec_out) {
+void mel_spectrogram(const float* audio, size_t n, const MelParams& p, std::vector<float>& mel,
+                     int& frames, std::vector<float>* spec_out) {
     const int n_fft = p.n_fft;
     const int hop = p.hop_length;
     const int win = p.win_length;
@@ -229,9 +247,11 @@ void mel_spectrogram(const float* audio, size_t n, const MelParams& p,
     std::vector<float> y;
     y.reserve(n + 2 * pad);
     if (n > 0 && static_cast<size_t>(pad) < n) {
-        for (int i = pad; i > 0; --i) y.push_back(audio[i]);
+        for (int i = pad; i > 0; --i)
+            y.push_back(audio[i]);
         y.insert(y.end(), audio, audio + n);
-        for (int i = 1; i <= pad; ++i) y.push_back(audio[n - 1 - i]);
+        for (int i = 1; i <= pad; ++i)
+            y.push_back(audio[n - 1 - i]);
     } else {
         y.assign(audio, audio + n);
     }
@@ -254,7 +274,8 @@ void mel_spectrogram(const float* audio, size_t n, const MelParams& p,
     const std::vector<float> fb = mel_filterbank(p);
     mel.assign(static_cast<size_t>(p.n_mels) * frames, 0.0f);
     std::vector<float> spec;
-    if (spec_out) spec.assign(static_cast<size_t>(n_freqs) * frames, 0.0f);
+    if (spec_out)
+        spec.assign(static_cast<size_t>(n_freqs) * frames, 0.0f);
 
     std::vector<float> re(static_cast<size_t>(n_fft)), im(static_cast<size_t>(n_fft));
     std::vector<float> mag(static_cast<size_t>(n_freqs));
@@ -273,7 +294,8 @@ void mel_spectrogram(const float* audio, size_t n, const MelParams& p,
         for (int m = 0; m < p.n_mels; ++m) {
             const float* row = &fb[static_cast<size_t>(m) * n_freqs];
             float s = 0.0f;
-            for (int k = 0; k < n_freqs; ++k) s += row[k] * mag[k];
+            for (int k = 0; k < n_freqs; ++k)
+                s += row[k] * mag[k];
             mel[static_cast<size_t>(m) * frames + f] = std::log(std::max(s, 1e-5f));
         }
         if (spec_out) {
@@ -283,8 +305,8 @@ void mel_spectrogram(const float* audio, size_t n, const MelParams& p,
     }
 }
 
-void kaldi_fbank(const float* audio, size_t n, int sample_rate,
-                 int num_mels, std::vector<float>& feat, int& frames) {
+void kaldi_fbank(const float* audio, size_t n, int sample_rate, int num_mels,
+                 std::vector<float>& feat, int& frames) {
     // Faithful port of torchaudio.compliance.kaldi.fbank (v2.5.0) with the
     // options the official IndexTTS passes (num_mel_bins=80, dither=0,
     // sample_frequency=16000) and all other parameters default:
@@ -293,16 +315,18 @@ void kaldi_fbank(const float* audio, size_t n, int sample_rate,
     //   round_to_power_of_two=True, use_power=True, use_log_fbank=True,
     //   low_freq=20 Hz, high_freq=0 -> Nyquist, kaldi mel scale (1127 ln),
     //   no slaney normalization, Nyquist bin excluded (zero-weight column).
-    const int shift = static_cast<int>(sample_rate * 0.010);    // 10 ms
-    const int win = static_cast<int>(sample_rate * 0.025);      // 25 ms
+    const int shift = static_cast<int>(sample_rate * 0.010);  // 10 ms
+    const int win = static_cast<int>(sample_rate * 0.025);    // 25 ms
     int padded = 1;
-    while (padded < win) padded <<= 1;
+    while (padded < win)
+        padded <<= 1;
 
     frames = 0;
     if (static_cast<int>(n) >= win)
         frames = 1 + (static_cast<int>(n) - win) / shift;
     feat.assign(static_cast<size_t>(frames) * num_mels, 0.0f);
-    if (frames == 0) return;
+    if (frames == 0)
+        return;
 
     // Kaldi mel filterbank, shape [num_mels][padded/2 + 1] where the last
     // (Nyquist) column is zero — kaldi builds banks over padded/2 bins only.
@@ -331,8 +355,8 @@ void kaldi_fbank(const float* audio, size_t n, int sample_rate,
     // Povey window: hann(periodic=False)^0.85
     std::vector<float> window(static_cast<size_t>(win));
     for (int i = 0; i < win; ++i)
-        window[i] = static_cast<float>(std::pow(
-            0.5 * (1.0 - std::cos(2.0 * kPi * i / (win - 1))), 0.85));
+        window[i] =
+            static_cast<float>(std::pow(0.5 * (1.0 - std::cos(2.0 * kPi * i / (win - 1))), 0.85));
 
     std::vector<float> re(static_cast<size_t>(padded), 0.0f);
     std::vector<float> im(static_cast<size_t>(padded), 0.0f);
@@ -342,13 +366,15 @@ void kaldi_fbank(const float* audio, size_t n, int sample_rate,
         const float* src = audio + static_cast<size_t>(f) * shift;
         // remove_dc_offset: subtract per-frame mean
         float mean = 0.0f;
-        for (int i = 0; i < win; ++i) mean += src[i];
+        for (int i = 0; i < win; ++i)
+            mean += src[i];
         mean /= win;
         // preemphasis 0.97 with replicate boundary: x[i] -= 0.97 * x[max(0,i-1)]
         for (int i = win - 1; i >= 1; --i)
             re[i] = (src[i] - mean) - 0.97f * (src[i - 1] - mean);
         re[0] = (src[0] - mean) * (1.0f - 0.97f);
-        for (int i = 0; i < win; ++i) re[i] *= window[i];
+        for (int i = 0; i < win; ++i)
+            re[i] *= window[i];
         // Zero-pad the FFT buffers to padded_window_size. Without clearing the
         // tail of `re`, output bins from the previous frame feed back into the
         // next FFT and grow without bound (torchaudio's fbank zero-pads).
@@ -370,7 +396,8 @@ void kaldi_fbank(const float* audio, size_t n, int sample_rate,
     // Official IndexTTS applies this after fbank: feat - feat.mean(dim=0)
     for (int m = 0; m < num_mels; ++m) {
         float mean = 0.0f;
-        for (int f = 0; f < frames; ++f) mean += feat[static_cast<size_t>(f) * num_mels + m];
+        for (int f = 0; f < frames; ++f)
+            mean += feat[static_cast<size_t>(f) * num_mels + m];
         mean /= frames;
         for (int f = 0; f < frames; ++f)
             feat[static_cast<size_t>(f) * num_mels + m] -= mean;
@@ -389,8 +416,7 @@ inline float mel_to_hz_kaldi(float m) {
 
 // Kaldi mel filterbank, triangularized in mel space, norm=None.
 // Returns [n_freq=257][n_mels=80] row-major.
-std::vector<float> kaldi_mel_filters(int n_freq, int n_mels, float sr,
-                                     float fmin, float fmax) {
+std::vector<float> kaldi_mel_filters(int n_freq, int n_mels, float sr, float fmin, float fmax) {
     std::vector<float> fb(static_cast<size_t>(n_freq) * n_mels, 0.0f);
     const float mmin = hz_to_mel_kaldi(fmin), mmax = hz_to_mel_kaldi(fmax);
     std::vector<float> mel_pts(static_cast<size_t>(n_mels) + 2);
@@ -399,15 +425,18 @@ std::vector<float> kaldi_mel_filters(int n_freq, int n_mels, float sr,
     // FFT bin frequencies converted to mel space
     const float bin_hz = sr / 512.0f;  // fft_length=512 => bin width
     std::vector<float> fft_mel(static_cast<size_t>(n_freq));
-    for (int k = 0; k < n_freq; ++k) fft_mel[k] = hz_to_mel_kaldi(k * bin_hz);
+    for (int k = 0; k < n_freq; ++k)
+        fft_mel[k] = hz_to_mel_kaldi(k * bin_hz);
     for (int i = 0; i < n_mels; ++i) {
         const float l = mel_pts[i], c = mel_pts[i + 1], r = mel_pts[i + 2];
         float* row = &fb[static_cast<size_t>(i)];  // column-major [freq][mel]
         for (int k = 0; k < n_freq; ++k) {
             const float m = fft_mel[k];
             float v = 0.0f;
-            if (m > l && m <= c) v = (m - l) / (c - l);
-            else if (m > c && m < r) v = (r - m) / (r - c);
+            if (m > l && m <= c)
+                v = (m - l) / (c - l);
+            else if (m > c && m < r)
+                v = (r - m) / (r - c);
             row[static_cast<size_t>(k) * n_mels] = v;
         }
     }
@@ -427,23 +456,23 @@ std::vector<float> povey_window(int n) {
 
 }  // namespace
 
-void seamless_m4t_fbank(const float* audio, size_t n, int sr,
-                        std::vector<float>& feat, int& frames) {
+void seamless_m4t_fbank(const float* audio, size_t n, int sr, std::vector<float>& feat,
+                        int& frames) {
     const int frame_len = 400, hop = 160, fft_n = 512, n_mels = 80, n_freq = 257;
     // Official multiplies waveform by 2^15 (kaldi compliance); mel_floor is in
     // that scale. We keep float but scale accordingly.
     const float scale = 32768.0f;
     std::vector<float> x(static_cast<size_t>(n));
-    for (size_t i = 0; i < n; ++i) x[i] = audio[i] * scale;
+    for (size_t i = 0; i < n; ++i)
+        x[i] = audio[i] * scale;
     // remove_dc_offset: subtract per-frame mean (applied per frame below)
 
     frames = 0;
     if (n >= static_cast<size_t>(frame_len))
         frames = 1 + (static_cast<int>(n) - frame_len) / hop;
     feat.assign(static_cast<size_t>(frames) * n_mels, 0.0f);
-    const std::vector<float> fb = kaldi_mel_filters(n_freq, n_mels,
-                                                     static_cast<float>(sr), 20.0f,
-                                                     static_cast<float>(sr) / 2.0f);
+    const std::vector<float> fb = kaldi_mel_filters(n_freq, n_mels, static_cast<float>(sr), 20.0f,
+                                                    static_cast<float>(sr) / 2.0f);
 
     const std::vector<float> win = povey_window(frame_len);
     // mel_floor is applied directly in the scaled (2^15) domain, as in HF.
@@ -455,7 +484,8 @@ void seamless_m4t_fbank(const float* audio, size_t n, int sr,
         const int start = f * hop;
         // per-frame DC removal + preemphasis 0.97
         float dc = 0.0f;
-        for (int i = 0; i < frame_len; ++i) dc += x[start + i];
+        for (int i = 0; i < frame_len; ++i)
+            dc += x[start + i];
         dc /= frame_len;
         std::fill(re.begin(), re.end(), 0.0f);
         std::fill(im.begin(), im.end(), 0.0f);
@@ -472,7 +502,8 @@ void seamless_m4t_fbank(const float* audio, size_t n, int sr,
         for (int m = 0; m < n_mels; ++m) {
             const float* col = &fb[static_cast<size_t>(m)];
             float s = 0.0f;
-            for (int k = 0; k < n_freq; ++k) s += col[static_cast<size_t>(k) * n_mels] * power[k];
+            for (int k = 0; k < n_freq; ++k)
+                s += col[static_cast<size_t>(k) * n_mels] * power[k];
             feat[static_cast<size_t>(f) * n_mels + m] = std::log(std::max(s, mel_floor));
         }
     }
@@ -481,7 +512,8 @@ void seamless_m4t_fbank(const float* audio, size_t n, int sr,
     if (frames > 1) {
         for (int m = 0; m < n_mels; ++m) {
             double sum = 0.0;
-            for (int f = 0; f < frames; ++f) sum += feat[static_cast<size_t>(f) * n_mels + m];
+            for (int f = 0; f < frames; ++f)
+                sum += feat[static_cast<size_t>(f) * n_mels + m];
             const float mean = static_cast<float>(sum / frames);
             double var = 0.0;
             for (int f = 0; f < frames; ++f) {
@@ -496,9 +528,8 @@ void seamless_m4t_fbank(const float* audio, size_t n, int sr,
     }
 }
 
-void stack_w2v_features(const float* feat80, int frames,
-                        std::vector<float>& stacked, int& stacked_frames,
-                        std::vector<int>* attention_mask) {
+void stack_w2v_features(const float* feat80, int frames, std::vector<float>& stacked,
+                        int& stacked_frames, std::vector<int>* attention_mask) {
     // SeamlessM4TFeatureExtractor pads the *feature array* to
     // pad_to_multiple_of=2 with padding_value=1.0 before the stride=2 stacking.
     // The resulting final stack therefore has its second half filled with 1.0
@@ -509,7 +540,8 @@ void stack_w2v_features(const float* feat80, int frames,
     stacked.assign(static_cast<size_t>(stacked_frames) * 160, 1.0f);
     if (attention_mask) {
         attention_mask->assign(static_cast<size_t>(stacked_frames), 1);
-        if (needs_pad) (*attention_mask)[stacked_frames - 1] = 0;
+        if (needs_pad)
+            (*attention_mask)[stacked_frames - 1] = 0;
     }
     for (int s = 0; s < stacked_frames; ++s) {
         const int i0 = 2 * s;

@@ -2,15 +2,14 @@
 #include <cstring>
 #include <stdexcept>
 
+#include "cpu/common/thread_pool.h"
+#include "cpu/simd.h"
 #include "forge/cuda_kernels.h"
 #include "forge/dtype_contract.h"
 #include "forge/inference/tensor_device_utils.h"
 #include "forge/op_dispatch.h"
 #include "forge/operator_norm.h"
 #include "forge/perf_profiler.h"
-
-#include "cpu/simd.h"
-#include "cpu/common/thread_pool.h"
 
 #ifdef USE_CUDA
 #    include <cuda_runtime.h>
@@ -48,8 +47,7 @@ TensorPtr rms_norm(const TensorPtr& x, const TensorPtr& weight, float eps) {
         // 6-C-2: native FP8 path requires BOTH x and weight in FP8_E4M3 -- mixed
         // FP8/FP32 has no kernel and must land in the loud-throw below, never in
         // a silent re-cast (weight would be read as uint8_t).
-        const bool fp8_path = (dt == DataType::FP8_E4M3) &&
-                              (!weight || wdt == DataType::FP8_E4M3);
+        const bool fp8_path = (dt == DataType::FP8_E4M3) && (!weight || wdt == DataType::FP8_E4M3);
 
         if (fp8_path) {
             // 6-C-2: native FP8 RMSNorm -- FP8 storage with an FP32 reduction
@@ -57,8 +55,8 @@ TensorPtr rms_norm(const TensorPtr& x, const TensorPtr& weight, float eps) {
             const uint8_t* xp = static_cast<const uint8_t*>(x->data());
             uint8_t* op = static_cast<uint8_t*>(out->data());
             if (weight) {
-                cuda::launch_rms_norm_fp8(
-                    xp, static_cast<const uint8_t*>(weight->data()), op, rows, cols, eps);
+                cuda::launch_rms_norm_fp8(xp, static_cast<const uint8_t*>(weight->data()), op, rows,
+                                          cols, eps);
             } else {
                 // Dedicated unweighted kernel (same host-pointer discipline as
                 // the FP16/BF16 paths: no host buffer may reach the device).
@@ -70,8 +68,8 @@ TensorPtr rms_norm(const TensorPtr& x, const TensorPtr& weight, float eps) {
             const __nv_bfloat16* xp = static_cast<const __nv_bfloat16*>(x->data());
             __nv_bfloat16* op = static_cast<__nv_bfloat16*>(out->data());
             if (weight) {
-                cuda::launch_rms_norm_bf16(
-                    xp, static_cast<const __nv_bfloat16*>(weight->data()), op, rows, cols, eps);
+                cuda::launch_rms_norm_bf16(xp, static_cast<const __nv_bfloat16*>(weight->data()),
+                                           op, rows, cols, eps);
             } else {
                 // Dedicated unweighted kernel (same host-pointer discipline as
                 // the FP16 path: no host buffer may reach the device).
@@ -81,8 +79,8 @@ TensorPtr rms_norm(const TensorPtr& x, const TensorPtr& weight, float eps) {
             const __half* xp = static_cast<const __half*>(x->data());
             __half* op = static_cast<__half*>(out->data());
             if (weight) {
-                cuda::launch_rms_norm_fp16(xp, static_cast<const __half*>(weight->data()), op,
-                                           rows, cols, eps);
+                cuda::launch_rms_norm_fp16(xp, static_cast<const __half*>(weight->data()), op, rows,
+                                           cols, eps);
             } else {
                 // out = x * rsqrt(mean(x^2) + eps); dedicated FP16 kernel (no host
                 // buffer must reach the device -- passing a host pointer would read
@@ -94,8 +92,8 @@ TensorPtr rms_norm(const TensorPtr& x, const TensorPtr& weight, float eps) {
             const float* xp = static_cast<const float*>(x->data());
             float* op = static_cast<float*>(out->data());
             if (weight) {
-                cuda::launch_rms_norm(xp, static_cast<const float*>(weight->data()), op, rows,
-                                      cols, eps);
+                cuda::launch_rms_norm(xp, static_cast<const float*>(weight->data()), op, rows, cols,
+                                      eps);
             } else {
                 // Unweighted: use the dedicated kernel (the original code passed a
                 // host `ones` vector to launch_rms_norm, which is a latent device
@@ -180,10 +178,10 @@ TensorPtr layer_norm(const TensorPtr& x, const TensorPtr& weight, const TensorPt
                 w_ptr = static_cast<const float*>(w_dev->data());
             }
             if (bias) {
-                b_dev = (bias->device() == DeviceType::CUDA)
-                            ? bias
-                            : std::make_shared<Tensor>(DataType::FP32, bias->shape(),
-                                                       DeviceType::CUDA);
+                b_dev =
+                    (bias->device() == DeviceType::CUDA)
+                        ? bias
+                        : std::make_shared<Tensor>(DataType::FP32, bias->shape(), DeviceType::CUDA);
                 if (b_dev != bias)
                     b_dev->copy_from(*bias);
                 b_ptr = static_cast<const float*>(b_dev->data());
@@ -284,7 +282,8 @@ TensorPtr layer_norm(const TensorPtr& x, const TensorPtr& weight, const TensorPt
 
             float inv_std = 1.0f / std::sqrt(var + eps);
             for (int c = 0; c < cols; ++c) {
-                o_data[r * cols + c] = (x_data[r * cols + c] - mean) * inv_std * w_fp32[c] + b_fp32[c];
+                o_data[r * cols + c] =
+                    (x_data[r * cols + c] - mean) * inv_std * w_fp32[c] + b_fp32[c];
             }
         }
     });
@@ -307,38 +306,37 @@ static void register_norm_ops() {
 
     // rms_norm: inputs[0]=x, inputs[1]=weight (optional, fallback to 1.0)
     //           op_params[0] = float eps (bit-cast)
-    dispatch.register_kernel(
-        OpType::RMS_NORM, DeviceType::CPU,
-        [](const std::vector<TensorPtr>& inputs, const int32_t* params,
-           cudaStream_t /*stream*/) -> TensorPtr {
-            float eps = 1e-5f;
-            if (params) {
-                int32_t eps_bits = params[0];
-                std::memcpy(&eps, &eps_bits, sizeof(eps));
-            }
-            static const bool _auto_register_norm_ops = (register_norm_ops(), true);
-            TensorPtr weight;
-            if (inputs.size() > 1 && inputs[1]) {
-                weight = inputs[1];
-            }
-            return ops::rms_norm(inputs[0], weight, eps);
-        });
+    dispatch.register_kernel(OpType::RMS_NORM, DeviceType::CPU,
+                             [](const std::vector<TensorPtr>& inputs, const int32_t* params,
+                                cudaStream_t /*stream*/) -> TensorPtr {
+                                 float eps = 1e-5f;
+                                 if (params) {
+                                     int32_t eps_bits = params[0];
+                                     std::memcpy(&eps, &eps_bits, sizeof(eps));
+                                 }
+                                 static const bool _auto_register_norm_ops =
+                                     (register_norm_ops(), true);
+                                 TensorPtr weight;
+                                 if (inputs.size() > 1 && inputs[1]) {
+                                     weight = inputs[1];
+                                 }
+                                 return ops::rms_norm(inputs[0], weight, eps);
+                             });
 
-    dispatch.register_kernel(
-        OpType::RMS_NORM, DeviceType::CUDA,
-        [](const std::vector<TensorPtr>& inputs, const int32_t* params,
-           cudaStream_t /*stream*/) -> TensorPtr {
-            float eps = 1e-5f;
-            if (params) {
-                int32_t eps_bits = params[0];
-                std::memcpy(&eps, &eps_bits, sizeof(eps));
-            }
-            TensorPtr weight;
-            if (inputs.size() > 1 && inputs[1]) {
-                weight = inputs[1];
-            }
-            return ops::rms_norm(inputs[0], weight, eps);
-        });
+    dispatch.register_kernel(OpType::RMS_NORM, DeviceType::CUDA,
+                             [](const std::vector<TensorPtr>& inputs, const int32_t* params,
+                                cudaStream_t /*stream*/) -> TensorPtr {
+                                 float eps = 1e-5f;
+                                 if (params) {
+                                     int32_t eps_bits = params[0];
+                                     std::memcpy(&eps, &eps_bits, sizeof(eps));
+                                 }
+                                 TensorPtr weight;
+                                 if (inputs.size() > 1 && inputs[1]) {
+                                     weight = inputs[1];
+                                 }
+                                 return ops::rms_norm(inputs[0], weight, eps);
+                             });
 }
 static const bool _auto_register_norm_ops = (register_norm_ops(), true);
 }  // namespace

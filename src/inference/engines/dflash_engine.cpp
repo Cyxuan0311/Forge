@@ -44,7 +44,7 @@ TensorPtr stage_cpu_f32(const TensorPtr& t) {
         return out;
     }
     throw std::runtime_error("DFlash2 stage_cpu_f32: unsupported dtype " +
-                                 dtype_name(cur->dtype()));
+                             dtype_name(cur->dtype()));
 }
 
 // Score-descending top-k over one logits row (bounded insertion; top_k is tiny
@@ -103,8 +103,7 @@ TensorPtr build_dflash2_conv(const TensorPtr& hidden, const TensorPtr& dynamic,
     const float* dyn_data = static_cast<const float*>(dyn->data());
     const float* base_data = static_cast<const float*>(base->data());
 
-    auto out = std::make_shared<Tensor>(DataType::FP32,
-                                        std::vector<int64_t>{n_tokens, n_embd},
+    auto out = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{n_tokens, n_embd},
                                         DeviceType::CPU);
     float* out_data = static_cast<float*>(out->data());
     std::memset(out_data, 0, static_cast<size_t>(out->nbytes()));
@@ -184,9 +183,8 @@ TensorPtr build_dflash2_selector(const TensorPtr& logits, const TensorPtr& t_emb
     TensorPtr gate = ops::matmul_transB(t_embd_h, hidden_h);
     const int64_t rank = gate->shape()[1];
     const int64_t row_used = top_k + static_cast<int64_t>(top_k) * top_k;
-    auto lattice = std::make_shared<Tensor>(DataType::FP32,
-                                            std::vector<int64_t>{n_tokens, row_used},
-                                            DeviceType::CPU);
+    auto lattice = std::make_shared<Tensor>(
+        DataType::FP32, std::vector<int64_t>{n_tokens, row_used}, DeviceType::CPU);
     float* lat = static_cast<float*>(lattice->data());
     std::memset(lat, 0, static_cast<size_t>(lattice->nbytes()));
 
@@ -236,7 +234,10 @@ DflashEngine::DflashEngine(Model& model, InferenceContext& ctx)
       dflash_attn_(kv_cache_, kv_memory_ ? &kv_memory_->storage() : nullptr) {}
 
 TensorPtr DflashEngine::forward_request(const ForwardRequest& req) {
-    { SyncScopeTimer t("dfr/0_init_kv_cache"); init_kv_cache(model_.config()); }
+    {
+        SyncScopeTimer t("dfr/0_init_kv_cache");
+        init_kv_cache(model_.config());
+    }
     DeviceType first_dev = layer_device(0);
     TensorPtr hidden;
     if (req.input_embeddings) {
@@ -276,10 +277,9 @@ TensorPtr DflashEngine::encode(const TensorPtr& target_layer_hiddens) {
     // write_context_kv 统一应用, precompute / append 两条路径行为一致, 避免
     // double norm。take_layer_hiddens 返回 CPU 拼接 hidden, fc 投影要求同设备,
     // 先搬运到 fc 权重所在设备 (权重缺失时退化到引擎首层设备)。
-    const DeviceType wdev =
-        weights_.dflash_fc ? weights_.dflash_fc->device() : layer_device(0);
-    TensorPtr h = ops::matmul_transB(transfer_hidden(target_layer_hiddens, wdev),
-                                     weights_.dflash_fc);
+    const DeviceType wdev = weights_.dflash_fc ? weights_.dflash_fc->device() : layer_device(0);
+    TensorPtr h =
+        ops::matmul_transB(transfer_hidden(target_layer_hiddens, wdev), weights_.dflash_fc);
     context_feature_ = h;
     return h;
 }
@@ -289,8 +289,10 @@ void DflashEngine::write_context_kv(const TensorPtr& prefix_embd, int64_t start_
     // KV cache 采用首次 forward 惰性分配, 但增量追加路径 (append_context_kv)
     // 先于任何 decode 执行, 必须在此确保已分配 (幂等: 已初始化则立即返回),
     // 否则 kv_cache_ 是空壳, update() 报 invalid layer / max_seq_len=0。
-    { PERF_SCOPE("dflash/ctx_init_kv");
-      init_kv_cache(cfg); }
+    {
+        PERF_SCOPE("dflash/ctx_init_kv");
+        init_kv_cache(cfg);
+    }
     // 输入是"已编码 context feature" (append: encode() 的 fc 输出; precompute:
     // raw prefix)。按 vLLM dflash _project_context_kv 语义统一在此应用 encoder
     // 输出 norm (hidden_norm), 再逐层投影。权重缺失时原样透传。
@@ -303,9 +305,11 @@ void DflashEngine::write_context_kv(const TensorPtr& prefix_embd, int64_t start_
             tmp->copy_from(*enc_norm);
             enc_norm = tmp;
         }
-        { PERF_SCOPE("dflash/ctx_enc_norm");
-          feature = NormExecutor::apply(feature, enc_norm, nullptr, NormType::RMSNorm,
-                                        cfg.rms_norm_eps); }
+        {
+            PERF_SCOPE("dflash/ctx_enc_norm");
+            feature = NormExecutor::apply(feature, enc_norm, nullptr, NormType::RMSNorm,
+                                          cfg.rms_norm_eps);
+        }
         dev = feature->device();
     }
     const int prefix_len = static_cast<int>(feature->shape()[0]);
@@ -320,8 +324,10 @@ void DflashEngine::write_context_kv(const TensorPtr& prefix_embd, int64_t start_
         // 在主机端解引用对侧指针导致段错误 (drafter --spec-draft-ngl 1/5 时崩溃)。
         const DeviceType ldev = lw.wk() ? lw.wk()->device() : layer_device(layer);
         TensorPtr feat_l;
-        { PERF_SCOPE("dflash/ctx_xfer");
-          feat_l = transfer_hidden(feature, ldev); }
+        {
+            PERF_SCOPE("dflash/ctx_xfer");
+            feat_l = transfer_hidden(feature, ldev);
+        }
         TensorPtr K, V;
         {
             PERF_SCOPE("dflash/ctx_proj");
@@ -341,8 +347,10 @@ void DflashEngine::write_context_kv(const TensorPtr& prefix_embd, int64_t start_
         // k_rope only, so a zeroed buffer of the right shape is sufficient and
         // saves a per-layer allocation + memset.
         TensorPtr q_dummy;
-        { PERF_SCOPE("dflash/ctx_dummy_q");
-          q_dummy = dummy_q(prefix_len, num_heads * head_dim, K->dtype(), ldev); }
+        {
+            PERF_SCOPE("dflash/ctx_dummy_q");
+            q_dummy = dummy_q(prefix_len, num_heads * head_dim, K->dtype(), ldev);
+        }
         TensorPtr k_rope;
         {
             PERF_SCOPE("dflash/ctx_rope");
@@ -353,9 +361,8 @@ void DflashEngine::write_context_kv(const TensorPtr& prefix_embd, int64_t start_
             PERF_SCOPE("dflash/ctx_cache");
             if (kv_cache_.update(layer, 0, start_pos, k_rope, V, prefix_len) < 0) {
                 throw std::runtime_error(
-                    "KV cache overflow at layer " + std::to_string(layer) +
-                    ": write_pos=" + std::to_string(start_pos) +
-                    " seq_len=" + std::to_string(prefix_len) +
+                    "KV cache overflow at layer " + std::to_string(layer) + ": write_pos=" +
+                    std::to_string(start_pos) + " seq_len=" + std::to_string(prefix_len) +
                     " exceeds max_seq_len=" + std::to_string(kv_cache_.max_seq_len()));
             }
         }
@@ -378,8 +385,7 @@ void DflashEngine::precompute_context_kv(const TensorPtr& prefix_embd, int64_t s
     write_context_kv(prefix_embd, start_pos);
 }
 
-void DflashEngine::append_context_kv(const std::vector<int32_t>& delta_ids,
-                                     int64_t start_pos) {
+void DflashEngine::append_context_kv(const std::vector<int32_t>& delta_ids, int64_t start_pos) {
     if (delta_ids.empty())
         return;
     if (!target_) {
@@ -423,8 +429,9 @@ void DflashEngine::append_context_kv(const std::vector<int32_t>& delta_ids,
     TensorPtr hiddens = t->take_layer_hiddens(cfg.target_layers);
     t->set_capture_layer_hiddens(was_capturing);
     if (!hiddens) {
-        LOG_WARN("DflashEngine::append_context_kv: no target layer hiddens captured, "
-                 "skipping context injection");
+        LOG_WARN(
+            "DflashEngine::append_context_kv: no target layer hiddens captured, "
+            "skipping context injection");
         return;
     }
     // 不 reset: 增量追加本批 token 的 K/V (vLLM dflash 的增量上下文模式)。
@@ -577,8 +584,8 @@ TensorPtr DflashEngine::decode(const std::vector<int32_t>& query_ids, int64_t st
             TensorPtr sel_next = dflash2_selector_weight_cpu(weights_.dflash_selector_next);
             TensorPtr sel_hidden = dflash2_selector_weight_cpu(weights_.dflash_selector_hidden);
             TensorPtr t_embd_cpu = stage_cpu_f32(t_embd);
-            dflash2_lattice_ = build_dflash2_selector(
-                logits, t_embd_cpu, cfg, sel_prev, sel_next, sel_hidden, query_ids[0]);
+            dflash2_lattice_ = build_dflash2_selector(logits, t_embd_cpu, cfg, sel_prev, sel_next,
+                                                      sel_hidden, query_ids[0]);
         }
     }
 
@@ -611,8 +618,10 @@ TensorPtr DflashEngine::forward_layer(const TensorPtr& hidden, const LayerExecut
 
     // 1. Pre-attention norm
     TensorPtr pre_attn_norm;
-    { SyncScopeTimer t("dfl/1_attn_norm");
-      pre_attn_norm = NormExecutor::apply(hidden, lw.attn_norm(), nullptr, norm_type, eps); }
+    {
+        SyncScopeTimer t("dfl/1_attn_norm");
+        pre_attn_norm = NormExecutor::apply(hidden, lw.attn_norm(), nullptr, norm_type, eps);
+    }
 
     // DFlash2: block-causal dynamic depthwise conv around each attn/ffn sublayer
     // (upstream dflash.cpp). The dynamic coefficients are projected from the
@@ -624,55 +633,66 @@ TensorPtr DflashEngine::forward_layer(const TensorPtr& hidden, const LayerExecut
         attn_dynamic =
             ops::matmul_transB(pre_attn_norm, dflash2_weight_f32(lw.dflash_attn_conv_proj()));
         pre_attn_norm = build_dflash2_conv(pre_attn_norm, attn_dynamic,
-                                           dflash2_weight_f32(lw.dflash_attn_conv_base()), 0,
-                                           cfg);
+                                           dflash2_weight_f32(lw.dflash_attn_conv_base()), 0, cfg);
     }
 
     // 2. QKV projection
     AttentionExecutor::QKVResult qkv;
-    { SyncScopeTimer t("dfl/2_qkv_proj");
-      qkv = AttentionExecutor::project_qkv(pre_attn_norm, lw, has_qkv_bias, dev, seq_len); }
+    {
+        SyncScopeTimer t("dfl/2_qkv_proj");
+        qkv = AttentionExecutor::project_qkv(pre_attn_norm, lw, has_qkv_bias, dev, seq_len);
+    }
     TensorPtr q = qkv.q, k = qkv.k, v = qkv.v;
 
     // 3. QK-Norm (per-head RMSNorm)
-    { SyncScopeTimer t("dfl/3_qk_norm");
-    if (cfg.use_qk_norm) {
-        if (lw.attn_q_norm()) {
-            q = NormExecutor::apply_qk_norm(q, lw.attn_q_norm(), num_heads, head_dim,
-                                            cfg.rms_norm_eps, dev);
+    {
+        SyncScopeTimer t("dfl/3_qk_norm");
+        if (cfg.use_qk_norm) {
+            if (lw.attn_q_norm()) {
+                q = NormExecutor::apply_qk_norm(q, lw.attn_q_norm(), num_heads, head_dim,
+                                                cfg.rms_norm_eps, dev);
+            }
+            if (lw.attn_k_norm()) {
+                k = NormExecutor::apply_qk_norm(k, lw.attn_k_norm(), num_kv_heads, head_dim,
+                                                cfg.rms_norm_eps, dev);
+            }
         }
-        if (lw.attn_k_norm()) {
-            k = NormExecutor::apply_qk_norm(k, lw.attn_k_norm(), num_kv_heads, head_dim,
-                                            cfg.rms_norm_eps, dev);
-        }
-    } }
+    }
 
     // 4. RoPE
     RopeExecutor::Result rope;
-    { SyncScopeTimer t("dfl/4_rope");
-      rope = dflash_rope_.apply(q, k, cfg, start_pos, seq_len, dev); }
+    {
+        SyncScopeTimer t("dfl/4_rope");
+        rope = dflash_rope_.apply(q, k, cfg, start_pos, seq_len, dev);
+    }
     TensorPtr q_rope = rope.q_rope, k_rope = rope.k_rope;
 
     // 5. KV cache update (contiguous; the drafter owns a non-paged cache)
-    { SyncScopeTimer t("dfl/5_kv_update");
-    if (kv_cache_.update(layer_idx, lctx.seq_id(), start_pos, k_rope, v, seq_len) < 0) {
-        throw std::runtime_error(
-            "KV cache overflow at layer " + std::to_string(layer_idx) +
-            ": write_pos=" + std::to_string(start_pos) +
-            " seq_len=" + std::to_string(seq_len) +
-            " exceeds max_seq_len=" + std::to_string(kv_cache_.max_seq_len()));
-    } }
+    {
+        SyncScopeTimer t("dfl/5_kv_update");
+        if (kv_cache_.update(layer_idx, lctx.seq_id(), start_pos, k_rope, v, seq_len) < 0) {
+            throw std::runtime_error(
+                "KV cache overflow at layer " + std::to_string(layer_idx) +
+                ": write_pos=" + std::to_string(start_pos) + " seq_len=" + std::to_string(seq_len) +
+                " exceeds max_seq_len=" + std::to_string(kv_cache_.max_seq_len()));
+        }
+    }
 
     // 6. Attention. Non-causal during the query-block decode.
     const bool causal = !decode_noncausal_;
     TensorPtr attn_out;
-    { SyncScopeTimer t("dfl/6_attention");
-      attn_out = dflash_attn_.attend(q_rope, cfg, layer_idx, seq_len, dev, nullptr, lctx.seq_id(), causal); }
+    {
+        SyncScopeTimer t("dfl/6_attention");
+        attn_out = dflash_attn_.attend(q_rope, cfg, layer_idx, seq_len, dev, nullptr, lctx.seq_id(),
+                                       causal);
+    }
 
     // 7. Attention output projection
     TensorPtr attn_proj;
-    { SyncScopeTimer t("dfl/7_attn_proj");
-      attn_proj = ops::matmul_transB(attn_out, lw.wo()); }
+    {
+        SyncScopeTimer t("dfl/7_attn_proj");
+        attn_proj = ops::matmul_transB(attn_out, lw.wo());
+    }
     if (d2_attn_conv) {
         attn_proj = build_dflash2_conv(attn_proj, attn_dynamic,
                                        dflash2_weight_f32(lw.dflash_attn_conv_base()), 1, cfg);
@@ -680,18 +700,20 @@ TensorPtr DflashEngine::forward_layer(const TensorPtr& hidden, const LayerExecut
 
     // 8/9. Sequential residual: norm -> attn -> residual -> ffn -> residual
     TensorPtr hidden_after_attn;
-    { SyncScopeTimer t("dfl/8_resid1");
-      hidden_after_attn = ops::add(hidden, attn_proj); }
+    {
+        SyncScopeTimer t("dfl/8_resid1");
+        hidden_after_attn = ops::add(hidden, attn_proj);
+    }
     TensorPtr ffn_normed;
-    { SyncScopeTimer t("dfl/9_ffn_norm");
-      ffn_normed = NormExecutor::apply(hidden_after_attn, lw.ffn_norm(), nullptr, norm_type, eps); }
+    {
+        SyncScopeTimer t("dfl/9_ffn_norm");
+        ffn_normed = NormExecutor::apply(hidden_after_attn, lw.ffn_norm(), nullptr, norm_type, eps);
+    }
 
-    const bool d2_ffn_conv =
-        cfg.dflash_selector_top_k > 0 && lw.dflash_ffn_conv_proj() != nullptr;
+    const bool d2_ffn_conv = cfg.dflash_selector_top_k > 0 && lw.dflash_ffn_conv_proj() != nullptr;
     TensorPtr ffn_dynamic;
     if (d2_ffn_conv) {
-        ffn_dynamic =
-            ops::matmul_transB(ffn_normed, dflash2_weight_f32(lw.dflash_ffn_conv_proj()));
+        ffn_dynamic = ops::matmul_transB(ffn_normed, dflash2_weight_f32(lw.dflash_ffn_conv_proj()));
         ffn_normed = build_dflash2_conv(ffn_normed, ffn_dynamic,
                                         dflash2_weight_f32(lw.dflash_ffn_conv_base()), 0, cfg);
     }
@@ -703,8 +725,10 @@ TensorPtr DflashEngine::forward_layer(const TensorPtr& hidden, const LayerExecut
         ffn_out = build_dflash2_conv(ffn_out, ffn_dynamic,
                                      dflash2_weight_f32(lw.dflash_ffn_conv_base()), 1, cfg);
     }
-    { SyncScopeTimer t("dfl/11_resid2");
-      return ops::add(hidden_after_attn, ffn_out); }
+    {
+        SyncScopeTimer t("dfl/11_resid2");
+        return ops::add(hidden_after_attn, ffn_out);
+    }
 }
 
 TensorPtr DflashEngine::dflash2_weight_f32(const TensorPtr& w) {
@@ -774,8 +798,7 @@ bool DflashEngine::has_markov_head() const {
 }
 
 bool DflashEngine::is_dflash2() const {
-    return model_.config().dflash_selector_top_k > 0 &&
-           weights_.dflash_selector_hidden != nullptr;
+    return model_.config().dflash_selector_top_k > 0 && weights_.dflash_selector_hidden != nullptr;
 }
 
 TensorPtr DflashEngine::dflash2_lattice() const {
@@ -850,14 +873,13 @@ static inline float dot_markov(const float* a, const float* b, int n) {
 //
 // The full-vocabulary path is still supported (--spec-dspark-topk 0) and is the
 // reference implementation for the top-k path: the two agree token for token.
-std::vector<int32_t> dspark_sequential_sample(
-    const std::vector<const float*>& rows, int vocab,
-    const std::vector<const float*>& hidden_rows, int hidden_dim,
-    const float* markov_embed, int markov_d,
-    const float* markov_bias, const int32_t* draft_id_map,
-    int32_t anchor_token, int n,
-    int cand_top_k,
-    const float* conf_weight, const float* conf_bias, float conf_threshold) {
+std::vector<int32_t> dspark_sequential_sample(const std::vector<const float*>& rows, int vocab,
+                                              const std::vector<const float*>& hidden_rows,
+                                              int hidden_dim, const float* markov_embed,
+                                              int markov_d, const float* markov_bias,
+                                              const int32_t* draft_id_map, int32_t anchor_token,
+                                              int n, int cand_top_k, const float* conf_weight,
+                                              const float* conf_bias, float conf_threshold) {
     std::vector<int32_t> out;
     out.reserve(n);
     int32_t prev = anchor_token;  // target vocab id (markov_embed is keyed by it)
@@ -872,8 +894,8 @@ std::vector<int32_t> dspark_sequential_sample(
         return e && e[0] && std::string(e) != "0";
     }();
     const bool use_markov = !no_markov && markov_embed && markov_bias && markov_d > 0;
-    const bool use_conf = conf_weight && hidden_dim > 0 &&
-                          hidden_rows.size() >= static_cast<size_t>(n);
+    const bool use_conf =
+        conf_weight && hidden_dim > 0 && hidden_rows.size() >= static_cast<size_t>(n);
     const int top_k = (cand_top_k > 0 && cand_top_k < vocab) ? cand_top_k : 0;
 
     // Scratch for the truncated candidate re-ranking (vLLM apply_bias_gathered).
@@ -891,7 +913,8 @@ std::vector<int32_t> dspark_sequential_sample(
         const float* row = (j < static_cast<int>(rows.size())) ? rows[j] : rows.back();
         // markov bias vector for this step: mbuf[v] = dot(markov_bias[v], embed[prev]).
         // embed[prev] is reused across all v, so hoist it out of the vocab loop.
-        const float* eb = use_markov ? markov_embed + static_cast<int64_t>(prev) * markov_d : nullptr;
+        const float* eb =
+            use_markov ? markov_embed + static_cast<int64_t>(prev) * markov_d : nullptr;
 
         int best = 0;
         float best_score = 0.0f;
@@ -900,10 +923,16 @@ std::vector<int32_t> dspark_sequential_sample(
             // the top-k candidates, then argmax within that set (others stay -inf).
             dflash2_top_k(row, vocab, top_k, cand_idx, cand_val);
             best = cand_idx[0];
-            best_score = cand_val[0] + (eb ? dot_markov(markov_bias + static_cast<int64_t>(best) * markov_d, eb, markov_d) : 0.0f);
+            best_score =
+                cand_val[0] +
+                (eb ? dot_markov(markov_bias + static_cast<int64_t>(best) * markov_d, eb, markov_d)
+                    : 0.0f);
             for (int c = 1; c < top_k; ++c) {
                 const int v = cand_idx[c];
-                const float score = cand_val[c] + (eb ? dot_markov(markov_bias + static_cast<int64_t>(v) * markov_d, eb, markov_d) : 0.0f);
+                const float score =
+                    cand_val[c] +
+                    (eb ? dot_markov(markov_bias + static_cast<int64_t>(v) * markov_d, eb, markov_d)
+                        : 0.0f);
                 if (score > best_score) {
                     best_score = score;
                     best = v;
@@ -913,7 +942,10 @@ std::vector<int32_t> dspark_sequential_sample(
             best = 0;
             best_score = row[0];
             for (int v = 1; v < vocab; ++v) {
-                const float score = row[v] + (eb ? dot_markov(markov_bias + static_cast<int64_t>(v) * markov_d, eb, markov_d) : 0.0f);
+                const float score =
+                    row[v] +
+                    (eb ? dot_markov(markov_bias + static_cast<int64_t>(v) * markov_d, eb, markov_d)
+                        : 0.0f);
                 if (score > best_score) {
                     best_score = score;
                     best = v;

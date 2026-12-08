@@ -32,27 +32,27 @@
 //
 // Without CUDA the CPU (AVX2 decode) variant runs, as before.
 
+#include <omp.h>
+
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <cstring>
-#include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <random>
 #include <vector>
 
-#include <omp.h>
-
+#include "forge/kernel_selector.h"
 #include "forge/operator_matmul.h"
 #include "forge/quant_traits.h"
-#include "forge/types.h"
 #include "forge/tensor.h"
-#include "forge/kernel_selector.h"
+#include "forge/types.h"
 
 #ifdef USE_CUDA
-#include <cuda_runtime.h>
+#    include <cuda_runtime.h>
 #endif
 
 using forge::DataType;
@@ -67,22 +67,32 @@ static constexpr int N = 128256;  // llama-3 vocab
 
 static int blk_elems(DataType t) {
     switch (t) {
-        case DataType::Q4_0:
-        case DataType::Q8_0: return 32;
-        default: return 256;   // Q2_K / Q3_K / Q4_K / Q5_K / Q6_K
+    case DataType::Q4_0:
+    case DataType::Q8_0:
+        return 32;
+    default:
+        return 256;  // Q2_K / Q3_K / Q4_K / Q5_K / Q6_K
     }
 }
 
 static int blk_bytes(DataType t) {
     switch (t) {
-        case DataType::Q2_K: return 84;
-        case DataType::Q3_K: return 110;
-        case DataType::Q4_0: return 18;
-        case DataType::Q4_K: return 144;
-        case DataType::Q5_K: return 176;
-        case DataType::Q6_K: return 210;
-        case DataType::Q8_0: return 34;
-        default: return 0;
+    case DataType::Q2_K:
+        return 84;
+    case DataType::Q3_K:
+        return 110;
+    case DataType::Q4_0:
+        return 18;
+    case DataType::Q4_K:
+        return 144;
+    case DataType::Q5_K:
+        return 176;
+    case DataType::Q6_K:
+        return 210;
+    case DataType::Q8_0:
+        return 34;
+    default:
+        return 0;
     }
 }
 
@@ -126,8 +136,10 @@ static uint16_t f32_to_f16(float f) {
     const uint32_t sign = (x >> 16) & 0x8000u;
     int32_t exp = static_cast<int32_t>((x >> 23) & 0xFFu) - 127 + 15;
     const uint32_t man = x & 0x7FFFFFu;
-    if (exp <= 0) return static_cast<uint16_t>(sign);
-    if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+    if (exp <= 0)
+        return static_cast<uint16_t>(sign);
+    if (exp >= 31)
+        return static_cast<uint16_t>(sign | 0x7C00u);
     return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (man >> 13));
 }
 
@@ -143,39 +155,41 @@ static float urand(std::mt19937& g, float lo, float hi) {
 // Fills ONE quant block with valid fp16 scale(s) + random payload bytes.
 static void gen_quant_block(uint8_t* p, DataType t, std::mt19937& rng) {
     const auto randb = [&](uint8_t* q, int n) {
-        for (int i = 0; i < n; ++i) q[i] = static_cast<uint8_t>(rng() & 0xFF);
+        for (int i = 0; i < n; ++i)
+            q[i] = static_cast<uint8_t>(rng() & 0xFF);
     };
     switch (t) {
-        case DataType::Q4_0:  // 18 B: d qs[16]
-            put_f16(p, urand(rng, 0.02f, 1.0f));
-            randb(p + 2, 16);
-            break;
-        case DataType::Q8_0:  // 34 B: d qs(int8)[32]
-            put_f16(p, urand(rng, 0.02f, 1.0f));
-            randb(p + 2, 32);
-            break;
-        case DataType::Q4_K:  // 144 B: d dmin sc[12] qs[128]
-            put_f16(p + 0, urand(rng, 0.02f, 1.0f));
-            put_f16(p + 2, urand(rng, 0.01f, 0.3f));
-            randb(p + 4, 12);
-            randb(p + 16, 128);
-            break;
-        case DataType::Q5_K:  // 176 B: d dmin sc[12] qh[32] ql[128]
-            put_f16(p + 0, urand(rng, 0.02f, 1.0f));
-            put_f16(p + 2, urand(rng, 0.01f, 0.3f));
-            randb(p + 4, 12);
-            randb(p + 16, 32);
-            randb(p + 48, 128);
-            break;
-        case DataType::Q6_K:  // 210 B: ql[128] qh[64] sc(i8)[16] d (mirrors test_mmq_reference)
-            randb(p, 128);
-            randb(p + 128, 64);
-            for (int i = 0; i < 16; ++i) p[192 + i] = (uint8_t)((int)(rng() % 127) - 63);
-            put_f16(p + 208, urand(rng, 0.02f, 1.0f));
-            break;
-        default:
-            randb(p, blk_bytes(t));  // legacy K-types: raw bytes
-            break;
+    case DataType::Q4_0:  // 18 B: d qs[16]
+        put_f16(p, urand(rng, 0.02f, 1.0f));
+        randb(p + 2, 16);
+        break;
+    case DataType::Q8_0:  // 34 B: d qs(int8)[32]
+        put_f16(p, urand(rng, 0.02f, 1.0f));
+        randb(p + 2, 32);
+        break;
+    case DataType::Q4_K:  // 144 B: d dmin sc[12] qs[128]
+        put_f16(p + 0, urand(rng, 0.02f, 1.0f));
+        put_f16(p + 2, urand(rng, 0.01f, 0.3f));
+        randb(p + 4, 12);
+        randb(p + 16, 128);
+        break;
+    case DataType::Q5_K:  // 176 B: d dmin sc[12] qh[32] ql[128]
+        put_f16(p + 0, urand(rng, 0.02f, 1.0f));
+        put_f16(p + 2, urand(rng, 0.01f, 0.3f));
+        randb(p + 4, 12);
+        randb(p + 16, 32);
+        randb(p + 48, 128);
+        break;
+    case DataType::Q6_K:  // 210 B: ql[128] qh[64] sc(i8)[16] d (mirrors test_mmq_reference)
+        randb(p, 128);
+        randb(p + 128, 64);
+        for (int i = 0; i < 16; ++i)
+            p[192 + i] = (uint8_t)((int)(rng() % 127) - 63);
+        put_f16(p + 208, urand(rng, 0.02f, 1.0f));
+        break;
+    default:
+        randb(p, blk_bytes(t));  // legacy K-types: raw bytes
+        break;
     }
 }
 
@@ -193,7 +207,8 @@ static void fill_input(std::vector<float>& a, int M) {
     std::mt19937 rng(7);
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
     a.resize((size_t)M * K);
-    for (auto& v : a) v = dist(rng);
+    for (auto& v : a)
+        v = dist(rng);
 }
 
 // Sample ~S columns of the [M,N] output (spread evenly), every row.
@@ -201,17 +216,19 @@ static std::vector<int64_t> sample_cols(int S = 2048) {
     const int64_t stride = std::max<int64_t>(1, N / S);
     std::vector<int64_t> cols;
     cols.reserve((size_t)(N / stride));
-    for (int64_t n = 0; n < N; n += stride) cols.push_back(n);
+    for (int64_t n = 0; n < N; n += stride)
+        cols.push_back(n);
     return cols;
 }
 
 // Reference-suite semantics: the fp64 golden is compared against the device
 // output normalized by the max |value| over the same sampled grid, and noise
 // (activation-int8 / FP16) must stay below tol (5e-2, as in the test suite).
-static bool verify_fp64(DataType t, const uint8_t* wbase, const float* a, const float* om,
-                        int M, double tol) {
+static bool verify_fp64(DataType t, const uint8_t* wbase, const float* a, const float* om, int M,
+                        double tol) {
     auto deq = forge::get_dequant_row_fn(t);
-    if (!deq) return false;
+    if (!deq)
+        return false;
     const size_t row_bytes = weight_bytes(t) / (size_t)N;
     const std::vector<int64_t> cols = sample_cols();
     std::vector<float> row_buf(K);
@@ -221,7 +238,8 @@ static bool verify_fp64(DataType t, const uint8_t* wbase, const float* a, const 
         for (int64_t n : cols) {
             deq(wbase + (size_t)n * row_bytes, row_buf.data(), K, /*row=*/0);
             double acc = 0.0;
-            for (int k = 0; k < K; ++k) acc += (double)ar[k] * (double)row_buf[k];
+            for (int k = 0; k < K; ++k)
+                acc += (double)ar[k] * (double)row_buf[k];
             gmax = std::max(gmax, std::fabs(acc));
             worst = std::max(worst, std::fabs((double)om[(size_t)m * N + n] - acc));
         }
@@ -237,7 +255,8 @@ static bool verify_fp64(DataType t, const uint8_t* wbase, const float* a, const 
 static bool verify_rows_vs_decode(const float* om, int M, const float* ref, double tol) {
     const std::vector<int64_t> cols = sample_cols();
     double gmax = 0.0, worst = 0.0;
-    for (int64_t n : cols) gmax = std::max(gmax, std::fabs((double)ref[n]));
+    for (int64_t n : cols)
+        gmax = std::max(gmax, std::fabs((double)ref[n]));
     for (int m = 0; m < M; ++m)
         for (int64_t n : cols)
             worst = std::max(worst, std::fabs((double)om[(size_t)m * N + n] - (double)ref[n]));
@@ -266,7 +285,8 @@ static bool device_sm80_or_later() {
 static TensorPtr make_device(const void* host, size_t bytes, DataType t,
                              const std::vector<int64_t>& shape) {
     auto tn = std::make_shared<Tensor>(t, shape, DeviceType::CUDA);
-    if (bytes > 0) cudaMemcpy(tn->data(), host, bytes, cudaMemcpyHostToDevice);
+    if (bytes > 0)
+        cudaMemcpy(tn->data(), host, bytes, cudaMemcpyHostToDevice);
     return tn;
 }
 
@@ -299,8 +319,8 @@ static int run_gpu(int iters, bool large) {
     cudaDeviceProp prop;
     cudaGetDeviceProperties(&prop, 0);
     const bool sm80 = device_sm80_or_later();
-    printf("prefill GEMM (CUDA %s, cc %d.%d): K=%d N=%d iters=%d\n", prop.name,
-           prop.major, prop.minor, K, N, iters);
+    printf("prefill GEMM (CUDA %s, cc %d.%d): K=%d N=%d iters=%d\n", prop.name, prop.major,
+           prop.minor, K, N, iters);
 
     // TC-eligible dtypes (Q4_0/Q4_K/Q8_0 since Phase 3, Q6_K since Phase 5-A,
     // Q5_K since Phase 5-B) carry the TC path; the other K-types (Q2_K/Q3_K)
@@ -308,12 +328,12 @@ static int run_gpu(int iters, bool large) {
     // "large") traces the TC-vs-dp4a curve past the threshold plateau for all
     // five auto-rule dtypes.
     static constexpr int MAX_M = 16;
-    const DataType types_def[] = {DataType::Q4_K, DataType::Q4_0, DataType::Q8_0,
-                                  DataType::Q6_K, DataType::Q5_K};
+    const DataType types_def[] = {DataType::Q4_K, DataType::Q4_0, DataType::Q8_0, DataType::Q6_K,
+                                  DataType::Q5_K};
     const char* names_def[] = {"Q4_K", "Q4_0", "Q8_0", "Q6_K", "Q5_K"};
     const int Ms_def[] = {8, 26, 32, 64, 96, 112, 128, 144, 160, 200};
-    const DataType types_lg[] = {DataType::Q4_K, DataType::Q4_0, DataType::Q8_0,
-                                 DataType::Q6_K, DataType::Q5_K};
+    const DataType types_lg[] = {DataType::Q4_K, DataType::Q4_0, DataType::Q8_0, DataType::Q6_K,
+                                 DataType::Q5_K};
     const char* names_lg[] = {"Q4_K", "Q4_0", "Q8_0", "Q6_K", "Q5_K"};
     const int Ms_lg[] = {128, 256, 384, 512, 768, 1024};
     const DataType* types = large ? types_lg : types_def;
@@ -337,7 +357,8 @@ static int run_gpu(int iters, bool large) {
             dp4a_med[i][m] = tc_med[i][m] = aut_med[i][m] = -1.0;
             dp4a_max[i][m] = tc_max[i][m] = aut_max[i][m] = -1.0;
         }
-    for (int i = 0; i < NT_MAX; ++i) have_tc[i] = false;
+    for (int i = 0; i < NT_MAX; ++i)
+        have_tc[i] = false;
 
     GpuTimer timer;
     std::mt19937 rng(42);
@@ -356,8 +377,8 @@ static int run_gpu(int iters, bool large) {
         // Host copies used for verification + input uploads.
         std::vector<float> a1;
         fill_input(a1, 1);
-        TensorPtr t_in1 = make_device(a1.data(), a1.size() * sizeof(float), DataType::FP32,
-                                      {1, (int64_t)K});
+        TensorPtr t_in1 =
+            make_device(a1.data(), a1.size() * sizeof(float), DataType::FP32, {1, (int64_t)K});
 
         for (int pass = 0; pass < (eligible ? 3 : 1); ++pass) {
             // pass 0: forced dp4a; pass 1: forced TC; pass 2: default dispatch
@@ -382,7 +403,8 @@ static int run_gpu(int iters, bool large) {
             std::vector<float> ref(N);
             cudaMemcpy(ref.data(), ref_out->data(), N * sizeof(float), cudaMemcpyDeviceToHost);
             (void)d_ref;
-            if (!tc) verify_fp64(t, wbase, a1.data(), ref.data(), 1, 5e-2);
+            if (!tc)
+                verify_fp64(t, wbase, a1.data(), ref.data(), 1, 5e-2);
 
             // Decode (M=1) timing -- machine streaming ceiling reference.
             // (timer.run syncs the stream; output tensors are dropped.)
@@ -390,7 +412,8 @@ static int run_gpu(int iters, bool large) {
             for (int r = 0; r < 5; ++r) {
                 TensorPtr o;
                 double dt = timer.run(t_in1, t_w, o);
-                if (dt < best_d1) best_d1 = dt;
+                if (dt < best_d1)
+                    best_d1 = dt;
             }
             printf("    decode M=1: %7.2f ms  %7.1f MB/s (weight read once)\n", best_d1 * 1e3,
                    (double)wbytes / (best_d1 * 1e6));
@@ -401,8 +424,8 @@ static int run_gpu(int iters, bool large) {
                 fill_input(aM, M);
                 for (int r = 1; r < M; ++r)
                     memcpy(&aM[(size_t)r * K], &aM[0], (size_t)K * sizeof(float));
-                TensorPtr t_inM = make_device(aM.data(), aM.size() * sizeof(float),
-                                              DataType::FP32, {M, (int64_t)K});
+                TensorPtr t_inM = make_device(aM.data(), aM.size() * sizeof(float), DataType::FP32,
+                                              {M, (int64_t)K});
 
                 TensorPtr out;
                 double dt = timer.run(t_inM, t_w, out);
@@ -424,7 +447,8 @@ static int run_gpu(int iters, bool large) {
                     TensorPtr o;
                     const double dt2 = timer.run(t_inM, t_w, o) * 1e3;  // ms
                     samples.push_back(dt2);
-                    if (dt2 < best) best = dt2;
+                    if (dt2 < best)
+                        best = dt2;
                     sum += dt2;
                 }
                 std::vector<double> s2 = samples;  // median (sort a copy)
@@ -432,9 +456,10 @@ static int run_gpu(int iters, bool large) {
                 const double med = s2[s2.size() / 2];
                 const double mx = *std::max_element(samples.begin(), samples.end());
                 const double gflops = 2.0 * (double)M * K * N / (best * 1e-3) / 1e9;
-                printf("    M=%3d  best=%7.2f  med=%7.2f  max=%7.2f  avg=%7.2f ms"
-                       "  %7.1f GFLOPS\n",
-                       M, best, med, mx, sum / iters, gflops);
+                printf(
+                    "    M=%3d  best=%7.2f  med=%7.2f  max=%7.2f  avg=%7.2f ms"
+                    "  %7.1f GFLOPS\n",
+                    M, best, med, mx, sum / iters, gflops);
 
                 if (aut) {
                     aut_ms[ti][mi] = best;
@@ -450,7 +475,8 @@ static int run_gpu(int iters, bool large) {
                     dp4a_max[ti][mi] = mx;
                 }
             }
-            if (tc) have_tc[ti] = true;
+            if (tc)
+                have_tc[ti] = true;
         }
     }
     setenv("FORGE_MATMUL_PATH", "mmq", 1);
@@ -461,9 +487,11 @@ static int run_gpu(int iters, bool large) {
     printf("\n=== Phase 3.5: TensorCore vs dp4a vs default-auto (ms, best of %d) ===\n", iters);
     printf("dtype   M       dp4a(ms)   tc(ms)    auto(ms)   tc/dp4a\n");
     for (int ti = 0; ti < ntypes; ++ti) {
-        if (!have_tc[ti]) continue;
+        if (!have_tc[ti])
+            continue;
         for (int mi = 0; mi < nMs; ++mi) {
-            if (dp4a_ms[ti][mi] < 0 || tc_ms[ti][mi] < 0 || aut_ms[ti][mi] < 0) continue;
+            if (dp4a_ms[ti][mi] < 0 || tc_ms[ti][mi] < 0 || aut_ms[ti][mi] < 0)
+                continue;
             const char* tag = "";
             // auto must sit on the forced path the per-dtype rule predicts
             // (Phase 5-C: Q8_0/Q5_K/Q6_K at M>=96 and Q4_0/Q4_K at M>=128 ->
@@ -474,10 +502,11 @@ static int run_gpu(int iters, bool large) {
             const double dd = std::fabs(aut_ms[ti][mi] - dp4a_ms[ti][mi]);
             const double dt = std::fabs(aut_ms[ti][mi] - tc_ms[ti][mi]);
             const bool auto_on_tc = dt < dd;
-            if (auto_on_tc != on_tc_rule) tag = "   <-- auto mismatch";
+            if (auto_on_tc != on_tc_rule)
+                tag = "   <-- auto mismatch";
             printf("%-6s  %-5d   %8.2f   %7.2f   %8.2f   %6.2fx%s\n", names[ti], Ms[mi],
-                   dp4a_ms[ti][mi], tc_ms[ti][mi], aut_ms[ti][mi],
-                   dp4a_ms[ti][mi] / tc_ms[ti][mi], tag);
+                   dp4a_ms[ti][mi], tc_ms[ti][mi], aut_ms[ti][mi], dp4a_ms[ti][mi] / tc_ms[ti][mi],
+                   tag);
         }
     }
 
@@ -486,12 +515,14 @@ static int run_gpu(int iters, bool large) {
     // Q8_0/Q5_K/Q6_K, 96-112 for Q4_0/Q4_K) is exactly where a single sample is
     // worthless -- this table makes the spread explicit instead.
     const int band[] = {64, 96, 112, 128};
-    printf("\n=== 5-D stability near crossover (ms; min(best-of-%d)/median/max) ==="
-           "\ndtype  M     dp4a min/med/max           tc min/med/max             "
-           "auto min/med/max\n",
-           iters);
+    printf(
+        "\n=== 5-D stability near crossover (ms; min(best-of-%d)/median/max) ==="
+        "\ndtype  M     dp4a min/med/max           tc min/med/max             "
+        "auto min/med/max\n",
+        iters);
     for (int ti = 0; ti < ntypes; ++ti) {
-        if (!have_tc[ti]) continue;
+        if (!have_tc[ti])
+            continue;
         for (int b = 0; b < (int)(sizeof(band) / sizeof(band[0])); ++b) {
             int mi = -1;
             for (int j = 0; j < nMs; ++j)
@@ -499,12 +530,14 @@ static int run_gpu(int iters, bool large) {
                     mi = j;
                     break;
                 }
-            if (mi < 0 || dp4a_ms[ti][mi] < 0) continue;
-            printf("%-6s  %-5d   %7.2f/%-7.2f/%-7.2f  %7.2f/%-7.2f/%-7.2f  "
-                   "%7.2f/%-7.2f/%-7.2f\n",
-                   names[ti], Ms[mi], dp4a_ms[ti][mi], dp4a_med[ti][mi], dp4a_max[ti][mi],
-                   tc_ms[ti][mi], tc_med[ti][mi], tc_max[ti][mi], aut_ms[ti][mi],
-                   aut_med[ti][mi], aut_max[ti][mi]);
+            if (mi < 0 || dp4a_ms[ti][mi] < 0)
+                continue;
+            printf(
+                "%-6s  %-5d   %7.2f/%-7.2f/%-7.2f  %7.2f/%-7.2f/%-7.2f  "
+                "%7.2f/%-7.2f/%-7.2f\n",
+                names[ti], Ms[mi], dp4a_ms[ti][mi], dp4a_med[ti][mi], dp4a_max[ti][mi],
+                tc_ms[ti][mi], tc_med[ti][mi], tc_max[ti][mi], aut_ms[ti][mi], aut_med[ti][mi],
+                aut_max[ti][mi]);
         }
     }
     return 0;
@@ -529,7 +562,8 @@ static int run_k_scan(int iters, DataType t, const char* tag, const char* phase)
     }
     printf("%s TC-vs-MMQ scan (CUDA %s, cc %d.%d): K=%d N=%d iters=%d\n", tag, prop.name,
            prop.major, prop.minor, K, N, iters);
-    if (iters < 1) iters = 1;
+    if (iters < 1)
+        iters = 1;
     const int Ms[] = {8, 16, 32, 48, 64, 80, 96, 112, 128, 144, 160, 200};
     const int nMs = (int)(sizeof(Ms) / sizeof(Ms[0]));
 
@@ -543,8 +577,8 @@ static int run_k_scan(int iters, DataType t, const char* tag, const char* phase)
 
     std::vector<float> a1;
     fill_input(a1, 1);
-    TensorPtr t_in1 = make_device(a1.data(), a1.size() * sizeof(float), DataType::FP32,
-                                  {1, (int64_t)K});
+    TensorPtr t_in1 =
+        make_device(a1.data(), a1.size() * sizeof(float), DataType::FP32, {1, (int64_t)K});
     TensorPtr ref_out;
     (void)timer.run(t_in1, t_w, ref_out);
     std::vector<float> ref(N);
@@ -565,21 +599,24 @@ static int run_k_scan(int iters, DataType t, const char* tag, const char* phase)
         fill_input(aM, M);
         for (int r = 1; r < M; ++r)
             memcpy(&aM[(size_t)r * K], &aM[0], (size_t)K * sizeof(float));
-        TensorPtr t_inM = make_device(aM.data(), aM.size() * sizeof(float), DataType::FP32,
-                                      {M, (int64_t)K});
+        TensorPtr t_inM =
+            make_device(aM.data(), aM.size() * sizeof(float), DataType::FP32, {M, (int64_t)K});
         for (int pass = 0; pass < 2; ++pass) {
             setenv("FORGE_MATMUL_PATH", pass == 0 ? "mmq" : "tc", 1);
             TensorPtr out;
             (void)timer.run(t_inM, t_w, out);
             std::vector<float> om((size_t)M * N);
             cudaMemcpy(om.data(), out->data(), om.size() * sizeof(float), cudaMemcpyDeviceToHost);
-            if (!verify_fp64(t, wbase, aM.data(), om.data(), M, 5e-2)) ++fails;
-            if (!verify_rows_vs_decode(om.data(), M, ref.data(), 5e-2)) ++fails;
+            if (!verify_fp64(t, wbase, aM.data(), om.data(), M, 5e-2))
+                ++fails;
+            if (!verify_rows_vs_decode(om.data(), M, ref.data(), 5e-2))
+                ++fails;
             double best = 1e30;
             for (int r = 0; r < iters; ++r) {
                 TensorPtr o;
                 double dt = timer.run(t_inM, t_w, o);
-                if (dt < best) best = dt;
+                if (dt < best)
+                    best = dt;
             }
             if (pass == 0)
                 mmq_ms[mi] = best * 1e3;
@@ -633,9 +670,10 @@ static int run_conv_validation(int iters) {
         printf("4-B conv validation requires an sm80+ device (TensorCore slice).\n");
         return 0;
     }
-    printf("4-B/5-D convergence validation (CUDA %s, cc %d.%d): K=%d N=%d passes=%d\n",
-           prop.name, prop.major, prop.minor, K, N, iters);
-    if (iters < 1) iters = 1;
+    printf("4-B/5-D convergence validation (CUDA %s, cc %d.%d): K=%d N=%d passes=%d\n", prop.name,
+           prop.major, prop.minor, K, N, iters);
+    if (iters < 1)
+        iters = 1;
 
     // Phase 4-B slice + Phase 5-A Q6_K + Phase 5-B Q5_K: 5 dtypes, 10 shapes ->
     // 50 signatures.
@@ -652,20 +690,21 @@ static int run_conv_validation(int iters) {
     std::vector<TensorPtr> t_w(ntypes);
     std::vector<std::vector<uint8_t>> whost(ntypes);
     std::vector<std::vector<TensorPtr>> t_in(ntypes, std::vector<TensorPtr>(nMs));
-    std::vector<std::vector<std::vector<float>>> ahost(ntypes, std::vector<std::vector<float>>(nMs));
+    std::vector<std::vector<std::vector<float>>> ahost(ntypes,
+                                                       std::vector<std::vector<float>>(nMs));
 
     for (int ti = 0; ti < ntypes; ++ti) {
         fill_weight(whost[ti], types[ti], rng);
-        t_w[ti] = make_device(whost[ti].data(), whost[ti].size(), types[ti],
-                              {(int64_t)N, (int64_t)K});
+        t_w[ti] =
+            make_device(whost[ti].data(), whost[ti].size(), types[ti], {(int64_t)N, (int64_t)K});
         for (int mi = 0; mi < nMs; ++mi) {
             const int M = Ms[mi];
             std::vector<float> aM;
             fill_input(aM, M);
             for (int r = 1; r < M; ++r)
                 memcpy(&aM[(size_t)r * K], &aM[0], (size_t)K * sizeof(float));
-            t_in[ti][mi] = make_device(aM.data(), aM.size() * sizeof(float), DataType::FP32,
-                                       {M, (int64_t)K});
+            t_in[ti][mi] =
+                make_device(aM.data(), aM.size() * sizeof(float), DataType::FP32, {M, (int64_t)K});
             ahost[ti][mi] = std::move(aM);
         }
     }
@@ -684,7 +723,8 @@ static int run_conv_validation(int iters) {
         double b = 1e30;
         for (int r = 0; r < n; ++r) {
             const double d = run_workload();
-            if (d < b) b = d;
+            if (d < b)
+                b = d;
         }
         return b;
     };
@@ -693,15 +733,16 @@ static int run_conv_validation(int iters) {
     const auto sample_n = [&](int n, std::vector<double>& out) {
         out.clear();
         out.reserve((size_t)n);
-        for (int r = 0; r < n; ++r) out.push_back(run_workload());
+        for (int r = 0; r < n; ++r)
+            out.push_back(run_workload());
     };
     const auto vec_stats = [](const std::vector<double>& v) {
         std::vector<double> c = v;
         std::nth_element(c.begin(), c.begin() + c.size() / 2, c.end());
         double sum = 0.0;
-        for (double x : v) sum += x;
-        return std::array<double, 4>{*std::min_element(v.begin(), v.end()),
-                                     c[c.size() / 2],
+        for (double x : v)
+            sum += x;
+        return std::array<double, 4>{*std::min_element(v.begin(), v.end()), c[c.size() / 2],
                                      *std::max_element(v.begin(), v.end()),
                                      sum / (double)v.size()};  // min, median, max, avg
     };
@@ -759,13 +800,12 @@ static int run_conv_validation(int iters) {
             const char* stag = rule_tc ? "TC" : "MMQ";           // static policy
             const char* etag = meas_tc ? "TC" : "MMQ";           // effective
             const char* src = hit ? "autotune-cache" : "static";
-            const char* tag = meas_tc == rule_tc
-                                  ? "matches static"
-                                  : (meas_tc ? "** overrides static (measured TC)"
-                                             : "** static TC, measured MMQ");
+            const char* tag = meas_tc == rule_tc ? "matches static"
+                                                 : (meas_tc ? "** overrides static (measured TC)"
+                                                            : "** static TC, measured MMQ");
             std::array<char, 128> row;
-            snprintf(row.data(), row.size(), "%-6s %-5d  %-4s   %-4s  %-15s %s", names[ti],
-                     Ms[mi], stag, etag, src, tag);
+            snprintf(row.data(), row.size(), "%-6s %-5d  %-4s   %-4s  %-15s %s", names[ti], Ms[mi],
+                     stag, etag, src, tag);
             winners.push_back(std::move(row));
         }
     }
@@ -792,9 +832,10 @@ static int run_conv_validation(int iters) {
     const auto st_steady = vec_stats(v_steady);
     const auto st_mmq = vec_stats(v_mmq);
     const auto st_tc = vec_stats(v_tc);
-    printf("\n=== 4-B/5-D convergence: aggregate ms over one workload pass "
-           "(min/median/max over %d whole passes each; not single latencies) ===\n",
-           iters);
+    printf(
+        "\n=== 4-B/5-D convergence: aggregate ms over one workload pass "
+        "(min/median/max over %d whole passes each; not single latencies) ===\n",
+        iters);
     const char* hdr = "%-28s min %9.1f  median %9.1f  max %9.1f ms   %5.2fx   %s\n";
     printf(hdr, "1 rule (autotune OFF)", st_rule[0], st_rule[1], st_rule[2], 1.0,
            "(per-dtype Phase 5-C static policy)");
@@ -807,10 +848,12 @@ static int run_conv_validation(int iters) {
            "(forced, bypasses cache)");
     printf(hdr, "5 forced TC", st_tc[0], st_tc[1], st_tc[2], st_tc[0] / t_rule,
            "(forced, bypasses cache)");
-    printf("\nautotune first-run overhead : %8.1f ms over %ld measured signatures"
-           " (%.2f ms/signature)\n", overhead, st.measured, per_sig);
-    printf("steady-state speedup       : %8.1f ms -> %.1f ms vs rule (+%.1f%%)\n",
-           t_rule, t_steady, (t_rule / t_steady - 1.0) * 100.0);
+    printf(
+        "\nautotune first-run overhead : %8.1f ms over %ld measured signatures"
+        " (%.2f ms/signature)\n",
+        overhead, st.measured, per_sig);
+    printf("steady-state speedup       : %8.1f ms -> %.1f ms vs rule (+%.1f%%)\n", t_rule, t_steady,
+           (t_rule / t_steady - 1.0) * 100.0);
     printf("\nKernel Cache (process-local)\n");
     printf("--------------------------------------------\n");
     printf("lookups             %7ld\n", st.lookups);
@@ -823,7 +866,8 @@ static int run_conv_validation(int iters) {
 
     printf("\n--- per-signature dispatch decision (static rule vs effective) ---\n");
     printf("dtype  M    static effective source          tag\n");
-    for (const auto& r : winners) printf("%s\n", r.data());
+    for (const auto& r : winners)
+        printf("%s\n", r.data());
 
     // fp64 re-verification under the *measured* dispatch (cache is still warm,
     // autotune re-enabled so hits drive the kernel): an autotune flip changes
@@ -837,7 +881,8 @@ static int run_conv_validation(int iters) {
         for (int f : flips) {
             int mi = -1;
             for (int j = 0; j < nMs; ++j)
-                if (Ms[j] == f) mi = j;
+                if (Ms[j] == f)
+                    mi = j;
             TensorPtr out;
             (void)timer.run(t_in[ti][mi], t_w[ti], out);
             const int M = f;
@@ -856,8 +901,8 @@ static int run_conv_validation(int iters) {
 
 static int run_cpu(int nt, int iters, const char* dumpdir) {
     omp_set_num_threads(nt);
-    const DataType types[] = {DataType::Q2_K, DataType::Q3_K, DataType::Q4_K,
-                              DataType::Q5_K, DataType::Q6_K};
+    const DataType types[] = {DataType::Q2_K, DataType::Q3_K, DataType::Q4_K, DataType::Q5_K,
+                              DataType::Q6_K};
     const char* names[] = {"Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K"};
     const int ntypes = (int)(sizeof(types) / sizeof(types[0]));
     const int Ms[] = {8, 26, 64, 128};
@@ -882,7 +927,8 @@ static int run_cpu(int nt, int iters, const char* dumpdir) {
             double t0 = omp_get_wtime();
             auto o = forge::ops::matmul_transB(t_in1, t_out);
             double dt = omp_get_wtime() - t0;
-            if (dt < best_d1) best_d1 = dt;
+            if (dt < best_d1)
+                best_d1 = dt;
             volatile float sink = *(const float*)o->data();
             (void)sink;
         }
@@ -897,9 +943,8 @@ static int run_cpu(int nt, int iters, const char* dumpdir) {
             fill_input(aM, M);
             for (int r = 1; r < M; ++r)
                 memcpy(&aM[(size_t)r * K], &aM[0], (size_t)K * sizeof(float));
-            TensorPtr t_inM = std::make_shared<Tensor>(
-                Tensor::from_buffer(aM.data(), DataType::FP32,
-                                    std::vector<int64_t>{M, (int64_t)K}));
+            TensorPtr t_inM = std::make_shared<Tensor>(Tensor::from_buffer(
+                aM.data(), DataType::FP32, std::vector<int64_t>{M, (int64_t)K}));
 
             auto out = forge::ops::matmul_transB(t_inM, t_out);
             const float* om = (const float*)out->data();
@@ -932,7 +977,8 @@ static int run_cpu(int nt, int iters, const char* dumpdir) {
                 double t0 = omp_get_wtime();
                 auto o = forge::ops::matmul_transB(t_inM, t_out);
                 double dt = omp_get_wtime() - t0;
-                if (dt < best) best = dt;
+                if (dt < best)
+                    best = dt;
                 sum += dt;
                 volatile float sink = *(const float*)o->data();
                 (void)sink;
@@ -972,8 +1018,7 @@ int main(int argc, char** argv) {
            large ? "large-M plateau" : "crossover fine-sweep");
     return run_gpu(iters, large);
 #else
-    printf("prefill GEMM bench: K=%d N=%d threads=%d dump=%s\n", K, N, nt,
-           dumpdir ? dumpdir : "-");
+    printf("prefill GEMM bench: K=%d N=%d threads=%d dump=%s\n", K, N, nt, dumpdir ? dumpdir : "-");
     return run_cpu(nt, iters, dumpdir);
 #endif
 }

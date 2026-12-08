@@ -26,9 +26,10 @@
 namespace forge {
 namespace cpu {
 
-void mhc_route_cpu(const float* a, const float* b, const float* w, const float* bias,
-                   float* packed, int seq, int d) {
-    if (seq <= 0 || d <= 0) return;
+void mhc_route_cpu(const float* a, const float* b, const float* w, const float* bias, float* packed,
+                   int seq, int d) {
+    if (seq <= 0 || d <= 0)
+        return;
 
     const int sink_iters = 20;
     const int row_stride = d + 6;
@@ -57,8 +58,8 @@ void mhc_route_cpu(const float* a, const float* b, const float* w, const float* 
         }
 
         // ---- Gates ----
-        const float pre0  = 1.0f / (1.0f + expf(-lg[0]));
-        const float pre1  = 1.0f / (1.0f + expf(-lg[1]));
+        const float pre0 = 1.0f / (1.0f + expf(-lg[0]));
+        const float pre1 = 1.0f / (1.0f + expf(-lg[1]));
         const float post0 = 2.0f / (1.0f + expf(-lg[2]));
         const float post1 = 2.0f / (1.0f + expf(-lg[3]));
 
@@ -94,7 +95,8 @@ void mhc_route_cpu(const float* a, const float* b, const float* w, const float* 
 
 void mhc_merge_cpu(const float* a, const float* b, const float* x, const float* packed,
                    float* merged, int seq, int d) {
-    if (seq <= 0 || d <= 0) return;
+    if (seq <= 0 || d <= 0)
+        return;
 
     const int packed_stride = d + 6;
     const int out_stride = 2 * d;
@@ -108,16 +110,16 @@ void mhc_merge_cpu(const float* a, const float* b, const float* x, const float* 
 
         const float post0 = vp[d + 0];
         const float post1 = vp[d + 1];
-        const float m00   = vp[d + 2];
-        const float m01   = vp[d + 3];
-        const float m10   = vp[d + 4];
-        const float m11   = vp[d + 5];
+        const float m00 = vp[d + 2];
+        const float m01 = vp[d + 3];
+        const float m10 = vp[d + 4];
+        const float m11 = vp[d + 5];
 
         for (int i = 0; i < d; ++i) {
             const float vav = va[i];
             const float vbv = vb[i];
             const float vxv = vx[i];
-            vo[i]     = m00 * vav + m01 * vbv + post0 * vxv;
+            vo[i] = m00 * vav + m01 * vbv + post0 * vxv;
             vo[d + i] = m10 * vav + m11 * vbv + post1 * vxv;
         }
     });
@@ -134,8 +136,9 @@ void mhc_route(const float* a, const float* b, const float* w, const float* bias
         cuda::mhc_route_launch(a, b, w, bias, packed, seq, d);
         return;
 #else
-        throw std::runtime_error("forge::ops::mhc_route: CUDA device requested in a "
-                                 "non-CUDA build");
+        throw std::runtime_error(
+            "forge::ops::mhc_route: CUDA device requested in a "
+            "non-CUDA build");
 #endif
     }
     cpu::mhc_route_cpu(a, b, w, bias, packed, seq, d);
@@ -148,8 +151,9 @@ void mhc_merge(const float* a, const float* b, const float* x, const float* pack
         cuda::mhc_merge_launch(a, b, x, packed, merged, seq, d);
         return;
 #else
-        throw std::runtime_error("forge::ops::mhc_merge: CUDA device requested in a "
-                                 "non-CUDA build");
+        throw std::runtime_error(
+            "forge::ops::mhc_merge: CUDA device requested in a "
+            "non-CUDA build");
 #endif
     }
     cpu::mhc_merge_cpu(a, b, x, packed, merged, seq, d);

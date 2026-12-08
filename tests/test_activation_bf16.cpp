@@ -431,10 +431,8 @@ int main() {
     std::printf("[6-B-3] BF16 activation family correctness vs FP32 reference\n");
     std::mt19937 rng(0xB16AC7);
 
-    check_unary(
-        "silu", [](const TensorPtr& x) { return forge::ops::silu(x); }, silu_ref, rng);
-    check_unary(
-        "gelu", [](const TensorPtr& x) { return forge::ops::gelu(x); }, gelu_ref, rng);
+    check_unary("silu", [](const TensorPtr& x) { return forge::ops::silu(x); }, silu_ref, rng);
+    check_unary("gelu", [](const TensorPtr& x) { return forge::ops::gelu(x); }, gelu_ref, rng);
     check_unary(
         "gelu_tanh", [](const TensorPtr& x) { return forge::ops::gelu_tanh(x); }, gelu_tanh_ref,
         rng);

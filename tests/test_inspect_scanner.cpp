@@ -13,8 +13,8 @@
 // Returns 0 on success, nonzero on any failed assertion.
 
 #include <cassert>
-#include <cstdint>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <fstream>
 #include <string>
@@ -29,9 +29,15 @@ namespace {
 
 using forge::GgmlDType;
 
-void write_u32(std::ofstream& f, uint32_t v) { f.write((const char*)&v, 4); }
-void write_u64(std::ofstream& f, uint64_t v) { f.write((const char*)&v, 8); }
-void write_f32(std::ofstream& f, float v) { f.write((const char*)&v, 4); }
+void write_u32(std::ofstream& f, uint32_t v) {
+    f.write((const char*)&v, 4);
+}
+void write_u64(std::ofstream& f, uint64_t v) {
+    f.write((const char*)&v, 8);
+}
+void write_f32(std::ofstream& f, float v) {
+    f.write((const char*)&v, 4);
+}
 
 void write_str(std::ofstream& f, const std::string& s) {
     write_u64(f, s.size());
@@ -83,16 +89,16 @@ struct WriteOpts {
     bool pad_before_data = true;
     // Knobs for the --validate cases. Each overrides one metadata value so a
     // specific finding can be asserted without hand-corrupting bytes.
-    int64_t block_count_override = -1;    // -1 = use the real count
+    int64_t block_count_override = -1;  // -1 = use the real count
     int64_t head_count_override = -1;
     int64_t hidden_override = -1;
     int64_t kv_head_count_override = -1;  // scalar attention.head_count_kv
     int64_t vocab_override = -1;
     int64_t expert_count_override = -1;
     int64_t expert_used_override = -1;
-    bool duplicate_tensor = false;        // write blk.0.attn_norm.weight twice
-    int kv_extra = 0;                     // add N string KVs (keeps kv_count honest)
-    int drop_tensors = 0;                 // remove the last N tensors from the index
+    bool duplicate_tensor = false;  // write blk.0.attn_norm.weight twice
+    int kv_extra = 0;               // add N string KVs (keeps kv_count honest)
+    int drop_tensors = 0;           // remove the last N tensors from the index
 };
 
 std::string write_gguf(const std::string& path, const WriteOpts& opts = WriteOpts()) {
@@ -126,8 +132,7 @@ std::string write_gguf(const std::string& path, const WriteOpts& opts = WriteOpt
         tensors.push_back({"blk.0.attn_norm.weight", {4096}, GgmlDType::F32});
     // Drop from the END so the remaining names are a prefix of the full set, which is
     // what makes the expected one-sided list obvious.
-    if (opts.drop_tensors > 0 &&
-        static_cast<size_t>(opts.drop_tensors) < tensors.size())
+    if (opts.drop_tensors > 0 && static_cast<size_t>(opts.drop_tensors) < tensors.size())
         tensors.resize(tensors.size() - static_cast<size_t>(opts.drop_tensors));
 
     std::ofstream f(path, std::ios::binary);
@@ -136,9 +141,9 @@ std::string write_gguf(const std::string& path, const WriteOpts& opts = WriteOpt
 
     // 7 base KVs, plus whatever the corruption knobs below actually append. Getting
     // this wrong shifts the tensor index and produces a baffling parse error.
-    const uint32_t kv_count = (uint32_t)(7 + opts.kv_extra +
-                                         (opts.kv_head_count_override >= 0 ? 1 : 0) +
-                                         (opts.expert_count_override >= 0 ? 2 : 0));
+    const uint32_t kv_count =
+        (uint32_t)(7 + opts.kv_extra + (opts.kv_head_count_override >= 0 ? 1 : 0) +
+                   (opts.expert_count_override >= 0 ? 2 : 0));
     const uint32_t tensor_count = (uint32_t)tensors.size();
 
     // Header. Counts are 64-bit for v2 as well as v3 -- the scanner used to gate
@@ -269,8 +274,7 @@ int main() {
     check(snap1.meta_str.at("general.name") == "tiny-synthetic", "name meta");
     check(snap1.meta_int.at("llama.block_count") == 4, "block_count meta");
     check(snap1.meta_int.at("llama.embedding_length") == 4096, "embedding meta");
-    check(snap1.meta_float.at("llama.attention.layer_norm_rms_epsilon") == 1e-5f,
-          "epsilon meta");
+    check(snap1.meta_float.at("llama.attention.layer_norm_rms_epsilon") == 1e-5f, "epsilon meta");
 
     check(snap1.meta_int.at("general.file_type") == 16, "file_type meta");
 
@@ -280,18 +284,15 @@ int main() {
     check(snap1.tensors.back().name == "blk.3.ffn_down.weight", "last tensor name");
     check(snap1.tensors[0].orig_dtype == GgmlDType::Q5_K, "tensor dtype");
     check(snap1.tensors[1].orig_dtype == GgmlDType::F32, "f32 dtype");
-    check(snap1.tensors[0].shape.size() == 2 && snap1.tensors[0].shape[1] == 4096,
-          "tensor shape");
+    check(snap1.tensors[0].shape.size() == 2 && snap1.tensors[0].shape[1] == 4096, "tensor shape");
 
     // Serial vs parallel parity.
     check(snap1.tensors.size() == snap4.tensors.size(), "tensor vec size parity");
     for (size_t i = 0; i < snap1.tensors.size(); ++i) {
         check(snap1.tensors[i].name == snap4.tensors[i].name, "name parity");
-        check(snap1.tensors[i].orig_dtype == snap4.tensors[i].orig_dtype,
-              "dtype parity");
+        check(snap1.tensors[i].orig_dtype == snap4.tensors[i].orig_dtype, "dtype parity");
         check(snap1.tensors[i].shape == snap4.tensors[i].shape, "shape parity");
-        check(snap1.tensors[i].data_size == snap4.tensors[i].data_size,
-              "data_size parity");
+        check(snap1.tensors[i].data_size == snap4.tensors[i].data_size, "data_size parity");
     }
 
     auto st1 = forge::inspect::compute_stats(snap1, 1);
@@ -315,7 +316,7 @@ int main() {
 
     // ---- machine-readable formats smoke test ----
     forge::inspect::LoadedModel lm{path, snap1, st1, forge::inspect::sniff_arch(snap1),
-                                   1.0, 0.5, 4};
+                                   1.0,  0.5,   4};
     forge::inspect::RenderOptions ro;
     ro.peaks = 3;
 
@@ -345,7 +346,8 @@ int main() {
         // bytes-per-element must match KVCache::block_nbytes(), i.e. include the
         // per-block scale. Using the nominal bit width would understate q8_0 by
         // 6% and q4_0 by 11%.
-        check(std::fabs(forge::inspect::kv_bytes_per_element("f16") - 2.0) < 1e-12, "f16 is 2 B/elem");
+        check(std::fabs(forge::inspect::kv_bytes_per_element("f16") - 2.0) < 1e-12,
+              "f16 is 2 B/elem");
         check(std::fabs(forge::inspect::kv_bytes_per_element("q8_0") - 34.0 / 32.0) < 1e-12,
               "q8_0 is 34/32 B/elem (scale included)");
         check(std::fabs(forge::inspect::kv_bytes_per_element("q4_0") - 18.0 / 32.0) < 1e-12,
@@ -364,14 +366,18 @@ int main() {
         check(forge::inspect::kv_row_bytes("f16", 512) == 1024, "f16 row = 2 B/elem");
         check(forge::inspect::kv_row_bytes("q8_0", 512) == 16 * 34,
               "q8_0 row of 512 is exactly 16 blocks of 34 B");
-        check(forge::inspect::kv_row_bytes("q4_0", 512) == 16 * 18, "q4_0 row is 16 blocks of 18 B");
-        check(forge::inspect::kv_row_bytes("q4_k", 512) == 2 * 144, "q4_k row is 2 blocks of 144 B");
+        check(forge::inspect::kv_row_bytes("q4_0", 512) == 16 * 18,
+              "q4_0 row is 16 blocks of 18 B");
+        check(forge::inspect::kv_row_bytes("q4_k", 512) == 2 * 144,
+              "q4_k row is 2 blocks of 144 B");
         check(forge::inspect::kv_row_bytes("fp8_e4m3", 512) == 512, "fp8 row = 1 B/elem");
         check(forge::inspect::kv_row_bytes("q8_0", 33) == 2 * 34, "q8_0 row of 33 needs 2 blocks");
         check(forge::inspect::kv_row_bytes("q8_0", 520) == 17 * 34,
               "q8_0 row of 520 pads up to 17 blocks, not 16.25");
-        check(forge::inspect::kv_row_bytes("q4_0", 520) == 17 * 18, "q4_0 row of 520 pads to 17 blocks");
-        check(forge::inspect::kv_row_bytes("q4_k", 300) == 2 * 144, "q4_k row of 300 pads to 2 blocks");
+        check(forge::inspect::kv_row_bytes("q4_0", 520) == 17 * 18,
+              "q4_0 row of 520 pads to 17 blocks");
+        check(forge::inspect::kv_row_bytes("q4_k", 300) == 2 * 144,
+              "q4_k row of 300 pads to 2 blocks");
         check(forge::inspect::kv_row_bytes("q8_0", 0) == 0, "empty row costs nothing");
 
         std::string canon;
@@ -431,7 +437,8 @@ int main() {
 
         // Context scaling must be linear, and the per-token figure must not change.
         const auto me4k = forge::inspect::estimate_memory(snap1, ai, 4096, "f16", -1);
-        check(me4k.kv_bytes_per_token == me16.kv_bytes_per_token, "per-token cost is ctx-independent");
+        check(me4k.kv_bytes_per_token == me16.kv_bytes_per_token,
+              "per-token cost is ctx-independent");
         check(me4k.kv_bytes_total == 2 * me16.kv_bytes_total, "kv total doubles with ctx");
 
         // VRAM budget: fits generously, does not fit tightly.
@@ -464,7 +471,8 @@ int main() {
         blind.head_dim = 0;
         blind.kv_estimable = false;
         const auto none = forge::inspect::estimate_memory(snap1, blind, 2048, "f16", -1);
-        check(!none.ok && !none.reason.empty(), "missing metadata refuses to estimate, with a reason");
+        check(!none.ok && !none.reason.empty(),
+              "missing metadata refuses to estimate, with a reason");
 
         const auto render = forge::inspect::render_memory(snap1, ai, me16);
         check(render.find("kv / token") != std::string::npos, "memory render has kv/token");
@@ -481,25 +489,33 @@ int main() {
         int depth = 0;
         bool neg = false;
         for (char c : mj) {
-            if (c == '{') ++depth;
-            if (c == '}') { --depth; if (depth < 0) neg = true; }
+            if (c == '{')
+                ++depth;
+            if (c == '}') {
+                --depth;
+                if (depth < 0)
+                    neg = true;
+            }
         }
         check(depth == 0 && !neg, "json with memory block is brace-balanced");
         const std::string mj_off = forge::inspect::render_json(lm, forge::inspect::RenderOptions());
-        check(mj_off.find("\"memory\"") == std::string::npos,
-              "json omits memory unless asked");
+        check(mj_off.find("\"memory\"") == std::string::npos, "json omits memory unless asked");
 
         // --validate is also machine-readable, so CI can gate on it.
         forge::inspect::RenderOptions vo;
         vo.validate = true;
         const std::string vj = forge::inspect::render_json(lm, vo);
         check(vj.find("\"validation\"") != std::string::npos, "json carries validation");
-        check(vj.find("\"ok\": true") != std::string::npos,
-              "clean model reports ok:true in json");
+        check(vj.find("\"ok\": true") != std::string::npos, "clean model reports ok:true in json");
         int vd = 0, vneg = false;
         for (char c : vj) {
-            if (c == '{' || c == '[') ++vd;
-            if (c == '}' || c == ']') { --vd; if (vd < 0) vneg = true; }
+            if (c == '{' || c == '[')
+                ++vd;
+            if (c == '}' || c == ']') {
+                --vd;
+                if (vd < 0)
+                    vneg = true;
+            }
         }
         check(vd == 0 && !vneg, "json with validation is brace-balanced");
         const std::string vj_off = forge::inspect::render_json(lm, forge::inspect::RenderOptions());
@@ -517,8 +533,13 @@ int main() {
             check(mj.find("/tmp/second.gguf") != std::string::npos, "the second model is present");
             int d1 = 0, neg1 = false;
             for (char c : mj) {
-                if (c == '{' || c == '[') ++d1;
-                if (c == '}' || c == ']') { --d1; if (d1 < 0) neg1 = true; }
+                if (c == '{' || c == '[')
+                    ++d1;
+                if (c == '}' || c == ']') {
+                    --d1;
+                    if (d1 < 0)
+                        neg1 = true;
+                }
             }
             check(d1 == 0 && !neg1, "multi json is brace-balanced");
             // Identical models must produce an empty diff rather than spurious deltas.
@@ -561,9 +582,9 @@ int main() {
         check(forge::inspect::pipeline_for("nonesuch") == nullptr, "unknown arch has no pipeline");
         // Every arch with a pipeline must resolve to a non-Unknown family, or the
         // two tables have drifted again.
-        for (const char* a : {"llama", "gemma", "gemma2", "deepseek", "deepseek_v2",
-                              "deepseek_v3", "phimoe", "gemma4", "qwen35", "qwen2", "mistral",
-                              "phi3", "falcon", "yi", "qwen", "qwen3vl"})
+        for (const char* a :
+             {"llama", "gemma", "gemma2", "deepseek", "deepseek_v2", "deepseek_v3", "phimoe",
+              "gemma4", "qwen35", "qwen2", "mistral", "phi3", "falcon", "yi", "qwen", "qwen3vl"})
             check(forge::inspect::family_for_arch(a) != forge::inspect::ArchFamily::Unknown,
                   std::string("arch has a family: ").append(a).c_str());
     }
@@ -592,9 +613,10 @@ int main() {
             check(err.empty(), "variant fixture written");
             const auto sn = forge::inspect::load_gguf(f_v + ".v", 1);
             if (!sn.ok) {
-                std::fprintf(stderr, "FAIL: variant fixture parses for code '%s' (%s) "
-                                     "[blocks=%lld heads=%lld hidden=%lld kv=%lld exp=%lld/%lld "
-                                     "dup=%d extra=%d]\n",
+                std::fprintf(stderr,
+                             "FAIL: variant fixture parses for code '%s' (%s) "
+                             "[blocks=%lld heads=%lld hidden=%lld kv=%lld exp=%lld/%lld "
+                             "dup=%d extra=%d]\n",
                              code, sn.error.c_str(), (long long)w.block_count_override,
                              (long long)w.head_count_override, (long long)w.hidden_override,
                              (long long)w.kv_head_count_override,
@@ -604,7 +626,8 @@ int main() {
             }
             const auto ai = forge::inspect::sniff_arch(sn);
             for (const auto& f : forge::inspect::validate_model(sn, ai))
-                if (f.code == code) return true;
+                if (f.code == code)
+                    return true;
             return false;
         };
 
@@ -661,7 +684,8 @@ int main() {
             check(ai.supported, "llama is a supported arch");
             bool flagged = false;
             for (const auto& f : forge::inspect::validate_model(snap1, ai))
-                if (f.code == "arch_unknown") flagged = true;
+                if (f.code == "arch_unknown")
+                    flagged = true;
             check(!flagged, "a supported arch is not reported as unknown");
         }
 
@@ -679,8 +703,10 @@ int main() {
             int last = -1;
             bool ordered = true;
             for (const auto& f : fs)
-                if (static_cast<int>(f.severity) < last) ordered = false;
-                else last = static_cast<int>(f.severity);
+                if (static_cast<int>(f.severity) < last)
+                    ordered = false;
+                else
+                    last = static_cast<int>(f.severity);
             check(ordered, "findings are ordered errors before warnings");
         }
     }
@@ -726,7 +752,8 @@ int main() {
             const TensorDiff meta_only = compute_tensor_diff(snap1, two);
             check(meta_only.only_a.empty() && meta_only.only_b.empty(),
                   "a metadata-only difference is not a tensor difference");
-            check(meta_only.common_identical == 17, "metadata-only difference keeps tensors identical");
+            check(meta_only.common_identical == 17,
+                  "metadata-only difference keeps tensors identical");
         }
 
         // Now a real structural difference: drop tensors from the index.
@@ -752,8 +779,13 @@ int main() {
             check(js.find("\"only_in_a\"") != std::string::npos, "json has only_in_a");
             int vd = 0, vneg = false;
             for (char c : js) {
-                if (c == '{' || c == '[') ++vd;
-                if (c == '}' || c == ']') { --vd; if (vd < 0) vneg = true; }
+                if (c == '{' || c == '[')
+                    ++vd;
+                if (c == '}' || c == ']') {
+                    --vd;
+                    if (vd < 0)
+                        vneg = true;
+                }
             }
             check(vd == 0 && !vneg, "tensor diff json is brace-balanced");
         }
@@ -788,7 +820,8 @@ int main() {
         const std::string k = forge::inspect::render_peak_tensors(snap1, 50, "attn_k", &matched);
         check(matched == 1, "filter 'attn_k' matches one tensor");
         check(k.find("blk.0.attn_k.weight") != std::string::npos, "filter found the right tensor");
-        const std::string k_upper = forge::inspect::render_peak_tensors(snap1, 50, "ATTN_K", nullptr);
+        const std::string k_upper =
+            forge::inspect::render_peak_tensors(snap1, 50, "ATTN_K", nullptr);
         check(k_upper == k, "the filter is case-insensitive");
 
         const std::string blk = forge::inspect::render_peak_tensors(snap1, 50, "blk.", nullptr);
@@ -811,7 +844,8 @@ int main() {
 
         // Single-tensor detail.
         bool found = false;
-        const std::string d = forge::inspect::render_tensor_detail(snap1, "token_embd.weight", &found);
+        const std::string d =
+            forge::inspect::render_tensor_detail(snap1, "token_embd.weight", &found);
         check(found, "render_tensor_detail finds an existing tensor");
         check(d.find("shape") != std::string::npos, "detail has the shape");
         check(d.find("F16") != std::string::npos || d.find("Q5_K") != std::string::npos,
@@ -934,8 +968,7 @@ int main() {
         check(e1.empty(), e1.c_str());
         auto snap1v = forge::inspect::load_gguf(p1, 1);
         check(!snap1v.ok, "v1 file is refused");
-        check(snap1v.error.find("not supported") != std::string::npos,
-              "v1 refusal explains why");
+        check(snap1v.error.find("not supported") != std::string::npos, "v1 refusal explains why");
         std::remove(p1.c_str());
     }
 

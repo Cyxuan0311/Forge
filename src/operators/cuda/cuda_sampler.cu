@@ -16,9 +16,8 @@ struct BlockScore {
 };
 
 __global__ void gumbel_max_kernel(const float* __restrict__ logits,
-                                   BlockScore* __restrict__ block_results,
-                                   float temperature, uint64_t base_seed,
-                                   int vocab_size) {
+                                  BlockScore* __restrict__ block_results, float temperature,
+                                  uint64_t base_seed, int vocab_size) {
     extern __shared__ char smem[];
     float* s_score = reinterpret_cast<float*>(smem);
     int32_t* s_idx = reinterpret_cast<int32_t*>(smem + blockDim.x * sizeof(float));
@@ -37,11 +36,16 @@ __global__ void gumbel_max_kernel(const float* __restrict__ logits,
         rng ^= rng >> 27;
         rng *= 2685821657736338717ULL;
         // Mantissa bits only → float in [1, 2) → shift to (0, 1)
-        union { uint32_t u; float f; } conv;
+        union {
+            uint32_t u;
+            float f;
+        } conv;
         conv.u = (static_cast<uint32_t>(rng) & 0x007FFFFFu) | 0x3F800000u;
         float u = conv.f - 1.0f;
-        if (u <= 0.0f) u = 1e-37f;
-        if (u >= 1.0f) u = 1.0f - 1e-37f;
+        if (u <= 0.0f)
+            u = 1e-37f;
+        if (u >= 1.0f)
+            u = 1.0f - 1e-37f;
 
         float gumbel = -__logf(-__logf(u));
         float score = logit / temperature + gumbel;
@@ -83,12 +87,12 @@ __global__ void gumbel_final_kernel(const BlockScore* __restrict__ block_results
     *out_token = best_idx;
 }
 
-void launch_gumbel_sample(const float* logits, int32_t* out_token,
-                           float temperature, uint64_t seed,
-                           int vocab_size, cudaStream_t stream) {
+void launch_gumbel_sample(const float* logits, int32_t* out_token, float temperature, uint64_t seed,
+                          int vocab_size, cudaStream_t stream) {
     int threads = 256;
     int blocks = (vocab_size + threads - 1) / threads;
-    if (blocks > 64) blocks = 64;
+    if (blocks > 64)
+        blocks = 64;
 
     size_t shared = threads * (sizeof(float) + sizeof(int32_t));
 
@@ -96,11 +100,10 @@ void launch_gumbel_sample(const float* logits, int32_t* out_token,
     void* scratch = scratch_pool().ensure(blocks * sizeof(BlockScore));
     auto* block_results = static_cast<BlockScore*>(scratch);
 
-    gumbel_max_kernel<<<blocks, threads, shared, stream>>>(
-        logits, block_results, temperature, seed, vocab_size);
-    gumbel_final_kernel<<<1, 1, 0, stream>>>(
-        block_results, out_token, blocks);
+    gumbel_max_kernel<<<blocks, threads, shared, stream>>>(logits, block_results, temperature, seed,
+                                                           vocab_size);
+    gumbel_final_kernel<<<1, 1, 0, stream>>>(block_results, out_token, blocks);
 }
 
-} // namespace cuda
-} // namespace forge
+}  // namespace cuda
+}  // namespace forge

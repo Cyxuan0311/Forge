@@ -11,14 +11,14 @@
 //       /usr/local/cuda-12.8/lib64/libcudart.so /usr/local/cuda-12.8/lib64/libcublas.so \
 //       /usr/lib/gcc/x86_64-linux-gnu/11/libgomp.so -lpthread -ldl -o /tmp/bench_moe_real
 
+#include <omp.h>
+
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <memory>
 #include <random>
 #include <vector>
-
-#include <omp.h>
 
 #include "forge/operator_matmul.h"
 
@@ -41,7 +41,8 @@ int main(int argc, char** argv) {
         int nb = (K + QK - 1) / QK;
         size_t bytes = (size_t)rows * nb * IQ2XS_BLK;
         std::vector<uint8_t> buf(bytes);
-        for (auto& b : buf) b = (uint8_t)(rng() >> 16);
+        for (auto& b : buf)
+            b = (uint8_t)(rng() >> 16);
         return buf;
     };
 
@@ -68,8 +69,10 @@ int main(int argc, char** argv) {
     // inputs
     std::vector<float> in_s(K_s);
     std::vector<float> in_p(2 * K_p);
-    for (auto& v : in_s) v = (float)((int)(rng() % 2000) - 1000) / 100.0f;
-    for (auto& v : in_p) v = (float)((int)(rng() % 2000) - 1000) / 100.0f;
+    for (auto& v : in_s)
+        v = (float)((int)(rng() % 2000) - 1000) / 100.0f;
+    for (auto& v : in_p)
+        v = (float)((int)(rng() % 2000) - 1000) / 100.0f;
     TensorPtr t_s = std::make_shared<Tensor>(
         Tensor::from_buffer(in_s.data(), DataType::FP32, std::vector<int64_t>{1, K_s}));
     TensorPtr t_p = std::make_shared<Tensor>(
@@ -86,17 +89,19 @@ int main(int argc, char** argv) {
         double t0 = omp_get_wtime();
         auto out_s = forge::ops::matmul_transB_shared_input(t_s, w_s);
         double dt = omp_get_wtime() - t0;
-        if (dt < best_s) best_s = dt;
+        if (dt < best_s)
+            best_s = dt;
 
         t0 = omp_get_wtime();
         auto out_p = forge::ops::matmul_transB_batched_pairs(t_p, w_p);
         dt = omp_get_wtime() - t0;
-        if (dt < best_p) best_p = dt;
+        if (dt < best_p)
+            best_p = dt;
         volatile float sink = *(float*)out_s->data() + *(float*)out_p->data();
         (void)sink;
     }
 
-    printf("OMP_NUM_THREADS=%d  REAL shared_input=%8.3f ms  REAL batched_pairs=%8.3f ms\n",
-           nt, best_s * 1e3, best_p * 1e3);
+    printf("OMP_NUM_THREADS=%d  REAL shared_input=%8.3f ms  REAL batched_pairs=%8.3f ms\n", nt,
+           best_s * 1e3, best_p * 1e3);
     return 0;
 }

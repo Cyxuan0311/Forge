@@ -22,14 +22,14 @@
 // from read+write, because decode is a pure streaming read: the number to compare
 // against 161 GB/s is the read figure.
 
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <cmath>
-#include <vector>
-#include <algorithm>
 #include <functional>
-
-#include <cuda_runtime.h>
+#include <vector>
 
 namespace {
 
@@ -43,8 +43,8 @@ __global__ void stream_read_kernel(const float4* __restrict__ in, float4* __rest
     const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
     for (; i < n4; i += stride) {
         const float4 v = in[i];
-        out[i] = make_float4(v.x * 2.0f + 1.0f, v.y * 2.0f + 1.0f, v.z * 2.0f + 1.0f,
-                             v.w * 2.0f + 1.0f);
+        out[i] =
+            make_float4(v.x * 2.0f + 1.0f, v.y * 2.0f + 1.0f, v.z * 2.0f + 1.0f, v.w * 2.0f + 1.0f);
     }
 }
 
@@ -63,14 +63,16 @@ __global__ void read_only_kernel(const float4* __restrict__ in, float* __restric
         acc += v.x + v.y + v.z + v.w;
     }
     // one atomic per block, into a tiny sink
-    if (acc == 12345.678f) sink[0] = acc;  // never true; defeats dead-code removal
+    if (acc == 12345.678f)
+        sink[0] = acc;  // never true; defeats dead-code removal
 }
 
 // Device-to-device copy.
 __global__ void copy_kernel(const float4* __restrict__ in, float4* __restrict__ out, size_t n4) {
     size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
-    for (; i < n4; i += stride) out[i] = in[i];
+    for (; i < n4; i += stride)
+        out[i] = in[i];
 }
 
 struct Timing {
@@ -91,7 +93,8 @@ Timing time_it(F launch, size_t n4, int iters) {
         cudaEventSynchronize(t1);
         float ms = 0;
         cudaEventElapsedTime(&ms, t0, t1);
-        if (it > 0) best = std::min(best, static_cast<double>(ms));
+        if (it > 0)
+            best = std::min(best, static_cast<double>(ms));
     }
     cudaEventDestroy(t0);
     cudaEventDestroy(t1);
@@ -153,7 +156,8 @@ int main() {
             cudaEventSynchronize(t1);
             float ms = 0;
             cudaEventElapsedTime(&ms, t0, t1);
-            if (it > 0) best = std::min(best, static_cast<double>(ms));
+            if (it > 0)
+                best = std::min(best, static_cast<double>(ms));
         }
         cudaEventDestroy(t0);
         cudaEventDestroy(t1);
@@ -163,19 +167,19 @@ int main() {
     const double read_only_ms = time_launch(
         [&] {
             read_only_kernel<<<blocks, threads>>>(reinterpret_cast<const float4*>(d_in), d_sink,
-                                                 n4);
+                                                  n4);
         },
         7);
     const double copy_ms = time_launch(
         [&] {
-            copy_kernel<<<blocks, threads>>>(
-                reinterpret_cast<const float4*>(d_in), reinterpret_cast<float4*>(d_out), n4);
+            copy_kernel<<<blocks, threads>>>(reinterpret_cast<const float4*>(d_in),
+                                             reinterpret_cast<float4*>(d_out), n4);
         },
         7);
     const double rw_ms = time_launch(
         [&] {
-            stream_read_kernel<<<blocks, threads>>>(
-                reinterpret_cast<const float4*>(d_in), reinterpret_cast<float4*>(d_out), n4);
+            stream_read_kernel<<<blocks, threads>>>(reinterpret_cast<const float4*>(d_in),
+                                                    reinterpret_cast<float4*>(d_out), n4);
         },
         7);
 
@@ -190,8 +194,8 @@ int main() {
                 copy_gbps);
     std::printf("  %-28s %8.2f ms  %7.1f GB/s (r+w)\n", "stream read+write", rw_ms, rw_gbps);
 
-    const double gbps_theo = 2.0 * prop.memoryClockRate * 1000.0 *
-                             (prop.memoryBusWidth / 8.0) / 1e9;
+    const double gbps_theo =
+        2.0 * prop.memoryClockRate * 1000.0 * (prop.memoryBusWidth / 8.0) / 1e9;
     std::printf("\n  %-28s %7.1f GB/s  (%d-bit bus, %.0f MHz, DDR => 2x)\n", "theoretical peak",
                 gbps_theo, prop.memoryBusWidth, prop.memoryClockRate / 1000.0);
     std::printf("  %-28s %6.1f%%\n", "measured read / theoretical", 100.0 * read_gbps / gbps_theo);
@@ -205,8 +209,9 @@ int main() {
     // GB per token x tokens per second = GB/s. (The earlier form divided by the
     // token period in ms, which mixed ms and s and printed 0.)
     const double implied = kModelGB * kTokPerSec;
-    std::printf("  F16 decode implies:   %.0f GB/s  (%.1f GB @ %.1f tok/s, if all weights stream)\n",
-                implied, kModelGB, kTokPerSec);
+    std::printf(
+        "  F16 decode implies:   %.0f GB/s  (%.1f GB @ %.1f tok/s, if all weights stream)\n",
+        implied, kModelGB, kTokPerSec);
     std::printf("  measured read roof:  %.0f GB/s\n", read_gbps);
     if (implied <= read_gbps) {
         const double eff = 100.0 * implied / read_gbps;
@@ -218,8 +223,9 @@ int main() {
         }
     } else {
         const double readable = read_gbps / kTokPerSec;  // GB readable in one token period
-        std::printf("  => CONTRADICTION: decode implies %.0f GB/s but the card only reads %.0f GB/s.\n",
-                    implied, read_gbps);
+        std::printf(
+            "  => CONTRADICTION: decode implies %.0f GB/s but the card only reads %.0f GB/s.\n",
+            implied, read_gbps);
         std::printf("     So decode is NOT streaming all %.1f GB per token -- it reads at most\n",
                     kModelGB);
         std::printf("     ~%.1f GB. Either part of the model is not being read per token, or\n",

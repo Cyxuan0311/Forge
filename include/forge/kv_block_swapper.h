@@ -46,7 +46,7 @@ public:
     // them (it faults or silently returns garbage). PagedKVStorage knows which
     // side is device, so it says so.
     enum class CopyKind : int {
-        Host,  // plain std::memcpy (CPU backend, or a pinned staging copy)
+        Host,    // plain std::memcpy (CPU backend, or a pinned staging copy)
         Device,  // cudaMemcpy; the buffers are device pointers
     };
     bool offload(int layer, int page_id, const void* k_src, size_t k_bytes, const void* v_src,

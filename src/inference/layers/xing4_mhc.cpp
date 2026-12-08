@@ -6,13 +6,12 @@
 #include <limits>
 #include <vector>
 
+#include "cuda/cuda_xing4.h"
 #include "forge/inference/tensor_device_utils.h"
 #include "forge/logger.h"
 #include "forge/operator_matmul.h"
 #include "forge/operator_norm.h"
 #include "forge/perf_profiler.h"
-
-#include "cuda/cuda_xing4.h"
 
 namespace forge {
 
@@ -20,27 +19,33 @@ void MhcMixer::sinkhorn(float* c) const {
     auto norm_row = [&]() {  // each src row sums to 1
         for (int src = 0; src < kStreams; ++src) {
             float sum = eps_;
-            for (int dst = 0; dst < kStreams; ++dst) sum += c[src * kStreams + dst];
-            for (int dst = 0; dst < kStreams; ++dst) c[src * kStreams + dst] /= sum;
+            for (int dst = 0; dst < kStreams; ++dst)
+                sum += c[src * kStreams + dst];
+            for (int dst = 0; dst < kStreams; ++dst)
+                c[src * kStreams + dst] /= sum;
         }
     };
     auto norm_col = [&]() {  // each dst column sums to 1
         for (int dst = 0; dst < kStreams; ++dst) {
             float sum = eps_;
-            for (int src = 0; src < kStreams; ++src) sum += c[src * kStreams + dst];
-            for (int src = 0; src < kStreams; ++src) c[src * kStreams + dst] /= sum;
+            for (int src = 0; src < kStreams; ++src)
+                sum += c[src * kStreams + dst];
+            for (int src = 0; src < kStreams; ++src)
+                c[src * kStreams + dst] /= sum;
         }
     };
     for (int dst = 0; dst < kStreams; ++dst) {  // softmax over src
         float mx = -std::numeric_limits<float>::infinity();
-        for (int src = 0; src < kStreams; ++src) mx = std::max(mx, c[src * kStreams + dst]);
+        for (int src = 0; src < kStreams; ++src)
+            mx = std::max(mx, c[src * kStreams + dst]);
         float sum = 0.0f;
         for (int src = 0; src < kStreams; ++src) {
             const float e = std::exp(c[src * kStreams + dst] - mx);
             c[src * kStreams + dst] = e;
             sum += e;
         }
-        for (int src = 0; src < kStreams; ++src) c[src * kStreams + dst] /= sum;
+        for (int src = 0; src < kStreams; ++src)
+            c[src * kStreams + dst] /= sum;
     }
     norm_row();
     for (int i = 1; i < iters_; ++i) {
@@ -50,8 +55,8 @@ void MhcMixer::sinkhorn(float* c) const {
 }
 
 TensorPtr MhcMixer::pre(const TensorPtr& x4, const TensorPtr& fn, const TensorPtr& scale,
-                        const TensorPtr& base, TensorPtr& post, TensorPtr& comb,
-                        DeviceType dev, int layer_idx) {
+                        const TensorPtr& base, TensorPtr& post, TensorPtr& comb, DeviceType dev,
+                        int layer_idx) {
     PERF_SCOPE("layer/hc_pre");
     const int H = hidden_;
     const int nt = static_cast<int>(x4->shape()[0]);
@@ -68,14 +73,13 @@ TensorPtr MhcMixer::pre(const TensorPtr& x4, const TensorPtr& fn, const TensorPt
         return nullptr;
 
     post = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{nt, kStreams}, dev);
-    comb = std::make_shared<Tensor>(DataType::FP32,
-                                    std::vector<int64_t>{nt, kStreams * kStreams}, dev);
+    comb = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{nt, kStreams * kStreams},
+                                    dev);
     auto x_in = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{nt, H}, dev);
 
     if (dev == DeviceType::CUDA) {
 #ifdef USE_CUDA
-        cuda::xing4_hc_pre_launch(mixes, x4, scale, base, x_in, post, comb, nt, H, eps_,
-                                  iters_);
+        cuda::xing4_hc_pre_launch(mixes, x4, scale, base, x_in, post, comb, nt, H, eps_, iters_);
 #endif
     } else {
         const int mix_dim = kStreams * (2 + kStreams);
@@ -170,7 +174,8 @@ TensorPtr MhcMixer::mean(const TensorPtr& x4, DeviceType dev) {
             float* orow = od + static_cast<int64_t>(t) * H;
             for (int d = 0; d < H; ++d) {
                 float acc = 0.0f;
-                for (int ih = 0; ih < kStreams; ++ih) acc += xr[ih * H + d];
+                for (int ih = 0; ih < kStreams; ++ih)
+                    acc += xr[ih * H + d];
                 orow[d] = acc / static_cast<float>(kStreams);
             }
         }

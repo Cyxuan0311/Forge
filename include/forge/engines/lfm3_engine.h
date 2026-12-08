@@ -28,7 +28,8 @@ public:
 
 protected:
     TensorPtr forward_layer(const TensorPtr& hidden, const LayerExecutionContext& lctx) override;
-    TensorPtr apply_ffn(const TensorPtr& hidden_after_attn, const LayerExecutionContext& lctx) override;
+    TensorPtr apply_ffn(const TensorPtr& hidden_after_attn,
+                        const LayerExecutionContext& lctx) override;
     TensorPtr attention_cpu(const TensorPtr& normed, const LayerExecutionContext& lctx) override;
 #ifdef USE_CUDA
     TensorPtr attention_cuda(const TensorPtr& normed, const LayerExecutionContext& lctx) override;

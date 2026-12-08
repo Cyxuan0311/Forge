@@ -12,7 +12,9 @@ namespace forge {
 namespace cpu {
 
 // ---- cpuinfo (non-x86 stub) ----
-inline bool cached_has_avx512_vnni() { return false; }
+inline bool cached_has_avx512_vnni() {
+    return false;
+}
 
 // ---- elementwise kernels ----
 
@@ -46,8 +48,8 @@ inline void gelu_mul_f32_vec(const float* gate, const float* up, float* out, int
 
 // ---- norm kernel ----
 
-inline void rms_norm_row_f32(const float* x_row, const float* w_row, float* o_row,
-                             int cols, float eps) {
+inline void rms_norm_row_f32(const float* x_row, const float* w_row, float* o_row, int cols,
+                             float eps) {
     float sum_sq = 0.0f;
     for (int c = 0; c < cols; ++c) {
         float v = x_row[c];
@@ -67,8 +69,8 @@ inline void rms_norm_row_f32(const float* x_row, const float* w_row, float* o_ro
 
 // ---- attention kernels ----
 
-inline float hsum_f32(float v0, float v1, float v2, float v3,
-                      float v4, float v5, float v6, float v7) {
+inline float hsum_f32(float v0, float v1, float v2, float v3, float v4, float v5, float v6,
+                      float v7) {
     return v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7;
 }
 
@@ -109,7 +111,8 @@ inline void simd_gemm(float* C, const float* A, const float* B, int M, int K, in
         for (int kk = 0; kk < K; ++kk) {
             float av = a_row[kk];
             const float* b_row = B + (size_t)kk * N;
-            for (int n = 0; n < N; ++n) c_row[n] += av * b_row[n];
+            for (int n = 0; n < N; ++n)
+                c_row[n] += av * b_row[n];
         }
     }
 }
@@ -121,7 +124,10 @@ inline int softcap_and_argmax_f32(float* logits, int n, float cap) {
     float best_val = logits[0];
     for (int i = 0; i < n; ++i) {
         logits[i] = std::tanh(logits[i] / cap) * cap;
-        if (logits[i] > best_val) { best_val = logits[i]; best = i; }
+        if (logits[i] > best_val) {
+            best_val = logits[i];
+            best = i;
+        }
     }
     return best;
 }
@@ -130,7 +136,10 @@ inline int argmax_f32(const float* data, int n) {
     int best = 0;
     float best_val = data[0];
     for (int i = 1; i < n; ++i) {
-        if (data[i] > best_val) { best_val = data[i]; best = i; }
+        if (data[i] > best_val) {
+            best_val = data[i];
+            best = i;
+        }
     }
     return best;
 }
@@ -138,7 +147,8 @@ inline int argmax_f32(const float* data, int n) {
 inline float max_f32(const float* data, int n) {
     float max_val = data[0];
     for (int i = 1; i < n; ++i) {
-        if (data[i] > max_val) max_val = data[i];
+        if (data[i] > max_val)
+            max_val = data[i];
     }
     return max_val;
 }
@@ -147,7 +157,8 @@ inline float softcap_and_max_f32(float* data, int n, float cap) {
     float max_val = data[0];
     for (int i = 0; i < n; ++i) {
         data[i] = std::tanh(data[i] / cap) * cap;
-        if (data[i] > max_val) max_val = data[i];
+        if (data[i] > max_val)
+            max_val = data[i];
     }
     return max_val;
 }
@@ -169,9 +180,8 @@ inline void scale_normalize_f32(float* data, int n, float inv_sum) {
 
 // ---- kv kernels ----
 
-inline void expand_kv_heads_f32(const float* kv_data, float* out_data,
-                                int seq_len, int num_heads, int num_kv_heads,
-                                int head_dim) {
+inline void expand_kv_heads_f32(const float* kv_data, float* out_data, int seq_len, int num_heads,
+                                int num_kv_heads, int head_dim) {
     int kv_groups = num_heads / num_kv_heads;
     for (int s = 0; s < seq_len; ++s) {
         for (int h = 0; h < num_heads; ++h) {

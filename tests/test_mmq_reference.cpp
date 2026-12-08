@@ -56,8 +56,10 @@ uint16_t f32_to_f16(float f) {
     const uint32_t sign = (x >> 16) & 0x8000u;
     int32_t exp = static_cast<int32_t>((x >> 23) & 0xFFu) - 127 + 15;
     const uint32_t man = x & 0x7FFFFFu;
-    if (exp <= 0) return static_cast<uint16_t>(sign);
-    if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+    if (exp <= 0)
+        return static_cast<uint16_t>(sign);
+    if (exp >= 31)
+        return static_cast<uint16_t>(sign | 0x7C00u);
     return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (man >> 13));
 }
 
@@ -79,7 +81,8 @@ float urand(std::mt19937& g, float lo, float hi) {
 }
 
 void fill_random(uint8_t* p, size_t n, std::mt19937& g) {
-    for (size_t i = 0; i < n; ++i) p[i] = static_cast<uint8_t>(g() & 0xFF);
+    for (size_t i = 0; i < n; ++i)
+        p[i] = static_cast<uint8_t>(g() & 0xFF);
 }
 
 // FORGE_MMQ_ZERO_DMIN: kill the weight min term (and with it the whole
@@ -87,14 +90,14 @@ void fill_random(uint8_t* p, size_t n, std::mt19937& g) {
 // to the sum term or to the plain (d, qs) stream.
 const bool kZeroDMin = std::getenv("FORGE_MMQ_ZERO_DMIN") != nullptr;
 
-void gen_q4_k(uint8_t* p, std::mt19937& g) {          // 144 B: d dmin sc[12] qs[128]
+void gen_q4_k(uint8_t* p, std::mt19937& g) {  // 144 B: d dmin sc[12] qs[128]
     put_f16(p + 0, urand(g, kDMin, kDMax));
     put_f16(p + 2, kZeroDMin ? 0.0f : urand(g, kDminLo, kDminHi));
     fill_random(p + 4, 12, g);
     fill_random(p + 16, 128, g);
 }
 
-void gen_q5_k(uint8_t* p, std::mt19937& g) {          // 176 B: d dmin sc[12] qh[32] qs[128]
+void gen_q5_k(uint8_t* p, std::mt19937& g) {  // 176 B: d dmin sc[12] qh[32] qs[128]
     put_f16(p + 0, urand(g, kDMin, kDMax));
     put_f16(p + 2, kZeroDMin ? 0.0f : urand(g, kDminLo, kDminHi));
     fill_random(p + 4, 12, g);
@@ -102,7 +105,7 @@ void gen_q5_k(uint8_t* p, std::mt19937& g) {          // 176 B: d dmin sc[12] qh
     fill_random(p + 48, 128, g);
 }
 
-void gen_q6_k(uint8_t* p, std::mt19937& g) {          // 210 B: ql[128] qh[64] sc(i8)[16] d
+void gen_q6_k(uint8_t* p, std::mt19937& g) {  // 210 B: ql[128] qh[64] sc(i8)[16] d
     fill_random(p + 0, 128, g);
     fill_random(p + 128, 64, g);
     for (int i = 0; i < 16; ++i)
@@ -110,14 +113,14 @@ void gen_q6_k(uint8_t* p, std::mt19937& g) {          // 210 B: ql[128] qh[64] s
     put_f16(p + 208, urand(g, kDMin, kDMax));
 }
 
-void gen_q2_k(uint8_t* p, std::mt19937& g) {          // 84 B: sc[16] qs[64] d dmin
-    fill_random(p + 0, 16, g);                        // lo nibble=scale, hi=min
+void gen_q2_k(uint8_t* p, std::mt19937& g) {  // 84 B: sc[16] qs[64] d dmin
+    fill_random(p + 0, 16, g);                // lo nibble=scale, hi=min
     fill_random(p + 16, 64, g);
     put_f16(p + 80, urand(g, kDMin, kDMax));
     put_f16(p + 82, urand(g, kDminLo, kDminHi));
 }
 
-void gen_q3_k(uint8_t* p, std::mt19937& g) {          // 110 B: hmask[32] qs[64] sc[12] d
+void gen_q3_k(uint8_t* p, std::mt19937& g) {  // 110 B: hmask[32] qs[64] sc[12] d
     // Component-isolation switches for debugging the residual deviation:
     // FORGE_Q3K_ZERO_HMASK / FORGE_Q3K_CONST_SCALES / FORGE_Q3K_NIB1_QS
     const bool z_hm = std::getenv("FORGE_Q3K_ZERO_HMASK") != nullptr;
@@ -133,7 +136,8 @@ void gen_q3_k(uint8_t* p, std::mt19937& g) {          // 110 B: hmask[32] qs[64]
     }
     if (n_qs) {
         // only low nibble varies per byte position pattern 0..7
-        for (int i = 0; i < 64; ++i) p[32 + i] = static_cast<uint8_t>(i % 4);
+        for (int i = 0; i < 64; ++i)
+            p[32 + i] = static_cast<uint8_t>(i % 4);
     } else {
         fill_random(p + 32, 64, g);
     }
@@ -148,12 +152,12 @@ void gen_q3_k(uint8_t* p, std::mt19937& g) {          // 110 B: hmask[32] qs[64]
     put_f16(p + 108, urand(g, kDMin, kDMax));
 }
 
-void gen_q4_0(uint8_t* p, std::mt19937& g) {          // 18 B: d qs[16]
+void gen_q4_0(uint8_t* p, std::mt19937& g) {  // 18 B: d qs[16]
     put_f16(p + 0, urand(g, kDMin, kDMax));
     fill_random(p + 2, 16, g);
 }
 
-void gen_q8_0(uint8_t* p, std::mt19937& g) {          // 34 B: d qs(int8)[32]
+void gen_q8_0(uint8_t* p, std::mt19937& g) {  // 34 B: d qs(int8)[32]
     put_f16(p + 0, urand(g, kDMin, kDMax));
     fill_random(p + 2, 32, g);  // read back as signed int8 by dequantizer and kernel
 }
@@ -191,11 +195,11 @@ static void launch_tc_q5_k(const float* a, const void* w, float* o, int M, int K
 struct DtypeSpec {
     const char* name;
     int block_bytes;
-    int block_elems;   // elements per quant super-block
+    int block_elems;  // elements per quant super-block
     void (*gen)(uint8_t*, std::mt19937&);
-    void (*dequant_row)(const uint8_t*, float*, int, int);   // forge::ops golden
-    MmqFn launch;                                            // forge::cuda kernel
-    double tol;          // normalized (over global_max) tolerance
+    void (*dequant_row)(const uint8_t*, float*, int, int);  // forge::ops golden
+    MmqFn launch;                                           // forge::cuda kernel
+    double tol;  // normalized (over global_max) tolerance
 };
 
 const DtypeSpec kSpecs[] = {
@@ -209,8 +213,7 @@ const DtypeSpec kSpecs[] = {
      0.05},
     {"Q3_K", 110, 256, gen_q3_k, forge::ops::dequantize_q3_k_row, forge::cuda::launch_mmq_q3_k,
      0.05},
-    {"Q4_0", 18, 32, gen_q4_0, forge::ops::dequantize_q4_0_row, forge::cuda::launch_mmq_q4_0,
-     0.05},
+    {"Q4_0", 18, 32, gen_q4_0, forge::ops::dequantize_q4_0_row, forge::cuda::launch_mmq_q4_0, 0.05},
 };
 
 // Phase 3/5 Tensor Core path (dequant-to-FP16 + cuBLAS FP16 GEMM, FP32
@@ -229,14 +232,13 @@ const DtypeSpec kTcSpecs[] = {
 
 // ---- helpers ----------------------------------------------------------------
 
-#define CUDA_CHECK(call)                                                       \
-    do {                                                                       \
-        cudaError_t e_ = (call);                                               \
-        if (e_ != cudaSuccess) {                                               \
-            std::printf("CUDA error %s at %s:%d\n", cudaGetErrorString(e_),    \
-                        __FILE__, __LINE__);                                   \
-            return false;                                                      \
-        }                                                                      \
+#define CUDA_CHECK(call)                                                                         \
+    do {                                                                                         \
+        cudaError_t e_ = (call);                                                                 \
+        if (e_ != cudaSuccess) {                                                                 \
+            std::printf("CUDA error %s at %s:%d\n", cudaGetErrorString(e_), __FILE__, __LINE__); \
+            return false;                                                                        \
+        }                                                                                        \
     } while (0)
 
 struct DeviceBuffers {
@@ -254,8 +256,8 @@ struct DeviceBuffers {
 
 // Runs one (dtype, M, K, N) case. Returns pass/fail; reports worst normalized
 // deviation and determinism through the out-params.
-bool run_case(const DtypeSpec& spec, int M, int K, int N, std::mt19937& rng,
-              Golden golden, double* worst_rel, bool* deterministic, std::string* err) {
+bool run_case(const DtypeSpec& spec, int M, int K, int N, std::mt19937& rng, Golden golden,
+              double* worst_rel, bool* deterministic, std::string* err) {
     // The per-weight FP16 dequant cache keys on the raw device pointer with no
     // content validation. run_case hands freshly-randomized weights to
     // cudaMalloc'd buffers that the CUDA allocator frequently recycles at the
@@ -324,10 +326,12 @@ bool run_case(const DtypeSpec& spec, int M, int K, int N, std::mt19937& rng,
             // q*d product are exact in fp32 (power-of-two denominator), so the
             // GPU and CPU must agree bit-for-bit -- any residual is structural.
             std::uniform_int_distribution<int> idist(-127, 127);
-            for (auto& v : a) v = static_cast<float>(idist(rng)) / 256.0f;
+            for (auto& v : a)
+                v = static_cast<float>(idist(rng)) / 256.0f;
         } else {
             std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
-            for (auto& v : a) v = dist(rng);
+            for (auto& v : a)
+                v = dist(rng);
         }
     }
 
@@ -347,7 +351,8 @@ bool run_case(const DtypeSpec& spec, int M, int K, int N, std::mt19937& rng,
             }
         }
     } else {
-        for (size_t i = 0; i < a.size(); ++i) a_eff[i] = static_cast<double>(a[i]);
+        for (size_t i = 0; i < a.size(); ++i)
+            a_eff[i] = static_cast<double>(a[i]);
     }
 
     // Golden: CPU dequant + double-precision GEMM --------------------------
@@ -356,7 +361,8 @@ bool run_case(const DtypeSpec& spec, int M, int K, int N, std::mt19937& rng,
         std::vector<float> row(K);
         spec.dequant_row(w_q.data() + static_cast<size_t>(n) * row_bytes, row.data(), K,
                          /*row=*/0);
-        for (int k = 0; k < K; ++k) w_f32[static_cast<size_t>(n) * K + k] = row[k];
+        for (int k = 0; k < K; ++k)
+            w_f32[static_cast<size_t>(n) * K + k] = row[k];
     }
     double global_max = 0.0;
     std::vector<double> gold(static_cast<size_t>(M) * N, 0.0);
@@ -364,7 +370,8 @@ bool run_case(const DtypeSpec& spec, int M, int K, int N, std::mt19937& rng,
         for (int n = 0; n < N; ++n) {
             double acc = 0.0;
             const double* wr = &w_f32[static_cast<size_t>(n) * K];
-            for (int k = 0; k < K; ++k) acc += a_eff[static_cast<size_t>(m) * K + k] * wr[k];
+            for (int k = 0; k < K; ++k)
+                acc += a_eff[static_cast<size_t>(m) * K + k] * wr[k];
             gold[static_cast<size_t>(m) * N + n] = acc;
             global_max = std::max(global_max, std::fabs(acc));
         }
@@ -391,14 +398,13 @@ bool run_case(const DtypeSpec& spec, int M, int K, int N, std::mt19937& rng,
     CUDA_CHECK(cudaDeviceSynchronize());
 
     std::vector<float> out(static_cast<size_t>(M) * N);
-    CUDA_CHECK(cudaMemcpy(out.data(), bufs.d_out, out.size() * sizeof(float),
-                          cudaMemcpyDeviceToHost));
+    CUDA_CHECK(
+        cudaMemcpy(out.data(), bufs.d_out, out.size() * sizeof(float), cudaMemcpyDeviceToHost));
     std::vector<float> out2(out.size());
-    CUDA_CHECK(cudaMemcpy(out2.data(), bufs.d_out2, out2.size() * sizeof(float),
-                          cudaMemcpyDeviceToHost));
+    CUDA_CHECK(
+        cudaMemcpy(out2.data(), bufs.d_out2, out2.size() * sizeof(float), cudaMemcpyDeviceToHost));
 
-    *deterministic =
-        std::memcmp(out.data(), out2.data(), out.size() * sizeof(float)) == 0;
+    *deterministic = std::memcmp(out.data(), out2.data(), out.size() * sizeof(float)) == 0;
 
     if (probe_sum) {
         double worst = 0.0;
@@ -407,7 +413,8 @@ bool run_case(const DtypeSpec& spec, int M, int K, int N, std::mt19937& rng,
             for (int n = 0; n < N; ++n) {
                 const double d = std::fabs(static_cast<double>(out[(size_t)m * N + n]) -
                                            gold[(size_t)m * N + n]);
-                if (d > 1e-12) ++ndiff;
+                if (d > 1e-12)
+                    ++ndiff;
                 if (d > worst) {
                     worst = d;
                     mw = m;
@@ -416,14 +423,15 @@ bool run_case(const DtypeSpec& spec, int M, int K, int N, std::mt19937& rng,
             }
         int nrun = 0;
         for (size_t i = 0; i < out.size(); ++i)
-            if (out[i] != out2[i]) ++nrun;
-        std::printf("    probe s-stream M=%d K=%d N=%d: %d/%d groups differ, max |diff| %.3e"
-                    " (m=%d grp=%d) run-to-run diffs %d\n",
-                    M, K, N, ndiff, M * N, worst, mw, nw, nrun);
+            if (out[i] != out2[i])
+                ++nrun;
+        std::printf(
+            "    probe s-stream M=%d K=%d N=%d: %d/%d groups differ, max |diff| %.3e"
+            " (m=%d grp=%d) run-to-run diffs %d\n",
+            M, K, N, ndiff, M * N, worst, mw, nw, nrun);
         if (mw >= 0)
             std::printf("      gpu %14.7f  cpu %14.7f\n",
-                        static_cast<double>(out[(size_t)mw * N + nw]),
-                        gold[(size_t)mw * N + nw]);
+                        static_cast<double>(out[(size_t)mw * N + nw]), gold[(size_t)mw * N + nw]);
         // Per-256-block aggregation for the worst row: is a wrong `s`
         // block-local (K-stream / block indexing) or scattered (quant rounding)?
         if (ndiff > 0 && mw >= 0 && K % 32 == 0) {
@@ -434,7 +442,8 @@ bool run_case(const DtypeSpec& spec, int M, int K, int N, std::mt19937& rng,
                 double bd = 0.0;
                 for (int g = 0; g < gpb; ++g) {
                     const int n = b * gpb + g;
-                    if (n >= N) break;
+                    if (n >= N)
+                        break;
                     bd = std::max(bd, std::fabs(static_cast<double>(out[(size_t)mw * N + n]) -
                                                 gold[(size_t)mw * N + n]));
                 }
@@ -454,7 +463,8 @@ bool run_case(const DtypeSpec& spec, int M, int K, int N, std::mt19937& rng,
             for (int b = 0; b < nbk; ++b)
                 for (int g = 0; g < 8; ++g) {
                     const int n = b * 8 + g;
-                    if (n >= N) break;
+                    if (n >= N)
+                        break;
                     const double d = std::fabs(static_cast<double>(out[(size_t)mw * N + n]) -
                                                gold[(size_t)mw * N + n]);
                     if (d > wbd) {
@@ -481,7 +491,8 @@ bool run_case(const DtypeSpec& spec, int M, int K, int N, std::mt19937& rng,
                 double bestr = 0.0;
                 for (int g = 0; g < 8; ++g) {
                     const int n = wb * 8 + g;
-                    if (n >= N) break;
+                    if (n >= N)
+                        break;
                     const int qs = rq[wb].bsums[2 * g] + rq[wb].bsums[2 * g + 1];
                     if (qs != 0) {
                         const double r = std::fabs((out[(size_t)mw * N + n] / qs) / rq[wb].d - 1.0);
@@ -514,11 +525,12 @@ bool run_case(const DtypeSpec& spec, int M, int K, int N, std::mt19937& rng,
             }
             for (int g = 0; g < 8; ++g) {
                 const int n = wb * 8 + g;
-                if (n >= N) break;
+                if (n >= N)
+                    break;
                 const int qs = rq[wb].bsums[2 * g] + rq[wb].bsums[2 * g + 1];
                 const double sg = out[(size_t)mw * N + n];
-                std::printf("        g%d qsum %6d  s_gpu %12.7f  d_implied %+.9f  ratio %+.7f\n",
-                            g, qs, sg, qs != 0 ? sg / qs : 0.0,
+                std::printf("        g%d qsum %6d  s_gpu %12.7f  d_implied %+.9f  ratio %+.7f\n", g,
+                            qs, sg, qs != 0 ? sg / qs : 0.0,
                             (qs != 0 && rq[wb].d != 0.0f) ? (sg / qs) / rq[wb].d : 0.0);
             }
         }
@@ -531,11 +543,11 @@ bool run_case(const DtypeSpec& spec, int M, int K, int N, std::mt19937& rng,
             forge::cpu::quantize_row_q8_K(&a[static_cast<size_t>(m) * K], pq.data(), K);
             std::printf("      row %d cpu d=%.9f\n", m, static_cast<double>(pq[0].d));
             for (int g = 0; g < 8 && g < N; ++g) {
-                const double s_cpu = static_cast<double>(pq[0].d) *
-                                     (pq[0].bsums[2 * g] + pq[0].bsums[2 * g + 1]);
+                const double s_cpu =
+                    static_cast<double>(pq[0].d) * (pq[0].bsums[2 * g] + pq[0].bsums[2 * g + 1]);
                 const double s_gpu = out[(size_t)m * N + g];
-                std::printf("        grp%-2d gpu %12.7f cpu %12.7f ratio %+.6f  qsum cpu %6d\n",
-                            g, s_gpu, s_cpu, s_cpu != 0.0 ? s_gpu / s_cpu : 0.0,
+                std::printf("        grp%-2d gpu %12.7f cpu %12.7f ratio %+.6f  qsum cpu %6d\n", g,
+                            s_gpu, s_cpu, s_cpu != 0.0 ? s_gpu / s_cpu : 0.0,
                             (int)(pq[0].bsums[2 * g] + pq[0].bsums[2 * g + 1]));
             }
         }
@@ -593,13 +605,15 @@ bool run_case(const DtypeSpec& spec, int M, int K, int N, std::mt19937& rng,
             auto count_above = [&](const std::vector<double>& v, double t) {
                 int c = 0;
                 for (double x : v)
-                    if (x > t) ++c;
+                    if (x > t)
+                        ++c;
                 return c;
             };
             const double t = 0.1 * *worst_rel;
             int mw = 0;
             for (int m = 1; m < M; ++m)
-                if (row_worst[m] > row_worst[mw]) mw = m;
+                if (row_worst[m] > row_worst[mw])
+                    mw = m;
             std::printf("    diag rows>10%%: %d/%d  cols>10%%: %d/%d  worst row m=%d\n",
                         count_above(row_worst, t), M, count_above(col_worst, t), N, mw);
 
@@ -621,9 +635,10 @@ bool run_case(const DtypeSpec& spec, int M, int K, int N, std::mt19937& rng,
                     const double d2 = out[(size_t)mw * N + n] - alpha * gold[(size_t)mw * N + n];
                     res2 += d2 * d2;
                 }
-                std::printf("    diag row %d: best-fit alpha=%.9f  residual=%.3e  "
-                            "|gold|=%.3e |out|=%.3e\n",
-                            mw, alpha, std::sqrt(res2 / s_gg), std::sqrt(s_gg), std::sqrt(s_oo));
+                std::printf(
+                    "    diag row %d: best-fit alpha=%.9f  residual=%.3e  "
+                    "|gold|=%.3e |out|=%.3e\n",
+                    mw, alpha, std::sqrt(res2 / s_gg), std::sqrt(s_gg), std::sqrt(s_oo));
             }
 
             float* d_ap = nullptr;
@@ -651,7 +666,8 @@ bool run_case(const DtypeSpec& spec, int M, int K, int N, std::mt19937& rng,
                                 acc += a_eff[(size_t)m * K + k] * w_f32[(size_t)n * K + k];
                             gmax_p = std::max(gmax_p, std::fabs(acc));
                             worst_p = std::max(
-                                worst_p, std::fabs(static_cast<double>(o_p[(size_t)m * N + n]) - acc));
+                                worst_p,
+                                std::fabs(static_cast<double>(o_p[(size_t)m * N + n]) - acc));
                         }
                     std::printf("    prefix K=%-5d rel %.3e\n", Kp,
                                 worst_p / (gmax_p > 0 ? gmax_p : 1.0));
@@ -682,8 +698,7 @@ int main() {
         int M, K, N;
     };
     const Shape shapes[] = {
-        {2, 256, 64},    {6, 256, 512},    {17, 256, 64},
-        {33, 3584, 512}, {64, 3584, 64},
+        {2, 256, 64}, {6, 256, 512}, {17, 256, 64}, {33, 3584, 512}, {64, 3584, 64},
     };
     // Default sweep; FORGE_MMQ_SHAPE="M,K,N" narrows it to one shape for
     // bisecting a defect (M/K/N independence checks).
@@ -701,7 +716,8 @@ int main() {
 
     int checks = 0, failures = 0;
     unsigned seed = 20260825;
-    if (const char* s = std::getenv("FORGE_MMQ_SEED")) seed = static_cast<unsigned>(std::atoi(s));
+    if (const char* s = std::getenv("FORGE_MMQ_SEED"))
+        seed = static_cast<unsigned>(std::atoi(s));
     std::mt19937 rng(seed);
 
     // MMQ (dp4a) suite, then the Phase 3 TensorCore suite (dequant-to-FP16 +
@@ -723,8 +739,8 @@ int main() {
                 if (!ok) {
                     ++failures;
                     ++dtype_fails;
-                    std::printf("FAIL %s %-7s M=%-3d K=%-5d N=%-4d : %s\n", label, spec.name,
-                                sh.M, sh.K, sh.N, err.c_str());
+                    std::printf("FAIL %s %-7s M=%-3d K=%-5d N=%-4d : %s\n", label, spec.name, sh.M,
+                                sh.K, sh.N, err.c_str());
                 }
             }
             std::printf("%s %-7s %s (%zu/%zu cases, worst rel %.3e)\n", label, spec.name,

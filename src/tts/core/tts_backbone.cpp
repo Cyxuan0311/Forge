@@ -30,10 +30,13 @@ namespace {
 
 size_t dtype_elem_size(DataType dt) {
     switch (dt) {
-    case DataType::FP32: return 4;
+    case DataType::FP32:
+        return 4;
     case DataType::BF16:
-    case DataType::FP16: return 2;
-    default: return 0;
+    case DataType::FP16:
+        return 2;
+    default:
+        return 0;
     }
 }
 
@@ -83,7 +86,8 @@ void convert_row_fp32(const void* src, DataType dt, int n, float* dst) {
 // arrive as. Safe to call multiple times (and from multiple families).
 void ensure_model_loaders() {
     static bool done = false;
-    if (done) return;
+    if (done)
+        return;
     auto& reg = ModelLoaderRegistry::instance();
     if (reg.supported_formats().empty()) {
         reg.register_loader("ninf",
@@ -102,10 +106,12 @@ float* pinned_row_buffer(int n) {
     static float* buf = nullptr;
     static int cap = 0;
     if (cap < n) {
-        if (buf) cudaFreeHost(buf);
+        if (buf)
+            cudaFreeHost(buf);
         buf = nullptr;
         cap = 0;
-        if (cudaMallocHost((void**)&buf, (size_t)n * sizeof(float)) == cudaSuccess) cap = n;
+        if (cudaMallocHost((void**)&buf, (size_t)n * sizeof(float)) == cudaSuccess)
+            cap = n;
     }
     return buf;
 }
@@ -147,17 +153,30 @@ TtsBackbone::~TtsBackbone() = default;
 TtsBackbone::TtsBackbone(TtsBackbone&&) noexcept = default;
 TtsBackbone& TtsBackbone::operator=(TtsBackbone&&) noexcept = default;
 
-bool TtsBackbone::loaded() const { return impl_->loaded; }
-Model& TtsBackbone::model() { return impl_->model; }
-Tokenizer& TtsBackbone::tokenizer() { return impl_->tokenizer; }
-InferenceContext& TtsBackbone::context() { return *impl_->ctx; }
-int TtsBackbone::vocab() const { return impl_->vocab; }
-int TtsBackbone::hidden() const { return impl_->hidden; }
+bool TtsBackbone::loaded() const {
+    return impl_->loaded;
+}
+Model& TtsBackbone::model() {
+    return impl_->model;
+}
+Tokenizer& TtsBackbone::tokenizer() {
+    return impl_->tokenizer;
+}
+InferenceContext& TtsBackbone::context() {
+    return *impl_->ctx;
+}
+int TtsBackbone::vocab() const {
+    return impl_->vocab;
+}
+int TtsBackbone::hidden() const {
+    return impl_->hidden;
+}
 
 bool TtsBackbone::load(const std::string& model_path, const BackboneLoadOptions& opt,
                        std::string* err) {
     auto fail = [&](const std::string& m) {
-        if (err) *err = m;
+        if (err)
+            *err = m;
         LOG_ERROR(m);
         return false;
     };
@@ -174,8 +193,8 @@ bool TtsBackbone::load(const std::string& model_path, const BackboneLoadOptions&
         return fail("tts backbone: failed to load " + model_path);
     }
     const auto& mcfg = impl_->model.config();
-    LOG_INFO("tts backbone: arch=" + mcfg.arch_type + " layers=" +
-             std::to_string(mcfg.num_layers) + " hidden=" + std::to_string(mcfg.hidden_dim) +
+    LOG_INFO("tts backbone: arch=" + mcfg.arch_type + " layers=" + std::to_string(mcfg.num_layers) +
+             " hidden=" + std::to_string(mcfg.hidden_dim) +
              " vocab=" + std::to_string(mcfg.vocab_size));
 
     impl_->ctx = std::make_unique<InferenceContext>(impl_->model);
@@ -229,21 +248,24 @@ bool TtsBackbone::load(const std::string& model_path, const BackboneLoadOptions&
 
 bool TtsBackbone::forward_ids(const std::vector<int32_t>& ids, int64_t start_pos,
                               std::vector<float>* logits, std::string* err) {
-    auto in = std::make_shared<Tensor>(DataType::INT32,
-                                       std::vector<int64_t>{(int64_t)ids.size()}, DeviceType::CPU);
+    auto in = std::make_shared<Tensor>(DataType::INT32, std::vector<int64_t>{(int64_t)ids.size()},
+                                       DeviceType::CPU);
     memcpy(in->data(), ids.data(), ids.size() * sizeof(int32_t));
-    if (impl_->ctx->device() == DeviceType::CUDA) in->to_device(DeviceType::CUDA);
+    if (impl_->ctx->device() == DeviceType::CUDA)
+        in->to_device(DeviceType::CUDA);
 
     ForwardRequest req = ForwardRequest::from_ids(in, start_pos);
     req.return_all_logits = false;
     TensorPtr out = impl_->ctx->engine()->forward_request(req);
     if (!out) {
-        if (err) *err = "tts backbone: forward returned null logits";
+        if (err)
+            *err = "tts backbone: forward returned null logits";
         return false;
     }
     logits->resize((size_t)out->shape().back());
     if (!copy_last_row(out, (int)logits->size(), logits->data())) {
-        if (err) *err = "tts backbone: failed to read the logits row";
+        if (err)
+            *err = "tts backbone: failed to read the logits row";
         return false;
     }
     return true;
@@ -253,44 +275,51 @@ bool TtsBackbone::forward_embeddings(const float* rows, int n_rows, int64_t star
                                      std::vector<float>* logits, std::vector<float>* hidden_out,
                                      std::string* err) {
     auto emb = std::make_shared<Tensor>(Tensor::from_buffer(
-        (void*)rows, DataType::FP32, std::vector<int64_t>{n_rows, impl_->hidden},
-        DeviceType::CPU, /*own=*/false));
+        (void*)rows, DataType::FP32, std::vector<int64_t>{n_rows, impl_->hidden}, DeviceType::CPU,
+        /*own=*/false));
     ForwardRequest req = ForwardRequest::from_embedding(emb, n_rows, start_pos);
     req.return_all_logits = false;
 
     TensorPtr out = impl_->ctx->engine()->forward_request(req);
     if (!out) {
-        if (err) *err = "tts backbone: forward returned null logits";
+        if (err)
+            *err = "tts backbone: forward returned null logits";
         return false;
     }
     if (logits) {
         logits->resize((size_t)out->shape().back());
         if (!copy_last_row(out, (int)logits->size(), logits->data())) {
-            if (err) *err = "tts backbone: failed to read the logits row";
+            if (err)
+                *err = "tts backbone: failed to read the logits row";
             return false;
         }
     }
     if (hidden_out) {
         TensorPtr hid = impl_->ctx->engine()->take_last_hidden();
         if (!hid) {
-            if (err) *err = "tts backbone: engine did not expose the last hidden state";
+            if (err)
+                *err = "tts backbone: engine did not expose the last hidden state";
             return false;
         }
         hidden_out->resize((size_t)impl_->hidden);
         if (!copy_last_row(hid, impl_->hidden, hidden_out->data())) {
-            if (err) *err = "tts backbone: failed to read the hidden row";
+            if (err)
+                *err = "tts backbone: failed to read the hidden row";
             return false;
         }
     }
     return true;
 }
 
-void TtsBackbone::reset() { impl_->ctx->reset(); }
+void TtsBackbone::reset() {
+    impl_->ctx->reset();
+}
 
 bool TtsBackbone::read_row(const TensorPtr& table, int64_t row, int n, float* dst) {
     if (table->device() == DeviceType::CPU) {
         const size_t es = dtype_elem_size(table->dtype());
-        if (es == 0) return false;
+        if (es == 0)
+            return false;
         const int64_t stride = table->strides().empty() ? n : table->strides()[0];
         const char* base = (const char*)table->data() + (size_t)row * (size_t)stride * es;
         convert_row_fp32(base, table->dtype(), n, dst);
@@ -301,8 +330,8 @@ bool TtsBackbone::read_row(const TensorPtr& table, int64_t row, int n, float* ds
         float* staging = pinned_row_buffer(n);
         if (staging) {
             auto view = table->slice(0, row, row + 1);
-            cudaMemcpyAsync(staging, view.data(), (size_t)n * sizeof(float),
-                            cudaMemcpyDeviceToHost, 0);
+            cudaMemcpyAsync(staging, view.data(), (size_t)n * sizeof(float), cudaMemcpyDeviceToHost,
+                            0);
             cudaStreamSynchronize(0);
             memcpy(dst, staging, (size_t)n * sizeof(float));
             return true;

@@ -18,24 +18,24 @@
 
 #include "forge/agent/agent_pipeline.h"
 #include "forge/agent/tool_dialect.h"
-#include "forge/batch_fallback.h"
-#include "forge/chat_tools_tail.h"
 #include "forge/agent/tool_registry.h"
-#include "forge/batch_request_lifecycle.h"
 #include "forge/arch_registry.h"
+#include "forge/batch_fallback.h"
+#include "forge/batch_request_lifecycle.h"
+#include "forge/chat_tools_tail.h"
 #include "forge/engines/transformer_engine.h"
 #include "forge/gguf_model.h"
 #include "forge/kv_memory.h"
 #include "forge/logger.h"
 #include "forge/model_loader.h"
 #include "forge/ninf_model.h"
+#include "forge/operator_embedding.h"
 #include "forge/perf_profiler.h"
 #include "forge/prefix_cache.h"
+#include "forge/tensor.h"
 #include "forge/threads.h"
 #include "forge/vision_encoder.h"
 #include "forge/vision_registry.h"
-#include "forge/operator_embedding.h"
-#include "forge/tensor.h"
 #include "forge/weight_store.h"
 #include "server.h"
 
@@ -51,16 +51,18 @@ namespace {
 // Decode a PNG/JPEG/BMP/TGA/GIF (stb_image) into interleaved RGB float
 // [w*h*3], values 0..255 -- the exact layout the vision encoder's preprocess
 // expects (matching the CLI's PPM path).
-bool decode_image_rgb(const std::vector<uint8_t>& bytes, int& w, int& h,
-                      std::vector<float>& rgb) {
-    if (bytes.empty()) return false;
+bool decode_image_rgb(const std::vector<uint8_t>& bytes, int& w, int& h, std::vector<float>& rgb) {
+    if (bytes.empty())
+        return false;
     int ch = 0;
-    stbi_uc* px = stbi_load_from_memory(bytes.data(), static_cast<int>(bytes.size()),
-                                        &w, &h, &ch, 3);
-    if (!px) return false;
+    stbi_uc* px =
+        stbi_load_from_memory(bytes.data(), static_cast<int>(bytes.size()), &w, &h, &ch, 3);
+    if (!px)
+        return false;
     const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h) * 3u;
     rgb.resize(n);
-    for (size_t i = 0; i < n; ++i) rgb[i] = static_cast<float>(px[i]);
+    for (size_t i = 0; i < n; ++i)
+        rgb[i] = static_cast<float>(px[i]);
     stbi_image_free(px);
     return true;
 }
@@ -461,13 +463,15 @@ bool ServerState::load(const ServerOptions& opt, std::string& error) {
         if (paged && prefix_ok && !tiered) {
             start_batch_driver();
         } else if (tiered) {
-            LOG_WARN("[batch] FORGE_SERVER_BATCH=1 ignored: --kvmem tiered KV is "
-                     "mutually exclusive with continuous batching by design "
-                     "(single-conversation working set); requests run on the serial "
-                     "path. Drop --kvmem to enable concurrent batching.");
+            LOG_WARN(
+                "[batch] FORGE_SERVER_BATCH=1 ignored: --kvmem tiered KV is "
+                "mutually exclusive with continuous batching by design "
+                "(single-conversation working set); requests run on the serial "
+                "path. Drop --kvmem to enable concurrent batching.");
         } else if (!prefix_ok) {
-            LOG_WARN("[batch] FORGE_SERVER_BATCH=1 ignored: a prefix-cache-capable "
-                     "engine is required");
+            LOG_WARN(
+                "[batch] FORGE_SERVER_BATCH=1 ignored: a prefix-cache-capable "
+                "engine is required");
         } else {
             LOG_WARN("[batch] FORGE_SERVER_BATCH=1 ignored: paged KV is required");
         }
@@ -510,8 +514,7 @@ void ServerState::start_batch_driver() {
     // B.2: hand the scheduler our single radix tree. Both paths share one
     // KVStorage and one tree, so a serial request's cached prefix is reusable
     // by a batched request (and vice versa).
-    batch_scheduler_ =
-        std::make_unique<RequestScheduler>(*model_, *ctx_, max_seqs, &prefix_cache_);
+    batch_scheduler_ = std::make_unique<RequestScheduler>(*model_, *ctx_, max_seqs, &prefix_cache_);
     batch_enabled_ = true;
     batch_running_.store(true, std::memory_order_relaxed);
     batch_thread_ = std::thread([this] { batch_driver_loop(); });
@@ -559,8 +562,7 @@ void ServerState::batch_driver_loop() {
                     }
                     if (!br) {
                         LOG_WARN("[batch] finished request has no BatchRequest entry rid=" +
-                                 std::to_string(done.request_id) +
-                                 " reason=" + done.finish_reason +
+                                 std::to_string(done.request_id) + " reason=" + done.finish_reason +
                                  " (completion notification dropped)");
                         continue;
                     }
@@ -601,8 +603,7 @@ BatchSupportResult ServerState::batch_request_supported(const ChatCompletionRequ
     // reset_session serial; R5's per-request PerfProfiler sharding is now read
     // by chat_completion_batched() too. See batch_fallback.h.
     BatchSupportFlags f;
-    f.scheduler_ready = static_cast<bool>(batch_scheduler_) && ctx_ &&
-                        ctx_->engine() != nullptr;
+    f.scheduler_ready = static_cast<bool>(batch_scheduler_) && ctx_ && ctx_->engine() != nullptr;
     // Contiguous KV has a single sequence slot: two concurrent requests would
     // overwrite each other's rows (documented as R10).
     f.kv_paged = ctx_ && ctx_->params().kv_storage_mode == KVStorageMode::Paged;
@@ -638,8 +639,7 @@ BatchSupportResult ServerState::batch_request_supported(const ChatCompletionRequ
 }
 
 ChatCompletionResult ServerState::chat_completion_batched(
-    const ChatCompletionRequest& req,
-    const std::function<bool(const std::string& delta)>& on_token,
+    const ChatCompletionRequest& req, const std::function<bool(const std::string& delta)>& on_token,
     const std::function<bool(const std::string& reasoning_delta)>& on_reasoning,
     MetricsRegistry::RequestScope* scope) {
     using Clock = std::chrono::steady_clock;
@@ -701,8 +701,7 @@ ChatCompletionResult ServerState::chat_completion_batched(
                 if (!reply.content.empty() || !reply.tool_calls.empty())
                     history.push_back(std::move(reply));
             }
-            history.insert(history.end(), req.delta_messages.begin(),
-                           req.delta_messages.end());
+            history.insert(history.end(), req.delta_messages.begin(), req.delta_messages.end());
             it->second.messages = history;
         } else {
             history = req.messages;
@@ -715,8 +714,7 @@ ChatCompletionResult ServerState::chat_completion_batched(
         // template's `tools` variable), or the configured dialect splices a
         // text protocol block into the system message. Without this the model
         // never sees the catalogue and could not emit a call.
-        if (agent_cfg_.native_template_tools && !req.tools.empty() &&
-            req.tool_choice != "none") {
+        if (agent_cfg_.native_template_tools && !req.tools.empty() && req.tool_choice != "none") {
             nlohmann::json arr = nlohmann::json::array();
             for (const auto& t : req.tools) {
                 nlohmann::json params = nlohmann::json::parse(t.parameters_json, nullptr, false);
@@ -771,7 +769,8 @@ ChatCompletionResult ServerState::chat_completion_batched(
     {
         std::vector<std::vector<uint8_t>> all_images;
         for (const auto& m : assembled_history)
-            for (const auto& im : m.images) all_images.push_back(im);
+            for (const auto& im : m.images)
+                all_images.push_back(im);
         if (vision_ && !all_images.empty())
             mm_embeddings = build_mm_embeddings(prompt_ids, all_images);
     }
@@ -876,8 +875,7 @@ ChatCompletionResult ServerState::chat_completion_batched(
                 std::string reasoning_delta;
                 std::string visible =
                     pipeline.process_delta(delta, on_reasoning ? &reasoning_delta : nullptr);
-                if (on_reasoning && !reasoning_delta.empty() &&
-                    !on_reasoning(reasoning_delta)) {
+                if (on_reasoning && !reasoning_delta.empty() && !on_reasoning(reasoning_delta)) {
                     disconnected = true;
                     br->abort_flag.store(true, std::memory_order_relaxed);
                 }
@@ -921,7 +919,7 @@ ChatCompletionResult ServerState::chat_completion_batched(
     out.text = result.text;
     {
         const char* const kTurnEnds[] = {"<|im_end|>", "<|im_start|>", "</s>", "<|end|>",
-                                        "<|eot_id|>"};
+                                         "<|eot_id|>"};
         std::vector<std::string> turn_ends(std::begin(kTurnEnds), std::end(kTurnEnds));
         std::string eos_lit, bos_lit;
         if (tokenizer_->eos_token_id() >= 0)
@@ -978,8 +976,8 @@ ChatCompletionResult ServerState::chat_completion_batched(
     out.decode_ms = result.decode_ms;
     // Shared tail semantics with the serial path: parsed tool calls win over
     // stop/length (include/forge/chat_tools_tail.h).
-    out.finish_reason = chat_finish_reason(!out.tool_calls.empty(), stop_hit,
-                                           result.finish_reason.c_str());
+    out.finish_reason =
+        chat_finish_reason(!out.tool_calls.empty(), stop_hit, result.finish_reason.c_str());
 
     {
         std::lock_guard<std::mutex> engine_lock(inference_mutex_);
@@ -1013,8 +1011,7 @@ ChatCompletionResult ServerState::chat_completion_batched(
                 ops.push_back(std::move(o));
             }
             scope->set_operators(std::move(ops));
-            scope->finish(result,
-                          disconnected ? RequestStatus::Aborted : RequestStatus::Ok);
+            scope->finish(result, disconnected ? RequestStatus::Aborted : RequestStatus::Ok);
             publish_engine_gauges();
         }
         // --perf-detail report (stdout). Mirrors chat_completion()'s block so a
@@ -1088,7 +1085,7 @@ ChatCompletionResult ServerState::chat_completion_batched(
 }
 
 TensorPtr ServerState::build_mm_embeddings(std::vector<int32_t>& prompt_ids,
-                                          const std::vector<std::vector<uint8_t>>& images) {
+                                           const std::vector<std::vector<uint8_t>>& images) {
     // Shared by the serial and batch paths (WP1 ②-a): decode + encode each image
     // and splice the vision embeddings into a [prompt_len, H] matrix built from
     // the text token embeddings. prompt_ids is expanded in place (one
@@ -1098,8 +1095,9 @@ TensorPtr ServerState::build_mm_embeddings(std::vector<int32_t>& prompt_ids,
     if (tiered_kv_active())
         throw std::runtime_error("multimodal (image) requests are not supported with --kvmem yet");
 
-    static const char* kPadCandidates[] = {"<|image_pad|>", "<|IMAGE_PLACEHOLDER|>", "<image>",
-                                           "<|vision_pad|>", "<|img_pad|>", "<|IMAGE_TOKEN|>"};
+    static const char* kPadCandidates[] = {"<|image_pad|>", "<|IMAGE_PLACEHOLDER|>",
+                                           "<image>",       "<|vision_pad|>",
+                                           "<|img_pad|>",   "<|IMAGE_TOKEN|>"};
     int pad_id = -1;
     for (const char* c : kPadCandidates) {
         const int id = tokenizer_->token_to_id(c);
@@ -1117,7 +1115,7 @@ TensorPtr ServerState::build_mm_embeddings(std::vector<int32_t>& prompt_ids,
     const int proj = vision_->config().projection_dim;
     if (proj != H)
         throw std::runtime_error("multimodal: vision projection_dim (" + std::to_string(proj) +
-                                ") != model hidden_dim (" + std::to_string(H) + ")");
+                                 ") != model hidden_dim (" + std::to_string(H) + ")");
 
     std::vector<std::vector<float>> img_embs;
     std::vector<size_t> vis_counts;
@@ -1131,17 +1129,17 @@ TensorPtr ServerState::build_mm_embeddings(std::vector<int32_t>& prompt_ids,
             if (it != vision_cache_.end()) {
                 it->second.stamp = ++vision_cache_clock_;
                 emb = it->second.emb;
-                std::cout << "[mm] image embedding cache hit (" << emb.size() * sizeof(float) / (1024 * 1024)
-                          << " MB)\n";
+                std::cout << "[mm] image embedding cache hit ("
+                          << emb.size() * sizeof(float) / (1024 * 1024) << " MB)\n";
             }
         }
         if (emb.empty()) {
             int w = 0, h = 0;
             std::vector<float> rgb;
             if (!decode_image_rgb(img, w, h, rgb))
-                throw std::runtime_error(
-                    "multimodal: failed to decode image (" + std::to_string(img.size()) +
-                    " bytes); the server decodes PNG/JPEG/BMP/TGA/GIF.");
+                throw std::runtime_error("multimodal: failed to decode image (" +
+                                         std::to_string(img.size()) +
+                                         " bytes); the server decodes PNG/JPEG/BMP/TGA/GIF.");
             emb = vision_->encode(rgb.data(), w, h, 3);
             // Insert into the bounded LRU (evicting the oldest entries first).
             // Oversized outputs are simply not cached.
@@ -1173,13 +1171,13 @@ TensorPtr ServerState::build_mm_embeddings(std::vector<int32_t>& prompt_ids,
 
     size_t pad_count = 0;
     for (int t : prompt_ids)
-        if (t == pad_id) ++pad_count;
+        if (t == pad_id)
+            ++pad_count;
     if (pad_count != images.size())
-        throw std::runtime_error(
-            "multimodal: prompt has " + std::to_string(pad_count) +
-            " image placeholder tokens for " + std::to_string(images.size()) +
-            " image(s); expected exactly one <|image_pad|> per image "
-            "(the chat template must emit the vision placeholder).");
+        throw std::runtime_error("multimodal: prompt has " + std::to_string(pad_count) +
+                                 " image placeholder tokens for " + std::to_string(images.size()) +
+                                 " image(s); expected exactly one <|image_pad|> per image "
+                                 "(the chat template must emit the vision placeholder).");
 
     // Expand placeholders: the template emits ONE <|image_pad|> per image
     // (Qwen-VL convention), while the encoder produces nfeat feature rows per
@@ -1206,10 +1204,9 @@ TensorPtr ServerState::build_mm_embeddings(std::vector<int32_t>& prompt_ids,
     if (!token_emb)
         throw std::runtime_error("multimodal: token_embedding weight not found");
     const int nt = static_cast<int>(prompt_ids.size());
-    auto ids_tensor = std::make_shared<Tensor>(DataType::INT32, std::vector<int64_t>{nt},
-                                               DeviceType::CPU);
-    std::memcpy(ids_tensor->data(), prompt_ids.data(),
-                static_cast<size_t>(nt) * sizeof(int32_t));
+    auto ids_tensor =
+        std::make_shared<Tensor>(DataType::INT32, std::vector<int64_t>{nt}, DeviceType::CPU);
+    std::memcpy(ids_tensor->data(), prompt_ids.data(), static_cast<size_t>(nt) * sizeof(int32_t));
     TensorPtr text_emb = ops::embedding(token_emb, ids_tensor);
     text_emb->to_device(DeviceType::CPU);
 
@@ -1460,7 +1457,8 @@ ChatCompletionResult ServerState::chat_completion(
     {
         std::vector<std::vector<uint8_t>> all_images;
         for (const auto& m : tooled_messages)
-            for (const auto& im : m.images) all_images.push_back(im);
+            for (const auto& im : m.images)
+                all_images.push_back(im);
         if (vision_ && !all_images.empty()) {
             mm_embeddings = build_mm_embeddings(prompt_ids, all_images);
             // Hand the tower's device weights (~792 MB for a 4B model) back to
@@ -1917,8 +1915,7 @@ ChatCompletionResult ServerState::chat_completion(
     GenerationResult result;
     try {
         Generator gen(*ctx_, sampler_cfg);
-        result = gen.generate(prompt_ids, gen_cfg, cb,
-                              multimodal ? mm_embeddings : nullptr);
+        result = gen.generate(prompt_ids, gen_cfg, cb, multimodal ? mm_embeddings : nullptr);
     } catch (...) {
         // A failed request can leave the KV cache partially overwritten, so the
         // recorded prefix no longer describes what is resident. Drop the mirror
@@ -2089,8 +2086,8 @@ ChatCompletionResult ServerState::chat_completion(
     // Shared tail semantics with the batched path (include/forge/chat_tools_tail.h):
     // tool_calls > stop > length; aborted maps to "stop". Byte-identical to the
     // previous inline chain.
-    out.finish_reason = chat_finish_reason(!out.tool_calls.empty(), stop_hit,
-                                           result.finish_reason.c_str());
+    out.finish_reason =
+        chat_finish_reason(!out.tool_calls.empty(), stop_hit, result.finish_reason.c_str());
 
     // ---- PerfProfiler window: close it EXACTLY ONCE per request ----
     //
@@ -2265,8 +2262,7 @@ bool ServerState::tiered_kv_active() const {
 
 bool ServerState::try_acquire_slot() {
     int cur = active_requests_.load(std::memory_order_relaxed);
-    int cap = admission_cap_ > 0 ? admission_cap_
-                                 : (opt_.max_inflight > 0 ? opt_.max_inflight : 1);
+    int cap = admission_cap_ > 0 ? admission_cap_ : (opt_.max_inflight > 0 ? opt_.max_inflight : 1);
     // KVMem's working set is a single-conversation policy object: logical_hist_,
     // the segment table and archived_chunks_ are per-instance, not per-seq, and
     // the class documents itself as "not thread-safe: one conversation at a time".

@@ -23,20 +23,23 @@
 #include <cstring>
 #include <vector>
 
+#include "dequant.h"
 #include "quant_tables.h"
 #include "quant_tables_iq13.h"
-#include "dequant.h"
 
 #ifdef USE_CUDA
-#include <cuda_runtime.h>
-#include "../src/operators/cuda/cuda_gemv.h"
+#    include <cuda_runtime.h>
+
+#    include "../src/operators/cuda/cuda_gemv.h"
 #endif
 
-namespace forge { namespace ops {
+namespace forge {
+namespace ops {
 extern void dequantize_iq1_m_row(const uint8_t*, float*, int, int);
 extern void dequantize_iq2_xxs_row(const uint8_t*, float*, int, int);
 extern void dequantize_iq4_nl_row(const uint8_t*, float*, int, int);
-}}  // namespace forge::ops
+}  // namespace ops
+}  // namespace forge
 
 using forge::ops::IQ1S_DELTA;
 using forge::ops::iq1s_grid;
@@ -53,12 +56,13 @@ inline float fp16_to_fp32(uint16_t bits) {
     const uint32_t exponent = (bits >> 10) & 0x1F;
     const uint32_t mantissa = bits & 0x3FF;
     if (exponent == 0) {
-        if (mantissa == 0) return 0.0f;
+        if (mantissa == 0)
+            return 0.0f;
         const float v = std::ldexp(static_cast<float>(mantissa) / 1024.0f, -14);
         return sign ? -v : v;
     }
-    const float v = std::ldexp(1.0f + static_cast<float>(mantissa) / 1024.0f,
-                               static_cast<int>(exponent) - 15);
+    const float v =
+        std::ldexp(1.0f + static_cast<float>(mantissa) / 1024.0f, static_cast<int>(exponent) - 15);
     return sign ? -v : v;
 }
 
@@ -66,7 +70,8 @@ int g_failures = 0;
 
 void check(bool ok, const char* what) {
     std::printf("  %s: %s\n", ok ? "ok  " : "FAIL", what);
-    if (!ok) ++g_failures;
+    if (!ok)
+        ++g_failures;
 }
 
 // Deterministic pseudo-random byte stream (xorshift) so every run is identical.
@@ -94,8 +99,7 @@ void ref_iq1_m(const std::vector<uint8_t>& data, std::vector<float>& out) {
         const uint8_t* qh = blk + 32;
         const uint16_t* sc = reinterpret_cast<const uint16_t*>(blk + 48);
         const uint16_t scale_u16 = static_cast<uint16_t>(
-            (sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) |
-            (sc[3] & 0xf000));
+            (sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000));
         const float d = fp16_to_fp32(scale_u16);
         for (int ib = 0; ib < 8; ++ib) {
             const float dl1 = d * (2 * ((sc[ib / 2] >> (6 * (ib % 2) + 0)) & 0x7) + 1);
@@ -117,7 +121,8 @@ void ref_iq1_m(const std::vector<uint8_t>& data, std::vector<float>& out) {
             for (int l = 0; l < 4; ++l) {
                 const float dl = (l < 2) ? dl1 : dl2;
                 const int8_t* g = reinterpret_cast<const int8_t*>(iq1s_grid + idx[l]);
-                for (int j = 0; j < 8; ++j) y[j] = dl * (g[j] + delta[l]);
+                for (int j = 0; j < 8; ++j)
+                    y[j] = dl * (g[j] + delta[l]);
                 y += 8;
             }
             qs += 4;
@@ -146,12 +151,10 @@ void ref_iq2_xxs(const std::vector<uint8_t>& data, std::vector<float>& out) {
             const uint8_t* aux8 = reinterpret_cast<const uint8_t*>(aux32);
             const float db = d * (0.5f + (aux32[1] >> 28)) * 0.25f;
             for (int l = 0; l < 4; ++l) {
-                const uint8_t* grid =
-                    reinterpret_cast<const uint8_t*>(iq2xxs_grid + aux8[l]);
+                const uint8_t* grid = reinterpret_cast<const uint8_t*>(iq2xxs_grid + aux8[l]);
                 const uint8_t signs = ksigns_iq2xs[(aux32[1] >> 7 * l) & 127];
                 for (int j = 0; j < 8; ++j) {
-                    y[j] = db * static_cast<float>(grid[j]) *
-                           (signs & kmask_iq2xs[j] ? -1.f : 1.f);
+                    y[j] = db * static_cast<float>(grid[j]) * (signs & kmask_iq2xs[j] ? -1.f : 1.f);
                 }
                 y += 8;
             }
@@ -185,7 +188,8 @@ void run_case(const char* name, size_t block_size, size_t nblocks,
     // the per-row byte offset math is exercised too.
     const size_t row_elems = nblocks * (block_size == 18 ? 32 : 256);
     std::vector<uint8_t> data(2 * nblocks * block_size);
-    for (auto& b : data) b = next_byte();
+    for (auto& b : data)
+        b = next_byte();
 
     std::vector<float> want;
     ref_fn(data, want);
@@ -197,9 +201,11 @@ void run_case(const char* name, size_t block_size, size_t nblocks,
 
     bool ok = true;
     for (size_t i = 0; i < got.size(); ++i)
-        if (got[i] != want[i]) ok = false;
+        if (got[i] != want[i])
+            ok = false;
     for (size_t i = 0; i < got_row2.size(); ++i)
-        if (got_row2[i] != want[row_elems + i]) ok = false;
+        if (got_row2[i] != want[row_elems + i])
+            ok = false;
     check(ok, name);
 }
 
@@ -211,7 +217,8 @@ void run_iq1_m_cuda() {
         return;
     }
     auto cuda_ok = [](cudaError_t err) {
-        if (err == cudaSuccess) return true;
+        if (err == cudaSuccess)
+            return true;
         check(false, cudaGetErrorString(err));
         return false;
     };
@@ -241,30 +248,37 @@ void run_iq1_m_cuda() {
                   cuda_ok(cudaMalloc(&dy, got.size() * sizeof(float))) &&
                   cuda_ok(cudaMalloc(&dw, data.size()));
         if (ok)
-            ok = cuda_ok(cudaMemcpy(dx, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice)) &&
+            ok = cuda_ok(
+                     cudaMemcpy(dx, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice)) &&
                  cuda_ok(cudaMemcpy(dw, data.data(), data.size(), cudaMemcpyHostToDevice));
         for (int batch : {1, M}) {
-            if (!ok) break;
+            if (!ok)
+                break;
             if (batch == 1)
                 forge::cuda::launch_gemv_iq1_m_q8_1(dx, dw, dy, K, N);
             else
                 forge::cuda::launch_gemv_iq1_m_q8_1_batch(dx, dw, dy, M, K, N);
             ok = cuda_ok(cudaGetLastError()) && cuda_ok(cudaDeviceSynchronize()) &&
-                 cuda_ok(cudaMemcpy(got.data(), dy, batch * N * sizeof(float), cudaMemcpyDeviceToHost));
-            if (!ok) break;
+                 cuda_ok(
+                     cudaMemcpy(got.data(), dy, batch * N * sizeof(float), cudaMemcpyDeviceToHost));
+            if (!ok)
+                break;
             bool equal = true;
             for (int i = 0; i < batch * N; ++i) {
                 if (!std::isfinite(got[i]) || std::fabs(got[i] - expected[i]) > 0.01f) {
-                    std::printf("IQ1_M blocks=%d M=%d i=%d expected=%g actual=%g\n",
-                                blocks, batch, i, expected[i], got[i]);
+                    std::printf("IQ1_M blocks=%d M=%d i=%d expected=%g actual=%g\n", blocks, batch,
+                                i, expected[i], got[i]);
                     equal = false;
                 }
             }
             check(equal, "IQ1_M CUDA vs scalar reference");
         }
-        if (dx) cuda_ok(cudaFree(dx));
-        if (dy) cuda_ok(cudaFree(dy));
-        if (dw) cuda_ok(cudaFree(dw));
+        if (dx)
+            cuda_ok(cudaFree(dx));
+        if (dy)
+            cuda_ok(cudaFree(dy));
+        if (dw)
+            cuda_ok(cudaFree(dw));
     }
 }
 #endif
@@ -275,14 +289,14 @@ int main() {
     std::printf("[1] IQ dequant row functions vs llama.cpp scalar reference\n");
     // IQ1_M: 56 B / 256 elems. The old double-advance bug read past the qh
     // field, so mismatch shows from sub-block 1 of the first block onward.
-    run_case("iq1_m row dequant (qh advance + scale)", 56, 4,
-             forge::ops::dequantize_iq1_m_row, ref_iq1_m);
+    run_case("iq1_m row dequant (qh advance + scale)", 56, 4, forge::ops::dequantize_iq1_m_row,
+             ref_iq1_m);
     // IQ2_XXS: 66 B / 256 elems. The old formula scaled every value 2x.
-    run_case("iq2_xxs row dequant (group scale formula)", 66, 4,
-             forge::ops::dequantize_iq2_xxs_row, ref_iq2_xxs);
+    run_case("iq2_xxs row dequant (group scale formula)", 66, 4, forge::ops::dequantize_iq2_xxs_row,
+             ref_iq2_xxs);
     // IQ4_NL: 18 B / 32 elems (block != QK_K; guards the (K+31)/32 path).
-    run_case("iq4_nl row dequant (32-elem block)", 18, 4,
-             forge::ops::dequantize_iq4_nl_row, ref_iq4_nl);
+    run_case("iq4_nl row dequant (32-elem block)", 18, 4, forge::ops::dequantize_iq4_nl_row,
+             ref_iq4_nl);
 #ifdef USE_CUDA
     std::printf("[2] IQ1_M CUDA GEMV vs scalar reference\n");
     run_iq1_m_cuda();

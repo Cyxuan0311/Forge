@@ -27,10 +27,8 @@ class IndexTtsEngine : public TtsEngine {
 public:
     const char* name() const override { return "indextts2.5"; }
     TtsRunConfig default_config() const override;
-    bool load(const TtsPaths& paths, const TtsRunConfig& cfg,
-              std::string* err = nullptr) override;
-    bool synthesize(const std::string& text, TtsResult* out,
-                    std::string* err = nullptr) override;
+    bool load(const TtsPaths& paths, const TtsRunConfig& cfg, std::string* err = nullptr) override;
+    bool synthesize(const std::string& text, TtsResult* out, std::string* err = nullptr) override;
 
 private:
     // Shared resources (injected into the stages that need them).

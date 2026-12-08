@@ -85,8 +85,8 @@ struct GraphBuildContext {
 
     void record_start_pos_slot(int node_idx, int int32_offset) const {
         if (start_pos_slots) {
-            start_pos_slots->push_back(StartPosSlot{node_idx, int32_offset,
-                                                    GraphParamSlotKind::StartPos});
+            start_pos_slots->push_back(
+                StartPosSlot{node_idx, int32_offset, GraphParamSlotKind::StartPos});
         }
     }
 
@@ -113,7 +113,7 @@ public:
     // dev: 输出段设备, 调用方传最后一层的设备——hidden 已驻留该设备, 把输出段
     // 落到别处(如默认 CPU)会插入跨设备拷贝并让 CPU kernel 读到 GPU 权重指针。
     virtual int build_output(ComputeGraph& graph, int hidden_idx, const ModelWeights& weights,
-                            const ModelConfig& cfg, DeviceType dev) = 0;
+                             const ModelConfig& cfg, DeviceType dev) = 0;
 };
 
 // 显式创建内建 graph builder。返回 nullptr 表示该架构不支持 graph 执行。

@@ -711,9 +711,9 @@ public:
     PyRequestScheduler(py::object model, py::object context, int max_num_seqs = 4)
         : model_ref_(std::move(model)),
           ctx_ref_(std::move(context)),
-          scheduler_(init_scheduler_with_context(
-              model_ref_.cast<PyModel&>().get_model(),
-              ctx_ref_.cast<PyInferenceContext&>().get(), max_num_seqs)) {}
+          scheduler_(init_scheduler_with_context(model_ref_.cast<PyModel&>().get_model(),
+                                                 ctx_ref_.cast<PyInferenceContext&>().get(),
+                                                 max_num_seqs)) {}
 
     static RequestScheduler init_scheduler(Model& model, int block_size, int max_num_seqs) {
         ensure_engines_registered();

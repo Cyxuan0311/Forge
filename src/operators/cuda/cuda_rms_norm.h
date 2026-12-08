@@ -17,14 +17,14 @@ void launch_rms_norm(const float* x, const float* weight, float* out, int rows, 
 // this is a native FP16 *path*, not "all intermediates in half". Gated at the
 // operator boundary by forge/dtype_contract.h (op_supports_lowp / RMS_NORM).
 void launch_rms_norm_fp16(const __half* x, const __half* weight, __half* out, int rows, int cols,
-                           float eps, cudaStream_t stream = 0);
+                          float eps, cudaStream_t stream = 0);
 
 // Phase 6-B-2: real native BF16 RMSNorm (weighted + unweighted). BF16
 // storage/arithmetic with an FP32 reduction -- mirrors the 6-A-2 FP16 policy
 // (norm_compute stays FP32 while activation is BF16). Routed from
 // ops::rms_norm / rms_norm_kernel_dst; other dtypes keep loud rejection.
 void launch_rms_norm_bf16(const __nv_bfloat16* x, const __nv_bfloat16* weight, __nv_bfloat16* out,
-                           int rows, int cols, float eps, cudaStream_t stream = 0);
+                          int rows, int cols, float eps, cudaStream_t stream = 0);
 void launch_rms_norm_unweighted_bf16(const __nv_bfloat16* x, __nv_bfloat16* out, int rows, int cols,
                                      float eps, cudaStream_t stream = 0);
 
@@ -40,8 +40,8 @@ void launch_rms_norm_unweighted_fp8(const uint8_t* x, uint8_t* out, int rows, in
 // reference's arithmetic). weight/bias may be null (unweighted / no bias).
 // Added for the vision towers: ops::layer_norm previously had no device kernel
 // and round-tripped x through the host on every call.
-void launch_layer_norm(const float* x, const float* weight, const float* bias, float* out,
-                       int rows, int cols, float eps, cudaStream_t stream = 0);
+void launch_layer_norm(const float* x, const float* weight, const float* bias, float* out, int rows,
+                       int cols, float eps, cudaStream_t stream = 0);
 
 }  // namespace cuda
 }  // namespace forge

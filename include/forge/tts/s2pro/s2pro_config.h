@@ -21,12 +21,12 @@ struct S2ProConfig {
     int32_t block_count = 0;
     int32_t head_count = 0;
     int32_t head_count_kv = 0;
-    float   rope_freq_base = 10000.0f;
-    float   rms_norm_eps = 1e-6f;
-    bool    tie_word_embeddings = true;
-    bool    attention_qk_norm = false;
-    bool    scale_codebook_embeddings = false;
-    bool    norm_fastlayer_input = false;
+    float rope_freq_base = 10000.0f;
+    float rms_norm_eps = 1e-6f;
+    bool tie_word_embeddings = true;
+    bool attention_qk_norm = false;
+    bool scale_codebook_embeddings = false;
+    bool norm_fastlayer_input = false;
 
     // Fast-AR transformer
     int32_t fast_context_length = 0;
@@ -36,10 +36,10 @@ struct S2ProConfig {
     int32_t fast_head_count = 0;
     int32_t fast_head_count_kv = 0;
     int32_t fast_head_dim = 0;
-    float   fast_rope_freq_base = 10000.0f;
-    float   fast_rms_norm_eps = 1e-6f;
-    bool    fast_attention_qk_norm = false;
-    bool    fast_has_project_in = false;
+    float fast_rope_freq_base = 10000.0f;
+    float fast_rms_norm_eps = 1e-6f;
+    bool fast_attention_qk_norm = false;
+    bool fast_has_project_in = false;
 
     // Codec / RVQ
     int32_t codebook_size = 4096;
@@ -62,8 +62,8 @@ struct S2ProConfig {
     int32_t rvq_transformer_head_dim = 64;
     int32_t rvq_transformer_n_local_heads = -1;
     int32_t rvq_transformer_window_size = 128;
-    float   rvq_transformer_rope_base = 10000.0f;
-    float   rvq_transformer_norm_eps = 1e-5f;
+    float rvq_transformer_rope_base = 10000.0f;
+    float rvq_transformer_norm_eps = 1e-5f;
 
     int32_t samples_per_code_frame() const { return frame_length; }  // 2048
 

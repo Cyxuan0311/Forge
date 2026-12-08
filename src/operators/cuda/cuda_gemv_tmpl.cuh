@@ -24,10 +24,10 @@ struct CudaQuantTraits;
 template <>
 struct CudaQuantTraits<DataType::Q4_0> {
     static constexpr int block_elements = QuantTraits<DataType::Q4_0>::block_elements;  // 32
-    static constexpr int block_size = QuantTraits<DataType::Q4_0>::block_size;           // 18
+    static constexpr int block_size = QuantTraits<DataType::Q4_0>::block_size;          // 18
 
-    static __device__ __forceinline__ float dot_block(
-        const uint8_t* block_ptr, const float* x, int base, int K) {
+    static __device__ __forceinline__ float dot_block(const uint8_t* block_ptr, const float* x,
+                                                      int base, int K) {
         uint16_t scale_bits;
         memcpy(&scale_bits, block_ptr, sizeof(uint16_t));
         float scale = __half2float(reinterpret_cast<const __half&>(scale_bits));
@@ -36,7 +36,8 @@ struct CudaQuantTraits<DataType::Q4_0> {
         float sum = 0.0f;
 #pragma unroll
         for (int j = 0; j < block_elements; ++j) {
-            if (base + j >= K) break;
+            if (base + j >= K)
+                break;
             sum += x[base + j] * (static_cast<float>(q4_unpack(qs, j)) * scale);
         }
         return sum;
@@ -48,10 +49,10 @@ struct CudaQuantTraits<DataType::Q4_0> {
 template <>
 struct CudaQuantTraits<DataType::Q4_1> {
     static constexpr int block_elements = QuantTraits<DataType::Q4_1>::block_elements;  // 32
-    static constexpr int block_size = QuantTraits<DataType::Q4_1>::block_size;           // 20
+    static constexpr int block_size = QuantTraits<DataType::Q4_1>::block_size;          // 20
 
-    static __device__ __forceinline__ float dot_block(
-        const uint8_t* block_ptr, const float* x, int base, int K) {
+    static __device__ __forceinline__ float dot_block(const uint8_t* block_ptr, const float* x,
+                                                      int base, int K) {
         uint16_t d_bits, m_bits;
         memcpy(&d_bits, block_ptr, sizeof(uint16_t));
         memcpy(&m_bits, block_ptr + 2, sizeof(uint16_t));
@@ -62,7 +63,8 @@ struct CudaQuantTraits<DataType::Q4_1> {
         float sum = 0.0f;
 #pragma unroll
         for (int j = 0; j < block_elements; ++j) {
-            if (base + j >= K) break;
+            if (base + j >= K)
+                break;
             sum += x[base + j] * (static_cast<float>(q4_unpack_unsigned(qs, j)) * d_val + m_val);
         }
         return sum;
@@ -74,10 +76,10 @@ struct CudaQuantTraits<DataType::Q4_1> {
 template <>
 struct CudaQuantTraits<DataType::Q8_0> {
     static constexpr int block_elements = QuantTraits<DataType::Q8_0>::block_elements;  // 32
-    static constexpr int block_size = QuantTraits<DataType::Q8_0>::block_size;           // 34
+    static constexpr int block_size = QuantTraits<DataType::Q8_0>::block_size;          // 34
 
-    static __device__ __forceinline__ float dot_block(
-        const uint8_t* block_ptr, const float* x, int base, int K) {
+    static __device__ __forceinline__ float dot_block(const uint8_t* block_ptr, const float* x,
+                                                      int base, int K) {
         uint16_t scale_bits;
         memcpy(&scale_bits, block_ptr, sizeof(uint16_t));
         float scale = __half2float(reinterpret_cast<const __half&>(scale_bits));
@@ -86,7 +88,8 @@ struct CudaQuantTraits<DataType::Q8_0> {
         float sum = 0.0f;
 #pragma unroll
         for (int j = 0; j < block_elements; ++j) {
-            if (base + j >= K) break;
+            if (base + j >= K)
+                break;
             sum += x[base + j] * (static_cast<float>(qs[j]) * scale);
         }
         return sum;
@@ -98,17 +101,18 @@ struct CudaQuantTraits<DataType::Q8_0> {
 template <>
 struct CudaQuantTraits<DataType::Q5_0> {
     static constexpr int block_elements = QuantTraits<DataType::Q5_0>::block_elements;  // 32
-    static constexpr int block_size = QuantTraits<DataType::Q5_0>::block_size;           // 22
+    static constexpr int block_size = QuantTraits<DataType::Q5_0>::block_size;          // 22
 
-    static __device__ __forceinline__ float dot_block(
-        const uint8_t* block_ptr, const float* x, int base, int K) {
+    static __device__ __forceinline__ float dot_block(const uint8_t* block_ptr, const float* x,
+                                                      int base, int K) {
         float d = __half2float(reinterpret_cast<const __half&>(*(const uint16_t*)block_ptr));
         uint32_t qh;
         memcpy(&qh, block_ptr + 2, 4);
         const uint8_t* qs = block_ptr + 6;
         float sum = 0.0f;
         for (int j = 0; j < block_elements; ++j) {
-            if (base + j >= K) break;
+            if (base + j >= K)
+                break;
             int x0 = ((qs[j] & 0x0F) | (((qh >> j) & 1) << 4)) - 16;
             int x1 = ((qs[j] >> 4) | (((qh >> (j + 16)) & 1) << 4)) - 16;
             sum += x[base + j] * (static_cast<float>(x0) * d);
@@ -123,10 +127,10 @@ struct CudaQuantTraits<DataType::Q5_0> {
 template <>
 struct CudaQuantTraits<DataType::Q4_K> {
     static constexpr int block_elements = QuantTraits<DataType::Q4_K>::block_elements;  // 256
-    static constexpr int block_size = QuantTraits<DataType::Q4_K>::block_size;           // 144
+    static constexpr int block_size = QuantTraits<DataType::Q4_K>::block_size;          // 144
 
-    static __device__ __forceinline__ float dot_block(
-        const uint8_t* block_ptr, const float* x, int base, int K) {
+    static __device__ __forceinline__ float dot_block(const uint8_t* block_ptr, const float* x,
+                                                      int base, int K) {
         uint16_t d_bits, dmin_bits;
         memcpy(&d_bits, block_ptr, 2);
         memcpy(&dmin_bits, block_ptr + 2, 2);
@@ -166,10 +170,10 @@ struct CudaQuantTraits<DataType::Q4_K> {
 template <>
 struct CudaQuantTraits<DataType::Q5_K> {
     static constexpr int block_elements = QuantTraits<DataType::Q5_K>::block_elements;  // 256
-    static constexpr int block_size = QuantTraits<DataType::Q5_K>::block_size;           // 176
+    static constexpr int block_size = QuantTraits<DataType::Q5_K>::block_size;          // 176
 
-    static __device__ __forceinline__ float dot_block(
-        const uint8_t* block_ptr, const float* x, int base, int K) {
+    static __device__ __forceinline__ float dot_block(const uint8_t* block_ptr, const float* x,
+                                                      int base, int K) {
         uint16_t d_bits, dmin_bits;
         memcpy(&d_bits, block_ptr, 2);
         memcpy(&dmin_bits, block_ptr + 2, 2);
@@ -217,10 +221,10 @@ struct CudaQuantTraits<DataType::Q5_K> {
 template <>
 struct CudaQuantTraits<DataType::Q6_K> {
     static constexpr int block_elements = QuantTraits<DataType::Q6_K>::block_elements;  // 256
-    static constexpr int block_size = QuantTraits<DataType::Q6_K>::block_size;           // 210
+    static constexpr int block_size = QuantTraits<DataType::Q6_K>::block_size;          // 210
 
-    static __device__ __forceinline__ float dot_block(
-        const uint8_t* block_ptr, const float* x, int base, int K) {
+    static __device__ __forceinline__ float dot_block(const uint8_t* block_ptr, const float* x,
+                                                      int base, int K) {
         const uint8_t* ql = block_ptr;
         const uint8_t* qh = ql + 128;
         const int8_t* sc = reinterpret_cast<const int8_t*>(qh + 64);
@@ -242,13 +246,17 @@ struct CudaQuantTraits<DataType::Q6_K> {
                 int8_t q4 = (int8_t)((ql_cur[l + 32] >> 4) | (((qh_cur[l] >> 6) & 3) << 4)) - 32;
 
                 if (base + n + l + 0 < K)
-                    sum += x[base + n + l + 0] * d * static_cast<float>(sc_cur[is_ + 0]) * static_cast<float>(q1);
+                    sum += x[base + n + l + 0] * d * static_cast<float>(sc_cur[is_ + 0]) *
+                           static_cast<float>(q1);
                 if (base + n + l + 32 < K)
-                    sum += x[base + n + l + 32] * d * static_cast<float>(sc_cur[is_ + 2]) * static_cast<float>(q2);
+                    sum += x[base + n + l + 32] * d * static_cast<float>(sc_cur[is_ + 2]) *
+                           static_cast<float>(q2);
                 if (base + n + l + 64 < K)
-                    sum += x[base + n + l + 64] * d * static_cast<float>(sc_cur[is_ + 4]) * static_cast<float>(q3);
+                    sum += x[base + n + l + 64] * d * static_cast<float>(sc_cur[is_ + 4]) *
+                           static_cast<float>(q3);
                 if (base + n + l + 96 < K)
-                    sum += x[base + n + l + 96] * d * static_cast<float>(sc_cur[is_ + 6]) * static_cast<float>(q4);
+                    sum += x[base + n + l + 96] * d * static_cast<float>(sc_cur[is_ + 6]) *
+                           static_cast<float>(q4);
             }
             ql_cur += 64;
             qh_cur += 32;
@@ -265,14 +273,14 @@ struct CudaQuantTraits<DataType::Q6_K> {
 template <>
 struct CudaQuantTraits<DataType::Q2_K> {
     static constexpr int block_elements = QuantTraits<DataType::Q2_K>::block_elements;  // 256
-    static constexpr int block_size = QuantTraits<DataType::Q2_K>::block_size;           // 84
+    static constexpr int block_size = QuantTraits<DataType::Q2_K>::block_size;          // 84
 
-    static __device__ __forceinline__ float dot_block(
-        const uint8_t* block_ptr, const float* x, int base, int K) {
+    static __device__ __forceinline__ float dot_block(const uint8_t* block_ptr, const float* x,
+                                                      int base, int K) {
         const uint8_t* scales = block_ptr;
         const uint8_t* qs = block_ptr + 16;
         uint16_t d_bits, dmin_bits;
-        memcpy(&d_bits,   block_ptr + 80, 2);
+        memcpy(&d_bits, block_ptr + 80, 2);
         memcpy(&dmin_bits, block_ptr + 82, 2);
         float d = __half2float(reinterpret_cast<const __half&>(d_bits));
         float dmin = __half2float(reinterpret_cast<const __half&>(dmin_bits));
@@ -284,7 +292,8 @@ struct CudaQuantTraits<DataType::Q2_K> {
                 int shift = sub * 2;
                 for (int l = 0; l < 16; ++l) {
                     int idx = base + n + sub * 32 + l;
-                    if (idx >= K) continue;
+                    if (idx >= K)
+                        continue;
                     int q_val = (q[l] >> shift) & 3;
                     // is = h*8 + sub*2 + (l/16)
                     int is = (n / 128) * 8 + sub * 2 + (l / 16);
@@ -295,7 +304,8 @@ struct CudaQuantTraits<DataType::Q2_K> {
                 }
                 for (int l = 0; l < 16; ++l) {
                     int idx = base + n + sub * 32 + 16 + l;
-                    if (idx >= K) continue;
+                    if (idx >= K)
+                        continue;
                     int q_val = (q[l + 16] >> shift) & 3;
                     int is = (n / 128) * 8 + sub * 2 + 1;
                     uint8_t sc_byte = scales[is];
@@ -314,10 +324,10 @@ struct CudaQuantTraits<DataType::Q2_K> {
 template <>
 struct CudaQuantTraits<DataType::Q3_K> {
     static constexpr int block_elements = QuantTraits<DataType::Q3_K>::block_elements;  // 256
-    static constexpr int block_size = QuantTraits<DataType::Q3_K>::block_size;           // 110
+    static constexpr int block_size = QuantTraits<DataType::Q3_K>::block_size;          // 110
 
-    static __device__ __forceinline__ float dot_block(
-        const uint8_t* block_ptr, const float* x, int base, int K) {
+    static __device__ __forceinline__ float dot_block(const uint8_t* block_ptr, const float* x,
+                                                      int base, int K) {
         const uint8_t* hm = block_ptr;
         const uint8_t* qs = block_ptr + 32;
         const uint8_t* scales_raw = block_ptr + 96;
@@ -340,7 +350,8 @@ struct CudaQuantTraits<DataType::Q3_K> {
                 for (int l = 0; l < 16; ++l) {
                     int idx = base + n + j * 32 + l;
                     if (idx < K) {
-                        int8_t q_val = static_cast<int8_t>((q[l] >> shift) & 3) - ((hm[l] & m) ? 0 : 4);
+                        int8_t q_val =
+                            static_cast<int8_t>((q[l] >> shift) & 3) - ((hm[l] & m) ? 0 : 4);
                         sum += x[idx] * dl * static_cast<float>(q_val);
                     }
                 }
@@ -349,7 +360,8 @@ struct CudaQuantTraits<DataType::Q3_K> {
                 for (int l = 0; l < 16; ++l) {
                     int idx = base + n + j * 32 + 16 + l;
                     if (idx < K) {
-                        int8_t q_val = static_cast<int8_t>((q[l + 16] >> shift) & 3) - ((hm[l + 16] & m) ? 0 : 4);
+                        int8_t q_val = static_cast<int8_t>((q[l + 16] >> shift) & 3) -
+                                       ((hm[l + 16] & m) ? 0 : 4);
                         sum += x[idx] * dl * static_cast<float>(q_val);
                     }
                 }
@@ -371,7 +383,7 @@ struct CudaQuantTraits<DataType::Q3_K> {
 template <>
 struct CudaQuantTraits<DataType::IQ2_XS> {
     static constexpr int block_elements = QuantTraits<DataType::IQ2_XS>::block_elements;  // 256
-    static constexpr int block_size = QuantTraits<DataType::IQ2_XS>::block_size;            // 74
+    static constexpr int block_size = QuantTraits<DataType::IQ2_XS>::block_size;          // 74
 
     static __device__ __forceinline__ float dot_block(const uint8_t*, const float*, int, int) {
         return 0.0f;  // 未使用 (无模板 GEMV 实例化)
@@ -381,7 +393,7 @@ struct CudaQuantTraits<DataType::IQ2_XS> {
 template <>
 struct CudaQuantTraits<DataType::IQ4_NL> {
     static constexpr int block_elements = QuantTraits<DataType::IQ4_NL>::block_elements;  // 32
-    static constexpr int block_size = QuantTraits<DataType::IQ4_NL>::block_size;            // 18
+    static constexpr int block_size = QuantTraits<DataType::IQ4_NL>::block_size;          // 18
 
     static __device__ __forceinline__ float dot_block(const uint8_t*, const float*, int, int) {
         return 0.0f;  // 未使用 (无模板 GEMV 实例化)
@@ -394,11 +406,9 @@ struct CudaQuantTraits<DataType::IQ4_NL> {
 
 // M=1 decode GEMV: one warp per output row
 template <DataType DT>
-__global__ void gemv_typed_transB_kernel(
-    const float* __restrict__ x,
-    const uint8_t* __restrict__ q_weight,
-    float* __restrict__ out, int K, int N)
-{
+__global__ void gemv_typed_transB_kernel(const float* __restrict__ x,
+                                         const uint8_t* __restrict__ q_weight,
+                                         float* __restrict__ out, int K, int N) {
     constexpr int BE = CudaQuantTraits<DT>::block_elements;
     constexpr int BS = CudaQuantTraits<DT>::block_size;
     int num_blocks_row = (K + BE - 1) / BE;
@@ -406,7 +416,8 @@ __global__ void gemv_typed_transB_kernel(
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     int lane = (blockIdx.x * blockDim.x + threadIdx.x) % 32;
 
-    if (warp_id >= N) return;
+    if (warp_id >= N)
+        return;
 
     const uint8_t* row_ptr = q_weight + (size_t)warp_id * num_blocks_row * BS;
 
@@ -415,7 +426,8 @@ __global__ void gemv_typed_transB_kernel(
 
     for (int b = 0; b < blocks_per_thread; ++b) {
         int bi = b * 32 + lane;
-        if (bi >= num_blocks_row) break;
+        if (bi >= num_blocks_row)
+            break;
 
         const uint8_t* block_ptr = row_ptr + bi * BS;
         int base = bi * BE;
@@ -429,16 +441,15 @@ __global__ void gemv_typed_transB_kernel(
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
 
-    if (lane == 0) out[warp_id] = sum;
+    if (lane == 0)
+        out[warp_id] = sum;
 }
 
 // M>1 batch GEMV: one warp per (m, n) output element
 template <DataType DT>
-__global__ void gemv_typed_transB_batch_kernel(
-    const float* __restrict__ x,
-    const uint8_t* __restrict__ q_weight,
-    float* __restrict__ out, int M, int K, int N)
-{
+__global__ void gemv_typed_transB_batch_kernel(const float* __restrict__ x,
+                                               const uint8_t* __restrict__ q_weight,
+                                               float* __restrict__ out, int M, int K, int N) {
     constexpr int BE = CudaQuantTraits<DT>::block_elements;
     constexpr int BS = CudaQuantTraits<DT>::block_size;
     int num_blocks_row = (K + BE - 1) / BE;
@@ -447,7 +458,8 @@ __global__ void gemv_typed_transB_batch_kernel(
     int lane = (blockIdx.x * blockDim.x + threadIdx.x) % 32;
 
     int total_warps = M * N;
-    if (warp_id >= total_warps) return;
+    if (warp_id >= total_warps)
+        return;
 
     int m = warp_id / N;
     int n = warp_id % N;
@@ -460,7 +472,8 @@ __global__ void gemv_typed_transB_batch_kernel(
 
     for (int b = 0; b < blocks_per_thread; ++b) {
         int bi = b * 32 + lane;
-        if (bi >= num_blocks_row) break;
+        if (bi >= num_blocks_row)
+            break;
 
         const uint8_t* block_ptr = w_row + bi * BS;
         int base = bi * BE;
@@ -474,7 +487,8 @@ __global__ void gemv_typed_transB_batch_kernel(
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
 
-    if (lane == 0) out[m * N + n] = sum;
+    if (lane == 0)
+        out[m * N + n] = sum;
 }
 
 // ============================================================================
@@ -482,31 +496,31 @@ __global__ void gemv_typed_transB_batch_kernel(
 // ============================================================================
 
 template <DataType DT>
-void launch_gemv_typed_transB(const float* x, const void* q_weight, float* out,
-                               int K, int N, cudaStream_t stream) {
+void launch_gemv_typed_transB(const float* x, const void* q_weight, float* out, int K, int N,
+                              cudaStream_t stream) {
     int warps_per_block = 8;
     int threads = warps_per_block * 32;
     int blocks = (N + warps_per_block - 1) / warps_per_block;
-    gemv_typed_transB_kernel<DT><<<blocks, threads, 0, stream>>>(
-        x, static_cast<const uint8_t*>(q_weight), out, K, N);
+    gemv_typed_transB_kernel<DT>
+        <<<blocks, threads, 0, stream>>>(x, static_cast<const uint8_t*>(q_weight), out, K, N);
 }
 
 template <DataType DT>
-void launch_gemv_typed_transB_batch(const float* x, const void* q_weight, float* out,
-                                     int M, int K, int N, cudaStream_t stream) {
+void launch_gemv_typed_transB_batch(const float* x, const void* q_weight, float* out, int M, int K,
+                                    int N, cudaStream_t stream) {
     int total_warps = M * N;
     int warps_per_block = 8;
     int threads = warps_per_block * 32;
     int blocks = (total_warps + warps_per_block - 1) / warps_per_block;
-    gemv_typed_transB_batch_kernel<DT><<<blocks, threads, 0, stream>>>(
-        x, static_cast<const uint8_t*>(q_weight), out, M, K, N);
+    gemv_typed_transB_batch_kernel<DT>
+        <<<blocks, threads, 0, stream>>>(x, static_cast<const uint8_t*>(q_weight), out, M, K, N);
 }
 
 // ---- TQ1_0: 256 elements/block, 54 bytes/block (Maple ternary MoE) ----
 template <>
 struct CudaQuantTraits<DataType::TQ1_0> {
     static constexpr int block_elements = QuantTraits<DataType::TQ1_0>::block_elements;  // 256
-    static constexpr int block_size = QuantTraits<DataType::TQ1_0>::block_size;           // 54
+    static constexpr int block_size = QuantTraits<DataType::TQ1_0>::block_size;          // 54
 };
 
 // ============================================================================

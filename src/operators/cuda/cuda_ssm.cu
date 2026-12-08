@@ -1,5 +1,5 @@
-#include <cmath>
 #include <algorithm>
+#include <cmath>
 
 #include "cuda_common.h"
 #include "cuda_ssm.h"
@@ -12,17 +12,15 @@ namespace cuda {
 //   alpha += dt_bias, softplus, *= ssm_a, exp => gate_out
 //   beta => sigmoid => beta_out
 // ============================================================================
-__global__ void ssm_preprocess_kernel(
-    const float* __restrict__ alpha,
-    const float* __restrict__ beta,
-    const float* __restrict__ dt_bias,
-    const float* __restrict__ ssm_a,
-    float* __restrict__ gate_out,
-    float* __restrict__ beta_out,
-    int seq_len, int num_v_heads) {
+__global__ void ssm_preprocess_kernel(const float* __restrict__ alpha,
+                                      const float* __restrict__ beta,
+                                      const float* __restrict__ dt_bias,
+                                      const float* __restrict__ ssm_a, float* __restrict__ gate_out,
+                                      float* __restrict__ beta_out, int seq_len, int num_v_heads) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     int total = seq_len * num_v_heads;
-    if (idx >= total) return;
+    if (idx >= total)
+        return;
 
     int s = idx / num_v_heads;
     int j = idx % num_v_heads;
@@ -37,31 +35,26 @@ __global__ void ssm_preprocess_kernel(
     beta_out[s * num_v_heads + j] = 1.0f / (1.0f + expf(-beta[s * num_v_heads + j]));
 }
 
-void launch_ssm_preprocess(
-    const float* alpha, const float* beta,
-    const float* dt_bias, const float* ssm_a,
-    float* gate_out, float* beta_out,
-    int seq_len, int num_v_heads,
-    cudaStream_t stream) {
+void launch_ssm_preprocess(const float* alpha, const float* beta, const float* dt_bias,
+                           const float* ssm_a, float* gate_out, float* beta_out, int seq_len,
+                           int num_v_heads, cudaStream_t stream) {
     int total = seq_len * num_v_heads;
     int threads = 256;
     int blocks = (total + threads - 1) / threads;
-    ssm_preprocess_kernel<<<blocks, threads, 0, stream>>>(
-        alpha, beta, dt_bias, ssm_a, gate_out, beta_out, seq_len, num_v_heads);
+    ssm_preprocess_kernel<<<blocks, threads, 0, stream>>>(alpha, beta, dt_bias, ssm_a, gate_out,
+                                                          beta_out, seq_len, num_v_heads);
 }
 
 // ============================================================================
 // Kernel 2: SSM Causal Conv1d (M=1 decode, handles seq_len > 1 with internal loop)
 //   y = conv1d(x, weight) with persistent conv_state
 // ============================================================================
-__global__ void ssm_conv1d_kernel(
-    const float* __restrict__ x,
-    const float* __restrict__ weight,
-    float* __restrict__ conv_state,
-    float* __restrict__ y,
-    int seq_len, int conv_channels, int d_conv) {
+__global__ void ssm_conv1d_kernel(const float* __restrict__ x, const float* __restrict__ weight,
+                                  float* __restrict__ conv_state, float* __restrict__ y,
+                                  int seq_len, int conv_channels, int d_conv) {
     int c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= conv_channels) return;
+    if (c >= conv_channels)
+        return;
 
     int state_len = d_conv - 1;
 
@@ -83,31 +76,26 @@ __global__ void ssm_conv1d_kernel(
     }
 }
 
-void launch_ssm_conv1d(
-    const float* x, const float* weight,
-    float* conv_state, float* y,
-    int seq_len, int conv_channels, int d_conv,
-    cudaStream_t stream) {
+void launch_ssm_conv1d(const float* x, const float* weight, float* conv_state, float* y,
+                       int seq_len, int conv_channels, int d_conv, cudaStream_t stream) {
     int threads = std::min(conv_channels, 1024);
     int blocks = (conv_channels + threads - 1) / threads;
-    ssm_conv1d_kernel<<<blocks, threads, 0, stream>>>(
-        x, weight, conv_state, y, seq_len, conv_channels, d_conv);
+    ssm_conv1d_kernel<<<blocks, threads, 0, stream>>>(x, weight, conv_state, y, seq_len,
+                                                      conv_channels, d_conv);
 }
 
 // ============================================================================
 // Kernel 3: SSM SiLU + Split (fused)
 //   conv_out --[SiLU]--> scatter to q, k, v
 // ============================================================================
-__global__ void ssm_silu_split_kernel(
-    const float* __restrict__ conv_out,
-    float* __restrict__ q,
-    float* __restrict__ k,
-    float* __restrict__ v,
-    int seq_len, int key_dim, int value_dim) {
+__global__ void ssm_silu_split_kernel(const float* __restrict__ conv_out, float* __restrict__ q,
+                                      float* __restrict__ k, float* __restrict__ v, int seq_len,
+                                      int key_dim, int value_dim) {
     int conv_channels = 2 * key_dim + value_dim;
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     int total = seq_len * conv_channels;
-    if (idx >= total) return;
+    if (idx >= total)
+        return;
 
     int s = idx / conv_channels;
     int c = idx % conv_channels;
@@ -124,29 +112,26 @@ __global__ void ssm_silu_split_kernel(
     }
 }
 
-void launch_ssm_silu_split(
-    const float* conv_out,
-    float* q, float* k, float* v,
-    int seq_len, int key_dim, int value_dim,
-    cudaStream_t stream) {
+void launch_ssm_silu_split(const float* conv_out, float* q, float* k, float* v, int seq_len,
+                           int key_dim, int value_dim, cudaStream_t stream) {
     int conv_channels = 2 * key_dim + value_dim;
     int total = seq_len * conv_channels;
     int threads = 256;
     int blocks = (total + threads - 1) / threads;
-    ssm_silu_split_kernel<<<blocks, threads, 0, stream>>>(
-        conv_out, q, k, v, seq_len, key_dim, value_dim);
+    ssm_silu_split_kernel<<<blocks, threads, 0, stream>>>(conv_out, q, k, v, seq_len, key_dim,
+                                                          value_dim);
 }
 
 // ============================================================================
 // Kernel 4: SSM Per-Head L2 Normalization (in-place)
 //   Divides each head's vector by its L2 norm
 // ============================================================================
-__global__ void ssm_per_head_l2norm_kernel(
-    float* __restrict__ data,
-    int seq_len, int num_heads, int head_dim, float eps) {
+__global__ void ssm_per_head_l2norm_kernel(float* __restrict__ data, int seq_len, int num_heads,
+                                           int head_dim, float eps) {
     int head_idx = blockIdx.x;
     int total_heads = seq_len * num_heads;
-    if (head_idx >= total_heads) return;
+    if (head_idx >= total_heads)
+        return;
 
     int s = head_idx / num_heads;
     int h = head_idx % num_heads;
@@ -177,10 +162,8 @@ __global__ void ssm_per_head_l2norm_kernel(
     }
 }
 
-void launch_ssm_per_head_l2norm(
-    float* data,
-    int seq_len, int num_heads, int head_dim, float eps,
-    cudaStream_t stream) {
+void launch_ssm_per_head_l2norm(float* data, int seq_len, int num_heads, int head_dim, float eps,
+                                cudaStream_t stream) {
     int total_heads = seq_len * num_heads;
     int threads = std::min(head_dim, 1024);
     ssm_per_head_l2norm_kernel<<<total_heads, threads, threads * sizeof(float), stream>>>(
@@ -201,20 +184,11 @@ void launch_ssm_per_head_l2norm(
 // seq_len > 1 and for A/B (FORGE_NO_FUSED_SSM_PROLOGUE).
 // ============================================================================
 __global__ void ssm_pre_conv_fused_kernel(
-    const float* __restrict__ x,
-    const float* __restrict__ conv_w,
-    float* __restrict__ conv_state,
-    float* __restrict__ y,
-    const float* __restrict__ alpha,
-    const float* __restrict__ beta,
-    const float* __restrict__ dt_bias,
-    const float* __restrict__ ssm_a,
-    float* __restrict__ gate_out,
-    float* __restrict__ beta_out,
-    float* __restrict__ q,
-    float* __restrict__ k,
-    float* __restrict__ v,
-    int num_k_heads, int num_v_heads, int head_dim,
+    const float* __restrict__ x, const float* __restrict__ conv_w, float* __restrict__ conv_state,
+    float* __restrict__ y, const float* __restrict__ alpha, const float* __restrict__ beta,
+    const float* __restrict__ dt_bias, const float* __restrict__ ssm_a,
+    float* __restrict__ gate_out, float* __restrict__ beta_out, float* __restrict__ q,
+    float* __restrict__ k, float* __restrict__ v, int num_k_heads, int num_v_heads, int head_dim,
     int key_dim, int value_dim, int d_conv, int conv_channels, float eps) {
     const int region_blocks = 2 * num_k_heads + num_v_heads;
     const int bid = blockIdx.x;
@@ -283,16 +257,12 @@ __global__ void ssm_pre_conv_fused_kernel(
     dst[out_base + lane] = silu * inv_rms;
 }
 
-void launch_ssm_pre_conv_fused(
-    const float* x, const float* conv_w,
-    float* conv_state, float* y,
-    const float* alpha, const float* beta,
-    const float* dt_bias, const float* ssm_a,
-    float* gate_out, float* beta_out,
-    float* q, float* k, float* v,
-    int num_k_heads, int num_v_heads, int head_dim,
-    int key_dim, int value_dim, int d_conv, int conv_channels, float eps,
-    cudaStream_t stream) {
+void launch_ssm_pre_conv_fused(const float* x, const float* conv_w, float* conv_state, float* y,
+                               const float* alpha, const float* beta, const float* dt_bias,
+                               const float* ssm_a, float* gate_out, float* beta_out, float* q,
+                               float* k, float* v, int num_k_heads, int num_v_heads, int head_dim,
+                               int key_dim, int value_dim, int d_conv, int conv_channels, float eps,
+                               cudaStream_t stream) {
     const int total_blocks = 2 * num_k_heads + num_v_heads + 1;
     const int threads = head_dim;
     ssm_pre_conv_fused_kernel<<<total_blocks, threads, threads * sizeof(float), stream>>>(
@@ -304,24 +274,20 @@ void launch_ssm_pre_conv_fused(
 // Kernel 5: Gated Delta Net AR (core SSM recurrence)
 //   One block per V-head, each thread handles one column of S matrix
 // ============================================================================
-__global__ void ssm_gated_delta_net_kernel(
-    const float* __restrict__ q,
-    const float* __restrict__ k,
-    const float* __restrict__ v,
-    const float* __restrict__ gate,
-    const float* __restrict__ beta,
-    float* __restrict__ ssm_state,
-    float* __restrict__ output,
-    int seq_len,
-    int head_k_dim,
-    int head_v_dim,
-    int num_k_heads,
-    int num_v_heads) {
+__global__ void ssm_gated_delta_net_kernel(const float* __restrict__ q, const float* __restrict__ k,
+                                           const float* __restrict__ v,
+                                           const float* __restrict__ gate,
+                                           const float* __restrict__ beta,
+                                           float* __restrict__ ssm_state,
+                                           float* __restrict__ output, int seq_len, int head_k_dim,
+                                           int head_v_dim, int num_k_heads, int num_v_heads) {
     int hv = blockIdx.x;
-    if (hv >= num_v_heads) return;
+    if (hv >= num_v_heads)
+        return;
 
     int tid = threadIdx.x;
-    if (tid >= head_v_dim) return;
+    if (tid >= head_v_dim)
+        return;
 
     extern __shared__ float smem[];
     float* smem_q_h = smem;
@@ -334,7 +300,8 @@ __global__ void ssm_gated_delta_net_kernel(
     float scale = rsqrtf(static_cast<float>(head_k_dim));
 
     int max_active_j = head_k_dim;
-    if (head_v_dim < head_k_dim) max_active_j = head_v_dim;
+    if (head_v_dim < head_k_dim)
+        max_active_j = head_v_dim;
 
     for (int s = 0; s < seq_len; ++s) {
         const float* k_h_global = k + s * num_k_heads * head_k_dim + hk * head_k_dim;
@@ -389,32 +356,28 @@ __global__ void ssm_gated_delta_net_kernel(
     }
 }
 
-void launch_ssm_gated_delta_net(
-    const float* q, const float* k, const float* v,
-    const float* gate, const float* beta,
-    float* ssm_state, float* output,
-    int seq_len, int head_k_dim, int head_v_dim,
-    int num_k_heads, int num_v_heads,
-    cudaStream_t stream) {
+void launch_ssm_gated_delta_net(const float* q, const float* k, const float* v, const float* gate,
+                                const float* beta, float* ssm_state, float* output, int seq_len,
+                                int head_k_dim, int head_v_dim, int num_k_heads, int num_v_heads,
+                                cudaStream_t stream) {
     int shared_bytes = 2 * head_k_dim * sizeof(float);
     int threads = head_v_dim;
     ssm_gated_delta_net_kernel<<<num_v_heads, threads, shared_bytes, stream>>>(
-        q, k, v, gate, beta, ssm_state, output,
-        seq_len, head_k_dim, head_v_dim, num_k_heads, num_v_heads);
+        q, k, v, gate, beta, ssm_state, output, seq_len, head_k_dim, head_v_dim, num_k_heads,
+        num_v_heads);
 }
 
 // ============================================================================
 // Kernel 6: SSM Gated Norm
 //   Per-head RMSNorm on delta_out, then multiply by SiLU(z)
 // ============================================================================
-__global__ void ssm_gated_norm_kernel(
-    float* __restrict__ delta_out,
-    const float* __restrict__ z,
-    const float* __restrict__ norm_w,
-    int seq_len, int head_v_dim, int num_v_heads, float eps, bool sigmoid_gate) {
+__global__ void ssm_gated_norm_kernel(float* __restrict__ delta_out, const float* __restrict__ z,
+                                      const float* __restrict__ norm_w, int seq_len, int head_v_dim,
+                                      int num_v_heads, float eps, bool sigmoid_gate) {
     int head_idx = blockIdx.x;
     int total_heads = seq_len * num_v_heads;
-    if (head_idx >= total_heads) return;
+    if (head_idx >= total_heads)
+        return;
 
     int s = head_idx / num_v_heads;
     int hv = head_idx % num_v_heads;
@@ -449,11 +412,9 @@ __global__ void ssm_gated_norm_kernel(
     }
 }
 
-void launch_ssm_gated_norm(
-    float* delta_out,
-    const float* z, const float* norm_w,
-    int seq_len, int head_v_dim, int num_v_heads, float eps,
-    cudaStream_t stream, bool sigmoid_gate) {
+void launch_ssm_gated_norm(float* delta_out, const float* z, const float* norm_w, int seq_len,
+                           int head_v_dim, int num_v_heads, float eps, cudaStream_t stream,
+                           bool sigmoid_gate) {
     int total_heads = seq_len * num_v_heads;
     int threads = std::min(head_v_dim, 1024);
     ssm_gated_norm_kernel<<<total_heads, threads, threads * sizeof(float), stream>>>(
@@ -468,16 +429,15 @@ void launch_ssm_gated_norm(
 
 // SSM Preprocess, one output per launch: part 0 = gate (softplus path),
 // part 1 = beta (sigmoid path).
-__global__ void ssm_preprocess_part_kernel(
-    const float* __restrict__ alpha,
-    const float* __restrict__ beta,
-    const float* __restrict__ dt_bias,
-    const float* __restrict__ ssm_a,
-    float* __restrict__ out,
-    int seq_len, int num_v_heads, int part) {
+__global__ void ssm_preprocess_part_kernel(const float* __restrict__ alpha,
+                                           const float* __restrict__ beta,
+                                           const float* __restrict__ dt_bias,
+                                           const float* __restrict__ ssm_a, float* __restrict__ out,
+                                           int seq_len, int num_v_heads, int part) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     int total = seq_len * num_v_heads;
-    if (idx >= total) return;
+    if (idx >= total)
+        return;
 
     int s = idx / num_v_heads;
     int j = idx % num_v_heads;
@@ -493,30 +453,29 @@ __global__ void ssm_preprocess_part_kernel(
     }
 }
 
-void launch_ssm_preprocess_part(
-    const float* alpha, const float* beta,
-    const float* dt_bias, const float* ssm_a,
-    float* out, int seq_len, int num_v_heads, int part,
-    cudaStream_t stream) {
+void launch_ssm_preprocess_part(const float* alpha, const float* beta, const float* dt_bias,
+                                const float* ssm_a, float* out, int seq_len, int num_v_heads,
+                                int part, cudaStream_t stream) {
     int total = seq_len * num_v_heads;
-    if (total <= 0) return;
+    if (total <= 0)
+        return;
     int threads = 256;
     int blocks = (total + threads - 1) / threads;
-    ssm_preprocess_part_kernel<<<blocks, threads, 0, stream>>>(
-        alpha, beta, dt_bias, ssm_a, out, seq_len, num_v_heads, part);
+    ssm_preprocess_part_kernel<<<blocks, threads, 0, stream>>>(alpha, beta, dt_bias, ssm_a, out,
+                                                               seq_len, num_v_heads, part);
 }
 
 // SSM SiLU + one slice per launch: part 0 = q [key_dim], 1 = k [key_dim],
 // 2 = v [value_dim]. conv row layout is [q | k | v].
-__global__ void ssm_silu_split_part_kernel(
-    const float* __restrict__ conv_out,
-    float* __restrict__ out,
-    int seq_len, int key_dim, int value_dim, int part) {
+__global__ void ssm_silu_split_part_kernel(const float* __restrict__ conv_out,
+                                           float* __restrict__ out, int seq_len, int key_dim,
+                                           int value_dim, int part) {
     const int conv_channels = 2 * key_dim + value_dim;
     const int width = (part == 2) ? value_dim : key_dim;
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     int total = seq_len * width;
-    if (idx >= total) return;
+    if (idx >= total)
+        return;
 
     int s = idx / width;
     int i = idx % width;
@@ -526,27 +485,26 @@ __global__ void ssm_silu_split_part_kernel(
     out[idx] = x / (1.0f + expf(-x));
 }
 
-void launch_ssm_silu_split_part(
-    const float* conv_out, float* out,
-    int seq_len, int key_dim, int value_dim, int part,
-    cudaStream_t stream) {
+void launch_ssm_silu_split_part(const float* conv_out, float* out, int seq_len, int key_dim,
+                                int value_dim, int part, cudaStream_t stream) {
     const int width = (part == 2) ? value_dim : key_dim;
     int total = seq_len * width;
-    if (total <= 0) return;
+    if (total <= 0)
+        return;
     int threads = 256;
     int blocks = (total + threads - 1) / threads;
-    ssm_silu_split_part_kernel<<<blocks, threads, 0, stream>>>(
-        conv_out, out, seq_len, key_dim, value_dim, part);
+    ssm_silu_split_part_kernel<<<blocks, threads, 0, stream>>>(conv_out, out, seq_len, key_dim,
+                                                               value_dim, part);
 }
 
 // Per-head L2 norm, out-of-place: out = l2norm(in) per (seq, head) slice.
-__global__ void ssm_per_head_l2norm_out_kernel(
-    const float* __restrict__ in,
-    float* __restrict__ out,
-    int seq_len, int num_heads, int head_dim, float eps) {
+__global__ void ssm_per_head_l2norm_out_kernel(const float* __restrict__ in,
+                                               float* __restrict__ out, int seq_len, int num_heads,
+                                               int head_dim, float eps) {
     int head_idx = blockIdx.x;
     int total_heads = seq_len * num_heads;
-    if (head_idx >= total_heads) return;
+    if (head_idx >= total_heads)
+        return;
 
     int s = head_idx / num_heads;
     int h = head_idx % num_heads;
@@ -576,27 +534,25 @@ __global__ void ssm_per_head_l2norm_out_kernel(
     }
 }
 
-void launch_ssm_per_head_l2norm_out(
-    const float* in, float* out,
-    int seq_len, int num_heads, int head_dim, float eps,
-    cudaStream_t stream) {
+void launch_ssm_per_head_l2norm_out(const float* in, float* out, int seq_len, int num_heads,
+                                    int head_dim, float eps, cudaStream_t stream) {
     int total_heads = seq_len * num_heads;
-    if (total_heads <= 0) return;
+    if (total_heads <= 0)
+        return;
     int threads = std::min(head_dim, 1024);
     ssm_per_head_l2norm_out_kernel<<<total_heads, threads, threads * sizeof(float), stream>>>(
         in, out, seq_len, num_heads, head_dim, eps);
 }
 
 // Gated norm, out-of-place: out = l2norm_per_head(in) * norm_w * silu(z).
-__global__ void ssm_gated_norm_out_kernel(
-    const float* __restrict__ delta_in,
-    const float* __restrict__ z,
-    const float* __restrict__ norm_w,
-    float* __restrict__ out,
-    int seq_len, int head_v_dim, int num_v_heads, float eps) {
+__global__ void ssm_gated_norm_out_kernel(const float* __restrict__ delta_in,
+                                          const float* __restrict__ z,
+                                          const float* __restrict__ norm_w, float* __restrict__ out,
+                                          int seq_len, int head_v_dim, int num_v_heads, float eps) {
     int head_idx = blockIdx.x;
     int total_heads = seq_len * num_v_heads;
-    if (head_idx >= total_heads) return;
+    if (head_idx >= total_heads)
+        return;
 
     int s = head_idx / num_v_heads;
     int hv = head_idx % num_v_heads;
@@ -629,12 +585,12 @@ __global__ void ssm_gated_norm_out_kernel(
     }
 }
 
-void launch_ssm_gated_norm_out(
-    const float* delta_in, const float* z, const float* norm_w, float* out,
-    int seq_len, int head_v_dim, int num_v_heads, float eps,
-    cudaStream_t stream) {
+void launch_ssm_gated_norm_out(const float* delta_in, const float* z, const float* norm_w,
+                               float* out, int seq_len, int head_v_dim, int num_v_heads, float eps,
+                               cudaStream_t stream) {
     int total_heads = seq_len * num_v_heads;
-    if (total_heads <= 0) return;
+    if (total_heads <= 0)
+        return;
     int threads = std::min(head_v_dim, 1024);
     ssm_gated_norm_out_kernel<<<total_heads, threads, threads * sizeof(float), stream>>>(
         delta_in, z, norm_w, out, seq_len, head_v_dim, num_v_heads, eps);
@@ -646,13 +602,12 @@ void launch_ssm_gated_norm_out(
 //   gate[s,c] = c[s,c]            (post-conv gate)
 // in a single pass (llama.cpp lfm2.cpp build_shortconv_block).
 // ============================================================================
-__global__ void lfm2_bcx_split_kernel(const float* __restrict__ bcx,
-                                      float* __restrict__ bx,
-                                      float* __restrict__ gate,
-                                      int seq_len, int hidden) {
+__global__ void lfm2_bcx_split_kernel(const float* __restrict__ bcx, float* __restrict__ bx,
+                                      float* __restrict__ gate, int seq_len, int hidden) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     int total = seq_len * hidden;
-    if (idx >= total) return;
+    if (idx >= total)
+        return;
 
     int row = (idx / hidden) * 3 * hidden;
     int c = idx % hidden;
@@ -660,8 +615,8 @@ __global__ void lfm2_bcx_split_kernel(const float* __restrict__ bcx,
     gate[idx] = bcx[row + hidden + c];
 }
 
-void launch_lfm2_bcx_split(const float* bcx, float* bx, float* gate,
-                           int seq_len, int hidden, cudaStream_t stream) {
+void launch_lfm2_bcx_split(const float* bcx, float* bx, float* gate, int seq_len, int hidden,
+                           cudaStream_t stream) {
     int total = seq_len * hidden;
     int threads = 256;
     int blocks = (total + threads - 1) / threads;

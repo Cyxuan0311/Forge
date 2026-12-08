@@ -11,15 +11,15 @@
 // ported from llama.cpp (x86/quants.c AVX2 branches); this test pins grid-index
 // pairing, sign handling, scale decode, and the IQ1_M delta/scale layout.
 
+#include <immintrin.h>
+
+#include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <cmath>
-#include <chrono>
 #include <string>
 #include <vector>
-
-#include <immintrin.h>
 
 #include "src/operators/cpu/common/quant_helpers.h"
 #include "src/operators/cpu/common/quant_tables.h"
@@ -30,8 +30,8 @@ namespace cpu {
 __m256 q3_k_sb_dot_avx2(const uint8_t* q3_sb, const block_q8_K* q8);
 float dot_q2_K_q8_K_avx2(const uint8_t* q2_row, const block_q8_K* q8, int nb,
                          const uint8_t* scales_row);
-}
-}
+}  // namespace cpu
+}  // namespace forge
 
 #include "src/operators/cpu/arch/x86/quants.h"
 
@@ -41,13 +41,19 @@ using namespace forge;
 // fp16 <-> fp32
 // ---------------------------------------------------------------------------
 static uint16_t to_fp16(float v) {
-    union { float f; uint32_t u; } c; c.f = v;
+    union {
+        float f;
+        uint32_t u;
+    } c;
+    c.f = v;
     uint32_t s = (c.u >> 16) & 0x8000u;
     int32_t e = (int32_t)((c.u >> 23) & 0xff) - 127 + 15;
     uint32_t m = c.u & 0x7fffffu;
-    if (e >= 31) return (uint16_t)(s | 0x7c00);
+    if (e >= 31)
+        return (uint16_t)(s | 0x7c00);
     if (e <= 0) {
-        if (e < -10) return (uint16_t)s;
+        if (e < -10)
+            return (uint16_t)s;
         m = (m | 0x800000u) >> (1 - e);
         return (uint16_t)(s | (m >> 13));
     }
@@ -57,12 +63,14 @@ static float from_fp16(uint16_t h) {
     uint32_t s = (h & 0x8000u) << 16;
     uint32_t e = (h >> 10) & 0x1f;
     uint32_t m = h & 0x3ffu;
-    if (e == 0) return (m == 0) ? 0.0f : std::ldexp((float)m / 1024.0f, -14) * (s ? -1.f : 1.f);
-    if (e == 31) return (s ? -1.f : 1.f) * std::numeric_limits<float>::infinity();
+    if (e == 0)
+        return (m == 0) ? 0.0f : std::ldexp((float)m / 1024.0f, -14) * (s ? -1.f : 1.f);
+    if (e == 31)
+        return (s ? -1.f : 1.f) * std::numeric_limits<float>::infinity();
     return std::ldexp(1.0f + (float)m / 1024.0f, (int)e - 15) * (s ? -1.f : 1.f);
 }
 
-static const uint8_t kmask_iq2xs[8] = {1,2,4,8,16,32,64,128};
+static const uint8_t kmask_iq2xs[8] = {1, 2, 4, 8, 16, 32, 64, 128};
 
 // ---------------------------------------------------------------------------
 // llama.cpp generic references (direct ports, ggml-cpu/quants.c)
@@ -77,14 +85,14 @@ static float ref_dot_iq2_xxs_q8_K(const uint8_t* blk, const cpu::block_q8_K* q8,
         const uint16_t* q2 = reinterpret_cast<const uint16_t*>(b + 2);
         const int8_t* q8v = q8[i].qs;
         int32_t bsum = 0;
-        for (int ib32 = 0; ib32 < 256/32; ++ib32) {
-            memcpy(aux32, q2, 2*sizeof(uint32_t));
+        for (int ib32 = 0; ib32 < 256 / 32; ++ib32) {
+            memcpy(aux32, q2, 2 * sizeof(uint32_t));
             q2 += 4;
-            const uint32_t ls = 2*(aux32[1] >> 28) + 1;
+            const uint32_t ls = 2 * (aux32[1] >> 28) + 1;
             int32_t sumi = 0;
             for (int l = 0; l < 4; ++l) {
                 const uint8_t* grid = (const uint8_t*)(forge::ops::iq2xxs_grid + aux8[l]);
-                const uint8_t signs = forge::ops::ksigns_iq2xs[(aux32[1] >> 7*l) & 127];
+                const uint8_t signs = forge::ops::ksigns_iq2xs[(aux32[1] >> 7 * l) & 127];
                 for (int j = 0; j < 8; ++j)
                     sumi += grid[j] * q8v[j] * (signs & kmask_iq2xs[j] ? -1 : 1);
                 q8v += 8;
@@ -103,20 +111,21 @@ static float ref_dot_iq3_xxs_q8_K(const uint8_t* blk, const cpu::block_q8_K* q8,
         const uint8_t* b = blk + (size_t)i * 98;
         const float d = from_fp16(*reinterpret_cast<const uint16_t*>(b)) * q8[i].d;
         const uint8_t* q3 = b + 2;
-        const uint8_t* gas = q3 + 256/4;
+        const uint8_t* gas = q3 + 256 / 4;
         const int8_t* q8v = q8[i].qs;
         int32_t bsum = 0;
-        for (int ib32 = 0; ib32 < 256/32; ++ib32) {
-            memcpy(&aux32, gas, sizeof(uint32_t)); gas += sizeof(uint32_t);
-            const uint32_t ls = 2*(aux32 >> 28) + 1;
+        for (int ib32 = 0; ib32 < 256 / 32; ++ib32) {
+            memcpy(&aux32, gas, sizeof(uint32_t));
+            gas += sizeof(uint32_t);
+            const uint32_t ls = 2 * (aux32 >> 28) + 1;
             int32_t sumi = 0;
             for (int l = 0; l < 4; ++l) {
-                const uint8_t* grid1 = (const uint8_t*)(forge::ops::iq3xxs_grid + q3[2*l+0]);
-                const uint8_t* grid2 = (const uint8_t*)(forge::ops::iq3xxs_grid + q3[2*l+1]);
-                const uint8_t signs = forge::ops::ksigns_iq2xs[(aux32 >> 7*l) & 127];
+                const uint8_t* grid1 = (const uint8_t*)(forge::ops::iq3xxs_grid + q3[2 * l + 0]);
+                const uint8_t* grid2 = (const uint8_t*)(forge::ops::iq3xxs_grid + q3[2 * l + 1]);
+                const uint8_t signs = forge::ops::ksigns_iq2xs[(aux32 >> 7 * l) & 127];
                 for (int j = 0; j < 4; ++j) {
-                    sumi += grid1[j] * q8v[j+0] * (signs & kmask_iq2xs[j+0] ? -1 : 1);
-                    sumi += grid2[j] * q8v[j+4] * (signs & kmask_iq2xs[j+4] ? -1 : 1);
+                    sumi += grid1[j] * q8v[j + 0] * (signs & kmask_iq2xs[j + 0] ? -1 : 1);
+                    sumi += grid2[j] * q8v[j + 4] * (signs & kmask_iq2xs[j + 4] ? -1 : 1);
                 }
                 q8v += 8;
             }
@@ -141,26 +150,27 @@ static float ref_dot_iq1_m_q8_K(const uint8_t* blk, const cpu::block_q8_K* q8, i
                                                ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000));
         int sum1[2], sum2[2], delta[4];
         int sumi1 = 0, sumi2 = 0;
-        for (int ib = 0; ib < 256/32; ++ib) {
+        for (int ib = 0; ib < 256 / 32; ++ib) {
             delta[0] = qh[0] & 0x08 ? -1 : 1;
             delta[1] = qh[0] & 0x80 ? -1 : 1;
             delta[2] = qh[1] & 0x08 ? -1 : 1;
             delta[3] = qh[1] & 0x80 ? -1 : 1;
             sum1[0] = sum1[1] = sum2[0] = sum2[1] = 0;
             for (int l = 0; l < 4; ++l) {
-                const int8_t* grid = (const int8_t*)(forge::ops::iq1s_grid +
-                    (qs[l] | (((uint16_t)qh[l/2] << (8 - 4*(l%2))) & 0x700)));
+                const int8_t* grid =
+                    (const int8_t*)(forge::ops::iq1s_grid +
+                                    (qs[l] | (((uint16_t)qh[l / 2] << (8 - 4 * (l % 2))) & 0x700)));
                 int lsum1 = 0, lsum2 = 0;
                 for (int j = 0; j < 8; ++j) {
                     lsum1 += q8v[j] * grid[j];
                     lsum2 += q8v[j];
                 }
                 q8v += 8;
-                sum1[l/2] += lsum1;
-                sum2[l/2] += lsum2*delta[l];
+                sum1[l / 2] += lsum1;
+                sum2[l / 2] += lsum2 * delta[l];
             }
-            const int ls1 = 2*((sc[ib/2] >> (6*(ib%2)+0)) & 0x7) + 1;
-            const int ls2 = 2*((sc[ib/2] >> (6*(ib%2)+3)) & 0x7) + 1;
+            const int ls1 = 2 * ((sc[ib / 2] >> (6 * (ib % 2) + 0)) & 0x7) + 1;
+            const int ls2 = 2 * ((sc[ib / 2] >> (6 * (ib % 2) + 3)) & 0x7) + 1;
             sumi1 += sum1[0] * ls1 + sum1[1] * ls2;
             sumi2 += sum2[0] * ls1 + sum2[1] * ls2;
             qs += 4;
@@ -174,7 +184,10 @@ static float ref_dot_iq1_m_q8_K(const uint8_t* blk, const cpu::block_q8_K* q8, i
 // ---------------------------------------------------------------------------
 // Random valid packed-row generators
 // ---------------------------------------------------------------------------
-static uint32_t rnd_next(uint32_t& r) { r = r * 1664525u + 1013904223u; return r; }
+static uint32_t rnd_next(uint32_t& r) {
+    r = r * 1664525u + 1013904223u;
+    return r;
+}
 
 static void make_iq2xxs_row(uint8_t* row, int nb, uint32_t seed) {
     uint32_t r = seed;
@@ -182,7 +195,8 @@ static void make_iq2xxs_row(uint8_t* row, int nb, uint32_t seed) {
         uint8_t* b = row + (size_t)bi * 66;
         uint16_t d16 = to_fp16(0.01f + (float)((rnd_next(r) >> 8) % 100) / 100.0f);
         memcpy(b, &d16, 2);
-        for (int j = 0; j < 64; ++j) b[2 + j] = (uint8_t)(rnd_next(r) % 256);
+        for (int j = 0; j < 64; ++j)
+            b[2 + j] = (uint8_t)(rnd_next(r) % 256);
         // top nibble of the 2nd uint32 = scale (valid 0..15), rest random signs
     }
 }
@@ -192,24 +206,28 @@ static void make_iq3xxs_row(uint8_t* row, int nb, uint32_t seed) {
         uint8_t* b = row + (size_t)bi * 98;
         uint16_t d16 = to_fp16(0.01f + (float)((rnd_next(r) >> 8) % 100) / 100.0f);
         memcpy(b, &d16, 2);
-        for (int j = 0; j < 64; ++j) b[2 + j] = (uint8_t)(rnd_next(r) % 256);   // grid idx
-        for (int j = 0; j < 32; ++j) b[66 + j] = (uint8_t)(rnd_next(r) % 256);  // signs+scale nibble
+        for (int j = 0; j < 64; ++j)
+            b[2 + j] = (uint8_t)(rnd_next(r) % 256);  // grid idx
+        for (int j = 0; j < 32; ++j)
+            b[66 + j] = (uint8_t)(rnd_next(r) % 256);  // signs+scale nibble
     }
 }
 static void make_iq1m_row(uint8_t* row, int nb, uint32_t seed) {
     uint32_t r = seed;
     for (int bi = 0; bi < nb; ++bi) {
         uint8_t* b = row + (size_t)bi * 56;
-        for (int j = 0; j < 32; ++j) b[j] = (uint8_t)(rnd_next(r) % 256);       // qs
-        for (int j = 0; j < 16; ++j) b[32 + j] = (uint8_t)(rnd_next(r) % 256);  // qh
+        for (int j = 0; j < 32; ++j)
+            b[j] = (uint8_t)(rnd_next(r) % 256);  // qs
+        for (int j = 0; j < 16; ++j)
+            b[32 + j] = (uint8_t)(rnd_next(r) % 256);  // qh
         // scales: pack a sane fp16 super-scale into the top nibbles (llama.cpp
         // iq1m_scale_t layout) so d is a normal value, keep low bits random.
         const uint16_t target = to_fp16(0.05f + (float)((rnd_next(r) >> 8) % 200) / 100.0f);
         uint16_t sc[4];
         sc[0] = (uint16_t)((target & 0x000f) << 12) | (rnd_next(r) & 0x0fff);
-        sc[1] = (uint16_t)((target & 0x00f0) << 8)  | (rnd_next(r) & 0x0fff);
-        sc[2] = (uint16_t)((target & 0x0f00) << 4)  | (rnd_next(r) & 0x0fff);
-        sc[3] = (uint16_t)((target & 0xf000))       | (rnd_next(r) & 0x0fff);
+        sc[1] = (uint16_t)((target & 0x00f0) << 8) | (rnd_next(r) & 0x0fff);
+        sc[2] = (uint16_t)((target & 0x0f00) << 4) | (rnd_next(r) & 0x0fff);
+        sc[3] = (uint16_t)((target & 0xf000)) | (rnd_next(r) & 0x0fff);
         memcpy(b + 48, sc, 8);
     }
 }
@@ -223,11 +241,9 @@ static double rel_err(double a, double b) {
     return std::fabs(a - b) / (std::fabs(a) + std::fabs(b) + 1.0);
 }
 
-static int run_valid(const char* name, size_t blk,
-                     void (*mk)(uint8_t*, int, uint32_t),
+static int run_valid(const char* name, size_t blk, void (*mk)(uint8_t*, int, uint32_t),
                      float (*avx2)(const uint8_t*, const cpu::block_q8_K*, int),
-                     float (*ref)(const uint8_t*, const cpu::block_q8_K*, int),
-                     int nb) {
+                     float (*ref)(const uint8_t*, const cpu::block_q8_K*, int), int nb) {
     std::vector<uint8_t> row((size_t)nb * blk);
     std::vector<cpu::block_q8_K> q8(nb);
     double max_err = 0.0;
@@ -245,7 +261,8 @@ static int run_valid(const char* name, size_t blk,
         max_err = std::max(max_err, e);
         if (e > 1e-4) {
             if (fails < 5)
-                printf("%s trial %d MISMATCH: got=%.6f ref=%.6f rel=%g\n", name, trial, got, refv, e);
+                printf("%s trial %d MISMATCH: got=%.6f ref=%.6f rel=%g\n", name, trial, got, refv,
+                       e);
             ++fails;
         }
     }
@@ -253,13 +270,14 @@ static int run_valid(const char* name, size_t blk,
     return fails;
 }
 
-static double bench_dot(int nb, int iters, const uint8_t* row,
-                        const cpu::block_q8_K* q8,
+static double bench_dot(int nb, int iters, const uint8_t* row, const cpu::block_q8_K* q8,
                         float (*fn)(const uint8_t*, const cpu::block_q8_K*, int)) {
     volatile float sink = 0;
-    for (int i = 0; i < 200; ++i) sink += fn(row, q8, nb);
+    for (int i = 0; i < 200; ++i)
+        sink += fn(row, q8, nb);
     auto t0 = std::chrono::high_resolution_clock::now();
-    for (int i = 0; i < iters; ++i) sink += fn(row, q8, nb);
+    for (int i = 0; i < iters; ++i)
+        sink += fn(row, q8, nb);
     auto t1 = std::chrono::high_resolution_clock::now();
     (void)sink;
     return std::chrono::duration<double, std::micro>(t1 - t0).count() / iters;
@@ -274,8 +292,8 @@ int main(int argc, char** argv) {
                            ref_dot_iq2_xxs_q8_K, nb);
         fails += run_valid("IQ3_XXS", 98, make_iq3xxs_row, ops::dot_iq3_xxs_q8_K_avx2,
                            ref_dot_iq3_xxs_q8_K, nb);
-        fails += run_valid("IQ1_M", 56, make_iq1m_row, ops::dot_iq1_m_q8_K_avx2,
-                           ref_dot_iq1_m_q8_K, nb);
+        fails +=
+            run_valid("IQ1_M", 56, make_iq1m_row, ops::dot_iq1_m_q8_K_avx2, ref_dot_iq1_m_q8_K, nb);
     }
 
     if (bench) {
@@ -290,8 +308,7 @@ int main(int argc, char** argv) {
         cpu::quantize_row_q8_K(act.data(), q8.data(), (int)act.size());
 
         const int iters = 300000;
-        printf("nb=%d (K=1536)  iq2_xxs=%6.3f us  iq3_xxs=%6.3f us  iq1_m=%6.3f us\n",
-               nb,
+        printf("nb=%d (K=1536)  iq2_xxs=%6.3f us  iq3_xxs=%6.3f us  iq1_m=%6.3f us\n", nb,
                bench_dot(nb, iters, r2.data(), q8.data(), ops::dot_iq2_xxs_q8_K_avx2),
                bench_dot(nb, iters, r3.data(), q8.data(), ops::dot_iq3_xxs_q8_K_avx2),
                bench_dot(nb, iters, r1.data(), q8.data(), ops::dot_iq1_m_q8_K_avx2));

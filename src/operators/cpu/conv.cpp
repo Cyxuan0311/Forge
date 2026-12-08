@@ -27,8 +27,7 @@ void require_fp32_cpu(const TensorPtr& t, const char* name) {
 TensorPtr load_conv_weight(const TensorPtr& w, int k_size, int dim) {
     auto cpu = ensure_cpu(w);
     const float* p = static_cast<const float*>(cpu->data());
-    auto out = std::make_shared<Tensor>(DataType::FP32,
-                                        std::vector<int64_t>{dim, k_size},
+    auto out = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{dim, k_size},
                                         DeviceType::CPU);
     float* o = static_cast<float*>(out->data());
     const auto& sh = cpu->shape();
@@ -42,8 +41,8 @@ TensorPtr load_conv_weight(const TensorPtr& w, int k_size, int dim) {
     return out;
 }
 
-void conv1d_depthwise_silu(TensorPtr& x, const TensorPtr& weight, float* state,
-                           int seq_len, int dim, int k_size) {
+void conv1d_depthwise_silu(TensorPtr& x, const TensorPtr& weight, float* state, int seq_len,
+                           int dim, int k_size) {
     auto xc = ensure_cpu(x);
     const float* w = static_cast<const float*>(ensure_cpu(weight)->data());
     float* d = static_cast<float*>(xc->data());
@@ -78,8 +77,8 @@ void conv1d_depthwise_silu(TensorPtr& x, const TensorPtr& weight, float* state,
     }
 }
 
-TensorPtr conv1d(const TensorPtr& x, const TensorPtr& w, const TensorPtr& b,
-                 int stride, int pad, int dilation, int groups) {
+TensorPtr conv1d(const TensorPtr& x, const TensorPtr& w, const TensorPtr& b, int stride, int pad,
+                 int dilation, int groups) {
     if (!x || !w || stride <= 0 || groups <= 0)
         throw std::runtime_error("ops::conv1d: invalid arguments");
     auto xc = ensure_cpu(x);
@@ -102,9 +101,10 @@ TensorPtr conv1d(const TensorPtr& x, const TensorPtr& w, const TensorPtr& b,
         throw std::runtime_error("ops::conv1d: weight shape inconsistent with groups");
 
     const int T_out = (T_in + 2 * pad - dilation * (K - 1) - 1) / stride + 1;
-    if (T_out <= 0) throw std::runtime_error("ops::conv1d: non-positive output length");
-    auto out = std::make_shared<Tensor>(DataType::FP32,
-                                        std::vector<int64_t>{C_out, T_out}, DeviceType::CPU);
+    if (T_out <= 0)
+        throw std::runtime_error("ops::conv1d: non-positive output length");
+    auto out = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{C_out, T_out},
+                                        DeviceType::CPU);
     const float* xp = static_cast<const float*>(xc->data());
     const float* wp = static_cast<const float*>(wc->data());
     const float* bp = b ? static_cast<const float*>(ensure_cpu(b)->data()) : nullptr;
@@ -124,7 +124,8 @@ TensorPtr conv1d(const TensorPtr& x, const TensorPtr& w, const TensorPtr& b,
                     float s = 0.0f;
                     for (int k = 0; k < K; ++k) {
                         const int ti = t0 + k * dilation;
-                        if (ti >= 0 && ti < T_in) s += kw[k] * in[ti];
+                        if (ti >= 0 && ti < T_in)
+                            s += kw[k] * in[ti];
                     }
                     op[static_cast<size_t>(ochan) * T_out + t] += s;
                 }
@@ -138,8 +139,8 @@ TensorPtr conv1d(const TensorPtr& x, const TensorPtr& w, const TensorPtr& b,
     return out;
 }
 
-TensorPtr conv1d_transpose(const TensorPtr& x, const TensorPtr& w, const TensorPtr& b,
-                           int stride, int pad, int output_pad, int dilation, int groups) {
+TensorPtr conv1d_transpose(const TensorPtr& x, const TensorPtr& w, const TensorPtr& b, int stride,
+                           int pad, int output_pad, int dilation, int groups) {
     if (!x || !w || stride <= 0 || groups <= 0)
         throw std::runtime_error("ops::conv1d_transpose: invalid arguments");
     auto xc = ensure_cpu(x);
@@ -163,11 +164,11 @@ TensorPtr conv1d_transpose(const TensorPtr& x, const TensorPtr& w, const TensorP
     if (C_in != w_cin || K <= 0)
         throw std::runtime_error("ops::conv1d_transpose: weight shape inconsistent with x");
 
-    const int T_out =
-        (T_in - 1) * stride - 2 * pad + dilation * (K - 1) + output_pad + 1;
-    if (T_out <= 0) throw std::runtime_error("ops::conv1d_transpose: non-positive output length");
-    auto out = std::make_shared<Tensor>(DataType::FP32,
-                                        std::vector<int64_t>{C_out, T_out}, DeviceType::CPU);
+    const int T_out = (T_in - 1) * stride - 2 * pad + dilation * (K - 1) + output_pad + 1;
+    if (T_out <= 0)
+        throw std::runtime_error("ops::conv1d_transpose: non-positive output length");
+    auto out = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{C_out, T_out},
+                                        DeviceType::CPU);
     const float* xp = static_cast<const float*>(xc->data());
     const float* wp = static_cast<const float*>(wc->data());
     const float* bp = b ? static_cast<const float*>(ensure_cpu(b)->data()) : nullptr;
@@ -186,7 +187,8 @@ TensorPtr conv1d_transpose(const TensorPtr& x, const TensorPtr& w, const TensorP
                 for (int t = 0; t < T_in; ++t) {
                     for (int k = 0; k < K; ++k) {
                         const int ti = t * stride - pad + k * dilation;
-                        if (ti >= 0 && ti < T_out) o[ti] += in[t] * kw[k];
+                        if (ti >= 0 && ti < T_out)
+                            o[ti] += in[t] * kw[k];
                     }
                 }
             }

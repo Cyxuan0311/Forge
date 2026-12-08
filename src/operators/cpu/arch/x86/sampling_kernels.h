@@ -40,8 +40,8 @@ static inline int softcap_and_argmax_f32(float* logits, int n, float cap) {
         _mm256_storeu_ps(&logits[i], sc);
         __m256 cmp = _mm256_cmp_ps(sc, vmax, _CMP_GT_OS);
         vmax = _mm256_blendv_ps(vmax, sc, cmp);
-        __m256i new_idx = _mm256_add_epi32(_mm256_set1_epi32(i),
-                                           _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7));
+        __m256i new_idx =
+            _mm256_add_epi32(_mm256_set1_epi32(i), _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7));
         vidx = _mm256_blendv_epi8(vidx, new_idx, _mm256_castps_si256(cmp));
     }
     float vals[8];
@@ -51,15 +51,24 @@ static inline int softcap_and_argmax_f32(float* logits, int n, float cap) {
     int best = idxs[0];
     float best_val = vals[0];
     for (int j = 1; j < 8; ++j) {
-        if (vals[j] > best_val) { best_val = vals[j]; best = idxs[j]; }
+        if (vals[j] > best_val) {
+            best_val = vals[j];
+            best = idxs[j];
+        }
     }
     for (; i < n; ++i) {
         float xx = logits[i] / cap;
         float x2 = xx * xx;
         float t = xx * (27.0f + x2) / (27.0f + 9.0f * x2);
-        if (t > 1.0f) t = 1.0f; if (t < -1.0f) t = -1.0f;
+        if (t > 1.0f)
+            t = 1.0f;
+        if (t < -1.0f)
+            t = -1.0f;
         logits[i] = t * cap;
-        if (logits[i] > best_val) { best_val = logits[i]; best = i; }
+        if (logits[i] > best_val) {
+            best_val = logits[i];
+            best = i;
+        }
     }
     return best;
 }
@@ -74,8 +83,8 @@ static inline int argmax_f32(const float* data, int n) {
         __m256 v = _mm256_loadu_ps(&data[i]);
         __m256 cmp = _mm256_cmp_ps(v, vmax, _CMP_GT_OS);
         vmax = _mm256_blendv_ps(vmax, v, cmp);
-        __m256i new_idx = _mm256_add_epi32(_mm256_set1_epi32(i),
-                                           _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7));
+        __m256i new_idx =
+            _mm256_add_epi32(_mm256_set1_epi32(i), _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7));
         vidx = _mm256_blendv_epi8(vidx, new_idx, _mm256_castps_si256(cmp));
     }
     float vals[8];
@@ -84,10 +93,16 @@ static inline int argmax_f32(const float* data, int n) {
     _mm256_storeu_si256((__m256i*)idxs, vidx);
     int best = idxs[0];
     for (int j = 0; j < 8; ++j) {
-        if (vals[j] > best_val) { best_val = vals[j]; best = idxs[j]; }
+        if (vals[j] > best_val) {
+            best_val = vals[j];
+            best = idxs[j];
+        }
     }
     for (; i < n; ++i) {
-        if (data[i] > best_val) { best_val = data[i]; best = i; }
+        if (data[i] > best_val) {
+            best_val = data[i];
+            best = i;
+        }
     }
     return best;
 }
@@ -143,16 +158,21 @@ static inline float softcap_and_max_f32(float* data, int n, float cap) {
         float xx = data[i] / cap;
         float x2 = xx * xx;
         float t = xx * (27.0f + x2) / (27.0f + 9.0f * x2);
-        if (t > 1.0f) t = 1.0f; if (t < -1.0f) t = -1.0f;
+        if (t > 1.0f)
+            t = 1.0f;
+        if (t < -1.0f)
+            t = -1.0f;
         data[i] = t * cap;
-        if (data[i] > max_val) max_val = data[i];
+        if (data[i] > max_val)
+            max_val = data[i];
     }
     return max_val;
 }
 
 // ---- exp_and_sum_f32: compute exp((data[i]-max_val)*inv_temp), store in out, return sum ----
 // Uses fast-exp approximation (max error ~1.5%) — numerically different from std::exp.
-static inline float exp_and_sum_f32(const float* data, float* out, int n, float max_val, float inv_temp) {
+static inline float exp_and_sum_f32(const float* data, float* out, int n, float max_val,
+                                    float inv_temp) {
     __m256 vsum = _mm256_setzero_ps();
     __m256 vshift = _mm256_set1_ps(max_val);
     __m256 vscale = _mm256_set1_ps(inv_temp);
@@ -176,8 +196,7 @@ static inline float exp_and_sum_f32(const float* data, float* out, int n, float 
         p = _mm256_fmadd_ps(f, p, _mm256_set1_ps(0.693147f));
         p = _mm256_fmadd_ps(f, p, _mm256_set1_ps(1.0f));
         // 2^n via bit manipulation
-        __m256i n_shifted =
-            _mm256_slli_epi32(_mm256_add_epi32(n, _mm256_set1_epi32(127)), 23);
+        __m256i n_shifted = _mm256_slli_epi32(_mm256_add_epi32(n, _mm256_set1_epi32(127)), 23);
         exp_v = _mm256_mul_ps(p, _mm256_castsi256_ps(n_shifted));
         _mm256_storeu_ps(&out[i], exp_v);
         vsum = _mm256_add_ps(vsum, exp_v);

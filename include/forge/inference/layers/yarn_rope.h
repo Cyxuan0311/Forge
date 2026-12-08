@@ -44,10 +44,10 @@ inline bool build_yarn_freq_table(const ModelConfig& cfg, int dim, std::vector<f
         std::min(static_cast<float>(dim - 1), std::ceil(corr_dim(cfg.rope_yarn_beta_slow)));
     const float denom = std::max(0.001f, high - low);
 
-    out_mscale = (cfg.rope_yarn_ext_factor != 0.0f)
-                     ? cfg.rope_yarn_attn_factor *
-                           (1.0f + 0.1f * std::log(1.0f / cfg.rope_yarn_freq_scale))
-                     : cfg.rope_yarn_attn_factor;
+    out_mscale =
+        (cfg.rope_yarn_ext_factor != 0.0f)
+            ? cfg.rope_yarn_attn_factor * (1.0f + 0.1f * std::log(1.0f / cfg.rope_yarn_freq_scale))
+            : cfg.rope_yarn_attn_factor;
 
     out_s.assign(static_cast<size_t>(dim), 1.0f);
     for (int i0 = 0; i0 + 1 < dim; i0 += 2) {
@@ -78,8 +78,7 @@ inline const float* yarn_table_dev_ptr(const std::vector<float>& host, TensorPtr
 #ifdef USE_CUDA
     if (!dev) {
         const int n = static_cast<int>(host.size());
-        auto h = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{n},
-                                          DeviceType::CPU);
+        auto h = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{n}, DeviceType::CPU);
         std::memcpy(h->data(), host.data(), sizeof(float) * static_cast<size_t>(n));
         dev = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{n}, DeviceType::CUDA);
         dev->copy_from(*h);

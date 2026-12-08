@@ -43,10 +43,10 @@ enum class CommonArgsProfile {
 struct CommonArgs {
     // ---- model / placement ----
     std::string model_path;
-    int n_gpu_layers = -1;                  // -1 auto, -2 all
-    std::vector<int> gpu_layers_per_dev;    // -ngl N:M[:K] multi-GPU split
-    int threads = -1;                       // -1 = auto-tune
-    int ctx_size = 0;                       // 0 = auto
+    int n_gpu_layers = -1;                // -1 auto, -2 all
+    std::vector<int> gpu_layers_per_dev;  // -ngl N:M[:K] multi-GPU split
+    int threads = -1;                     // -1 = auto-tune
+    int ctx_size = 0;                     // 0 = auto
 
     // ---- KV cache ----
     // Unset = -1 sentinel so an explicit 0 or an explicit value is
@@ -73,7 +73,7 @@ struct CommonArgs {
     long long kv_l3_segment_bytes = -1;  // L3 segment file size in bytes
 
     // ---- load / memory ----
-    std::string load_mode;          // "" default, else mmap | mlock | mmap_mlock
+    std::string load_mode;  // "" default, else mmap | mlock | mmap_mlock
     bool offload_embedding = true;
     bool prefetch = true;
 
@@ -97,7 +97,7 @@ struct CommonArgs {
         c.budget_tokens = kvmem_budget;
         c.sink_tokens = kvmem_sink;
         c.gen_reserve = kvmem_gen_reserve > 0 ? kvmem_gen_reserve
-                                             : (generation_budget > 0 ? generation_budget : 256);
+                                              : (generation_budget > 0 ? generation_budget : 256);
         c.retrieval = kvmem_retrieval;
         return c;
     }
@@ -133,8 +133,8 @@ enum class ParseResult {
 // the value when the flag takes one. Unknown args are NotMine, so callers do
 // `if (auto r = parse_common_arg(...); r != ParseResult::NotMine) { ... }` and
 // fall through to their own chain otherwise.
-ParseResult parse_common_arg(const std::string& arg, int argc, char** argv, int& i,
-                             CommonArgs& out, std::string* err);
+ParseResult parse_common_arg(const std::string& arg, int argc, char** argv, int& i, CommonArgs& out,
+                             std::string* err);
 
 // True if `arg` is a shared flag that takes a value, used to validate arity
 // before calling parse_common_arg so the error text matches each binary's.

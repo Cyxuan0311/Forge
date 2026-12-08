@@ -1,14 +1,14 @@
 #include "forge/engines/transformer_engine.h"
 
-#include <chrono>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
-#include <numeric>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <numeric>
 #include <stdexcept>
 #include <string_view>
 #include <unordered_map>
@@ -19,10 +19,10 @@
 #include "forge/backend_scheduler.h"
 #include "forge/context.h"
 #include "forge/cuda_kernels.h"
-#include "forge/inference_batch.h"
 #include "forge/inference/graph/batch_graph_hooks.h"
-#include "forge/kv_memory.h"
+#include "forge/inference_batch.h"
 #include "forge/kernel_selector.h"
+#include "forge/kv_memory.h"
 #include "forge/kv_sizing.h"
 #include "forge/logger.h"
 #include "forge/operators.h"
@@ -32,8 +32,9 @@
 using forge::SyncScopeTimer;
 #endif
 #include <cstdio>
-#include "forge/quant_traits.h"
+
 #include "forge/inference/tensor_device_utils.h"
+#include "forge/quant_traits.h"
 
 #ifdef USE_CUDA
 #    include <cuda_runtime.h>
@@ -91,8 +92,7 @@ TransformerEngine::TransformerEngine(Model& model, InferenceContext& ctx)
       plan_(build_execution_plan(model.config().arch_type, model.config())),
       memory_(ctx.memory()),
       kv_cache_(*ctx.memory().kv()),
-      kv_memory_(std::make_unique<KVMemory>(*ctx.memory().kv(),
-                                            ctx.params().kv_storage_mode)) {
+      kv_memory_(std::make_unique<KVMemory>(*ctx.memory().kv(), ctx.params().kv_storage_mode)) {
     LOG_INFO("Execution plan: " + plan_.plan_id());
     graph_runtime_.set_builder(plan_.graph_builder);
     graph_runtime_.set_kv_memory(kv_memory_.get());
@@ -159,9 +159,8 @@ TensorPtr TransformerEngine::take_layer_hiddens(const std::vector<int>& layers) 
 
 #ifdef USE_CUDA
     if (one_device && selected[0]->device() == DeviceType::CUDA) {
-        auto out = std::make_shared<Tensor>(selected[0]->dtype(),
-                                            std::vector<int64_t>{seq, total_hidden},
-                                            DeviceType::CUDA);
+        auto out = std::make_shared<Tensor>(
+            selected[0]->dtype(), std::vector<int64_t>{seq, total_hidden}, DeviceType::CUDA);
         const size_t elem = out->nbytes() / out->numel();  // bytes per element
         auto* dst = static_cast<uint8_t*>(out->data());
         int64_t col = 0;
@@ -171,16 +170,13 @@ TensorPtr TransformerEngine::take_layer_hiddens(const std::vector<int>& layers) 
             // Column block: H elements per row into a destination whose rows are
             // total_hidden wide, so dpitch is the full row and spitch the source row.
             const cudaError_t err = cudaMemcpy2DAsync(
-                dst + static_cast<size_t>(col) * elem,
-                static_cast<size_t>(total_hidden) * elem,
-                static_cast<const void*>(t->data()),
-                static_cast<size_t>(H) * elem,
-                static_cast<size_t>(H) * elem, static_cast<size_t>(seq),
-                cudaMemcpyDeviceToDevice, /*stream=*/0);
+                dst + static_cast<size_t>(col) * elem, static_cast<size_t>(total_hidden) * elem,
+                static_cast<const void*>(t->data()), static_cast<size_t>(H) * elem,
+                static_cast<size_t>(H) * elem, static_cast<size_t>(seq), cudaMemcpyDeviceToDevice,
+                /*stream=*/0);
             if (err != cudaSuccess) {
                 LOG_WARN("take_layer_hiddens: cudaMemcpy2DAsync failed (" +
-                         std::string(cudaGetErrorString(err)) +
-                         "), falling back to the host path");
+                         std::string(cudaGetErrorString(err)) + "), falling back to the host path");
                 ok = false;
                 break;
             }
@@ -261,8 +257,8 @@ void TransformerEngine::set_gpu_layers(int gpu_layers, const std::vector<int>& g
         }
     } else {
         int offset = 0;
-        for (size_t dev_id = 0;
-             dev_id < gpu_layers_per_dev.size() && placed < requested_total; ++dev_id) {
+        for (size_t dev_id = 0; dev_id < gpu_layers_per_dev.size() && placed < requested_total;
+             ++dev_id) {
             int n = std::min(gpu_layers_per_dev[dev_id], requested_total - placed);
             for (int i = 0; i < n && offset < num_layers; ++i, ++offset, ++placed) {
                 layer_devices_[offset] = DeviceTarget::cuda(static_cast<int>(dev_id));
@@ -534,7 +530,10 @@ TensorPtr TransformerEngine::forward_request(const ForwardRequest& req) {
     // Decode path: use fewer threads (memory-bandwidth bound)
     forge::cpu::set_num_threads(ctx_.params().n_threads);
 
-    { SyncScopeTimer t("req/0_init_kv_cache"); init_kv_cache(cfg); }
+    {
+        SyncScopeTimer t("req/0_init_kv_cache");
+        init_kv_cache(cfg);
+    }
 
     DeviceTarget first_dev = layer_device_target(0);
 #ifdef USE_CUDA
@@ -599,9 +598,9 @@ bool sparse_logits_disabled() {
 // hidden is FP32 [N, H]; rows index into dim 0. Result lives on hidden's device.
 TensorPtr gather_rows(const TensorPtr& hidden, const std::vector<int64_t>& rows) {
     const int64_t H = hidden->shape()[1];
-    auto out = std::make_shared<Tensor>(
-        DataType::FP32, std::vector<int64_t>{static_cast<int64_t>(rows.size()), H},
-        hidden->device());
+    auto out = std::make_shared<Tensor>(DataType::FP32,
+                                        std::vector<int64_t>{static_cast<int64_t>(rows.size()), H},
+                                        hidden->device());
     const size_t row_bytes = static_cast<size_t>(H) * sizeof(float);
     uint8_t* dst = static_cast<uint8_t*>(out->data());
     const uint8_t* src = static_cast<const uint8_t*>(hidden->data());
@@ -626,8 +625,8 @@ TensorPtr gather_rows(const TensorPtr& hidden, const std::vector<int64_t>& rows)
 // time while keeping the full-sequence input alive for the remaining chunks.
 TensorPtr slice_rows(const TensorPtr& hidden, int64_t row_start, int64_t row_count) {
     const int64_t H = hidden->shape()[1];
-    auto out = std::make_shared<Tensor>(hidden->dtype(),
-                                        std::vector<int64_t>{row_count, H}, hidden->device());
+    auto out = std::make_shared<Tensor>(hidden->dtype(), std::vector<int64_t>{row_count, H},
+                                        hidden->device());
     const size_t row_bytes = static_cast<size_t>(H) * sizeof(float);
     uint8_t* dst = static_cast<uint8_t*>(out->data());
     const uint8_t* src = static_cast<const uint8_t*>(hidden->data()) + row_start * row_bytes;
@@ -650,8 +649,8 @@ TensorPtr concat_rows(const std::vector<TensorPtr>& parts) {
     int64_t total = 0;
     for (const auto& p : parts)
         total += p->shape()[0];
-    auto out = std::make_shared<Tensor>(parts.front()->dtype(),
-                                        std::vector<int64_t>{total, H}, parts.front()->device());
+    auto out = std::make_shared<Tensor>(parts.front()->dtype(), std::vector<int64_t>{total, H},
+                                        parts.front()->device());
     const size_t row_bytes = static_cast<size_t>(H) * sizeof(float);
     uint8_t* dst = static_cast<uint8_t*>(out->data());
     for (const auto& p : parts) {
@@ -751,8 +750,7 @@ TensorPtr TransformerEngine::forward_batch_decode(const InferenceBatch& batch) {
     cudaSetDevice(layer_device_target(0).device_id);
 #endif
     init_kv_cache(cfg);
-    if (!kv_memory_ || !kv_memory_->is_paged() ||
-        !batch_kv_dtype_supported(kv_memory_->storage()))
+    if (!kv_memory_ || !kv_memory_->is_paged() || !batch_kv_dtype_supported(kv_memory_->storage()))
         return forward_batch_fallback(batch);
     if (!batch_decode_entry_ready())
         return forward_batch_fallback(batch);
@@ -808,8 +806,8 @@ TensorPtr TransformerEngine::forward_batch_decode_flat(const InferenceBatch& bat
     const int bs = batch.size();
 
     // ---- Step 1: flat embedding(行独立; 引擎差异经 batch_graph_embed) ----
-    auto flat_ids = std::make_shared<Tensor>(DataType::INT32, std::vector<int64_t>{bs},
-                                             DeviceType::CPU);
+    auto flat_ids =
+        std::make_shared<Tensor>(DataType::INT32, std::vector<int64_t>{bs}, DeviceType::CPU);
     int32_t* ids_ptr = static_cast<int32_t*>(flat_ids->data());
     for (const auto& item : batch.items)
         *ids_ptr++ = item.tokens[0];
@@ -823,8 +821,8 @@ TensorPtr TransformerEngine::forward_batch_decode_flat(const InferenceBatch& bat
         hidden = transfer_hidden(hidden, first_dev);
 
     // ---- Step 2: 逐层 flat 前向; forward_layer 检测 breq.batch 走批式分支 ----
-    ForwardRequest breq = ForwardRequest::from_hidden(bs, batch.items[0].start_pos,
-                                                      batch.items[0].seq_id);
+    ForwardRequest breq =
+        ForwardRequest::from_hidden(bs, batch.items[0].start_pos, batch.items[0].seq_id);
     breq.batch = &batch;
 
     for (int layer = 0; layer < cfg.num_layers; ++layer) {
@@ -916,7 +914,10 @@ TensorPtr TransformerEngine::forward_batch_fallback(const InferenceBatch& batch)
         // sequence supplies embeddings -- the multimodal branch is opt-in only.
         bool any_emb = false;
         for (const auto& item : ubatch.items) {
-            if (item.embeddings) { any_emb = true; break; }
+            if (item.embeddings) {
+                any_emb = true;
+                break;
+            }
         }
 
         TensorPtr hidden;
@@ -977,8 +978,8 @@ TensorPtr TransformerEngine::forward_batch_fallback(const InferenceBatch& batch)
                     if (static_cast<int>(rows->shape()[0]) > seq_len)
                         rows = std::make_shared<Tensor>(rows->slice(0, 0, seq_len));  // safety
                     if (rows->device() != DeviceType::CPU) {
-                        auto rows_cpu = std::make_shared<Tensor>(
-                            DataType::FP32, rows->shape(), DeviceType::CPU);
+                        auto rows_cpu = std::make_shared<Tensor>(DataType::FP32, rows->shape(),
+                                                                 DeviceType::CPU);
                         rows_cpu->copy_from(*rows);
                         rows = rows_cpu;
                     }
@@ -989,8 +990,8 @@ TensorPtr TransformerEngine::forward_batch_fallback(const InferenceBatch& batch)
                         DataType::INT32, std::vector<int64_t>{seq_len}, DeviceType::CPU);
                     std::memcpy(ids->data(), item.tokens.data(), seq_len * sizeof(int32_t));
                     TensorPtr ids_dev = (token_emb->device() == DeviceType::CPU)
-                                           ? ids
-                                           : transfer_hidden(ids, first_dev);
+                                            ? ids
+                                            : transfer_hidden(ids, first_dev);
                     TensorPtr seq_hidden =
                         ops::embedding(token_emb, ids_dev, weights_.token_embedding_fp32);
                     if (!seq_hidden) {
@@ -1109,16 +1110,16 @@ TensorPtr TransformerEngine::forward_batch_fallback(const InferenceBatch& batch)
         // it can be compared with llama-debug's "result_norm".
         if (std::getenv("FORGE_HEAD_DUMP")) {
             auto te = model_.weights().get("token_embedding");
-            fprintf(stderr,
-                    "[head] ow=%p dt=%d shape=%lldx%lld te=%p dt=%d same=%d tie=%d norm=%p\n",
-                    output_weight ? (void*)output_weight->data() : nullptr,
-                    output_weight ? (int)output_weight->dtype() : -1,
-                    output_weight && output_weight->shape().size() > 1 ? output_weight->shape()[0] : 0,
-                    output_weight && output_weight->shape().size() > 1 ? output_weight->shape()[1] : 0,
-                    te ? (void*)te->data() : nullptr, te ? (int)te->dtype() : -1,
-                    (output_weight && te && output_weight->data() == te->data()) ? 1 : 0,
-                    (int)cfg.tie_embeddings,
-                    weights_.output_norm ? (void*)weights_.output_norm->data() : nullptr);
+            fprintf(
+                stderr, "[head] ow=%p dt=%d shape=%lldx%lld te=%p dt=%d same=%d tie=%d norm=%p\n",
+                output_weight ? (void*)output_weight->data() : nullptr,
+                output_weight ? (int)output_weight->dtype() : -1,
+                output_weight && output_weight->shape().size() > 1 ? output_weight->shape()[0] : 0,
+                output_weight && output_weight->shape().size() > 1 ? output_weight->shape()[1] : 0,
+                te ? (void*)te->data() : nullptr, te ? (int)te->dtype() : -1,
+                (output_weight && te && output_weight->data() == te->data()) ? 1 : 0,
+                (int)cfg.tie_embeddings,
+                weights_.output_norm ? (void*)weights_.output_norm->data() : nullptr);
             TensorPtr hc = hidden;
             if (hc->device() == DeviceType::CUDA) {
                 auto cpu = std::make_shared<Tensor>(DataType::FP32, hc->shape(), DeviceType::CPU);
@@ -1165,7 +1166,7 @@ TensorPtr TransformerEngine::forward_batch_fallback(const InferenceBatch& batch)
                 wanted_rows.size() == static_cast<size_t>(total_tokens)) {
                 logits = ops::matmul_transB(hidden, output_weight);
             } else if (!wanted_rows.empty()) {
-                auto selected = gather_rows(hidden, wanted_rows);       // [R, H]
+                auto selected = gather_rows(hidden, wanted_rows);      // [R, H]
                 logits = ops::matmul_transB(selected, output_weight);  // [R, vocab]
             }
         }
@@ -1212,7 +1213,8 @@ TensorPtr TransformerEngine::forward_batch_fallback(const InferenceBatch& batch)
             static const bool dl = std::getenv("FORGE_LOGITS_DUMP") != nullptr;
             if (dl) {
                 std::vector<int> ord(vocab_size);
-                for (int v = 0; v < vocab_size; ++v) ord[v] = v;
+                for (int v = 0; v < vocab_size; ++v)
+                    ord[v] = v;
                 std::sort(ord.begin(), ord.end(),
                           [&](int a, int b) { return logits_data[a] > logits_data[b]; });
                 std::fprintf(stderr, "[logits-dump]");
@@ -1521,8 +1523,8 @@ void TransformerEngine::init_kv_cache(const ModelConfig& cfg) {
         // asymmetric overload all along, but this call site passed one type for
         // both, so -ctk/-ctv were silently collapsed on the contiguous path (the
         // paged path below already took the pair).
-        kv_cache_.init_quantized(kv_num_layers, cfg.num_kv_heads, cfg.head_dim, kv_max_seq,
-                                 kv_dev, kv_cache_type_config_);
+        kv_cache_.init_quantized(kv_num_layers, cfg.num_kv_heads, cfg.head_dim, kv_max_seq, kv_dev,
+                                 kv_cache_type_config_);
 
         // Phase 6: set per-layer memory policies from arch config.
         // SlidingWindow layers use ring buffer eviction; Full layers grow linearly.
@@ -1616,21 +1618,21 @@ void TransformerEngine::init_kv_cache(const ModelConfig& cfg) {
             // the weights and the KV cache are resident. Without this the budget
             // stayed at a fixed 1024 MB default and never tracked the allocated
             // context, which made prefill cost scale with -c.
-            const size_t dequant_budget =
-                cuda::resolve_dequant_cache_budget_from_vram(/*safety_margin_bytes=*/256ULL * 1024 * 1024);
+            const size_t dequant_budget = cuda::resolve_dequant_cache_budget_from_vram(
+                /*safety_margin_bytes=*/256ULL * 1024 * 1024);
             {
                 const size_t mib = 1024 * 1024;
                 const std::string msg =
                     "FP16 dequant cache: budget=" + std::to_string(dequant_budget / mib) + "MB" +
-                    " working_set=" + std::to_string(cuda::dequant_total_fp16_bytes() / mib) + "MB" +
+                    " working_set=" + std::to_string(cuda::dequant_total_fp16_bytes() / mib) +
+                    "MB" +
                     " scratch_peak=" + std::to_string(cuda::dequant_scratch_peak_bytes() / mib) +
                     "MB source=" +
                     (cuda::dequant_cache_budget_is_explicit() ? "explicit" : "vram") +
-                    (dequant_budget == 0
-                         ? (cuda::dequant_total_fp16_bytes() > 0
-                                ? " (disabled: working set does not fit free VRAM)"
-                                : " (disabled: working set unknown)")
-                         : "");
+                    (dequant_budget == 0 ? (cuda::dequant_total_fp16_bytes() > 0
+                                                ? " (disabled: working set does not fit free VRAM)"
+                                                : " (disabled: working set unknown)")
+                                         : "");
                 // A disabled cache is a deliberate VRAM trade, not an error, but it
                 // changes prefill throughput so it must be visible without -v.
                 if (dequant_budget == 0)
@@ -1638,7 +1640,8 @@ void TransformerEngine::init_kv_cache(const ModelConfig& cfg) {
                 else
                     LOG_INFO(msg);
             }
-            resolve_quant_policy_vram_aware(DataType::Q3_K, /*safety_margin_bytes=*/256ULL * 1024 * 1024);
+            resolve_quant_policy_vram_aware(DataType::Q3_K,
+                                            /*safety_margin_bytes=*/256ULL * 1024 * 1024);
             // Startup prefill calibration: for every quantized dtype actually in
             // the model, measure MMQ vs TensorCore once on a representative real
             // weight at the prefill micro-batch size. The winner becomes the
@@ -1679,8 +1682,8 @@ void TransformerEngine::init_kv_cache(const ModelConfig& cfg) {
                     const int64_t elems = n * k;
                     auto it = picks.find(t->dtype());
                     if (it == picks.end() || elems > it->second.elems)
-                        picks[t->dtype()] = CalibCand{t->data(), static_cast<int>(n),
-                                                      static_cast<int>(k), elems};
+                        picks[t->dtype()] =
+                            CalibCand{t->data(), static_cast<int>(n), static_cast<int>(k), elems};
                 };
                 consider(weights_.output_weight);
                 for (const auto& layer : weights_.layers) {
@@ -1788,8 +1791,10 @@ TensorPtr TransformerEngine::forward_layers(const TensorPtr& hidden, const Forwa
     if (use_graph_ && !use_graph && graph_requires_full_offload() && !all_layers_cuda) {
         static std::atomic<bool> warned{false};
         if (!warned.exchange(true)) {
-            LOG_WARN("CUDA graph disabled: hybrid offload (some layers on CPU) is not "
-                     "supported by " + name() + " graph decode; running imperative");
+            LOG_WARN(
+                "CUDA graph disabled: hybrid offload (some layers on CPU) is not "
+                "supported by " +
+                name() + " graph decode; running imperative");
         }
     }
 
@@ -1879,10 +1884,9 @@ TensorPtr TransformerEngine::forward_layers(const TensorPtr& hidden, const Forwa
     chunk_outs.reserve(n_chunks);
     for (int ci = 0; ci < n_chunks; ++ci) {
         const ForwardRequest& creq = chunk_reqs[ci];
-        auto c_hidden = n_chunks > 1
-                            ? slice_rows(hidden, static_cast<int64_t>(ci) * chunk_len,
-                                         creq.n_tokens)
-                            : hidden;
+        auto c_hidden =
+            n_chunks > 1 ? slice_rows(hidden, static_cast<int64_t>(ci) * chunk_len, creq.n_tokens)
+                         : hidden;
         bool layer_sync = false;
         double layer_t_prev = 0.0;
 #ifdef USE_CUDA
@@ -1897,8 +1901,8 @@ TensorPtr TransformerEngine::forward_layers(const TensorPtr& hidden, const Forwa
             c_hidden = transfer_hidden(c_hidden, layer_dev);
             {
                 PERF_SCOPE_FMT("forward/layer_%d", layer);
-                SET_PERF_CONTEXT(creq.seq_id, "layer", layer,
-                                 layer_dev.is_cuda() ? "cuda" : "cpu", creq.n_tokens);
+                SET_PERF_CONTEXT(creq.seq_id, "layer", layer, layer_dev.is_cuda() ? "cuda" : "cpu",
+                                 creq.n_tokens);
                 // No sync-scope probe here on purpose: it would wrap the per-phase
                 // probes inside DflashEngine::forward_layer, and a leaf timer that
                 // contains other leaf timers double counts.
@@ -2044,8 +2048,8 @@ TensorPtr TransformerEngine::forward_layers(const TensorPtr& hidden, const Forwa
             auto dtype = head_w->dtype();
             if (dtype == DataType::Q4_0) {
                 cuda::launch_output_proj_q4_0(static_cast<const float*>(cur_hidden->data()),
-                                              head_w->data(),
-                                              static_cast<float*>(logits->data()), K, N);
+                                              head_w->data(), static_cast<float*>(logits->data()),
+                                              K, N);
             } else if (dtype == DataType::Q4_K) {
                 // Small-K decode (<= 32 Q4_K blocks per row, e.g. Maple
                 // K=2048): the split-K kernel maps one lane to one block, so
@@ -2067,12 +2071,12 @@ TensorPtr TransformerEngine::forward_layers(const TensorPtr& hidden, const Forwa
                 }
             } else if (dtype == DataType::Q5_K) {
                 cuda::launch_output_proj_q5_k(static_cast<const float*>(cur_hidden->data()),
-                                              head_w->data(),
-                                              static_cast<float*>(logits->data()), K, N);
+                                              head_w->data(), static_cast<float*>(logits->data()),
+                                              K, N);
             } else if (dtype == DataType::Q6_K) {
                 cuda::launch_output_proj_q6_k(static_cast<const float*>(cur_hidden->data()),
-                                              head_w->data(),
-                                              static_cast<float*>(logits->data()), K, N);
+                                              head_w->data(), static_cast<float*>(logits->data()),
+                                              K, N);
             } else {
                 logits = ops::matmul_transB(cur_hidden, head_w);
             }
@@ -2128,10 +2132,11 @@ TensorPtr TransformerEngine::forward_layers(const TensorPtr& hidden, const Forwa
             }
             const int vs = static_cast<int>(lc->shape().back());
             const int rows = static_cast<int>(lc->shape()[0]);
-            const float* ld = static_cast<const float*>(lc->data()) +
-                              static_cast<int64_t>(rows - 1) * vs;
+            const float* ld =
+                static_cast<const float*>(lc->data()) + static_cast<int64_t>(rows - 1) * vs;
             std::vector<int> ord(vs);
-            for (int v = 0; v < vs; ++v) ord[v] = v;
+            for (int v = 0; v < vs; ++v)
+                ord[v] = v;
             std::sort(ord.begin(), ord.end(), [&](int a, int b) { return ld[a] > ld[b]; });
             std::fprintf(stderr, "[logits-dump] seq=%d pos=%lld", seq_len,
                          static_cast<long long>(start_pos));

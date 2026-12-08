@@ -26,9 +26,9 @@ void clear_cache();
 
 // Diagnostics.
 size_t cached_bytes();
-size_t alloc_count();   // total allocate() calls
-size_t hit_count();     // reuses from the cache
-size_t live_count();    // distinct buffers currently handed out or cached
+size_t alloc_count();  // total allocate() calls
+size_t hit_count();    // reuses from the cache
+size_t live_count();   // distinct buffers currently handed out or cached
 void print_stats();
 
 // std::allocator-compliant allocator backed by the host memory pool.
@@ -55,9 +55,7 @@ struct host_allocator {
         forge::host_mem::deallocate(static_cast<void*>(p));
     }
 
-    std::size_t max_size() const noexcept {
-        return static_cast<std::size_t>(-1) / sizeof(T);
-    }
+    std::size_t max_size() const noexcept { return static_cast<std::size_t>(-1) / sizeof(T); }
 
     template <class U>
     struct rebind {

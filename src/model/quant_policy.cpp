@@ -18,7 +18,7 @@ static inline uint16_t fp32_to_fp16(float f) {
     uint32_t x;
     std::memcpy(&x, &f, sizeof(uint32_t));
     uint32_t sign = (x >> 31) & 1;
-    uint32_t exp  = (x >> 23) & 0xFF;
+    uint32_t exp = (x >> 23) & 0xFF;
     uint32_t mant = x & 0x7FFFFF;
     uint16_t h;
     if (exp == 0xFF) {
@@ -28,7 +28,7 @@ static inline uint16_t fp32_to_fp16(float f) {
     } else if (exp >= 113) {
         h = (sign << 15) | ((exp - 112) << 10) | (mant >> 13);
     } else if (exp >= 103) {
-        uint32_t sub_exp  = 126 - exp;
+        uint32_t sub_exp = 126 - exp;
         uint32_t sub_mant = (mant | 0x800000) >> (sub_exp + 13);
         h = (sign << 15) | sub_mant;
     } else {
@@ -39,14 +39,18 @@ static inline uint16_t fp32_to_fp16(float f) {
 
 static inline float fp16_to_fp32(uint16_t h) {
     uint32_t sign = (h >> 15) & 1;
-    uint32_t exp  = (h >> 10) & 0x1F;
+    uint32_t exp = (h >> 10) & 0x1F;
     uint32_t mant = h & 0x3FF;
     uint32_t x;
     if (exp == 0) {
-        if (mant == 0) { x = sign << 31; }
-        else {
+        if (mant == 0) {
+            x = sign << 31;
+        } else {
             int e = -1;
-            while (!(mant & 0x400)) { mant <<= 1; --e; }
+            while (!(mant & 0x400)) {
+                mant <<= 1;
+                --e;
+            }
             mant &= 0x3FF;
             x = (sign << 31) | ((127 + e - 14) << 23) | (mant << 13);
         }
@@ -67,13 +71,13 @@ static inline float fp16_to_fp32(uint16_t h) {
 static void encode_scales_k4(const uint8_t sc[8], const uint8_t m[8], uint8_t* s) {
     std::memset(s, 0, 12);
     for (int j = 0; j < 4; ++j) {
-        s[j]     = sc[j] & 63;
+        s[j] = sc[j] & 63;
         s[j + 4] = m[j] & 63;
     }
     for (int j = 4; j < 8; ++j) {
         s[j - 4] |= (sc[j] >> 4) << 6;
-        s[j]     |= (m[j] >> 4) << 6;
-        s[j + 4]  = (sc[j] & 0xF) | ((m[j] & 0xF) << 4);
+        s[j] |= (m[j] >> 4) << 6;
+        s[j + 4] = (sc[j] & 0xF) | ((m[j] & 0xF) << 4);
     }
 }
 
@@ -81,7 +85,8 @@ static void encode_scales_k4(const uint8_t sc[8], const uint8_t m[8], uint8_t* s
 
 static void quantize_f16_cpu(const float* data, uint8_t* q_data, int n) {
     auto* qs = reinterpret_cast<uint16_t*>(q_data);
-    for (int i = 0; i < n; ++i) qs[i] = fp32_to_fp16(data[i]);
+    for (int i = 0; i < n; ++i)
+        qs[i] = fp32_to_fp16(data[i]);
 }
 
 static void quantize_q8_0_cpu(const float* data, uint8_t* q_data, int n) {
@@ -90,15 +95,20 @@ static void quantize_q8_0_cpu(const float* data, uint8_t* q_data, int n) {
     for (int b = 0; b < nb; ++b) {
         int s = b * BLOCK, e = std::min(s + BLOCK, n);
         float amax = 0;
-        for (int i = s; i < e; ++i) amax = std::max(amax, std::fabs(data[i]));
-        float d = amax / 127.0f; if (d == 0) d = 1.0f;
+        for (int i = s; i < e; ++i)
+            amax = std::max(amax, std::fabs(data[i]));
+        float d = amax / 127.0f;
+        if (d == 0)
+            d = 1.0f;
         float id = 1.0f / d;
         uint16_t df = fp32_to_fp16(d);
         std::memcpy(q_data + b * 34, &df, 2);
         auto* qs = reinterpret_cast<int8_t*>(q_data + b * 34 + 2);
         for (int i = 0; i < BLOCK; ++i) {
             int idx = s + i;
-            qs[i] = (idx < e) ? static_cast<int8_t>(std::round(std::max(-128.0f, std::min(127.0f, data[idx] * id)))) : 0;
+            qs[i] = (idx < e) ? static_cast<int8_t>(
+                                    std::round(std::max(-128.0f, std::min(127.0f, data[idx] * id))))
+                              : 0;
         }
     }
 }
@@ -109,8 +119,11 @@ static void quantize_q4_0_cpu(const float* data, uint8_t* q_data, int n) {
     for (int b = 0; b < nb; ++b) {
         int s = b * BLOCK, e = std::min(s + BLOCK, n);
         float amax = 0;
-        for (int i = s; i < e; ++i) amax = std::max(amax, std::fabs(data[i]));
-        float d = amax / -8.0f; if (d == 0) d = 1.0f;
+        for (int i = s; i < e; ++i)
+            amax = std::max(amax, std::fabs(data[i]));
+        float d = amax / -8.0f;
+        if (d == 0)
+            d = 1.0f;
         float id = 1.0f / d;
         uint16_t df = fp32_to_fp16(d);
         std::memcpy(q_data + b * 18, &df, 2);
@@ -128,8 +141,10 @@ static void quantize_q4_0_cpu(const float* data, uint8_t* q_data, int n) {
             // matching the CUDA writers; short-circuiting to 0 would decode to -8*d.
             float x0 = (i0 < e) ? data[i0] * id : 0.0f;
             float x1 = (i1 < e) ? data[i1] * id : 0.0f;
-            uint8_t v0 = static_cast<uint8_t>(std::min(15, std::max(0, static_cast<int>(x0 + 8.5f))));
-            uint8_t v1 = static_cast<uint8_t>(std::min(15, std::max(0, static_cast<int>(x1 + 8.5f))));
+            uint8_t v0 =
+                static_cast<uint8_t>(std::min(15, std::max(0, static_cast<int>(x0 + 8.5f))));
+            uint8_t v1 =
+                static_cast<uint8_t>(std::min(15, std::max(0, static_cast<int>(x1 + 8.5f))));
             qs[i] = (v0 & 0x0F) | ((v1 & 0x0F) << 4);
         }
     }
@@ -155,8 +170,8 @@ static void quantize_q4_k_cpu(const float* data, uint8_t* q_data, int n) {
     constexpr int QK = 256;
     constexpr int NMAX = 15;
     constexpr int NB_SUB = 8;
-    constexpr int SUB = QK / NB_SUB;     // 32 elements per sub-block
-    constexpr int SCALE_DIV = 63;        // 6-bit unsigned multiplier range
+    constexpr int SUB = QK / NB_SUB;  // 32 elements per sub-block
+    constexpr int SCALE_DIV = 63;     // 6-bit unsigned multiplier range
     const int nb = (n + QK - 1) / QK;
     for (int b = 0; b < nb; ++b) {
         const int bs = b * QK;
@@ -171,8 +186,9 @@ static void quantize_q4_k_cpu(const float* data, uint8_t* q_data, int n) {
             hi = std::max(hi, v);
         }
         const float offset = std::max(0.0f, -lo);
-        float d = (hi + offset) / float(NMAX);    // global super-block scale
-        if (!(d > 0.0f)) d = 1.0f;
+        float d = (hi + offset) / float(NMAX);  // global super-block scale
+        if (!(d > 0.0f))
+            d = 1.0f;
         // Per-sub-block fitting needs a reference unit d/SCALE_DIV so the 6-bit
         // integer multiplier can express fractional-of-global sub-block scales.
         // If d/SCALE_DIV is too small it lands in fp16 subnormal territory and
@@ -184,8 +200,8 @@ static void quantize_q4_k_cpu(const float* data, uint8_t* q_data, int n) {
         const uint16_t df_cand = fp32_to_fp16(d_ref);
         const float d_ref_r = fp16_to_fp32(df_cand);
         const float d_ref_scaled = d_ref_r * float(SCALE_DIV);
-        const bool subblock = (d_ref_r > 0.0f) && (0.5f * d <= d_ref_scaled) &&
-                              (d_ref_scaled <= 2.0f * d);
+        const bool subblock =
+            (d_ref_r > 0.0f) && (0.5f * d <= d_ref_scaled) && (d_ref_scaled <= 2.0f * d);
         const float scale_unit = subblock ? d_ref_r : d;
         const float off_unit = subblock ? (offset / float(SCALE_DIV)) : offset;
         const uint16_t df = subblock ? df_cand : fp32_to_fp16(d);
@@ -212,9 +228,8 @@ static void quantize_q4_k_cpu(const float* data, uint8_t* q_data, int n) {
             } else {
                 const float sd = (shi + soffset) / float(NMAX);  // optimal sub-block scale
                 int s = static_cast<int>(std::round(sd / scale_unit));
-                int mm = (off_unit_r > 0.0f)
-                             ? static_cast<int>(std::round(soffset / off_unit_r))
-                             : 0;
+                int mm =
+                    (off_unit_r > 0.0f) ? static_cast<int>(std::round(soffset / off_unit_r)) : 0;
                 s = std::max(0, std::min(SCALE_DIV, s));
                 mm = std::max(0, std::min(SCALE_DIV, mm));
                 sc[j] = static_cast<uint8_t>(s);
@@ -227,9 +242,7 @@ static void quantize_q4_k_cpu(const float* data, uint8_t* q_data, int n) {
             for (int l = 0; l < SUB; ++l) {
                 const int idx = bs + j * SUB + l;
                 const float v = (idx < n) ? data[idx] : 0.0f;
-                int q = (scale_j > 0.0f)
-                            ? static_cast<int>(std::round((v + off_j) / scale_j))
-                            : 0;
+                int q = (scale_j > 0.0f) ? static_cast<int>(std::round((v + off_j) / scale_j)) : 0;
                 L[j * SUB + l] = static_cast<uint8_t>(std::max(0, std::min(NMAX, q)));
             }
         }
@@ -239,8 +252,7 @@ static void quantize_q4_k_cpu(const float* data, uint8_t* q_data, int n) {
         uint8_t* qs = block + 16;
         for (int g = 0; g < 4; ++g)
             for (int l = 0; l < 32; ++l)
-                qs[g * 32 + l] = static_cast<uint8_t>(L[g * 64 + l] |
-                                                      (L[g * 64 + 32 + l] << 4));
+                qs[g * 32 + l] = static_cast<uint8_t>(L[g * 64 + l] | (L[g * 64 + 32 + l] << 4));
     }
 }
 
@@ -252,8 +264,8 @@ static void quantize_q5_k_cpu(const float* data, uint8_t* q_data, int n) {
     constexpr int QK = 256;
     constexpr int NMAX = 31;
     constexpr int NB_SUB = 8;
-    constexpr int SUB = QK / NB_SUB;     // 32 elements per sub-block
-    constexpr int SCALE_DIV = 63;        // 6-bit unsigned multiplier range
+    constexpr int SUB = QK / NB_SUB;  // 32 elements per sub-block
+    constexpr int SCALE_DIV = 63;     // 6-bit unsigned multiplier range
     const int nb = (n + QK - 1) / QK;
     for (int b = 0; b < nb; ++b) {
         const int bs = b * QK;
@@ -268,13 +280,14 @@ static void quantize_q5_k_cpu(const float* data, uint8_t* q_data, int n) {
         }
         const float offset = std::max(0.0f, -lo);
         float d = (hi + offset) / float(NMAX);
-        if (!(d > 0.0f)) d = 1.0f;
+        if (!(d > 0.0f))
+            d = 1.0f;
         const float d_ref = d / float(SCALE_DIV);
         const uint16_t df_cand = fp32_to_fp16(d_ref);
         const float d_ref_r = fp16_to_fp32(df_cand);
         const float d_ref_scaled = d_ref_r * float(SCALE_DIV);
-        const bool subblock = (d_ref_r > 0.0f) && (0.5f * d <= d_ref_scaled) &&
-                              (d_ref_scaled <= 2.0f * d);
+        const bool subblock =
+            (d_ref_r > 0.0f) && (0.5f * d <= d_ref_scaled) && (d_ref_scaled <= 2.0f * d);
         const float scale_unit = subblock ? d_ref_r : d;
         const float off_unit = subblock ? (offset / float(SCALE_DIV)) : offset;
         const uint16_t df = subblock ? df_cand : fp32_to_fp16(d);
@@ -301,9 +314,8 @@ static void quantize_q5_k_cpu(const float* data, uint8_t* q_data, int n) {
             } else {
                 const float sd = (shi + soffset) / float(NMAX);
                 int s = static_cast<int>(std::round(sd / scale_unit));
-                int mm = (off_unit_r > 0.0f)
-                             ? static_cast<int>(std::round(soffset / off_unit_r))
-                             : 0;
+                int mm =
+                    (off_unit_r > 0.0f) ? static_cast<int>(std::round(soffset / off_unit_r)) : 0;
                 s = std::max(0, std::min(SCALE_DIV, s));
                 mm = std::max(0, std::min(SCALE_DIV, mm));
                 sc[j] = static_cast<uint8_t>(s);
@@ -314,9 +326,7 @@ static void quantize_q5_k_cpu(const float* data, uint8_t* q_data, int n) {
             for (int l = 0; l < SUB; ++l) {
                 const int idx = bs + j * SUB + l;
                 const float v = (idx < n) ? data[idx] : 0.0f;
-                int q = (scale_j > 0.0f)
-                            ? static_cast<int>(std::round((v + off_j) / scale_j))
-                            : 0;
+                int q = (scale_j > 0.0f) ? static_cast<int>(std::round((v + off_j) / scale_j)) : 0;
                 L[j * SUB + l] = static_cast<uint8_t>(std::max(0, std::min(NMAX, q)));
             }
         }
@@ -333,8 +343,10 @@ static void quantize_q5_k_cpu(const float* data, uint8_t* q_data, int n) {
                 const uint8_t a = L[g * 64 + l];
                 const uint8_t c = L[g * 64 + 32 + l];
                 ql[g * 32 + l] = static_cast<uint8_t>((a & 0xF) | ((c & 0xF) << 4));
-                if (a & 0x10) qh[l] |= static_cast<uint8_t>(1u << (2 * g));
-                if (c & 0x10) qh[l] |= static_cast<uint8_t>(1u << (2 * g + 1));
+                if (a & 0x10)
+                    qh[l] |= static_cast<uint8_t>(1u << (2 * g));
+                if (c & 0x10)
+                    qh[l] |= static_cast<uint8_t>(1u << (2 * g + 1));
             }
         }
     }
@@ -352,8 +364,8 @@ static void quantize_q6_k_cpu(const float* data, uint8_t* q_data, int n) {
     constexpr int QK = 256;
     constexpr int NMAX = 31;
     constexpr int NB_SUB = 16;
-    constexpr int SUB = QK / NB_SUB;     // 16 elements per sub-block
-    constexpr int SCALE_DIV = 127;       // int8 positive multiplier range
+    constexpr int SUB = QK / NB_SUB;  // 16 elements per sub-block
+    constexpr int SCALE_DIV = 127;    // int8 positive multiplier range
     const int nb = (n + QK - 1) / QK;
     for (int b = 0; b < nb; ++b) {
         const int bs = b * QK;
@@ -365,10 +377,12 @@ static void quantize_q6_k_cpu(const float* data, uint8_t* q_data, int n) {
         float max_abs = 0.0f;
         for (int i = 0; i < QK; ++i) {
             const int idx = bs + i;
-            if (idx < n) max_abs = std::max(max_abs, std::fabs(data[idx]));
+            if (idx < n)
+                max_abs = std::max(max_abs, std::fabs(data[idx]));
         }
-        float d = max_abs / float(NMAX);    // global super-block scale
-        if (!(d > 0.0f)) d = 1.0f;
+        float d = max_abs / float(NMAX);  // global super-block scale
+        if (!(d > 0.0f))
+            d = 1.0f;
         // Per-sub-block fitting needs d/SCALE_DIV as reference unit. If that is
         // too small for fp16 (it would come back grossly distorted, overshooting
         // d), fall back to the single super-block scale (sb=1) for safety.
@@ -376,8 +390,8 @@ static void quantize_q6_k_cpu(const float* data, uint8_t* q_data, int n) {
         const uint16_t df_cand = fp32_to_fp16(d_ref);
         const float d_ref_r = fp16_to_fp32(df_cand);
         const float d_ref_scaled = d_ref_r * float(SCALE_DIV);
-        const bool subblock = (d_ref_r > 0.0f) && (0.5f * d <= d_ref_scaled) &&
-                              (d_ref_scaled <= 2.0f * d);
+        const bool subblock =
+            (d_ref_r > 0.0f) && (0.5f * d <= d_ref_scaled) && (d_ref_scaled <= 2.0f * d);
         const float scale_unit = subblock ? d_ref_r : d;
         const uint16_t df = subblock ? df_cand : fp32_to_fp16(d);
 
@@ -386,9 +400,10 @@ static void quantize_q6_k_cpu(const float* data, uint8_t* q_data, int n) {
             float smax = 0.0f;
             for (int l = 0; l < SUB; ++l) {
                 const int idx = bs + j * SUB + l;
-                if (idx < n) smax = std::max(smax, std::fabs(data[idx]));
+                if (idx < n)
+                    smax = std::max(smax, std::fabs(data[idx]));
             }
-            const float sd = smax / float(NMAX);    // optimal sub-block scale
+            const float sd = smax / float(NMAX);  // optimal sub-block scale
             int s = subblock ? static_cast<int>(std::round(sd / scale_unit)) : 1;
             s = std::max(0, std::min(SCALE_DIV, s));
             sc[j] = static_cast<int8_t>(s);
@@ -398,9 +413,7 @@ static void quantize_q6_k_cpu(const float* data, uint8_t* q_data, int n) {
             for (int l = 0; l < SUB; ++l) {
                 const int idx = bs + j * SUB + l;
                 const float v = (idx < n) ? data[idx] : 0.0f;
-                int q = (scale_j > 0.0f)
-                            ? static_cast<int>(std::round(v / scale_j)) + 32
-                            : 32;
+                int q = (scale_j > 0.0f) ? static_cast<int>(std::round(v / scale_j)) + 32 : 32;
                 L[j * SUB + l] = static_cast<uint8_t>(std::max(0, std::min(63, q)));
             }
         }
@@ -414,7 +427,7 @@ static void quantize_q6_k_cpu(const float* data, uint8_t* q_data, int n) {
                 const uint8_t c = L[g * 128 + 32 + l];
                 const uint8_t e = L[g * 128 + 64 + l];
                 const uint8_t f = L[g * 128 + 96 + l];
-                ql_g[l]      = static_cast<uint8_t>((a & 0xF) | ((e & 0xF) << 4));
+                ql_g[l] = static_cast<uint8_t>((a & 0xF) | ((e & 0xF) << 4));
                 ql_g[l + 32] = static_cast<uint8_t>((c & 0xF) | ((f & 0xF) << 4));
                 qh_g[l] = static_cast<uint8_t>(((a >> 4) & 3) | (((c >> 4) & 3) << 2) |
                                                (((e >> 4) & 3) << 4) | (((f >> 4) & 3) << 6));
@@ -430,28 +443,33 @@ static void quantize_q6_k_cpu(const float* data, uint8_t* q_data, int n) {
 
 static inline int nearest_int(float fval) {
     float val = fval + 12582912.f;
-    int i; std::memcpy(&i, &val, sizeof(int));
+    int i;
+    std::memcpy(&i, &val, sizeof(int));
     return (i & 0x007fffff) - 0x00400000;
 }
 
 // 子块标量化（Q2_K 用）：返回步长 scale，并通过 the_min 输出偏移 (-min)。
-static float make_qkx2_quants(int n, int nmax, const float* x, const float* weights,
-                              uint8_t* L, float* the_min, uint8_t* Laux,
-                              float rmin, float rdelta, int nstep, bool use_mad) {
+static float make_qkx2_quants(int n, int nmax, const float* x, const float* weights, uint8_t* L,
+                              float* the_min, uint8_t* Laux, float rmin, float rdelta, int nstep,
+                              bool use_mad) {
     float min = x[0];
     float max = x[0];
     float sum_w = weights[0];
     float sum_x = sum_w * x[0];
     for (int i = 1; i < n; ++i) {
-        if (x[i] < min) min = x[i];
-        if (x[i] > max) max = x[i];
+        if (x[i] < min)
+            min = x[i];
+        if (x[i] > max)
+            max = x[i];
         float w = weights[i];
         sum_w += w;
         sum_x += w * x[i];
     }
-    if (min > 0) min = 0;
+    if (min > 0)
+        min = 0;
     if (max == min) {
-        for (int i = 0; i < n; ++i) L[i] = 0;
+        for (int i = 0; i < n; ++i)
+            L[i] = 0;
         *the_min = -min;
         return 0.f;
     }
@@ -496,7 +514,8 @@ static float make_qkx2_quants(int n, int nmax, const float* x, const float* weig
                 cur_error += weights[i] * diff;
             }
             if (cur_error < best_error) {
-                for (int i = 0; i < n; ++i) L[i] = Laux[i];
+                for (int i = 0; i < n; ++i)
+                    L[i] = Laux[i];
                 best_error = cur_error;
                 scale = this_scale;
                 min = this_min;
@@ -513,10 +532,14 @@ static float make_q3_quants(int n, int nmax, const float* x, int8_t* L, bool do_
     float amax = 0;
     for (int i = 0; i < n; ++i) {
         float ax = std::fabs(x[i]);
-        if (ax > amax) { amax = ax; max = x[i]; }
+        if (ax > amax) {
+            amax = ax;
+            max = x[i];
+        }
     }
     if (amax < 1e-15f) {
-        for (int i = 0; i < n; ++i) L[i] = 0;
+        for (int i = 0; i < n; ++i)
+            L[i] = 0;
         return 0.f;
     }
     float iscale = -nmax / max;
@@ -544,15 +567,18 @@ static float make_q3_quants(int n, int nmax, const float* x, int8_t* L, bool do_
                         sl2 += w * new_l * new_l;
                         if (sl2 > 0 && slx * slx * suml2 > sumlx * sumlx * sl2) {
                             L[i] = static_cast<int8_t>(new_l);
-                            sumlx = slx; suml2 = sl2;
+                            sumlx = slx;
+                            suml2 = sl2;
                             ++n_changed;
                         }
                     }
                 }
             }
-            if (!n_changed) break;
+            if (!n_changed)
+                break;
         }
-        for (int i = 0; i < n; ++i) L[i] = static_cast<int8_t>(L[i] + nmax);
+        for (int i = 0; i < n; ++i)
+            L[i] = static_cast<int8_t>(L[i] + nmax);
         return suml2 > 0.0f ? sumlx / suml2 : 0.0f;
     }
     for (int i = 0; i < n; ++i) {
@@ -572,27 +598,35 @@ static void quantize_q2_k_cpu(const float* data, uint8_t* q_data, int n) {
         uint8_t* block = q_data + b * BLK;
         float xbuf[QK_K];
         int count = std::min(QK_K, n - bs);
-        for (int i = 0; i < QK_K; ++i) xbuf[i] = (i < count) ? data[bs + i] : 0.0f;
+        for (int i = 0; i < QK_K; ++i)
+            xbuf[i] = (i < count) ? data[bs + i] : 0.0f;
         const float* x = xbuf;
 
-        uint8_t L[QK_K]; std::memset(L, 0, sizeof(L));
+        uint8_t L[QK_K];
+        std::memset(L, 0, sizeof(L));
         uint8_t Laux[16];
         float weights[16], mins[QK_K / 16], scales[QK_K / 16];
         const float q4scale = 15.f;
 
         float max_scale = 0, max_min = 0;
         for (int j = 0; j < QK_K / 16; ++j) {
-            for (int l = 0; l < 16; ++l) weights[l] = std::fabs(x[16 * j + l]);
-            scales[j] = make_qkx2_quants(16, 3, x + 16 * j, weights, L + 16 * j, &mins[j], Laux, -0.5f, 0.1f, 15, true);
-            if (scales[j] > max_scale) max_scale = scales[j];
-            if (mins[j] > max_min) max_min = mins[j];
+            for (int l = 0; l < 16; ++l)
+                weights[l] = std::fabs(x[16 * j + l]);
+            scales[j] = make_qkx2_quants(16, 3, x + 16 * j, weights, L + 16 * j, &mins[j], Laux,
+                                         -0.5f, 0.1f, 15, true);
+            if (scales[j] > max_scale)
+                max_scale = scales[j];
+            if (mins[j] > max_min)
+                max_min = mins[j];
         }
 
-        uint8_t sb[16]; std::memset(sb, 0, 16);
+        uint8_t sb[16];
+        std::memset(sb, 0, 16);
         if (max_scale > 0) {
             float iscale = q4scale / max_scale;
             for (int j = 0; j < 16; ++j)
-                sb[j] = static_cast<uint8_t>(std::max(0, std::min(15, nearest_int(iscale * scales[j]))));
+                sb[j] = static_cast<uint8_t>(
+                    std::max(0, std::min(15, nearest_int(iscale * scales[j]))));
             uint16_t df = fp32_to_fp16(max_scale / q4scale);
             std::memcpy(block + 80, &df, 2);
         } else {
@@ -602,7 +636,8 @@ static void quantize_q2_k_cpu(const float* data, uint8_t* q_data, int n) {
         if (max_min > 0) {
             float iscale = q4scale / max_min;
             for (int j = 0; j < 16; ++j)
-                sb[j] |= static_cast<uint8_t>(std::max(0, std::min(15, nearest_int(iscale * mins[j]))) << 4);
+                sb[j] |= static_cast<uint8_t>(
+                    std::max(0, std::min(15, nearest_int(iscale * mins[j]))) << 4);
             uint16_t dmf = fp32_to_fp16(max_min / q4scale);
             std::memcpy(block + 82, &dmf, 2);
         } else {
@@ -612,7 +647,8 @@ static void quantize_q2_k_cpu(const float* data, uint8_t* q_data, int n) {
 
         for (int j = 0; j < 16; ++j) {
             float d = fp16_to_fp32(*reinterpret_cast<uint16_t*>(block + 80)) * (sb[j] & 0xF);
-            if (d == 0) continue;
+            if (d == 0)
+                continue;
             float dm = fp16_to_fp32(*reinterpret_cast<uint16_t*>(block + 82)) * (sb[j] >> 4);
             for (int ii = 0; ii < 16; ++ii) {
                 int l = nearest_int((x[16 * j + ii] + dm) / d);
@@ -621,10 +657,12 @@ static void quantize_q2_k_cpu(const float* data, uint8_t* q_data, int n) {
             }
         }
 
-        uint8_t qs[64]; std::memset(qs, 0, 64);
+        uint8_t qs[64];
+        std::memset(qs, 0, 64);
         for (int j = 0; j < QK_K; j += 128) {
             for (int l = 0; l < 32; ++l)
-                qs[j / 4 + l] = static_cast<uint8_t>(L[j + l] | (L[j + l + 32] << 2) | (L[j + l + 64] << 4) | (L[j + l + 96] << 6));
+                qs[j / 4 + l] = static_cast<uint8_t>(L[j + l] | (L[j + l + 32] << 2) |
+                                                     (L[j + l + 64] << 4) | (L[j + l + 96] << 6));
         }
         std::memcpy(block, sb, 16);
         std::memcpy(block + 16, qs, 64);
@@ -640,27 +678,35 @@ static void quantize_q3_k_cpu(const float* data, uint8_t* q_data, int n) {
         uint8_t* block = q_data + b * BLK;
         float xbuf[QK_K];
         int count = std::min(QK_K, n - bs);
-        for (int i = 0; i < QK_K; ++i) xbuf[i] = (i < count) ? data[bs + i] : 0.0f;
+        for (int i = 0; i < QK_K; ++i)
+            xbuf[i] = (i < count) ? data[bs + i] : 0.0f;
         const float* x = xbuf;
 
-        int8_t L[QK_K]; std::memset(L, 0, sizeof(L));
+        int8_t L[QK_K];
+        std::memset(L, 0, sizeof(L));
         float scales[QK_K / 16];
 
         float max_scale = 0, amax = 0;
         for (int j = 0; j < QK_K / 16; ++j) {
             scales[j] = make_q3_quants(16, 4, x + 16 * j, L + 16 * j, true);
             float scale = std::fabs(scales[j]);
-            if (scale > amax) { amax = scale; max_scale = scales[j]; }
+            if (scale > amax) {
+                amax = scale;
+                max_scale = scales[j];
+            }
         }
 
-        uint8_t sb[12]; std::memset(sb, 0, 12);
+        uint8_t sb[12];
+        std::memset(sb, 0, 12);
         if (max_scale) {
             float iscale = -32.f / max_scale;
             for (int j = 0; j < QK_K / 16; ++j) {
                 int8_t l = static_cast<int8_t>(nearest_int(iscale * scales[j]));
                 l = static_cast<int8_t>(std::max(-32, std::min(31, (int)l)) + 32);
-                if (j < 8) sb[j] = l & 0xF;
-                else sb[j - 8] |= ((l & 0xF) << 4);
+                if (j < 8)
+                    sb[j] = l & 0xF;
+                else
+                    sb[j - 8] |= ((l & 0xF) << 4);
                 l >>= 4;
                 sb[j % 4 + 8] |= (l << (2 * (j / 4)));
             }
@@ -672,10 +718,12 @@ static void quantize_q3_k_cpu(const float* data, uint8_t* q_data, int n) {
         }
 
         for (int j = 0; j < QK_K / 16; ++j) {
-            int8_t sc = j < 8 ? static_cast<int8_t>(sb[j] & 0xF) : static_cast<int8_t>(sb[j - 8] >> 4);
+            int8_t sc =
+                j < 8 ? static_cast<int8_t>(sb[j] & 0xF) : static_cast<int8_t>(sb[j - 8] >> 4);
             sc = static_cast<int8_t>((sc | (((sb[8 + j % 4] >> (2 * (j / 4))) & 3) << 4)) - 32);
             float d = fp16_to_fp32(*reinterpret_cast<uint16_t*>(block + 108)) * sc;
-            if (!d) continue;
+            if (!d)
+                continue;
             for (int ii = 0; ii < 16; ++ii) {
                 int l = nearest_int(x[16 * j + ii] / d);
                 l = std::max(-4, std::min(3, l));
@@ -683,16 +731,26 @@ static void quantize_q3_k_cpu(const float* data, uint8_t* q_data, int n) {
             }
         }
 
-        uint8_t hmask[32]; std::memset(hmask, 0, 32);
-        int m = 0; uint8_t hm = 1;
+        uint8_t hmask[32];
+        std::memset(hmask, 0, 32);
+        int m = 0;
+        uint8_t hm = 1;
         for (int j = 0; j < QK_K; ++j) {
-            if (L[j] > 3) { hmask[m] |= hm; L[j] -= 4; }
-            if (++m == QK_K / 8) { m = 0; hm <<= 1; }
+            if (L[j] > 3) {
+                hmask[m] |= hm;
+                L[j] -= 4;
+            }
+            if (++m == QK_K / 8) {
+                m = 0;
+                hm <<= 1;
+            }
         }
-        uint8_t qs[64]; std::memset(qs, 0, 64);
+        uint8_t qs[64];
+        std::memset(qs, 0, 64);
         for (int j = 0; j < QK_K; j += 128) {
             for (int l = 0; l < 32; ++l)
-                qs[j / 4 + l] = static_cast<uint8_t>(L[j + l] | (L[j + l + 32] << 2) | (L[j + l + 64] << 4) | (L[j + l + 96] << 6));
+                qs[j / 4 + l] = static_cast<uint8_t>(L[j + l] | (L[j + l + 32] << 2) |
+                                                     (L[j + l + 64] << 4) | (L[j + l + 96] << 6));
         }
         std::memcpy(block, hmask, 32);
         std::memcpy(block + 32, qs, 64);
@@ -705,15 +763,32 @@ static void quantize_q3_k_cpu(const float* data, uint8_t* q_data, int n) {
 static bool quantize_dispatch(const float* fp32_data, uint8_t* q_data, int64_t numel, DataType dt) {
     int n = static_cast<int>(numel);
     switch (dt) {
-    case DataType::FP16: quantize_f16_cpu(fp32_data, q_data, n); return true;
-    case DataType::Q4_0: quantize_q4_0_cpu(fp32_data, q_data, n); return true;
-    case DataType::Q8_0: quantize_q8_0_cpu(fp32_data, q_data, n); return true;
-    case DataType::Q4_K: quantize_q4_k_cpu(fp32_data, q_data, n); return true;
-    case DataType::Q5_K: quantize_q5_k_cpu(fp32_data, q_data, n); return true;
-    case DataType::Q6_K: quantize_q6_k_cpu(fp32_data, q_data, n); return true;
-    case DataType::Q2_K: quantize_q2_k_cpu(fp32_data, q_data, n); return true;
-    case DataType::Q3_K: quantize_q3_k_cpu(fp32_data, q_data, n); return true;
-    default: return false;
+    case DataType::FP16:
+        quantize_f16_cpu(fp32_data, q_data, n);
+        return true;
+    case DataType::Q4_0:
+        quantize_q4_0_cpu(fp32_data, q_data, n);
+        return true;
+    case DataType::Q8_0:
+        quantize_q8_0_cpu(fp32_data, q_data, n);
+        return true;
+    case DataType::Q4_K:
+        quantize_q4_k_cpu(fp32_data, q_data, n);
+        return true;
+    case DataType::Q5_K:
+        quantize_q5_k_cpu(fp32_data, q_data, n);
+        return true;
+    case DataType::Q6_K:
+        quantize_q6_k_cpu(fp32_data, q_data, n);
+        return true;
+    case DataType::Q2_K:
+        quantize_q2_k_cpu(fp32_data, q_data, n);
+        return true;
+    case DataType::Q3_K:
+        quantize_q3_k_cpu(fp32_data, q_data, n);
+        return true;
+    default:
+        return false;
     }
 }
 
@@ -727,23 +802,30 @@ DataType select_quant_type(const QuantPolicy& policy, const std::string& name) {
     // 子串精确匹配投影权重。
     auto cat = [&](DataType t) { return t != policy.default_type ? t : policy.default_type; };
     if (name.find(".ffn_gate_exps.") != std::string::npos ||
-        name.find(".ffn_up_exps.")   != std::string::npos ||
-        name.find(".ffn_down_exps.")  != std::string::npos)
+        name.find(".ffn_up_exps.") != std::string::npos ||
+        name.find(".ffn_down_exps.") != std::string::npos)
         return cat(policy.moe_expert_type);
     // latent-MoE 瓶颈投影（muse-spark: ffn_latent_down / ffn_latent_up）。
     if (name.find(".ffn_latent_down.") != std::string::npos ||
-        name.find(".ffn_latent_up.")   != std::string::npos)
+        name.find(".ffn_latent_up.") != std::string::npos)
         return cat(policy.ffn_latent_type);
-    if (name == "output.weight") return cat(policy.output_type);
-    if (name.find("token_embd.") != std::string::npos) return cat(policy.emb_type);
+    if (name == "output.weight")
+        return cat(policy.output_type);
+    if (name.find("token_embd.") != std::string::npos)
+        return cat(policy.emb_type);
     // attention 输出门（muse-spark: attn_gate，源文件为 Q8_0）。
-    if (name.find(".attn_gate.") != std::string::npos) return cat(policy.attn_gate_type);
-    if (name.find(".attn_v.") != std::string::npos) return cat(policy.attn_wv_type);
-    if (name.find(".attn_q.") != std::string::npos ||
-        name.find(".attn_k.") != std::string::npos) return cat(policy.attn_qk_type);
-    if (name.find(".ffn_gate.") != std::string::npos) return cat(policy.ffn_gate_type);
-    if (name.find(".ffn_up.") != std::string::npos) return cat(policy.ffn_up_type);
-    if (name.find(".ffn_down.") != std::string::npos) return cat(policy.ffn_down_type);
+    if (name.find(".attn_gate.") != std::string::npos)
+        return cat(policy.attn_gate_type);
+    if (name.find(".attn_v.") != std::string::npos)
+        return cat(policy.attn_wv_type);
+    if (name.find(".attn_q.") != std::string::npos || name.find(".attn_k.") != std::string::npos)
+        return cat(policy.attn_qk_type);
+    if (name.find(".ffn_gate.") != std::string::npos)
+        return cat(policy.ffn_gate_type);
+    if (name.find(".ffn_up.") != std::string::npos)
+        return cat(policy.ffn_up_type);
+    if (name.find(".ffn_down.") != std::string::npos)
+        return cat(policy.ffn_down_type);
     return policy.default_type;
 }
 
@@ -755,7 +837,8 @@ DataType select_quant_type(const QuantPolicy& policy, const std::string& name) {
 // (e.g. --quant-policy q8_to_q4); this brings it down to a few hundred ms.
 template <typename Fn>
 static void parallel_rows(int64_t n, Fn fn) {
-    if (n <= 0) return;
+    if (n <= 0)
+        return;
     unsigned hw = std::thread::hardware_concurrency();
     int64_t nth = std::max<int64_t>(1, static_cast<int64_t>(hw ? hw : 1));
     nth = std::min(nth, n);
@@ -769,15 +852,18 @@ static void parallel_rows(int64_t n, Fn fn) {
     for (int64_t t = 1; t < nth; ++t) {
         const int64_t b = std::min(n, t * chunk);
         const int64_t e = std::min(n, b + chunk);
-        if (b >= e) break;
+        if (b >= e)
+            break;
         workers.emplace_back([&fn, b, e] { fn(b, e); });
     }
     fn(int64_t{0}, std::min(n, chunk));
-    for (auto& w : workers) w.join();
+    for (auto& w : workers)
+        w.join();
 }
 
 TensorPtr requant_tensor(const TensorPtr& src, DataType target_type) {
-    if (!src || src->dtype() == target_type) return src;
+    if (!src || src->dtype() == target_type)
+        return src;
 
     // 确保源数据在 CPU
     TensorPtr cpu_src = src;
@@ -831,8 +917,7 @@ TensorPtr requant_tensor(const TensorPtr& src, DataType target_type) {
         std::atomic<bool> ok{true};
         parallel_rows(n_rows, [&](int64_t b, int64_t e) {
             for (int64_t r = b; r < e; ++r) {
-                if (!quantize_dispatch(fp32_data + r * K, out + r * row_bytes,
-                                       K, target_type)) {
+                if (!quantize_dispatch(fp32_data + r * K, out + r * row_bytes, K, target_type)) {
                     ok.store(false, std::memory_order_relaxed);
                     return;
                 }
@@ -847,8 +932,8 @@ TensorPtr requant_tensor(const TensorPtr& src, DataType target_type) {
         return src;
     }
 
-    LOG_INFO("requant: " + dtype_name(src->dtype()) + " -> " + dtype_name(target_type) +
-             " (" + std::to_string(numel) + " elements)");
+    LOG_INFO("requant: " + dtype_name(src->dtype()) + " -> " + dtype_name(target_type) + " (" +
+             std::to_string(numel) + " elements)");
     return result;
 }
 

@@ -45,31 +45,29 @@ std::vector<float> mel_filterbank(const MelParams& p);
 
 // Compute log-mel spectrogram, row-major [n_mels][frames].
 // `spec_out` (optional) receives |STFT| of shape [n_fft/2+1][frames].
-void mel_spectrogram(const float* audio, size_t n, const MelParams& p,
-                     std::vector<float>& mel, int& frames,
-                     std::vector<float>* spec_out = nullptr);
+void mel_spectrogram(const float* audio, size_t n, const MelParams& p, std::vector<float>& mel,
+                     int& frames, std::vector<float>* spec_out = nullptr);
 
 // Kaldi-style fbank (80 bins, 16 kHz) that faithfully ports
 // torchaudio.compliance.kaldi.fbank with the options the official IndexTTS
 // passes (dither=0) and all other defaults (povey window, preemphasis 0.97,
 // remove_dc_offset, kaldi mel scale, low_freq=20). Returns row-major
 // [frames][80]; `frames` is set.
-void kaldi_fbank(const float* audio, size_t n, int sample_rate,
-                 int num_mels, std::vector<float>& feat, int& frames);
+void kaldi_fbank(const float* audio, size_t n, int sample_rate, int num_mels,
+                 std::vector<float>& feat, int& frames);
 
 // SeamlessM4TFeatureExtractor (w2v-bert 2.0) log-mel features:
 // 400-sample povey window, 160 hop, 512-point FFT, preemphasis 0.97,
 // 80 kaldi mel bins, mel_floor 1.192092955078125e-7, log. `stride=2` stacks
 // consecutive frame pairs into 160-dim input features (shape [frames/2,160]).
 // This replicates transformers' SeamlessM4TFeatureExtractor.__call__ exactly.
-void seamless_m4t_fbank(const float* audio, size_t n, int sample_rate,
-                        std::vector<float>& feat, int& frames);
+void seamless_m4t_fbank(const float* audio, size_t n, int sample_rate, std::vector<float>& feat,
+                        int& frames);
 
 // Stack consecutive 80-dim frames into [frames/2,160] w2v input features.
 // attention_mask is 1 for every stack (except a trailing padded stack).
-void stack_w2v_features(const float* feat80, int frames,
-                        std::vector<float>& stacked, int& stacked_frames,
-                        std::vector<int>* attention_mask = nullptr);
+void stack_w2v_features(const float* feat80, int frames, std::vector<float>& stacked,
+                        int& stacked_frames, std::vector<int>* attention_mask = nullptr);
 
 }  // namespace indextts
 }  // namespace tts

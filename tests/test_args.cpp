@@ -24,15 +24,15 @@ using namespace forge;
 static int g_fail = 0;
 static int g_checks = 0;
 
-#define CHECK(cond, msg)                                                     \
-    do {                                                                     \
-        ++g_checks;                                                          \
-        if (!(cond)) {                                                       \
-            std::printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, msg);        \
-            ++g_fail;                                                        \
-        } else {                                                             \
-            std::printf("ok   %s\n", msg);                                   \
-        }                                                                    \
+#define CHECK(cond, msg)                                              \
+    do {                                                              \
+        ++g_checks;                                                   \
+        if (!(cond)) {                                                \
+            std::printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, msg); \
+            ++g_fail;                                                 \
+        } else {                                                      \
+            std::printf("ok   %s\n", msg);                            \
+        }                                                             \
     } while (0)
 
 // Build an argv from a vector and hand it to a parser at index 1.
@@ -40,7 +40,8 @@ static std::vector<std::string> g_argv_storage;
 
 static void set_args(std::vector<const char*> a) {
     g_argv_storage.clear();
-    for (const char* s : a) g_argv_storage.push_back(s);
+    for (const char* s : a)
+        g_argv_storage.push_back(s);
 }
 
 // ---------------------------------------------------------------------------
@@ -136,7 +137,8 @@ static void test_kv_type_pair() {
     {
         KVCacheTypeConfig c{KVCacheDType::Q8_0, KVCacheDType::Q8_0};
         CHECK(validate_kv_cache_types(c, HD, HD, "llama").ok, "q8_0 with head_dim 128 is fine");
-        CHECK(!validate_kv_cache_types(c, 100, 100, "llama").ok, "q8_0 with head_dim 100 is rejected");
+        CHECK(!validate_kv_cache_types(c, 100, 100, "llama").ok,
+              "q8_0 with head_dim 100 is rejected");
         CHECK(validate_kv_cache_types(c, 96, 96, "llama").ok,
               "  head_dim 96 is a multiple of 32, so q8_0 is fine there");
         // q4_k's block is 256, so a 128 head dim cannot use it.
@@ -168,7 +170,8 @@ static forge::ParseResult parse_common(std::vector<const char*> argv, forge::Com
                                        std::string* err) {
     set_args(argv);
     std::vector<char*> cargv;
-    for (auto& s : g_argv_storage) cargv.push_back(const_cast<char*>(s.c_str()));
+    for (auto& s : g_argv_storage)
+        cargv.push_back(const_cast<char*>(s.c_str()));
     // int index, not size_t: the parser takes int& and advances it when a flag
     // consumes a value, so a size_t& here is a strict-aliasing violation and
     // would also corrupt the loop index.
@@ -176,7 +179,8 @@ static forge::ParseResult parse_common(std::vector<const char*> argv, forge::Com
     for (int i = 1; i < (int)cargv.size(); ++i) {
         const forge::ParseResult r =
             forge::parse_common_arg(cargv[i], (int)cargv.size(), cargv.data(), i, out, err);
-        if (r == forge::ParseResult::Error) return r;
+        if (r == forge::ParseResult::Error)
+            return r;
     }
     return result;
 }
@@ -188,7 +192,10 @@ static void test_common_parser() {
 
     // -ngl accepted every form the CLI documented. The server used a bare
     // std::stoi, so "-ngl auto" threw out of main() and terminated.
-    struct { const char* in; int want; } ngl[] = {
+    struct {
+        const char* in;
+        int want;
+    } ngl[] = {
         {"auto", -1}, {"-1", -1}, {"all", -2}, {"-2", -2}, {"42", 42}, {"0", 0},
     };
     for (const auto& c : ngl) {
@@ -291,20 +298,22 @@ static void test_spec_parser() {
     auto run = [&](std::vector<const char*> argv) {
         set_args(argv);
         std::vector<char*> cargv;
-        for (auto& s : g_argv_storage) cargv.push_back(const_cast<char*>(s.c_str()));
+        for (auto& s : g_argv_storage)
+            cargv.push_back(const_cast<char*>(s.c_str()));
         for (int k = 1; k < (int)cargv.size(); ++k) {
             i = k;
             const forge::SpecParseResult r =
                 forge::parse_spec_arg(cargv[i], (int)cargv.size(), cargv.data(), i, spec, &err);
-            if (r == forge::SpecParseResult::Ok) return r;
-            if (r == forge::SpecParseResult::Error) return r;
+            if (r == forge::SpecParseResult::Ok)
+                return r;
+            if (r == forge::SpecParseResult::Error)
+                return r;
         }
         return forge::SpecParseResult::NotMine;
     };
 
     spec = forge::SpeculativeConfig();
-    CHECK(run({"forge", "--spec"}) == forge::SpecParseResult::Ok && spec.enabled &&
-              spec.use_ngram,
+    CHECK(run({"forge", "--spec"}) == forge::SpecParseResult::Ok && spec.enabled && spec.use_ngram,
           "--spec enables n-gram drafting");
     spec = forge::SpeculativeConfig();
     CHECK(run({"forge", "--spec-draft", "7"}) == forge::SpecParseResult::Ok && spec.n_draft == 7,
@@ -319,19 +328,17 @@ static void test_spec_parser() {
               !err.empty(),
           "--spec-draft-arch bogus is an error");
     spec = forge::SpeculativeConfig();
-    CHECK(run({"forge", "--spec-draft-target-layers", "2,5,8"}) ==
-                  forge::SpecParseResult::Ok &&
-              spec.draft_target_layers.size() == 3 &&
-              spec.draft_target_layers[2] == 8,
+    CHECK(run({"forge", "--spec-draft-target-layers", "2,5,8"}) == forge::SpecParseResult::Ok &&
+              spec.draft_target_layers.size() == 3 && spec.draft_target_layers[2] == 8,
           "--spec-draft-target-layers parses a CSV");
     spec = forge::SpeculativeConfig();
     err.clear();
     CHECK(run({"forge", "--spec-draft-target-layers", "2,x,8"}) == forge::SpecParseResult::Error,
           "--spec-draft-target-layers rejects a non-numeric entry");
     spec = forge::SpeculativeConfig();
-    CHECK(run({"forge", "--no-adaptive-draft"}) == forge::SpecParseResult::Ok &&
-              !spec.adaptive_draft,
-          "--no-adaptive-draft clears adaptive sizing");
+    CHECK(
+        run({"forge", "--no-adaptive-draft"}) == forge::SpecParseResult::Ok && !spec.adaptive_draft,
+        "--no-adaptive-draft clears adaptive sizing");
     spec = forge::SpeculativeConfig();
     CHECK(run({"forge", "--spec-min-acc", "0.4"}) == forge::SpecParseResult::Ok &&
               spec.min_accept_rate > 0.39f,
@@ -366,7 +373,8 @@ static forge::DashboardParseResult run_dash(const std::vector<const char*>& a,
     // int& i) and advances i past a flag's value, so argv has to be a real
     // char** and the loop index has to be an int.
     std::vector<char*> cargv;
-    for (auto& str : g_argv_storage) cargv.push_back(const_cast<char*>(str.c_str()));
+    for (auto& str : g_argv_storage)
+        cargv.push_back(const_cast<char*>(str.c_str()));
     // Keep scanning after a hit, exactly as the callers in forge-cli and
     // forge-server do. Bailing out on the first match would make combinations
     // like "--dashboard --no-open" untestable and would not reflect real argv
@@ -375,8 +383,10 @@ static forge::DashboardParseResult run_dash(const std::vector<const char*>& a,
     for (int i = 1; i < static_cast<int>(cargv.size()); ++i) {
         const forge::DashboardParseResult r = forge::parse_dashboard_arg(
             cargv[i], static_cast<int>(cargv.size()), cargv.data(), i, d, &err);
-        if (r == forge::DashboardParseResult::Error) return r;
-        if (r == forge::DashboardParseResult::Ok) result = r;
+        if (r == forge::DashboardParseResult::Error)
+            return r;
+        if (r == forge::DashboardParseResult::Ok)
+            result = r;
     }
     return result;
 }
@@ -394,16 +404,16 @@ static void test_dashboard_parser() {
     CHECK(d.open_browser, "the browser is launched by default");
 
     d = forge::DashboardArgs();
-    CHECK(run_dash({"forge", "--dashboard"}, d, err) == forge::DashboardParseResult::Ok &&
-              d.enabled,
-          "--dashboard enables the dashboard");
+    CHECK(
+        run_dash({"forge", "--dashboard"}, d, err) == forge::DashboardParseResult::Ok && d.enabled,
+        "--dashboard enables the dashboard");
     d = forge::DashboardArgs();
     CHECK(run_dash({"forge", "--no-open"}, d, err) == forge::DashboardParseResult::Ok &&
               !d.open_browser,
           "--no-open suppresses the browser");
     d = forge::DashboardArgs();
     CHECK(run_dash({"forge", "--dashboard", "--no-open"}, d, err) ==
-              forge::DashboardParseResult::Ok &&
+                  forge::DashboardParseResult::Ok &&
               d.enabled && !d.open_browser,
           "--dashboard and --no-open combine");
     d = forge::DashboardArgs();
@@ -414,12 +424,12 @@ static void test_dashboard_parser() {
           "--dashboard-ops enables the panel and implies --dashboard");
     d = forge::DashboardArgs();
     CHECK(run_dash({"forge", "--dashboard-host", "0.0.0.0"}, d, err) ==
-              forge::DashboardParseResult::Ok &&
+                  forge::DashboardParseResult::Ok &&
               d.host == "0.0.0.0",
           "--dashboard-host sets the bind address");
     d = forge::DashboardArgs();
     CHECK(run_dash({"forge", "--dashboard-port", "9123"}, d, err) ==
-              forge::DashboardParseResult::Ok &&
+                  forge::DashboardParseResult::Ok &&
               d.port == 9123 && d.enabled,
           "--dashboard-port sets the port and implies --dashboard");
     d = forge::DashboardArgs();
@@ -431,7 +441,7 @@ static void test_dashboard_parser() {
     d = forge::DashboardArgs();
     err.clear();
     CHECK(run_dash({"forge", "--dashboard-port", "abc"}, d, err) ==
-              forge::DashboardParseResult::Error &&
+                  forge::DashboardParseResult::Error &&
               !err.empty(),
           "--dashboard-port abc is an error, not port 0");
     d = forge::DashboardArgs();
@@ -454,14 +464,12 @@ static void test_dashboard_parser() {
 
     d = forge::DashboardArgs();
     err.clear();
-    CHECK(run_dash({"forge", "--dashboard-host"}, d, err) ==
-              forge::DashboardParseResult::Error,
+    CHECK(run_dash({"forge", "--dashboard-host"}, d, err) == forge::DashboardParseResult::Error,
           "--dashboard-host with no value is an error");
 
     d = forge::DashboardArgs();
     err.clear();
-    CHECK(run_dash({"forge", "--temp", "0.5"}, d, err) ==
-              forge::DashboardParseResult::NotMine,
+    CHECK(run_dash({"forge", "--temp", "0.5"}, d, err) == forge::DashboardParseResult::NotMine,
           "a non-dashboard flag is NotMine");
     d = forge::DashboardArgs();
     CHECK(run_dash({"forge", "--dashboard"}, d, err) == forge::DashboardParseResult::Ok &&

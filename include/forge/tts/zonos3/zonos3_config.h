@@ -26,12 +26,12 @@ struct Zonos3Config {
     int rope_dim = 32;
     float rope_freq_base = 10000.0f;
     float norm_rms_eps = 1e-5f;
-    int full_attn_interval = 4;      // layers (i+1)%interval==0 are global attention
+    int full_attn_interval = 4;  // layers (i+1)%interval==0 are global attention
     int ssm_conv_kernel = 4;
-    int ssm_inner_size = 512;        // d_inner (GDN value dim total)
-    int ssm_state_size = 128;        // per-head state dim
-    int ssm_time_step_rank = 4;      // number of GDN value heads
-    int ssm_group_count = 4;         // number of GDN key heads
+    int ssm_inner_size = 512;    // d_inner (GDN value dim total)
+    int ssm_state_size = 128;    // per-head state dim
+    int ssm_time_step_rank = 4;  // number of GDN value heads
+    int ssm_group_count = 4;     // number of GDN key heads
     int leading_dense_block_count = 1;
     int expert_count = 64;
     int expert_used_count = 2;

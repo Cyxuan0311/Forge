@@ -28,10 +28,16 @@ public:
 
 private:
     // Flat matrix, data in numpy (out, in) order: d[o*in + i].
-    struct Mat { std::vector<float> d, b; int out = 0, in = 0; };
+    struct Mat {
+        std::vector<float> d, b;
+        int out = 0, in = 0;
+    };
     // Conv1d weight, data in numpy (OC, IC_per_group, K) order: d[((o*ic+ i)*K+k)].
     // `ic` = input channels per group; groups divides OC.
-    struct Conv { std::vector<float> d, b; int oc = 0, ic = 0, k = 0; };
+    struct Conv {
+        std::vector<float> d, b;
+        int oc = 0, ic = 0, k = 0;
+    };
 
     struct VQBook {
         std::vector<float> codebook;  // (size, dim)
@@ -50,13 +56,27 @@ private:
         float rope_base = 10000.0f, eps = 1e-5f;
     };
     struct ConvNeXt {
-        Conv dw; int groups = 0;
+        Conv dw;
+        int groups = 0;
         std::vector<float> norm_w, norm_b, gamma;
         Mat pw1, pw2;
     };
-    struct UpStage { Conv conv; std::vector<float> conv_b; ConvNeXt cn; };
-    struct ResUnit { std::vector<float> a0, a2; Conv c1, c3; };
-    struct DecBlock { std::vector<float> a0; Conv ct; std::vector<float> ct_b; ResUnit r2, r3, r4; int stride = 0; };
+    struct UpStage {
+        Conv conv;
+        std::vector<float> conv_b;
+        ConvNeXt cn;
+    };
+    struct ResUnit {
+        std::vector<float> a0, a2;
+        Conv c1, c3;
+    };
+    struct DecBlock {
+        std::vector<float> a0;
+        Conv ct;
+        std::vector<float> ct_b;
+        ResUnit r2, r3, r4;
+        int stride = 0;
+    };
 
     const std::vector<float>& raw(const std::string& name) const;
     Mat readMat(const std::string& name, const std::string& bias_name = "");
@@ -67,8 +87,8 @@ private:
 
     void decodeVQ(const int32_t* codes, int nf, std::vector<float>& stage) const;
     void transformerFwd(const Transformer& t, std::vector<float>& x, int seq) const;
-    void conv1dFwd(const float* x, int seq, int C, const Conv& w, int stride, int dil,
-                   int groups, std::vector<float>& out, int& outlen) const;
+    void conv1dFwd(const float* x, int seq, int C, const Conv& w, int stride, int dil, int groups,
+                   std::vector<float>& out, int& outlen) const;
     void convTFwd(const float* x, int seq, int Cin, const Conv& w, int stride, int crop,
                   std::vector<float>& out, int& outlen) const;
     void convNeXtFwd(const ConvNeXt& cn, std::vector<float>& x, int seq, int C) const;

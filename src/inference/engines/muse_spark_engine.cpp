@@ -33,8 +33,8 @@ TensorPtr row_scale(const TensorPtr& x, const TensorPtr& weight) {
     if (rows == 1)
         return ops::multiply(x, weight);
 
-    auto wide = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{rows, cols},
-                                         x->device());
+    auto wide =
+        std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{rows, cols}, x->device());
     if (x->device() == DeviceType::CUDA) {
 #ifdef USE_CUDA
         const bool w_on_dev = weight->device() == DeviceType::CUDA;
@@ -51,16 +51,16 @@ TensorPtr row_scale(const TensorPtr& x, const TensorPtr& weight) {
     } else {
         auto w_cpu = ensure_cpu(weight);
         for (int64_t r = 0; r < rows; ++r) {
-            std::memcpy(static_cast<char*>(wide->data()) + r * cols * sizeof(float),
-                        w_cpu->data(), static_cast<size_t>(cols) * sizeof(float));
+            std::memcpy(static_cast<char*>(wide->data()) + r * cols * sizeof(float), w_cpu->data(),
+                        static_cast<size_t>(cols) * sizeof(float));
         }
     }
     return ops::multiply(x, wide);
 }
 
 // ab * alpha + bb * beta (norm-preserving residual mixing).
-TensorPtr mix_residual(const TensorPtr& a, const TensorPtr& alpha,
-                       const TensorPtr& b, const TensorPtr& beta) {
+TensorPtr mix_residual(const TensorPtr& a, const TensorPtr& alpha, const TensorPtr& b,
+                       const TensorPtr& beta) {
     return ops::add(row_scale(a, alpha), row_scale(b, beta));
 }
 
@@ -93,10 +93,9 @@ TensorPtr sigmoid_gate(const TensorPtr& attn_out, const TensorPtr& gate, DeviceT
 #ifdef USE_CUDA
         if (gate->device() != DeviceType::CUDA || attn_out->device() != DeviceType::CUDA)
             throw std::runtime_error("muse-spark: attention gate device mismatch");
-        cuda::launch_sigmoid_mul(static_cast<const float*>(gate->data()),
-                                 static_cast<const float*>(attn_out->data()),
-                                 static_cast<float*>(gated->data()),
-                                 static_cast<int>(attn_out->numel()), 0);
+        cuda::launch_sigmoid_mul(
+            static_cast<const float*>(gate->data()), static_cast<const float*>(attn_out->data()),
+            static_cast<float*>(gated->data()), static_cast<int>(attn_out->numel()), 0);
         return gated;
 #else
         throw std::runtime_error("muse-spark: CUDA tensor without CUDA build");
@@ -146,11 +145,11 @@ TensorPtr MuseSparkEngine::forward_layer(const TensorPtr& hidden,
             sum += std::fabs(static_cast<double>(p[i]));
             mx = std::max(mx, std::fabs(p[i]));
         }
-        LOG_ERROR(std::string("[muse-stage] ") + tag + " dev=" +
-                  (t->device() == DeviceType::CUDA ? "cuda" : "cpu") + " dt=" +
-                  dtype_name(t->dtype()) + " shape=[" + std::to_string(t->shape()[0]) + "," +
-                  std::to_string(t->ndim() > 1 ? t->shape()[1] : 0) + "] meanabs=" +
-                  std::to_string(sum / n) + " absmax=" + std::to_string(mx) +
+        LOG_ERROR(std::string("[muse-stage] ") + tag +
+                  " dev=" + (t->device() == DeviceType::CUDA ? "cuda" : "cpu") +
+                  " dt=" + dtype_name(t->dtype()) + " shape=[" + std::to_string(t->shape()[0]) +
+                  "," + std::to_string(t->ndim() > 1 ? t->shape()[1] : 0) +
+                  "] meanabs=" + std::to_string(sum / n) + " absmax=" + std::to_string(mx) +
                   " p0=" + std::to_string(p[0]));
     };
 
@@ -173,12 +172,15 @@ TensorPtr MuseSparkEngine::forward_layer(const TensorPtr& hidden,
         if (lw.attn_gate())
             gate = ops::matmul_transB(normed, lw.attn_gate());
     }
-    stage_stats(q, "q"); stage_stats(k, "k"); stage_stats(v, "v"); stage_stats(gate, "gate");
+    stage_stats(q, "q");
+    stage_stats(k, "k");
+    stage_stats(v, "v");
+    stage_stats(gate, "gate");
 
     // ---- 2. Per-head QK-norm (before RoPE, llama.cpp build_norm on Q/K) ----
     if (lw.attn_q_norm())
-        q = NormExecutor::apply_qk_norm(q, lw.attn_q_norm(), num_heads, head_dim,
-                                        cfg.rms_norm_eps, dev);
+        q = NormExecutor::apply_qk_norm(q, lw.attn_q_norm(), num_heads, head_dim, cfg.rms_norm_eps,
+                                        dev);
     if (lw.attn_k_norm())
         k = NormExecutor::apply_qk_norm(k, lw.attn_k_norm(), num_kv_heads, head_dim,
                                         cfg.rms_norm_eps, dev);
@@ -187,7 +189,8 @@ TensorPtr MuseSparkEngine::forward_layer(const TensorPtr& hidden,
     auto rope_result = rope_executor_.apply(q, k, cfg, lctx.rope_pos(), seq_len, dev);
     const TensorPtr& q_rope = rope_result.q_rope;
     const TensorPtr& k_rope = rope_result.k_rope;
-    stage_stats(q_rope, "q_rope"); stage_stats(k_rope, "k_rope");
+    stage_stats(q_rope, "q_rope");
+    stage_stats(k_rope, "k_rope");
 
     // ---- 4. KV cache write (paged KVStorage or contiguous KVCache) ----
     if (kv_memory_) {
@@ -198,8 +201,8 @@ TensorPtr MuseSparkEngine::forward_layer(const TensorPtr& hidden,
     } else {
         if (kv_cache_.update(layer_idx, lctx.seq_id(), lctx.start_pos(), k_rope, v, seq_len) < 0) {
             throw std::runtime_error("muse-spark: KV cache overflow at layer " +
-                                     std::to_string(layer_idx) + ": write_pos=" +
-                                     std::to_string(lctx.start_pos()) +
+                                     std::to_string(layer_idx) +
+                                     ": write_pos=" + std::to_string(lctx.start_pos()) +
                                      " seq_len=" + std::to_string(seq_len));
         }
     }
@@ -209,7 +212,7 @@ TensorPtr MuseSparkEngine::forward_layer(const TensorPtr& hidden,
     {
         if (kv_memory_)
             attention_executor_.set_storage(kv_memory_->is_paged() ? &kv_memory_->storage()
-                                                                  : nullptr);
+                                                                   : nullptr);
         PERF_SCOPE("layer/attention");
         attn_out = attention_executor_.attend(q_rope, cfg, layer_idx, seq_len, dev, nullptr,
                                               lctx.seq_id());
@@ -248,8 +251,8 @@ TensorPtr MuseSparkEngine::forward_layer(const TensorPtr& hidden,
     TensorPtr ffn_inp;
     {
         PERF_SCOPE("layer/attn_residual");
-        ffn_inp = mix_residual(hidden, lw.get("attn_resid_alpha"), attn_proj,
-                               lw.get("attn_resid_beta"));
+        ffn_inp =
+            mix_residual(hidden, lw.get("attn_resid_alpha"), attn_proj, lw.get("attn_resid_beta"));
     }
     stage_stats(ffn_inp, "ffn_inp");
 
@@ -302,8 +305,7 @@ TensorPtr MuseSparkEngine::forward_layer(const TensorPtr& hidden,
     TensorPtr out;
     {
         PERF_SCOPE("layer/ffn_residual");
-        out = mix_residual(ffn_inp, lw.get("ffn_resid_alpha"), ffn_out,
-                           lw.get("ffn_resid_beta"));
+        out = mix_residual(ffn_inp, lw.get("ffn_resid_alpha"), ffn_out, lw.get("ffn_resid_beta"));
     }
     stage_stats(out, "layer_out");
     return out;

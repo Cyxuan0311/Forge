@@ -1,11 +1,12 @@
+#include <cstdlib>  // getenv/atoi (A/B 调试开关)
+#include <mutex>    // TQ1_0 2-bit attention repack cache
+#include <unordered_map>
+
+#include "../cpu/common/quant_tables_iq13.h"  // iq1s_grid, iq3xxs_grid (host)
 #include "cuda_common.h"
 #include "cuda_gemv.h"
 #include "cuda_gemv_common.cuh"
 #include "forge/cuda_kernels.h"
-#include "../cpu/common/quant_tables_iq13.h"  // iq1s_grid, iq3xxs_grid (host)
-#include <cstdlib>                            // getenv/atoi (A/B 调试开关)
-#include <mutex>                              // TQ1_0 2-bit attention repack cache
-#include <unordered_map>
 #include "forge/cuda_stream_route.h"  // CUDA Graph capture stream routing
 
 // IQ-type constant tables.
@@ -13,7 +14,7 @@
 // separable compilation — nvcc treats the extern declaration as a per-TU
 // static definition, leaving the tables all-zeros here.  Define local static
 // copies for ALL I-quant GEMV kernels and upload the data from this TU.
-static __constant__ uint8_t  c_kmask_iq2xs[8];
+static __constant__ uint8_t c_kmask_iq2xs[8];
 // IQ2_XXS / IQ2_S grid tables are indexed by DATA (per-lane divergent): querying
 // them through __constant__ serializes the 32 distinct addresses of a warp.
 // Keep them in global memory instead (L1-resident, 2KB / 8KB); the decode GEMV
@@ -34,7 +35,7 @@ namespace forge {
 namespace ops {
 extern const uint64_t iq2s_grid[1024];
 extern const uint64_t iq2xxs_grid[256];
-extern const int8_t   kvalues_iq4nl[16];
+extern const int8_t kvalues_iq4nl[16];
 extern const uint64_t iq2xs_grid[512];
 extern const uint32_t iq3s_grid[512];
 }  // namespace ops
@@ -43,7 +44,8 @@ extern const uint32_t iq3s_grid[512];
 static bool gemv_iq_tables_uploaded = false;
 
 static void ensure_gemv_iq_tables() {
-    if (gemv_iq_tables_uploaded) return;
+    if (gemv_iq_tables_uploaded)
+        return;
     cudaMemcpyToSymbol(c_kmask_iq2xs, h_kmask_iq2xs_gemv, sizeof(h_kmask_iq2xs_gemv));
     cudaMemcpyToSymbol(d_iq2xxs_grid, forge::ops::iq2xxs_grid, sizeof(uint64_t) * 256);
     cudaMemcpyToSymbol(d_iq2s_grid, forge::ops::iq2s_grid, sizeof(uint64_t) * 1024);
@@ -134,10 +136,9 @@ void launch_gemv(const float* x, const float* W, float* out, int K, int N, cudaS
 
 // ---- Q3_K × Q8_1 dot product for one iqs position (ported from llama.cpp) ----
 // Processes QR3_K=4 groups of 4 int8 values = 16 elements per call
-static __device__ __forceinline__ float vec_dot_q3_K_q8_1(
-    const void* __restrict__ vbq, const block_q8_1_gemv* __restrict__ bq8_1,
-    const int& kbx, const int& iqs)
-{
+static __device__ __forceinline__ float vec_dot_q3_K_q8_1(const void* __restrict__ vbq,
+                                                          const block_q8_1_gemv* __restrict__ bq8_1,
+                                                          const int& kbx, const int& iqs) {
     // Q3_K block layout: hmask[32] + qs[64] + scales[12] + d[2]
     const uint8_t* bq3_K = (const uint8_t*)vbq + kbx * 110;
 
@@ -155,12 +156,12 @@ static __device__ __forceinline__ float vec_dot_q3_K_q8_1(
     // Read packed 2-bit high mask from hmask (offset 0), invert, shift
     const int vh = ~get_int_b2(bq3_K, iqs % (GEMV_QI3_K / 2)) >> bq8_offset;
 
-    int    u[GEMV_QR3_K];
+    int u[GEMV_QR3_K];
     float d8[GEMV_QR3_K];
 
 #pragma unroll
     for (int i = 0; i < GEMV_QR3_K; ++i) {
-        u[i]  = get_int_b4(bq8_1[bq8_offset + i].qs, iqs % GEMV_QI8_1);
+        u[i] = get_int_b4(bq8_1[bq8_offset + i].qs, iqs % GEMV_QI8_1);
         d8[i] = bq8_1[bq8_offset + i].ds.x;
     }
 
@@ -172,13 +173,13 @@ static __device__ __forceinline__ float vec_dot_q3_K_q8_1(
         const int isc = scale_offset + 2 * i;
 
         // Unpack 6-bit scales (same as q3_k_unpack_scales but inline)
-        const int isc_low  = isc % (GEMV_QK_K / 32);
-        const int sc_shift_low  = 4 * (isc / (GEMV_QK_K / 32));
-        const int sc_low   = (bq3_K[96 + isc_low] >> sc_shift_low) & 0xF;
+        const int isc_low = isc % (GEMV_QK_K / 32);
+        const int sc_shift_low = 4 * (isc / (GEMV_QK_K / 32));
+        const int sc_low = (bq3_K[96 + isc_low] >> sc_shift_low) & 0xF;
 
         const int isc_high = isc % (GEMV_QK_K / 64);
         const int sc_shift_high = 2 * (isc / (GEMV_QK_K / 64));
-        const int sc_high  = ((bq3_K[96 + GEMV_QK_K / 32 + isc_high] >> sc_shift_high) & 3) << 4;
+        const int sc_high = ((bq3_K[96 + GEMV_QK_K / 32 + isc_high] >> sc_shift_high) & 3) << 4;
 
         const int sc = (sc_low | sc_high) - 32;
 
@@ -206,12 +207,12 @@ static __device__ __forceinline__ float vec_dot_q3_K_q8_1(
 // state — seen as an acceptance-rate collapse with -ngl > 0.
 // All 8 sub-blocks of a group share the group scale; sub-blocks/tail elements
 // beyond K stay zero (buffer is pre-zeroed), matching CPU tail semantics.
-__global__ void quantize_q8_1_kernel(
-    const float* __restrict__ x, block_q8_1_gemv* __restrict__ q8, int K, int M)
-{
+__global__ void quantize_q8_1_kernel(const float* __restrict__ x, block_q8_1_gemv* __restrict__ q8,
+                                     int K, int M) {
     int groups_per_row = (K + 255) / 256;
     int bi = blockIdx.x * blockDim.x + threadIdx.x;
-    if (bi >= M * groups_per_row) return;
+    if (bi >= M * groups_per_row)
+        return;
 
     int row = bi / groups_per_row;
     int g = bi - row * groups_per_row;
@@ -243,7 +244,8 @@ __global__ void quantize_q8_1_kernel(
             block_q8_1_gemv& blk = q8[gbase + s];
             blk.ds = zero_ds;
 #pragma unroll
-            for (int j = 0; j < 32; ++j) blk.qs[j] = 0;
+            for (int j = 0; j < 32; ++j)
+                blk.qs[j] = 0;
         }
         return;
     }
@@ -284,7 +286,8 @@ __global__ void quantize_q8_1_i8x2_kernel(const float* __restrict__ x,
                                           block_q8_1_gemv* __restrict__ lo, int K, int M) {
     const int subs = (K + 31) / 32;
     const int bi = blockIdx.x * blockDim.x + threadIdx.x;
-    if (bi >= M * subs) return;
+    if (bi >= M * subs)
+        return;
     const int row = bi / subs;
     const int s = bi - row * subs;
     const int base = s * 32;
@@ -331,7 +334,8 @@ __global__ void quantize_q8_1_i8x2_kernel(const float* __restrict__ x,
     hb.ds = make_float2(dh, 0.0f);
     if (rmax == 0.0f) {
         lb.ds = make_float2(0.0f, 0.0f);
-        for (int j = 0; j < 32; ++j) lb.qs[j] = 0;
+        for (int j = 0; j < 32; ++j)
+            lb.qs[j] = 0;
         return;
     }
     const float isl = -127.0f / rmx;
@@ -340,8 +344,7 @@ __global__ void quantize_q8_1_i8x2_kernel(const float* __restrict__ x,
         if (j < n_el) {
             const int q = __float2int_rn(fminf(fmaxf(isc * xr[j], -127.0f), 127.0f));
             const float r = xr[j] - dh * static_cast<float>(q);
-            lb.qs[j] = static_cast<int8_t>(
-                __float2int_rn(fminf(fmaxf(isl * r, -127.0f), 127.0f)));
+            lb.qs[j] = static_cast<int8_t>(__float2int_rn(fminf(fmaxf(isl * r, -127.0f), 127.0f)));
         } else {
             lb.qs[j] = 0;
         }
@@ -410,10 +413,10 @@ void gemv_prepare_shared_x(const float* x, int K, int M, int uses, cudaStream_t 
 // one use) or a freshly quantized scratch buffer. Any mismatch invalidates the
 // slot, which is what keeps an unrelated matmul from reusing a stale buffer.
 block_q8_1_gemv* gemv_take_x_q8(const float* x, int K, int M, cudaStream_t stream) {
-    if (g_shared_x.uses_left > 0 && g_shared_x.src == x && g_shared_x.K == K &&
-        g_shared_x.M == M) {
+    if (g_shared_x.uses_left > 0 && g_shared_x.src == x && g_shared_x.K == K && g_shared_x.M == M) {
         --g_shared_x.uses_left;
-        if (g_shared_x.uses_left == 0) g_shared_x.src = nullptr;
+        if (g_shared_x.uses_left == 0)
+            g_shared_x.src = nullptr;
         return g_shared_x.q8;
     }
     g_shared_x.uses_left = 0;
@@ -435,8 +438,8 @@ block_q8_1_gemv* gemv_take_x_q8(const float* x, int K, int M, cudaStream_t strea
 void gemv_prepare_shared_x_i8x2(const float* x, int K, int M, int uses, cudaStream_t stream) {
     const int subs = (K + 31) / 32;
     const size_t nblk = static_cast<size_t>(M) * subs;
-    auto* base = static_cast<block_q8_1_gemv*>(
-        scratch_pool().ensure(2 * nblk * sizeof(block_q8_1_gemv)));
+    auto* base =
+        static_cast<block_q8_1_gemv*>(scratch_pool().ensure(2 * nblk * sizeof(block_q8_1_gemv)));
     auto* hi = base;
     auto* lo = base + nblk;
     const int q8_threads = 256;
@@ -456,10 +459,11 @@ void gemv_prepare_shared_x_i8x2(const float* x, int K, int M, int uses, cudaStre
 // matches and still has uses left) or a fresh quantization of x.
 static void take_x_i8x2(const float* x, int K, int M, cudaStream_t stream,
                         const block_q8_1_gemv** hi, const block_q8_1_gemv** lo) {
-    if (g_shared_x_i8x2.uses_left > 0 && g_shared_x_i8x2.src == x &&
-        g_shared_x_i8x2.K == K && g_shared_x_i8x2.M == M) {
+    if (g_shared_x_i8x2.uses_left > 0 && g_shared_x_i8x2.src == x && g_shared_x_i8x2.K == K &&
+        g_shared_x_i8x2.M == M) {
         --g_shared_x_i8x2.uses_left;
-        if (g_shared_x_i8x2.uses_left == 0) g_shared_x_i8x2.src = nullptr;
+        if (g_shared_x_i8x2.uses_left == 0)
+            g_shared_x_i8x2.src = nullptr;
     } else {
         g_shared_x_i8x2.uses_left = 0;
         g_shared_x_i8x2.src = nullptr;
@@ -471,11 +475,9 @@ static void take_x_i8x2(const float* x, int K, int M, cudaStream_t stream,
 
 // Q3_K × Q8_1 GEMV kernel: one warp per output row
 // Each thread processes a subset of Q3_K blocks using vec_dot_q3_K_q8_1
-__global__ void gemv_q3_k_q8_1_kernel(
-    const block_q8_1_gemv* __restrict__ x_q8,
-    const uint8_t* __restrict__ q_weight,
-    float* __restrict__ out, int K, int N)
-{
+__global__ void gemv_q3_k_q8_1_kernel(const block_q8_1_gemv* __restrict__ x_q8,
+                                      const uint8_t* __restrict__ q_weight, float* __restrict__ out,
+                                      int K, int N) {
     constexpr int Q3K_BE = 256;  // Q3_K block elements
     constexpr int Q3K_BS = 110;  // Q3_K block bytes
     int num_blocks_row = (K + Q3K_BE - 1) / Q3K_BE;
@@ -483,7 +485,8 @@ __global__ void gemv_q3_k_q8_1_kernel(
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     int lane = threadIdx.x % 32;
 
-    if (warp_id >= N) return;
+    if (warp_id >= N)
+        return;
 
     const uint8_t* row_ptr = q_weight + (size_t)warp_id * num_blocks_row * Q3K_BS;
 
@@ -511,7 +514,8 @@ __global__ void gemv_q3_k_q8_1_kernel(
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
 
-    if (lane == 0) out[warp_id] = sum;
+    if (lane == 0)
+        out[warp_id] = sum;
 }
 
 // ---- Q3_K prepared-layout GEMV (decode, M=1) ----
@@ -529,10 +533,11 @@ namespace {
 
 constexpr int kQ3kGemvBS = 114;
 
-__global__ void q3k_gemv_repack_kernel(const uint8_t* __restrict__ src,
-                                       uint8_t* __restrict__ dst, int64_t nblocks) {
+__global__ void q3k_gemv_repack_kernel(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst,
+                                       int64_t nblocks) {
     const int64_t b = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (b >= nblocks) return;
+    if (b >= nblocks)
+        return;
     const uint8_t* in = src + b * 110;
     uint8_t* out = dst + b * kQ3kGemvBS;
 #pragma unroll
@@ -566,17 +571,19 @@ constexpr size_t kQ3kPrepCapBytes = size_t(768) << 20;
 // capture: the first eager decode step populates the cache, later replays hit.
 const void* q3k_gemv_prepared(const void* weight, size_t nblocks, cudaStream_t stream) {
     static const bool enabled = (std::getenv("FORGE_NO_Q3K_PREP") == nullptr);
-    if (!enabled || !weight || nblocks == 0) return nullptr;
+    if (!enabled || !weight || nblocks == 0)
+        return nullptr;
     std::lock_guard<std::mutex> lock(g_q3k_prep_mu);
     auto it = g_q3k_preps.find(weight);
-    if (it != g_q3k_preps.end()) return it->second;
+    if (it != g_q3k_preps.end())
+        return it->second;
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess &&
-        cap != cudaStreamCaptureStatusNone) {
+    if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
         return nullptr;
     }
     const size_t bytes = nblocks * kQ3kGemvBS;
-    if (g_q3k_prep_bytes + bytes > kQ3kPrepCapBytes) return nullptr;
+    if (g_q3k_prep_bytes + bytes > kQ3kPrepCapBytes)
+        return nullptr;
     void* buf = nullptr;
     if (cudaMalloc(&buf, bytes) != cudaSuccess) {
         (void)cudaGetLastError();
@@ -585,8 +592,8 @@ const void* q3k_gemv_prepared(const void* weight, size_t nblocks, cudaStream_t s
     const int threads = 128;
     const int64_t nb = static_cast<int64_t>(nblocks);
     const unsigned grid = static_cast<unsigned>((nb + threads - 1) / threads);
-    q3k_gemv_repack_kernel<<<grid, threads, 0, stream>>>(
-        static_cast<const uint8_t*>(weight), static_cast<uint8_t*>(buf), nb);
+    q3k_gemv_repack_kernel<<<grid, threads, 0, stream>>>(static_cast<const uint8_t*>(weight),
+                                                         static_cast<uint8_t*>(buf), nb);
     if (cudaGetLastError() != cudaSuccess) {
         cudaFree(buf);
         (void)cudaGetLastError();
@@ -632,14 +639,15 @@ __device__ __forceinline__ float vec_dot_q3k_prep(const uint8_t* __restrict__ b,
 }
 
 __global__ void gemv_q3k_prep_kernel(const block_q8_1_gemv* __restrict__ x_q8,
-                                     const uint8_t* __restrict__ q_weight,
-                                     float* __restrict__ out, int K, int N) {
+                                     const uint8_t* __restrict__ q_weight, float* __restrict__ out,
+                                     int K, int N) {
     constexpr int BE = 256;
     int num_blocks_row = (K + BE - 1) / BE;
 
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     int lane = threadIdx.x % 32;
-    if (warp_id >= N) return;
+    if (warp_id >= N)
+        return;
 
     const uint8_t* row_ptr = q_weight + (size_t)warp_id * num_blocks_row * kQ3kGemvBS;
     const int q8_stride = GEMV_QR3_K * GEMV_QI3_K / GEMV_QI8_1;
@@ -660,13 +668,14 @@ __global__ void gemv_q3k_prep_kernel(const block_q8_1_gemv* __restrict__ x_q8,
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
 
-    if (lane == 0) out[warp_id] = sum;
+    if (lane == 0)
+        out[warp_id] = sum;
 }
 
 }  // namespace
 
-void launch_gemv_q3_k_smem(const float* x, const void* q_weight, float* out,
-                            int K, int N, cudaStream_t stream) {
+void launch_gemv_q3_k_smem(const float* x, const void* q_weight, float* out, int K, int N,
+                           cudaStream_t stream) {
     // Step 1: Quantize x to Q8_1 (shared-x slot aware; self-quantizes on miss)
     auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
 
@@ -703,10 +712,9 @@ void launch_gemv_q3_k_smem(const float* x, const void* q_weight, float* out,
 
 // ---- Q2_K × Q8_1 dot product for one iqs position ----
 // Processes QR2_K=4 groups of 4 int8 values = 16 elements per call
-static __device__ __forceinline__ float vec_dot_q2_K_q8_1(
-    const void* __restrict__ vbq, const block_q8_1_gemv* __restrict__ bq8_1,
-    const int& kbx, const int& iqs)
-{
+static __device__ __forceinline__ float vec_dot_q2_K_q8_1(const void* __restrict__ vbq,
+                                                          const block_q8_1_gemv* __restrict__ bq8_1,
+                                                          const int& kbx, const int& iqs) {
     // Q2_K block layout: scales[16] + qs[64] + d[2] + dmin[2] = 84 bytes
     const uint8_t* bq2_K = (const uint8_t*)vbq + kbx * 84;
 
@@ -714,7 +722,7 @@ static __device__ __forceinline__ float vec_dot_q2_K_q8_1(
 
     // Read d and dmin (bytes 80-83 of Q2_K block)
     uint16_t d_bits, dmin_bits;
-    memcpy(&d_bits,   bq2_K + 80, 2);
+    memcpy(&d_bits, bq2_K + 80, 2);
     memcpy(&dmin_bits, bq2_K + 82, 2);
     const float d = __half2float(reinterpret_cast<const __half&>(d_bits));
     const float dmin = __half2float(reinterpret_cast<const __half&>(dmin_bits));
@@ -765,8 +773,7 @@ static __device__ __forceinline__ float vec_dot_q2_K_q8_1(
 // loop removes 32 redundant __half2float conversions (and 64 redundant byte
 // loads) per block that vec_dot_q2_K_q8_1 pays per iqs position.
 static __device__ __forceinline__ float vec_dot_q2_K_block_q8_1(
-    const uint8_t* __restrict__ blk, const block_q8_1_gemv* __restrict__ bq8_1)
-{
+    const uint8_t* __restrict__ blk, const block_q8_1_gemv* __restrict__ bq8_1) {
     // Q2_K block layout: scales[16] + qs[64] + d[2] + dmin[2] = 84 bytes
     uint16_t d_bits, dmin_bits;
     memcpy(&d_bits, blk + 80, 2);
@@ -805,8 +812,7 @@ static __device__ __forceinline__ float vec_dot_q2_K_block_q8_1(
 constexpr int kTQ1RowsPerWarp = 4;
 constexpr int kTQ1LanesPerRow = 32 / kTQ1RowsPerWarp;  // 8
 
-__global__ void gemv_tq1_0_kernel(const float* __restrict__ x,
-                                  const uint8_t* __restrict__ q_weight,
+__global__ void gemv_tq1_0_kernel(const float* __restrict__ x, const uint8_t* __restrict__ q_weight,
                                   float* __restrict__ out, int K, int N, int M) {
     constexpr int BE = 256, BS = 54;
     constexpr int kPow3[6] = {1, 3, 9, 27, 81, 243};
@@ -864,8 +870,8 @@ void launch_gemv_tq1_0(const float* x, const void* q_weight, float* out, int K, 
     launch_gemv_tq1_0_batch(x, q_weight, out, 1, K, N, stream);
 }
 
-void launch_gemv_tq1_0_batch(const float* x, const void* q_weight, float* out, int M, int K,
-                             int N, cudaStream_t stream) {
+void launch_gemv_tq1_0_batch(const float* x, const void* q_weight, float* out, int M, int K, int N,
+                             cudaStream_t stream) {
     stream = ::forge::cuda::route(stream);
     constexpr int warps_per_block = 8;
     const int threads = warps_per_block * 32;
@@ -915,10 +921,11 @@ constexpr int kTq1PackedBS = 68;  // 64 code bytes + fp16 scale + 2 pad
 constexpr size_t kTq1PackCapBytes = size_t(96) << 20;
 constexpr int64_t kTq1PackMaxElems = int64_t(8) << 20;  // per-tensor guard
 
-__global__ void tq1_0_repack_kernel(const uint8_t* __restrict__ src,
-                                    uint8_t* __restrict__ dst, int64_t nblocks) {
+__global__ void tq1_0_repack_kernel(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst,
+                                    int64_t nblocks) {
     const int64_t b = static_cast<int64_t>(blockIdx.x);
-    if (b >= nblocks) return;
+    if (b >= nblocks)
+        return;
     const uint8_t* blk = src + b * 54;
     uint8_t* out = dst + b * kTq1PackedBS;
     for (int t = threadIdx.x; t < 64; t += blockDim.x) {
@@ -954,14 +961,17 @@ const void* tq1_0_2bit_get(const void* weight, int64_t numel, int K, cudaStream_
     // output aligned in practice, but the pack costs ~67 MB of VRAM and is
     // built on first use. Gated until the default-on VRAM budget is settled.
     static const bool enabled = (std::getenv("FORGE_ATTN_REPACK") != nullptr);
-    if (!enabled) return nullptr;
+    if (!enabled)
+        return nullptr;
 
     const int64_t nblocks = numel / 256;
     const size_t bytes = static_cast<size_t>(nblocks) * kTq1PackedBS;
     std::lock_guard<std::mutex> lock(g_tq1_pack_mu);
     auto it = g_tq1_packs.find(weight);
-    if (it != g_tq1_packs.end()) return it->second;
-    if (g_tq1_pack_bytes + bytes > kTq1PackCapBytes) return nullptr;
+    if (it != g_tq1_packs.end())
+        return it->second;
+    if (g_tq1_pack_bytes + bytes > kTq1PackCapBytes)
+        return nullptr;
 
     void* buf = nullptr;
     if (cudaMalloc(&buf, bytes) != cudaSuccess) {
@@ -988,13 +998,15 @@ __global__ void gemv_tq1_0_2bit_i8x2_kernel(const block_q8_1_gemv* __restrict__ 
     constexpr int BE = 256;
     const int num_blocks = (K + BE - 1) / BE;
     const int m = blockIdx.y;
-    if (m >= M) return;
+    if (m >= M)
+        return;
     const int lane = threadIdx.x & 31;
     const int row_in_warp = lane / kTQ1LanesPerRow;
     const int lane_in_row = lane % kTQ1LanesPerRow;
     const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     const int row = warp * kTQ1RowsPerWarp + row_in_warp;
-    if (row >= N) return;  // whole 8-lane subgroup shares one row
+    if (row >= N)
+        return;  // whole 8-lane subgroup shares one row
 
     const unsigned mask = ((1u << kTQ1LanesPerRow) - 1u) << (row_in_warp * kTQ1LanesPerRow);
     const uint8_t* row_ptr = q_weight + (size_t)row * num_blocks * kTq1PackedBS;
@@ -1033,7 +1045,8 @@ __global__ void gemv_tq1_0_2bit_i8x2_kernel(const block_q8_1_gemv* __restrict__ 
 #pragma unroll
     for (int off = kTQ1LanesPerRow / 2; off > 0; off >>= 1)
         sum += __shfl_down_sync(mask, sum, off, kTQ1LanesPerRow);
-    if (lane_in_row == 0) out[(size_t)m * N + row] = sum;
+    if (lane_in_row == 0)
+        out[(size_t)m * N + row] = sum;
 }
 
 void launch_gemv_tq1_0_2bit(const float* x, const void* packed, float* out, int M, int K, int N,
@@ -1058,23 +1071,22 @@ void launch_gemv_tq1_0_2bit(const float* x, const void* packed, float* out, int 
 // keeps the mapping generic: at K = 4096 / 8192 the halves are 100% busy.
 constexpr int kQ2KRowsPerWarp = 2;
 
-__global__ void gemv_q2_k_q8_1_kernel(
-    const block_q8_1_gemv* __restrict__ x_q8,
-    const uint8_t* __restrict__ q_weight,
-    float* __restrict__ out, int K, int N)
-{
+__global__ void gemv_q2_k_q8_1_kernel(const block_q8_1_gemv* __restrict__ x_q8,
+                                      const uint8_t* __restrict__ q_weight, float* __restrict__ out,
+                                      int K, int N) {
     constexpr int Q2K_BE = 256;
     constexpr int Q2K_BS = 84;
-    constexpr int kRowsPerWarp = 2;                    // keep in sync with launcher
+    constexpr int kRowsPerWarp = 2;  // keep in sync with launcher
     constexpr int kLanesPerRow = 32 / kRowsPerWarp;
     const int num_blocks_row = (K + Q2K_BE - 1) / Q2K_BE;
 
     const int lane = threadIdx.x % 32;
-    const int row_in_warp = lane / kLanesPerRow;    // which half of the warp
-    const int lane_in_row = lane % kLanesPerRow;    // lane inside that half
+    const int row_in_warp = lane / kLanesPerRow;  // which half of the warp
+    const int lane_in_row = lane % kLanesPerRow;  // lane inside that half
     const int warp = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     const int row = warp * kRowsPerWarp + row_in_warp;
-    if (row >= N) return;
+    if (row >= N)
+        return;
 
     const uint8_t* row_ptr = q_weight + (size_t)row * num_blocks_row * Q2K_BS;
     // Each Q2_K block (256 elems) maps to QR2_K * QI2_K / QI8_1 = 8 Q8_1 blocks.
@@ -1093,11 +1105,12 @@ __global__ void gemv_q2_k_q8_1_kernel(
     sum += __shfl_down_sync(mask, sum, 2, kLanesPerRow);
     sum += __shfl_down_sync(mask, sum, 1, kLanesPerRow);
 
-    if (lane_in_row == 0) out[row] = sum;
+    if (lane_in_row == 0)
+        out[row] = sum;
 }
 
-void launch_gemv_q2_k_q8_1(const float* x, const void* q_weight, float* out,
-                             int K, int N, cudaStream_t stream) {
+void launch_gemv_q2_k_q8_1(const float* x, const void* q_weight, float* out, int K, int N,
+                           cudaStream_t stream) {
     // Step 1: Quantize x to Q8_1 (shared-x slot aware; self-quantizes on miss)
     auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
 
@@ -1130,13 +1143,10 @@ void launch_gemv_q2_k_q8_1(const float* x, const void* q_weight, float* out,
 #define GEMV_QR6_K 2
 #define GEMV_QI6_K (GEMV_QK_K / (4 * GEMV_QR6_K))  // 32
 
-
 // Q4_K × Q8_1 GEMV kernel: one warp per output row
-__global__ void gemv_q4_k_q8_1_kernel(
-    const block_q8_1_gemv* __restrict__ x_q8,
-    const uint8_t* __restrict__ q_weight,
-    float* __restrict__ out, int K, int N)
-{
+__global__ void gemv_q4_k_q8_1_kernel(const block_q8_1_gemv* __restrict__ x_q8,
+                                      const uint8_t* __restrict__ q_weight, float* __restrict__ out,
+                                      int K, int N) {
     constexpr int Q4K_BE = 256;
     constexpr int Q4K_BS = 144;
     int num_blocks_row = (K + Q4K_BE - 1) / Q4K_BE;
@@ -1144,7 +1154,8 @@ __global__ void gemv_q4_k_q8_1_kernel(
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     int lane = threadIdx.x % 32;
 
-    if (warp_id >= N) return;
+    if (warp_id >= N)
+        return;
 
     const uint8_t* row_ptr = q_weight + (size_t)warp_id * num_blocks_row * Q4K_BS;
 
@@ -1172,11 +1183,12 @@ __global__ void gemv_q4_k_q8_1_kernel(
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
 
-    if (lane == 0) out[warp_id] = sum;
+    if (lane == 0)
+        out[warp_id] = sum;
 }
 
-void launch_gemv_q4_k_q8_1(const float* x, const void* q_weight, float* out,
-                             int K, int N, cudaStream_t stream) {
+void launch_gemv_q4_k_q8_1(const float* x, const void* q_weight, float* out, int K, int N,
+                           cudaStream_t stream) {
     // Step 1: Quantize x to Q8_1 format (or reuse the shared-x slot, B4)
     auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
 
@@ -1207,12 +1219,9 @@ void launch_gemv_q4_k_q8_1(const float* x, const void* q_weight, float* out,
 //   dot = scale * d8 * (dp4a(packed_low, q8_packed) + dp4a(packed_high, q8_packed+16)
 //                        - 8 * dp4a(0x01010101, all_q8_packed))
 
-
-__global__ void gemv_q4_0_q8_1_kernel(
-    const block_q8_1_gemv* __restrict__ x_q8,
-    const uint8_t* __restrict__ q_weight,
-    float* __restrict__ out, int K, int N)
-{
+__global__ void gemv_q4_0_q8_1_kernel(const block_q8_1_gemv* __restrict__ x_q8,
+                                      const uint8_t* __restrict__ q_weight, float* __restrict__ out,
+                                      int K, int N) {
     constexpr int Q4_0_BLOCK_SIZE = 18;
     constexpr int BLOCK_ELEMS = 32;
     int num_blocks_row = (K + BLOCK_ELEMS - 1) / BLOCK_ELEMS;
@@ -1220,7 +1229,8 @@ __global__ void gemv_q4_0_q8_1_kernel(
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     int lane = threadIdx.x % 32;
 
-    if (warp_id >= N) return;
+    if (warp_id >= N)
+        return;
 
     const uint8_t* row_ptr = q_weight + (size_t)warp_id * num_blocks_row * Q4_0_BLOCK_SIZE;
 
@@ -1229,7 +1239,8 @@ __global__ void gemv_q4_0_q8_1_kernel(
 
     for (int b = 0; b < blocks_per_thread; ++b) {
         int bi = b * 32 + lane;
-        if (bi >= num_blocks_row) break;
+        if (bi >= num_blocks_row)
+            break;
 
         sum += vec_dot_q4_0_q8_1(row_ptr + (size_t)bi * Q4_0_BLOCK_SIZE, x_q8 + bi);
     }
@@ -1241,7 +1252,8 @@ __global__ void gemv_q4_0_q8_1_kernel(
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
 
-    if (lane == 0) out[warp_id] = sum;
+    if (lane == 0)
+        out[warp_id] = sum;
 }
 
 // ============================================================================
@@ -1261,11 +1273,9 @@ __global__ void gemv_q4_0_q8_1_kernel(
 // imperative and the graph path go through launch_gemv_q4_0_q8_1, so they stay
 // consistent with each other.
 template <int WARPS_PER_BLOCK, int SPLIT_K>
-__global__ void gemv_q4_0_q8_1_splitk_kernel(
-    const block_q8_1_gemv* __restrict__ x_q8,
-    const uint8_t* __restrict__ q_weight,
-    float* __restrict__ out, int K, int N)
-{
+__global__ void gemv_q4_0_q8_1_splitk_kernel(const block_q8_1_gemv* __restrict__ x_q8,
+                                             const uint8_t* __restrict__ q_weight,
+                                             float* __restrict__ out, int K, int N) {
     constexpr int Q4_0_BLOCK_SIZE = 18;
     constexpr int ROWS_PER_BLOCK = WARPS_PER_BLOCK / SPLIT_K;
     static_assert(ROWS_PER_BLOCK >= 1, "SPLIT_K must not exceed warps per block");
@@ -1280,8 +1290,7 @@ __global__ void gemv_q4_0_q8_1_splitk_kernel(
 
     float sum = 0.0f;
     if (row < N) {
-        const uint8_t* row_ptr =
-            q_weight + (size_t)row * num_blocks_row * Q4_0_BLOCK_SIZE;
+        const uint8_t* row_ptr = q_weight + (size_t)row * num_blocks_row * Q4_0_BLOCK_SIZE;
         const int bps = (num_blocks_row + SPLIT_K - 1) / SPLIT_K;
         const int s0 = slice * bps;
         const int s1 = (s0 + bps < num_blocks_row) ? (s0 + bps) : num_blocks_row;
@@ -1290,7 +1299,8 @@ __global__ void gemv_q4_0_q8_1_splitk_kernel(
             const int blocks_per_thread = (len + 31) / 32;
             for (int b = 0; b < blocks_per_thread; ++b) {
                 const int bi = s0 + b * 32 + lane;
-                if (bi >= s1) break;
+                if (bi >= s1)
+                    break;
                 sum += vec_dot_q4_0_q8_1(row_ptr + (size_t)bi * Q4_0_BLOCK_SIZE, x_q8 + bi);
             }
         }
@@ -1300,7 +1310,8 @@ __global__ void gemv_q4_0_q8_1_splitk_kernel(
         sum += __shfl_down_sync(0xFFFFFFFF, sum, 4);
         sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
         sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
-        if (lane == 0) partial[warp_in_block] = sum;
+        if (lane == 0)
+            partial[warp_in_block] = sum;
     } else {
         partial[warp_in_block] = 0.0f;
     }
@@ -1311,8 +1322,10 @@ __global__ void gemv_q4_0_q8_1_splitk_kernel(
     if (warp_in_block % SPLIT_K == 0) {
         float total = 0.0f;
 #pragma unroll
-        for (int s = 0; s < SPLIT_K; ++s) total += partial[warp_in_block + s];
-        if (lane == 0 && row < N) out[row] = total;
+        for (int s = 0; s < SPLIT_K; ++s)
+            total += partial[warp_in_block + s];
+        if (lane == 0 && row < N)
+            out[row] = total;
     }
 }
 
@@ -1325,8 +1338,8 @@ static int gemv_splitk_mode() {
     return mode;
 }
 
-void launch_gemv_q4_0_q8_1(const float* x, const void* q_weight, float* out,
-                             int K, int N, cudaStream_t stream) {
+void launch_gemv_q4_0_q8_1(const float* x, const void* q_weight, float* out, int K, int N,
+                           cudaStream_t stream) {
     // Step 1: Quantize x to Q8_1 format (or reuse the shared-x slot, B4)
     auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
 
@@ -1345,13 +1358,13 @@ void launch_gemv_q4_0_q8_1(const float* x, const void* q_weight, float* out,
         split_k = gemv_splitk_mode();
 
     const uint8_t* qw = static_cast<const uint8_t*>(q_weight);
-#define FORGE_GEMV_SPLITK_CASE(SK)                                                     \
-    case SK: {                                                                         \
-        constexpr int rpb = warps_per_block / SK;                                      \
-        const int grid = (N + rpb - 1) / rpb;                                          \
-        gemv_q4_0_q8_1_splitk_kernel<warps_per_block, SK>                              \
-            <<<grid, threads, 0, stream>>>(x_q8, qw, out, K, N);                       \
-        break;                                                                         \
+#define FORGE_GEMV_SPLITK_CASE(SK)                               \
+    case SK: {                                                   \
+        constexpr int rpb = warps_per_block / SK;                \
+        const int grid = (N + rpb - 1) / rpb;                    \
+        gemv_q4_0_q8_1_splitk_kernel<warps_per_block, SK>        \
+            <<<grid, threads, 0, stream>>>(x_q8, qw, out, K, N); \
+        break;                                                   \
     }
     switch (split_k) {
         FORGE_GEMV_SPLITK_CASE(1)
@@ -1359,8 +1372,8 @@ void launch_gemv_q4_0_q8_1(const float* x, const void* q_weight, float* out,
         FORGE_GEMV_SPLITK_CASE(4)
         FORGE_GEMV_SPLITK_CASE(8)
     default:
-        gemv_q4_0_q8_1_kernel<<<(N + warps_per_block - 1) / warps_per_block, threads, 0,
-                                stream>>>(x_q8, qw, out, K, N);
+        gemv_q4_0_q8_1_kernel<<<(N + warps_per_block - 1) / warps_per_block, threads, 0, stream>>>(
+            x_q8, qw, out, K, N);
         break;
     }
 #undef FORGE_GEMV_SPLITK_CASE
@@ -1372,9 +1385,8 @@ void launch_gemv_q4_0_q8_1(const float* x, const void* q_weight, float* out,
 
 __global__ void gemv_q4_0_q8_1_batch_kernel(
     const block_q8_1_gemv* __restrict__ x_q8,  // [M, num_blocks_row]
-    const uint8_t* __restrict__ q_weight,       // [N, num_blocks_row * Q4_0_BLOCK_SIZE]
-    float* __restrict__ out, int M, int K, int N)
-{
+    const uint8_t* __restrict__ q_weight,      // [N, num_blocks_row * Q4_0_BLOCK_SIZE]
+    float* __restrict__ out, int M, int K, int N) {
     constexpr int Q4_0_BLOCK_SIZE = 18;
     constexpr int BLOCK_ELEMS = 32;
     int num_blocks_row = (K + BLOCK_ELEMS - 1) / BLOCK_ELEMS;
@@ -1383,7 +1395,8 @@ __global__ void gemv_q4_0_q8_1_batch_kernel(
     int lane = threadIdx.x % 32;
 
     int total_warps = M * N;
-    if (warp_id >= total_warps) return;
+    if (warp_id >= total_warps)
+        return;
 
     int m = warp_id / N;
     int n = warp_id % N;
@@ -1396,7 +1409,8 @@ __global__ void gemv_q4_0_q8_1_batch_kernel(
 
     for (int b = 0; b < blocks_per_thread; ++b) {
         int bi = b * 32 + lane;
-        if (bi >= num_blocks_row) break;
+        if (bi >= num_blocks_row)
+            break;
 
         sum += vec_dot_q4_0_q8_1(w_row + (size_t)bi * Q4_0_BLOCK_SIZE, x_row + bi);
     }
@@ -1408,11 +1422,12 @@ __global__ void gemv_q4_0_q8_1_batch_kernel(
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
 
-    if (lane == 0) out[m * N + n] = sum;
+    if (lane == 0)
+        out[m * N + n] = sum;
 }
 
-void launch_gemv_q4_0_q8_1_batch(const float* x, const void* q_weight, float* out,
-                                   int M, int K, int N, cudaStream_t stream) {
+void launch_gemv_q4_0_q8_1_batch(const float* x, const void* q_weight, float* out, int M, int K,
+                                 int N, cudaStream_t stream) {
     // Step 1: Quantize x to Q8_1 format (all M rows at once, row-major)
     int nb = (K + 255) / 256;
     int num_q8_blocks = M * ((K + 31) / 32);
@@ -1438,9 +1453,8 @@ void launch_gemv_q4_0_q8_1_batch(const float* x, const void* q_weight, float* ou
 
 __global__ void gemv_q2_k_q8_1_batch_kernel(
     const block_q8_1_gemv* __restrict__ x_q8,  // [M, K/32] row-major
-    const uint8_t* __restrict__ q_weight,       // [N, num_blocks_row * Q2K_BS]
-    float* __restrict__ out, int M, int K, int N)
-{
+    const uint8_t* __restrict__ q_weight,      // [N, num_blocks_row * Q2K_BS]
+    float* __restrict__ out, int M, int K, int N) {
     constexpr int Q2K_BE = 256;
     constexpr int Q2K_BS = 84;
     int num_blocks_row = (K + Q2K_BE - 1) / Q2K_BE;
@@ -1450,7 +1464,8 @@ __global__ void gemv_q2_k_q8_1_batch_kernel(
     int lane = threadIdx.x % 32;
 
     int total_warps = M * N;
-    if (warp_id >= total_warps) return;
+    if (warp_id >= total_warps)
+        return;
 
     int m = warp_id / N;
     int n = warp_id % N;
@@ -1463,7 +1478,8 @@ __global__ void gemv_q2_k_q8_1_batch_kernel(
 
     for (int b = 0; b < blocks_per_thread; ++b) {
         int bi = b * 32 + lane;
-        if (bi >= num_blocks_row) break;
+        if (bi >= num_blocks_row)
+            break;
 
         const block_q8_1_gemv* row_q8 = x_row + (size_t)bi * q8_stride;
 
@@ -1479,11 +1495,12 @@ __global__ void gemv_q2_k_q8_1_batch_kernel(
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
 
-    if (lane == 0) out[m * N + n] = sum;
+    if (lane == 0)
+        out[m * N + n] = sum;
 }
 
-void launch_gemv_q2_k_q8_1_batch(const float* x, const void* q_weight, float* out,
-                                   int M, int K, int N, cudaStream_t stream) {
+void launch_gemv_q2_k_q8_1_batch(const float* x, const void* q_weight, float* out, int M, int K,
+                                 int N, cudaStream_t stream) {
     int k_per_row = (K + 31) / 32;
     int num_q8_blocks = M * k_per_row;
     int nb = (K + 255) / 256;
@@ -1508,9 +1525,8 @@ void launch_gemv_q2_k_q8_1_batch(const float* x, const void* q_weight, float* ou
 
 __global__ void gemv_q3_k_q8_1_batch_kernel(
     const block_q8_1_gemv* __restrict__ x_q8,  // [M, K/32] row-major
-    const uint8_t* __restrict__ q_weight,       // [N, num_blocks_row * Q3K_BS]
-    float* __restrict__ out, int M, int K, int N)
-{
+    const uint8_t* __restrict__ q_weight,      // [N, num_blocks_row * Q3K_BS]
+    float* __restrict__ out, int M, int K, int N) {
     constexpr int Q3K_BE = 256;
     constexpr int Q3K_BS = 110;
     int num_blocks_row = (K + Q3K_BE - 1) / Q3K_BE;
@@ -1520,7 +1536,8 @@ __global__ void gemv_q3_k_q8_1_batch_kernel(
     int lane = threadIdx.x % 32;
 
     int total_warps = M * N;
-    if (warp_id >= total_warps) return;
+    if (warp_id >= total_warps)
+        return;
 
     int m = warp_id / N;
     int n = warp_id % N;
@@ -1533,7 +1550,8 @@ __global__ void gemv_q3_k_q8_1_batch_kernel(
 
     for (int b = 0; b < blocks_per_thread; ++b) {
         int bi = b * 32 + lane;
-        if (bi >= num_blocks_row) break;
+        if (bi >= num_blocks_row)
+            break;
 
         const block_q8_1_gemv* row_q8 = x_row + (size_t)bi * q8_stride;
 
@@ -1549,11 +1567,12 @@ __global__ void gemv_q3_k_q8_1_batch_kernel(
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
 
-    if (lane == 0) out[m * N + n] = sum;
+    if (lane == 0)
+        out[m * N + n] = sum;
 }
 
-void launch_gemv_q3_k_q8_1_batch(const float* x, const void* q_weight, float* out,
-                                   int M, int K, int N, cudaStream_t stream) {
+void launch_gemv_q3_k_q8_1_batch(const float* x, const void* q_weight, float* out, int M, int K,
+                                 int N, cudaStream_t stream) {
     int k_per_row = (K + 31) / 32;
     int num_q8_blocks = M * k_per_row;
     int nb = (K + 255) / 256;
@@ -1578,9 +1597,8 @@ void launch_gemv_q3_k_q8_1_batch(const float* x, const void* q_weight, float* ou
 
 __global__ void gemv_q4_k_q8_1_batch_kernel(
     const block_q8_1_gemv* __restrict__ x_q8,  // [M, K/32] row-major
-    const uint8_t* __restrict__ q_weight,       // [N, num_blocks_row * Q4K_BS]
-    float* __restrict__ out, int M, int K, int N)
-{
+    const uint8_t* __restrict__ q_weight,      // [N, num_blocks_row * Q4K_BS]
+    float* __restrict__ out, int M, int K, int N) {
     constexpr int Q4K_BE = 256;
     constexpr int Q4K_BS = 144;
     int num_blocks_row = (K + Q4K_BE - 1) / Q4K_BE;
@@ -1590,7 +1608,8 @@ __global__ void gemv_q4_k_q8_1_batch_kernel(
     int lane = threadIdx.x % 32;
 
     int total_warps = M * N;
-    if (warp_id >= total_warps) return;
+    if (warp_id >= total_warps)
+        return;
 
     int m = warp_id / N;
     int n = warp_id % N;
@@ -1603,7 +1622,8 @@ __global__ void gemv_q4_k_q8_1_batch_kernel(
 
     for (int b = 0; b < blocks_per_thread; ++b) {
         int bi = b * 32 + lane;
-        if (bi >= num_blocks_row) break;
+        if (bi >= num_blocks_row)
+            break;
 
         const block_q8_1_gemv* row_q8 = x_row + (size_t)bi * q8_stride;
 
@@ -1619,11 +1639,12 @@ __global__ void gemv_q4_k_q8_1_batch_kernel(
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
 
-    if (lane == 0) out[m * N + n] = sum;
+    if (lane == 0)
+        out[m * N + n] = sum;
 }
 
-void launch_gemv_q4_k_q8_1_batch(const float* x, const void* q_weight, float* out,
-                                   int M, int K, int N, cudaStream_t stream) {
+void launch_gemv_q4_k_q8_1_batch(const float* x, const void* q_weight, float* out, int M, int K,
+                                 int N, cudaStream_t stream) {
     int k_per_row = (K + 31) / 32;
     int num_q8_blocks = M * k_per_row;
     int nb = (K + 255) / 256;
@@ -1650,9 +1671,7 @@ void launch_gemv_q4_k_q8_1_batch(const float* x, const void* q_weight, float* ou
 // ============================================================================
 
 static __device__ __forceinline__ float vec_dot_q4_1_q8_1(
-    const uint8_t* __restrict__ block_ptr,
-    const block_q8_1_gemv* __restrict__ q8_blk)
-{
+    const uint8_t* __restrict__ block_ptr, const block_q8_1_gemv* __restrict__ q8_blk) {
     uint16_t d_bits, m_bits;
     memcpy(&d_bits, block_ptr, sizeof(uint16_t));
     memcpy(&m_bits, block_ptr + 2, sizeof(uint16_t));
@@ -1681,21 +1700,22 @@ static __device__ __forceinline__ float vec_dot_q4_1_q8_1(
     return d * d8 * block_sum + m * d8 * (float)bsum;
 }
 
-__global__ void gemv_q4_1_q8_1_kernel(
-    const block_q8_1_gemv* __restrict__ x_q8,
-    const uint8_t* __restrict__ q_weight, float* __restrict__ out, int K, int N)
-{
+__global__ void gemv_q4_1_q8_1_kernel(const block_q8_1_gemv* __restrict__ x_q8,
+                                      const uint8_t* __restrict__ q_weight, float* __restrict__ out,
+                                      int K, int N) {
     constexpr int BS = 20, BE = 32;
     int num_blocks_row = (K + BE - 1) / BE;
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     int lane = threadIdx.x % 32;
-    if (warp_id >= N) return;
+    if (warp_id >= N)
+        return;
     const uint8_t* row_ptr = q_weight + (size_t)warp_id * num_blocks_row * BS;
     float sum = 0.0f;
     int blocks_per_thread = (num_blocks_row + 31) / 32;
     for (int b = 0; b < blocks_per_thread; ++b) {
         int bi = b * 32 + lane;
-        if (bi >= num_blocks_row) break;
+        if (bi >= num_blocks_row)
+            break;
         sum += vec_dot_q4_1_q8_1(row_ptr + (size_t)bi * BS, x_q8 + bi);
     }
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 16);
@@ -1703,11 +1723,12 @@ __global__ void gemv_q4_1_q8_1_kernel(
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 4);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
-    if (lane == 0) out[warp_id] = sum;
+    if (lane == 0)
+        out[warp_id] = sum;
 }
 
-void launch_gemv_q4_1_q8_1(const float* x, const void* q_weight, float* out,
-                             int K, int N, cudaStream_t stream) {
+void launch_gemv_q4_1_q8_1(const float* x, const void* q_weight, float* out, int K, int N,
+                           cudaStream_t stream) {
     auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
     int warps_per_block = 8, threads = warps_per_block * 32;
     int grid_blocks = (N + warps_per_block - 1) / warps_per_block;
@@ -1715,16 +1736,16 @@ void launch_gemv_q4_1_q8_1(const float* x, const void* q_weight, float* out,
         x_q8, static_cast<const uint8_t*>(q_weight), out, K, N);
 }
 
-__global__ void gemv_q4_1_q8_1_batch_kernel(
-    const block_q8_1_gemv* __restrict__ x_q8,
-    const uint8_t* __restrict__ q_weight, float* __restrict__ out, int M, int K, int N)
-{
+__global__ void gemv_q4_1_q8_1_batch_kernel(const block_q8_1_gemv* __restrict__ x_q8,
+                                            const uint8_t* __restrict__ q_weight,
+                                            float* __restrict__ out, int M, int K, int N) {
     constexpr int BS = 20, BE = 32;
     int num_blocks_row = (K + BE - 1) / BE;
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     int lane = threadIdx.x % 32;
     int total_warps = M * N;
-    if (warp_id >= total_warps) return;
+    if (warp_id >= total_warps)
+        return;
     int m = warp_id / N, n = warp_id % N;
     const block_q8_1_gemv* x_row = x_q8 + (size_t)m * num_blocks_row;
     const uint8_t* w_row = q_weight + (size_t)n * num_blocks_row * BS;
@@ -1732,7 +1753,8 @@ __global__ void gemv_q4_1_q8_1_batch_kernel(
     int blocks_per_thread = (num_blocks_row + 31) / 32;
     for (int b = 0; b < blocks_per_thread; ++b) {
         int bi = b * 32 + lane;
-        if (bi >= num_blocks_row) break;
+        if (bi >= num_blocks_row)
+            break;
         sum += vec_dot_q4_1_q8_1(w_row + (size_t)bi * BS, x_row + bi);
     }
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 16);
@@ -1740,11 +1762,12 @@ __global__ void gemv_q4_1_q8_1_batch_kernel(
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 4);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
-    if (lane == 0) out[m * N + n] = sum;
+    if (lane == 0)
+        out[m * N + n] = sum;
 }
 
-void launch_gemv_q4_1_q8_1_batch(const float* x, const void* q_weight, float* out,
-                                   int M, int K, int N, cudaStream_t stream) {
+void launch_gemv_q4_1_q8_1_batch(const float* x, const void* q_weight, float* out, int M, int K,
+                                 int N, cudaStream_t stream) {
     int k_per_row = (K + 31) / 32;
     int num_q8_blocks = M * k_per_row;
     int nb = (K + 255) / 256;
@@ -1766,22 +1789,22 @@ void launch_gemv_q4_1_q8_1_batch(const float* x, const void* q_weight, float* ou
 // Weight = qs[i] * d  (signed int8, no bias)
 // ============================================================================
 
-
-__global__ void gemv_q8_0_q8_1_kernel(
-    const block_q8_1_gemv* __restrict__ x_q8,
-    const uint8_t* __restrict__ q_weight, float* __restrict__ out, int K, int N)
-{
+__global__ void gemv_q8_0_q8_1_kernel(const block_q8_1_gemv* __restrict__ x_q8,
+                                      const uint8_t* __restrict__ q_weight, float* __restrict__ out,
+                                      int K, int N) {
     constexpr int BS = 34, BE = 32;
     int num_blocks_row = (K + BE - 1) / BE;
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     int lane = threadIdx.x % 32;
-    if (warp_id >= N) return;
+    if (warp_id >= N)
+        return;
     const uint8_t* row_ptr = q_weight + (size_t)warp_id * num_blocks_row * BS;
     float sum = 0.0f;
     int blocks_per_thread = (num_blocks_row + 31) / 32;
     for (int b = 0; b < blocks_per_thread; ++b) {
         int bi = b * 32 + lane;
-        if (bi >= num_blocks_row) break;
+        if (bi >= num_blocks_row)
+            break;
         sum += vec_dot_q8_0_q8_1(row_ptr + (size_t)bi * BS, x_q8 + bi);
     }
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 16);
@@ -1789,11 +1812,12 @@ __global__ void gemv_q8_0_q8_1_kernel(
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 4);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
-    if (lane == 0) out[warp_id] = sum;
+    if (lane == 0)
+        out[warp_id] = sum;
 }
 
-void launch_gemv_q8_0_q8_1(const float* x, const void* q_weight, float* out,
-                             int K, int N, cudaStream_t stream) {
+void launch_gemv_q8_0_q8_1(const float* x, const void* q_weight, float* out, int K, int N,
+                           cudaStream_t stream) {
     // Step 1: Quantize x to Q8_1 format (or reuse the shared-x slot, B4)
     auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
     if (x_q8 == nullptr) {
@@ -1819,19 +1843,19 @@ void launch_gemv_q8_0_q8_1(const float* x, const void* q_weight, float* out,
 // This kernel quantizes x ONCE and dispatches one warp per output row across
 // the concatenated Q/K/V weight stacks, saving 2 launches + 2 cache lookups
 // per layer per token.
-__global__ void qkv_fused_q8_0_kernel(
-    const block_q8_1_gemv* __restrict__ x_q8,
-    const uint8_t* __restrict__ q_wq, int N_q,
-    const uint8_t* __restrict__ q_wk, int N_k,
-    const uint8_t* __restrict__ q_wv, int N_v,
-    float* __restrict__ out_q, float* __restrict__ out_k, float* __restrict__ out_v, int K)
-{
+__global__ void qkv_fused_q8_0_kernel(const block_q8_1_gemv* __restrict__ x_q8,
+                                      const uint8_t* __restrict__ q_wq, int N_q,
+                                      const uint8_t* __restrict__ q_wk, int N_k,
+                                      const uint8_t* __restrict__ q_wv, int N_v,
+                                      float* __restrict__ out_q, float* __restrict__ out_k,
+                                      float* __restrict__ out_v, int K) {
     constexpr int BS = 34, BE = 32;
     int num_blocks_row = (K + BE - 1) / BE;
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     int lane = threadIdx.x % 32;
     int total_N = N_q + N_k + N_v;
-    if (warp_id >= total_N) return;
+    if (warp_id >= total_N)
+        return;
 
     const uint8_t* row_ptr;
     float* out_ptr;
@@ -1852,7 +1876,8 @@ __global__ void qkv_fused_q8_0_kernel(
     int blocks_per_thread = (num_blocks_row + 31) / 32;
     for (int b = 0; b < blocks_per_thread; ++b) {
         int bi = b * 32 + lane;
-        if (bi >= num_blocks_row) break;
+        if (bi >= num_blocks_row)
+            break;
         sum += vec_dot_q8_0_q8_1(row_ptr + (size_t)bi * BS, x_q8 + bi);
     }
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 16);
@@ -1860,7 +1885,8 @@ __global__ void qkv_fused_q8_0_kernel(
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 4);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
-    if (lane == 0) *out_ptr = sum;
+    if (lane == 0)
+        *out_ptr = sum;
 }
 
 void launch_qkv_fused_q8_0(const float* x, const void* q_wq, int N_q, const void* q_wk, int N_k,
@@ -1884,16 +1910,16 @@ void launch_qkv_fused_q8_0(const float* x, const void* q_wq, int N_q, const void
         static_cast<const uint8_t*>(q_wv), N_v, out_q, out_k, out_v, K);
 }
 
-__global__ void gemv_q8_0_q8_1_batch_kernel(
-    const block_q8_1_gemv* __restrict__ x_q8,
-    const uint8_t* __restrict__ q_weight, float* __restrict__ out, int M, int K, int N)
-{
+__global__ void gemv_q8_0_q8_1_batch_kernel(const block_q8_1_gemv* __restrict__ x_q8,
+                                            const uint8_t* __restrict__ q_weight,
+                                            float* __restrict__ out, int M, int K, int N) {
     constexpr int BS = 34, BE = 32;
     int num_blocks_row = (K + BE - 1) / BE;
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     int lane = threadIdx.x % 32;
     int total_warps = M * N;
-    if (warp_id >= total_warps) return;
+    if (warp_id >= total_warps)
+        return;
     int m = warp_id / N, n = warp_id % N;
     const block_q8_1_gemv* x_row = x_q8 + (size_t)m * num_blocks_row;
     const uint8_t* w_row = q_weight + (size_t)n * num_blocks_row * BS;
@@ -1901,7 +1927,8 @@ __global__ void gemv_q8_0_q8_1_batch_kernel(
     int blocks_per_thread = (num_blocks_row + 31) / 32;
     for (int b = 0; b < blocks_per_thread; ++b) {
         int bi = b * 32 + lane;
-        if (bi >= num_blocks_row) break;
+        if (bi >= num_blocks_row)
+            break;
         sum += vec_dot_q8_0_q8_1(w_row + (size_t)bi * BS, x_row + bi);
     }
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 16);
@@ -1909,11 +1936,12 @@ __global__ void gemv_q8_0_q8_1_batch_kernel(
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 4);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
-    if (lane == 0) out[m * N + n] = sum;
+    if (lane == 0)
+        out[m * N + n] = sum;
 }
 
-void launch_gemv_q8_0_q8_1_batch(const float* x, const void* q_weight, float* out,
-                                   int M, int K, int N, cudaStream_t stream) {
+void launch_gemv_q8_0_q8_1_batch(const float* x, const void* q_weight, float* out, int M, int K,
+                                 int N, cudaStream_t stream) {
     int k_per_row = (K + 31) / 32;
     int num_q8_blocks = M * k_per_row;
     int nb = (K + 255) / 256;
@@ -1940,25 +1968,25 @@ void launch_gemv_q8_0_q8_1_batch(const float* x, const void* q_weight, float* ou
 // K=1536 has 6 blocks, so the legacy kernel only activates 6/32 lanes and
 // each lane walks all 16 sub-groups. Here 24 lanes are active and each does
 // 4 sub-groups, then a two-stage shuffle reduces lanes and blocks.
-__global__ void gemv_q5_k_q8_1_kernel(
-    const block_q8_1_gemv* __restrict__ x_q8,
-    const uint8_t* __restrict__ q_weight, float* __restrict__ out, int K, int N)
-{
+__global__ void gemv_q5_k_q8_1_kernel(const block_q8_1_gemv* __restrict__ x_q8,
+                                      const uint8_t* __restrict__ q_weight, float* __restrict__ out,
+                                      int K, int N) {
     constexpr int BE = 256, BS = 176;
     const int num_blocks_row = (K + BE - 1) / BE;
     const int q8_stride = GEMV_QR5_K * GEMV_QI5_K / GEMV_QI8_1;
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     int lane = threadIdx.x & 31;
-    if (warp_id >= N) return;
+    if (warp_id >= N)
+        return;
     const uint8_t* row_ptr = q_weight + (size_t)warp_id * num_blocks_row * BS;
-    const int g = lane & 3;        // sub-group within one K block
-    const int bi = lane >> 2;      // K block index (0..7)
+    const int g = lane & 3;    // sub-group within one K block
+    const int bi = lane >> 2;  // K block index (0..7)
     float sum = 0.0f;
     if (bi < num_blocks_row) {
         const block_q8_1_gemv* row_q8 = x_q8 + (size_t)bi * q8_stride;
-        #pragma unroll
+#pragma unroll
         for (int j = 0; j < 4; ++j)
-            sum += vec_dot_q5_K_q8_1(row_ptr, row_q8, bi, 8*g + 2*j);
+            sum += vec_dot_q5_K_q8_1(row_ptr, row_q8, bi, 8 * g + 2 * j);
     }
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
@@ -1966,11 +1994,12 @@ __global__ void gemv_q5_k_q8_1_kernel(
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 4);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 8);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 16);
-    if (lane == 0) out[warp_id] = sum;
+    if (lane == 0)
+        out[warp_id] = sum;
 }
 
-void launch_gemv_q5_k_q8_1(const float* x, const void* q_weight, float* out,
-                             int K, int N, cudaStream_t stream) {
+void launch_gemv_q5_k_q8_1(const float* x, const void* q_weight, float* out, int K, int N,
+                           cudaStream_t stream) {
     auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
     int warps_per_block = 8, threads = warps_per_block * 32;
     int grid_blocks = (N + warps_per_block - 1) / warps_per_block;
@@ -1978,17 +2007,17 @@ void launch_gemv_q5_k_q8_1(const float* x, const void* q_weight, float* out,
         x_q8, static_cast<const uint8_t*>(q_weight), out, K, N);
 }
 
-__global__ void gemv_q5_k_q8_1_batch_kernel(
-    const block_q8_1_gemv* __restrict__ x_q8,
-    const uint8_t* __restrict__ q_weight, float* __restrict__ out, int M, int K, int N)
-{
+__global__ void gemv_q5_k_q8_1_batch_kernel(const block_q8_1_gemv* __restrict__ x_q8,
+                                            const uint8_t* __restrict__ q_weight,
+                                            float* __restrict__ out, int M, int K, int N) {
     constexpr int BE = 256, BS = 176;
     int num_blocks_row = (K + BE - 1) / BE;
     const int q8_stride = GEMV_QR5_K * GEMV_QI5_K / GEMV_QI8_1;
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     int lane = threadIdx.x % 32;
     int total_warps = M * N;
-    if (warp_id >= total_warps) return;
+    if (warp_id >= total_warps)
+        return;
     int m = warp_id / N, n = warp_id % N;
     const block_q8_1_gemv* x_row = x_q8 + (size_t)m * num_blocks_row * q8_stride;
     const uint8_t* w_row = q_weight + (size_t)n * num_blocks_row * BS;
@@ -1996,7 +2025,8 @@ __global__ void gemv_q5_k_q8_1_batch_kernel(
     int blocks_per_thread = (num_blocks_row + 31) / 32;
     for (int b = 0; b < blocks_per_thread; ++b) {
         int bi = b * 32 + lane;
-        if (bi >= num_blocks_row) break;
+        if (bi >= num_blocks_row)
+            break;
         const block_q8_1_gemv* row_q8 = x_row + (size_t)bi * q8_stride;
 #pragma unroll
         for (int iqs = 0; iqs < GEMV_QI5_K; iqs += 2) {
@@ -2008,11 +2038,12 @@ __global__ void gemv_q5_k_q8_1_batch_kernel(
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 4);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
-    if (lane == 0) out[m * N + n] = sum;
+    if (lane == 0)
+        out[m * N + n] = sum;
 }
 
-void launch_gemv_q5_k_q8_1_batch(const float* x, const void* q_weight, float* out,
-                                   int M, int K, int N, cudaStream_t stream) {
+void launch_gemv_q5_k_q8_1_batch(const float* x, const void* q_weight, float* out, int M, int K,
+                                 int N, cudaStream_t stream) {
     int k_per_row = (K + 31) / 32;
     int num_q8_blocks = M * k_per_row;
     int nb = (K + 255) / 256;
@@ -2034,17 +2065,16 @@ void launch_gemv_q5_k_q8_1_batch(const float* x, const void* q_weight, float* ou
 // Weight = d * scale * (6bit_val - 32)
 // ============================================================================
 
-
-__global__ void gemv_q6_k_q8_1_kernel(
-    const block_q8_1_gemv* __restrict__ x_q8,
-    const uint8_t* __restrict__ q_weight, float* __restrict__ out, int K, int N)
-{
+__global__ void gemv_q6_k_q8_1_kernel(const block_q8_1_gemv* __restrict__ x_q8,
+                                      const uint8_t* __restrict__ q_weight, float* __restrict__ out,
+                                      int K, int N) {
     constexpr int BE = 256, BS = 210;
     int num_blocks_row = (K + BE - 1) / BE;
     const int q8_stride = GEMV_QR6_K * GEMV_QI6_K / GEMV_QI8_1;
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     int lane = threadIdx.x % 32;
-    if (warp_id >= N) return;
+    if (warp_id >= N)
+        return;
     const uint8_t* row_ptr = q_weight + (size_t)warp_id * num_blocks_row * BS;
     float sum = 0.0f;
     // Same lane-balancing as the Q4_K GEMV: K=2048 has only 8 Q6_K blocks, so
@@ -2062,11 +2092,12 @@ __global__ void gemv_q6_k_q8_1_kernel(
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 4);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
-    if (lane == 0) out[warp_id] = sum;
+    if (lane == 0)
+        out[warp_id] = sum;
 }
 
-void launch_gemv_q6_k_q8_1(const float* x, const void* q_weight, float* out,
-                             int K, int N, cudaStream_t stream) {
+void launch_gemv_q6_k_q8_1(const float* x, const void* q_weight, float* out, int K, int N,
+                           cudaStream_t stream) {
     auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
     int warps_per_block = 8, threads = warps_per_block * 32;
     int grid_blocks = (N + warps_per_block - 1) / warps_per_block;
@@ -2074,17 +2105,17 @@ void launch_gemv_q6_k_q8_1(const float* x, const void* q_weight, float* out,
         x_q8, static_cast<const uint8_t*>(q_weight), out, K, N);
 }
 
-__global__ void gemv_q6_k_q8_1_batch_kernel(
-    const block_q8_1_gemv* __restrict__ x_q8,
-    const uint8_t* __restrict__ q_weight, float* __restrict__ out, int M, int K, int N)
-{
+__global__ void gemv_q6_k_q8_1_batch_kernel(const block_q8_1_gemv* __restrict__ x_q8,
+                                            const uint8_t* __restrict__ q_weight,
+                                            float* __restrict__ out, int M, int K, int N) {
     constexpr int BE = 256, BS = 210;
     int num_blocks_row = (K + BE - 1) / BE;
     const int q8_stride = GEMV_QR6_K * GEMV_QI6_K / GEMV_QI8_1;
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     int lane = threadIdx.x % 32;
     int total_warps = M * N;
-    if (warp_id >= total_warps) return;
+    if (warp_id >= total_warps)
+        return;
     int m = warp_id / N, n = warp_id % N;
     const block_q8_1_gemv* x_row = x_q8 + (size_t)m * num_blocks_row * q8_stride;
     const uint8_t* w_row = q_weight + (size_t)n * num_blocks_row * BS;
@@ -2092,7 +2123,8 @@ __global__ void gemv_q6_k_q8_1_batch_kernel(
     int blocks_per_thread = (num_blocks_row + 31) / 32;
     for (int b = 0; b < blocks_per_thread; ++b) {
         int bi = b * 32 + lane;
-        if (bi >= num_blocks_row) break;
+        if (bi >= num_blocks_row)
+            break;
         const block_q8_1_gemv* row_q8 = x_row + (size_t)bi * q8_stride;
 #pragma unroll
         for (int iqs = 0; iqs < GEMV_QI6_K; ++iqs) {
@@ -2104,11 +2136,12 @@ __global__ void gemv_q6_k_q8_1_batch_kernel(
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 4);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
-    if (lane == 0) out[m * N + n] = sum;
+    if (lane == 0)
+        out[m * N + n] = sum;
 }
 
-void launch_gemv_q6_k_q8_1_batch(const float* x, const void* q_weight, float* out,
-                                   int M, int K, int N, cudaStream_t stream) {
+void launch_gemv_q6_k_q8_1_batch(const float* x, const void* q_weight, float* out, int M, int K,
+                                 int N, cudaStream_t stream) {
     int k_per_row = (K + 31) / 32;
     int num_q8_blocks = M * k_per_row;
     int nb = (K + 255) / 256;
@@ -2129,21 +2162,22 @@ void launch_gemv_q6_k_q8_1_batch(const float* x, const void* q_weight, float* ou
 // vec_dot_q5_0_q8_1 lives in cuda_gemv_common.cuh (shared with the MoE kernel).
 // ============================================================================
 
-__global__ void gemv_q5_0_q8_1_kernel(
-    const block_q8_1_gemv* __restrict__ x_q8,
-    const uint8_t* __restrict__ q_weight, float* __restrict__ out, int K, int N)
-{
+__global__ void gemv_q5_0_q8_1_kernel(const block_q8_1_gemv* __restrict__ x_q8,
+                                      const uint8_t* __restrict__ q_weight, float* __restrict__ out,
+                                      int K, int N) {
     constexpr int BS = 22, BE = 32;
     int num_blocks_row = (K + BE - 1) / BE;
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     int lane = threadIdx.x % 32;
-    if (warp_id >= N) return;
+    if (warp_id >= N)
+        return;
     const uint8_t* row_ptr = q_weight + (size_t)warp_id * num_blocks_row * BS;
     float sum = 0.0f;
     int blocks_per_thread = (num_blocks_row + 31) / 32;
     for (int b = 0; b < blocks_per_thread; ++b) {
         int bi = b * 32 + lane;
-        if (bi >= num_blocks_row) break;
+        if (bi >= num_blocks_row)
+            break;
         sum += vec_dot_q5_0_q8_1(row_ptr + (size_t)bi * BS, x_q8 + bi);
     }
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 16);
@@ -2151,11 +2185,12 @@ __global__ void gemv_q5_0_q8_1_kernel(
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 4);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
-    if (lane == 0) out[warp_id] = sum;
+    if (lane == 0)
+        out[warp_id] = sum;
 }
 
-void launch_gemv_q5_0_q8_1(const float* x, const void* q_weight, float* out,
-                             int K, int N, cudaStream_t stream) {
+void launch_gemv_q5_0_q8_1(const float* x, const void* q_weight, float* out, int K, int N,
+                           cudaStream_t stream) {
     auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
     int warps_per_block = 8, threads = warps_per_block * 32;
     int grid_blocks = (N + warps_per_block - 1) / warps_per_block;
@@ -2163,16 +2198,16 @@ void launch_gemv_q5_0_q8_1(const float* x, const void* q_weight, float* out,
         x_q8, static_cast<const uint8_t*>(q_weight), out, K, N);
 }
 
-__global__ void gemv_q5_0_q8_1_batch_kernel(
-    const block_q8_1_gemv* __restrict__ x_q8,
-    const uint8_t* __restrict__ q_weight, float* __restrict__ out, int M, int K, int N)
-{
+__global__ void gemv_q5_0_q8_1_batch_kernel(const block_q8_1_gemv* __restrict__ x_q8,
+                                            const uint8_t* __restrict__ q_weight,
+                                            float* __restrict__ out, int M, int K, int N) {
     constexpr int BS = 22, BE = 32;
     int num_blocks_row = (K + BE - 1) / BE;
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     int lane = threadIdx.x % 32;
     int total_warps = M * N;
-    if (warp_id >= total_warps) return;
+    if (warp_id >= total_warps)
+        return;
     int m = warp_id / N, n = warp_id % N;
     const block_q8_1_gemv* x_row = x_q8 + (size_t)m * num_blocks_row;
     const uint8_t* w_row = q_weight + (size_t)n * num_blocks_row * BS;
@@ -2180,7 +2215,8 @@ __global__ void gemv_q5_0_q8_1_batch_kernel(
     int blocks_per_thread = (num_blocks_row + 31) / 32;
     for (int b = 0; b < blocks_per_thread; ++b) {
         int bi = b * 32 + lane;
-        if (bi >= num_blocks_row) break;
+        if (bi >= num_blocks_row)
+            break;
         sum += vec_dot_q5_0_q8_1(w_row + (size_t)bi * BS, x_row + bi);
     }
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 16);
@@ -2188,11 +2224,12 @@ __global__ void gemv_q5_0_q8_1_batch_kernel(
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 4);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
-    if (lane == 0) out[m * N + n] = sum;
+    if (lane == 0)
+        out[m * N + n] = sum;
 }
 
-void launch_gemv_q5_0_q8_1_batch(const float* x, const void* q_weight, float* out,
-                                   int M, int K, int N, cudaStream_t stream) {
+void launch_gemv_q5_0_q8_1_batch(const float* x, const void* q_weight, float* out, int M, int K,
+                                 int N, cudaStream_t stream) {
     int k_per_row = (K + 31) / 32;
     int num_q8_blocks = M * k_per_row;
     int nb = (K + 255) / 256;
@@ -2213,9 +2250,7 @@ void launch_gemv_q5_0_q8_1_batch(const float* x, const void* q_weight, float* ou
 // ============================================================================
 
 static __device__ __forceinline__ float vec_dot_q5_1_q8_1(
-    const uint8_t* __restrict__ block_ptr,
-    const block_q8_1_gemv* __restrict__ q8_blk)
-{
+    const uint8_t* __restrict__ block_ptr, const block_q8_1_gemv* __restrict__ q8_blk) {
     float d = __half2float(reinterpret_cast<const __half&>(*(const uint16_t*)block_ptr));
     float m = __half2float(reinterpret_cast<const __half&>(*(const uint16_t*)(block_ptr + 2)));
     float d8 = q8_blk->ds.x;
@@ -2235,21 +2270,22 @@ static __device__ __forceinline__ float vec_dot_q5_1_q8_1(
     return d * d8 * sum + m * d8 * sum_q8;
 }
 
-__global__ void gemv_q5_1_q8_1_kernel(
-    const block_q8_1_gemv* __restrict__ x_q8,
-    const uint8_t* __restrict__ q_weight, float* __restrict__ out, int K, int N)
-{
+__global__ void gemv_q5_1_q8_1_kernel(const block_q8_1_gemv* __restrict__ x_q8,
+                                      const uint8_t* __restrict__ q_weight, float* __restrict__ out,
+                                      int K, int N) {
     constexpr int BS = 24, BE = 32;
     int num_blocks_row = (K + BE - 1) / BE;
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     int lane = threadIdx.x % 32;
-    if (warp_id >= N) return;
+    if (warp_id >= N)
+        return;
     const uint8_t* row_ptr = q_weight + (size_t)warp_id * num_blocks_row * BS;
     float sum = 0.0f;
     int blocks_per_thread = (num_blocks_row + 31) / 32;
     for (int b = 0; b < blocks_per_thread; ++b) {
         int bi = b * 32 + lane;
-        if (bi >= num_blocks_row) break;
+        if (bi >= num_blocks_row)
+            break;
         sum += vec_dot_q5_1_q8_1(row_ptr + (size_t)bi * BS, x_q8 + bi);
     }
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 16);
@@ -2257,11 +2293,12 @@ __global__ void gemv_q5_1_q8_1_kernel(
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 4);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
-    if (lane == 0) out[warp_id] = sum;
+    if (lane == 0)
+        out[warp_id] = sum;
 }
 
-void launch_gemv_q5_1_q8_1(const float* x, const void* q_weight, float* out,
-                             int K, int N, cudaStream_t stream) {
+void launch_gemv_q5_1_q8_1(const float* x, const void* q_weight, float* out, int K, int N,
+                           cudaStream_t stream) {
     auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
     int warps_per_block = 8, threads = warps_per_block * 32;
     int grid_blocks = (N + warps_per_block - 1) / warps_per_block;
@@ -2269,16 +2306,16 @@ void launch_gemv_q5_1_q8_1(const float* x, const void* q_weight, float* out,
         x_q8, static_cast<const uint8_t*>(q_weight), out, K, N);
 }
 
-__global__ void gemv_q5_1_q8_1_batch_kernel(
-    const block_q8_1_gemv* __restrict__ x_q8,
-    const uint8_t* __restrict__ q_weight, float* __restrict__ out, int M, int K, int N)
-{
+__global__ void gemv_q5_1_q8_1_batch_kernel(const block_q8_1_gemv* __restrict__ x_q8,
+                                            const uint8_t* __restrict__ q_weight,
+                                            float* __restrict__ out, int M, int K, int N) {
     constexpr int BS = 24, BE = 32;
     int num_blocks_row = (K + BE - 1) / BE;
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     int lane = threadIdx.x % 32;
     int total_warps = M * N;
-    if (warp_id >= total_warps) return;
+    if (warp_id >= total_warps)
+        return;
     int m = warp_id / N, n = warp_id % N;
     const block_q8_1_gemv* x_row = x_q8 + (size_t)m * num_blocks_row;
     const uint8_t* w_row = q_weight + (size_t)n * num_blocks_row * BS;
@@ -2286,7 +2323,8 @@ __global__ void gemv_q5_1_q8_1_batch_kernel(
     int blocks_per_thread = (num_blocks_row + 31) / 32;
     for (int b = 0; b < blocks_per_thread; ++b) {
         int bi = b * 32 + lane;
-        if (bi >= num_blocks_row) break;
+        if (bi >= num_blocks_row)
+            break;
         sum += vec_dot_q5_1_q8_1(w_row + (size_t)bi * BS, x_row + bi);
     }
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 16);
@@ -2294,11 +2332,12 @@ __global__ void gemv_q5_1_q8_1_batch_kernel(
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 4);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
-    if (lane == 0) out[m * N + n] = sum;
+    if (lane == 0)
+        out[m * N + n] = sum;
 }
 
-void launch_gemv_q5_1_q8_1_batch(const float* x, const void* q_weight, float* out,
-                                   int M, int K, int N, cudaStream_t stream) {
+void launch_gemv_q5_1_q8_1_batch(const float* x, const void* q_weight, float* out, int M, int K,
+                                 int N, cudaStream_t stream) {
     int k_per_row = (K + 31) / 32;
     int num_q8_blocks = M * k_per_row;
     int nb = (K + 255) / 256;
@@ -2318,21 +2357,22 @@ void launch_gemv_q5_1_q8_1_batch(const float* x, const void* q_weight, float* ou
 // IQ4_NL GEMV - Q8_1 + table lookup (32 elem/block, 18 bytes)
 // ============================================================================
 
-__global__ void gemv_iq4_nl_q8_1_kernel(
-    const block_q8_1_gemv* __restrict__ x_q8,
-    const uint8_t* __restrict__ q_weight, float* __restrict__ out, int K, int N)
-{
+__global__ void gemv_iq4_nl_q8_1_kernel(const block_q8_1_gemv* __restrict__ x_q8,
+                                        const uint8_t* __restrict__ q_weight,
+                                        float* __restrict__ out, int K, int N) {
     constexpr int BS = 18, BE = 32;
     int num_blocks_row = (K + BE - 1) / BE;
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     int lane = threadIdx.x % 32;
-    if (warp_id >= N) return;
+    if (warp_id >= N)
+        return;
     const uint8_t* row_ptr = q_weight + (size_t)warp_id * num_blocks_row * BS;
     float sum = 0.0f;
     int blocks_per_thread = (num_blocks_row + 31) / 32;
     for (int b = 0; b < blocks_per_thread; ++b) {
         int bi = b * 32 + lane;
-        if (bi >= num_blocks_row) break;
+        if (bi >= num_blocks_row)
+            break;
         sum += vec_dot_iq4_nl_q8_1(row_ptr + (size_t)bi * BS, x_q8 + bi);
     }
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 16);
@@ -2340,11 +2380,12 @@ __global__ void gemv_iq4_nl_q8_1_kernel(
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 4);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
-    if (lane == 0) out[warp_id] = sum;
+    if (lane == 0)
+        out[warp_id] = sum;
 }
 
-void launch_gemv_iq4_nl_q8_1(const float* x, const void* q_weight, float* out,
-                               int K, int N, cudaStream_t stream) {
+void launch_gemv_iq4_nl_q8_1(const float* x, const void* q_weight, float* out, int K, int N,
+                             cudaStream_t stream) {
     ensure_gemv_iq_tables();
     auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
     int warps_per_block = 8, threads = warps_per_block * 32;
@@ -2353,16 +2394,16 @@ void launch_gemv_iq4_nl_q8_1(const float* x, const void* q_weight, float* out,
         x_q8, static_cast<const uint8_t*>(q_weight), out, K, N);
 }
 
-__global__ void gemv_iq4_nl_q8_1_batch_kernel(
-    const block_q8_1_gemv* __restrict__ x_q8,
-    const uint8_t* __restrict__ q_weight, float* __restrict__ out, int M, int K, int N)
-{
+__global__ void gemv_iq4_nl_q8_1_batch_kernel(const block_q8_1_gemv* __restrict__ x_q8,
+                                              const uint8_t* __restrict__ q_weight,
+                                              float* __restrict__ out, int M, int K, int N) {
     constexpr int BS = 18, BE = 32;
     int num_blocks_row = (K + BE - 1) / BE;
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     int lane = threadIdx.x % 32;
     int total_warps = M * N;
-    if (warp_id >= total_warps) return;
+    if (warp_id >= total_warps)
+        return;
     int m = warp_id / N, n = warp_id % N;
     const block_q8_1_gemv* x_row = x_q8 + (size_t)m * num_blocks_row;
     const uint8_t* w_row = q_weight + (size_t)n * num_blocks_row * BS;
@@ -2370,7 +2411,8 @@ __global__ void gemv_iq4_nl_q8_1_batch_kernel(
     int blocks_per_thread = (num_blocks_row + 31) / 32;
     for (int b = 0; b < blocks_per_thread; ++b) {
         int bi = b * 32 + lane;
-        if (bi >= num_blocks_row) break;
+        if (bi >= num_blocks_row)
+            break;
         sum += vec_dot_iq4_nl_q8_1(w_row + (size_t)bi * BS, x_row + bi);
     }
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 16);
@@ -2378,11 +2420,12 @@ __global__ void gemv_iq4_nl_q8_1_batch_kernel(
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 4);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
-    if (lane == 0) out[m * N + n] = sum;
+    if (lane == 0)
+        out[m * N + n] = sum;
 }
 
-void launch_gemv_iq4_nl_q8_1_batch(const float* x, const void* q_weight, float* out,
-                                     int M, int K, int N, cudaStream_t stream) {
+void launch_gemv_iq4_nl_q8_1_batch(const float* x, const void* q_weight, float* out, int M, int K,
+                                   int N, cudaStream_t stream) {
     ensure_gemv_iq_tables();
     int k_per_row = (K + 31) / 32;
     int num_q8_blocks = M * k_per_row;
@@ -2411,9 +2454,7 @@ void launch_gemv_iq4_nl_q8_1_batch(const float* x, const void* q_weight, float* 
 // ============================================================================
 
 static __device__ __forceinline__ float vec_dot_iq4_xs_q8_1(
-    const uint8_t* __restrict__ block_ptr,
-    const block_q8_1_gemv* __restrict__ q8_base)
-{
+    const uint8_t* __restrict__ block_ptr, const block_q8_1_gemv* __restrict__ q8_base) {
     float d = __half2float(reinterpret_cast<const __half&>(*(const uint16_t*)block_ptr));
     uint16_t h = *(const uint16_t*)(block_ptr + 2);
     const uint8_t* scales_l = block_ptr + 4;
@@ -2448,9 +2489,8 @@ static __device__ __forceinline__ float vec_dot_iq4_xs_q8_1(
 // MoE DT 泛型内核用的 iq4_xs 适配形式: 子块级 (kbx=超块索引 0..7, iqs=32 元素
 // 子块 0..7)。数值与上面的整块形式逐位一致 (同一 scale/表格语义)。
 static __device__ __forceinline__ float vec_dot_iq4_xs_q8_1_moe(
-    const void* __restrict__ vbq, const block_q8_1_gemv* __restrict__ bq8_1,
-    const int& kbx, const int& iqs)
-{
+    const void* __restrict__ vbq, const block_q8_1_gemv* __restrict__ bq8_1, const int& kbx,
+    const int& iqs) {
     const uint8_t* block_ptr = (const uint8_t*)vbq + kbx * 136;
     float d = __half2float(reinterpret_cast<const __half&>(*(const uint16_t*)block_ptr));
     uint16_t h = *(const uint16_t*)(block_ptr + 2);
@@ -2478,21 +2518,22 @@ static __device__ __forceinline__ float vec_dot_iq4_xs_q8_1_moe(
     return d * (float)(ls6 - 32) * d8 * (float)dot;
 }
 
-__global__ void gemv_iq4_xs_q8_1_kernel(
-    const block_q8_1_gemv* __restrict__ x_q8,
-    const uint8_t* __restrict__ q_weight, float* __restrict__ out, int K, int N)
-{
+__global__ void gemv_iq4_xs_q8_1_kernel(const block_q8_1_gemv* __restrict__ x_q8,
+                                        const uint8_t* __restrict__ q_weight,
+                                        float* __restrict__ out, int K, int N) {
     constexpr int BS = 136, BE = 256;
     int num_blocks_row = (K + BE - 1) / BE;
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     int lane = threadIdx.x % 32;
-    if (warp_id >= N) return;
+    if (warp_id >= N)
+        return;
     const uint8_t* row_ptr = q_weight + (size_t)warp_id * num_blocks_row * BS;
     float sum = 0.0f;
     int blocks_per_thread = (num_blocks_row + 31) / 32;
     for (int b = 0; b < blocks_per_thread; ++b) {
         int bi = b * 32 + lane;
-        if (bi >= num_blocks_row) break;
+        if (bi >= num_blocks_row)
+            break;
         sum += vec_dot_iq4_xs_q8_1(row_ptr + (size_t)bi * BS, x_q8 + bi * 8);
     }
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 16);
@@ -2500,11 +2541,12 @@ __global__ void gemv_iq4_xs_q8_1_kernel(
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 4);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
-    if (lane == 0) out[warp_id] = sum;
+    if (lane == 0)
+        out[warp_id] = sum;
 }
 
-void launch_gemv_iq4_xs_q8_1(const float* x, const void* q_weight, float* out,
-                              int K, int N, cudaStream_t stream) {
+void launch_gemv_iq4_xs_q8_1(const float* x, const void* q_weight, float* out, int K, int N,
+                             cudaStream_t stream) {
     ensure_gemv_iq_tables();
     auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
     int warps_per_block = 8, threads = warps_per_block * 32;
@@ -2513,16 +2555,16 @@ void launch_gemv_iq4_xs_q8_1(const float* x, const void* q_weight, float* out,
         x_q8, static_cast<const uint8_t*>(q_weight), out, K, N);
 }
 
-__global__ void gemv_iq4_xs_q8_1_batch_kernel(
-    const block_q8_1_gemv* __restrict__ x_q8,
-    const uint8_t* __restrict__ q_weight, float* __restrict__ out, int M, int K, int N)
-{
+__global__ void gemv_iq4_xs_q8_1_batch_kernel(const block_q8_1_gemv* __restrict__ x_q8,
+                                              const uint8_t* __restrict__ q_weight,
+                                              float* __restrict__ out, int M, int K, int N) {
     constexpr int BS = 136, BE = 256;
     int num_blocks_row = (K + BE - 1) / BE;
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     int lane = threadIdx.x % 32;
     int total_warps = M * N;
-    if (warp_id >= total_warps) return;
+    if (warp_id >= total_warps)
+        return;
     int m = warp_id / N, n = warp_id % N;
     const block_q8_1_gemv* x_row = x_q8 + (size_t)m * num_blocks_row * 8;
     const uint8_t* w_row = q_weight + (size_t)n * num_blocks_row * BS;
@@ -2530,7 +2572,8 @@ __global__ void gemv_iq4_xs_q8_1_batch_kernel(
     int blocks_per_thread = (num_blocks_row + 31) / 32;
     for (int b = 0; b < blocks_per_thread; ++b) {
         int bi = b * 32 + lane;
-        if (bi >= num_blocks_row) break;
+        if (bi >= num_blocks_row)
+            break;
         sum += vec_dot_iq4_xs_q8_1(w_row + (size_t)bi * BS, x_row + bi * 8);
     }
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 16);
@@ -2538,11 +2581,12 @@ __global__ void gemv_iq4_xs_q8_1_batch_kernel(
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 4);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
-    if (lane == 0) out[m * N + n] = sum;
+    if (lane == 0)
+        out[m * N + n] = sum;
 }
 
-void launch_gemv_iq4_xs_q8_1_batch(const float* x, const void* q_weight, float* out,
-                                     int M, int K, int N, cudaStream_t stream) {
+void launch_gemv_iq4_xs_q8_1_batch(const float* x, const void* q_weight, float* out, int M, int K,
+                                   int N, cudaStream_t stream) {
     ensure_gemv_iq_tables();
     int k_per_row = (K + 31) / 32;
     int num_q8_blocks = M * k_per_row;
@@ -2564,9 +2608,8 @@ void launch_gemv_iq4_xs_q8_1_batch(const float* x, const void* q_weight, float* 
 // ============================================================================
 
 static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(
-    const void* __restrict__ vbq, const block_q8_1_gemv* __restrict__ bq8_1,
-    const int& kbx, const int& iqs, const uint64_t* __restrict__ grid)
-{
+    const void* __restrict__ vbq, const block_q8_1_gemv* __restrict__ bq8_1, const int& kbx,
+    const int& iqs, const uint64_t* __restrict__ grid) {
     const uint8_t* bq2 = (const uint8_t*)vbq + kbx * 66;
 
     const int q2 = get_int_b2(bq2 + 2, iqs);
@@ -2592,15 +2635,14 @@ static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(
 
     const int ls = aux32 >> 27 | 1;
     sumi = sumi * ls / 8;
-    const float d = __half2float(reinterpret_cast<const __half&>(*(const uint16_t*)bq2)) *
-                    bq8_1[iqs / 2].ds.x;
+    const float d =
+        __half2float(reinterpret_cast<const __half&>(*(const uint16_t*)bq2)) * bq8_1[iqs / 2].ds.x;
     return d * sumi;
 }
 
-__global__ void gemv_iq2_xxs_q8_1_kernel(
-    const block_q8_1_gemv* __restrict__ x_q8,
-    const uint8_t* __restrict__ q_weight, float* __restrict__ out, int K, int N)
-{
+__global__ void gemv_iq2_xxs_q8_1_kernel(const block_q8_1_gemv* __restrict__ x_q8,
+                                         const uint8_t* __restrict__ q_weight,
+                                         float* __restrict__ out, int K, int N) {
     constexpr int BE = 256, BS = 66;
     int num_blocks_row = (K + BE - 1) / BE;
     const int q8_stride = 8;
@@ -2614,7 +2656,8 @@ __global__ void gemv_iq2_xxs_q8_1_kernel(
 
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     int lane = threadIdx.x % 32;
-    if (warp_id >= N) return;
+    if (warp_id >= N)
+        return;
     const uint8_t* row_ptr = q_weight + (size_t)warp_id * num_blocks_row * BS;
     float sum = 0.0f;
     // 8 vec_dot tasks per super-block (iqs = 0,2,..,14). Spread them over the
@@ -2633,11 +2676,12 @@ __global__ void gemv_iq2_xxs_q8_1_kernel(
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 4);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
-    if (lane == 0) out[warp_id] = sum;
+    if (lane == 0)
+        out[warp_id] = sum;
 }
 
-void launch_gemv_iq2_xxs_q8_1(const float* x, const void* q_weight, float* out,
-                                int K, int N, cudaStream_t stream) {
+void launch_gemv_iq2_xxs_q8_1(const float* x, const void* q_weight, float* out, int K, int N,
+                              cudaStream_t stream) {
     ensure_gemv_iq_tables();
     auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
     int warps_per_block = 8, threads = warps_per_block * 32;
@@ -2646,17 +2690,17 @@ void launch_gemv_iq2_xxs_q8_1(const float* x, const void* q_weight, float* out,
         x_q8, static_cast<const uint8_t*>(q_weight), out, K, N);
 }
 
-__global__ void gemv_iq2_xxs_q8_1_batch_kernel(
-    const block_q8_1_gemv* __restrict__ x_q8,
-    const uint8_t* __restrict__ q_weight, float* __restrict__ out, int M, int K, int N)
-{
+__global__ void gemv_iq2_xxs_q8_1_batch_kernel(const block_q8_1_gemv* __restrict__ x_q8,
+                                               const uint8_t* __restrict__ q_weight,
+                                               float* __restrict__ out, int M, int K, int N) {
     constexpr int BE = 256, BS = 66, QI = 16;
     int num_blocks_row = (K + BE - 1) / BE;
     const int q8_stride = 8;
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     int lane = threadIdx.x % 32;
     int total_warps = M * N;
-    if (warp_id >= total_warps) return;
+    if (warp_id >= total_warps)
+        return;
     int m = warp_id / N, n = warp_id % N;
     const block_q8_1_gemv* x_row = x_q8 + (size_t)m * num_blocks_row * q8_stride;
     const uint8_t* w_row = q_weight + (size_t)n * num_blocks_row * BS;
@@ -2664,7 +2708,8 @@ __global__ void gemv_iq2_xxs_q8_1_batch_kernel(
     int blocks_per_thread = (num_blocks_row + 31) / 32;
     for (int b = 0; b < blocks_per_thread; ++b) {
         int bi = b * 32 + lane;
-        if (bi >= num_blocks_row) break;
+        if (bi >= num_blocks_row)
+            break;
         const block_q8_1_gemv* row_q8 = x_row + (size_t)bi * q8_stride;
 #pragma unroll
         for (int iqs = 0; iqs < QI; iqs += 2) {
@@ -2676,11 +2721,12 @@ __global__ void gemv_iq2_xxs_q8_1_batch_kernel(
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 4);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
-    if (lane == 0) out[m * N + n] = sum;
+    if (lane == 0)
+        out[m * N + n] = sum;
 }
 
-void launch_gemv_iq2_xxs_q8_1_batch(const float* x, const void* q_weight, float* out,
-                                      int M, int K, int N, cudaStream_t stream) {
+void launch_gemv_iq2_xxs_q8_1_batch(const float* x, const void* q_weight, float* out, int M, int K,
+                                    int N, cudaStream_t stream) {
     ensure_gemv_iq_tables();
     int k_per_row = (K + 31) / 32;
     int num_q8_blocks = M * k_per_row;
@@ -2702,9 +2748,8 @@ void launch_gemv_iq2_xxs_q8_1_batch(const float* x, const void* q_weight, float*
 // ============================================================================
 
 static __device__ __forceinline__ float vec_dot_iq2_s_q8_1(
-    const void* __restrict__ vbq, const block_q8_1_gemv* __restrict__ bq8_1,
-    const int& kbx, const int& iqs, const uint64_t* __restrict__ grid)
-{
+    const void* __restrict__ vbq, const block_q8_1_gemv* __restrict__ bq8_1, const int& kbx,
+    const int& iqs, const uint64_t* __restrict__ grid) {
     const uint8_t* bq2 = (const uint8_t*)vbq + kbx * 82;
 
     const int qs_packed = get_int_b2(bq2 + 2, iqs / 2);
@@ -2722,10 +2767,10 @@ static __device__ __forceinline__ float vec_dot_iq2_s_q8_1(
     for (int l0 = 0; l0 < 8; l0 += 2) {
         const int* grid_pos = (const int*)(grid + (qs[l0 / 2] | ((qh << (8 - l0)) & 0x300)));
 
-        const int signs0 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x03) << 7) |
-                                      ((signs_packed_8[l0 / 2] & 0x0C) << 21), 0);
-        const int signs1 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x30) << 3) |
-                                      ((signs_packed_8[l0 / 2] & 0xC0) << 17), 0);
+        const int signs0 = __vcmpne4(
+            ((signs_packed_8[l0 / 2] & 0x03) << 7) | ((signs_packed_8[l0 / 2] & 0x0C) << 21), 0);
+        const int signs1 = __vcmpne4(
+            ((signs_packed_8[l0 / 2] & 0x30) << 3) | ((signs_packed_8[l0 / 2] & 0xC0) << 17), 0);
 
         const int grid_l = __vsub4(grid_pos[0] ^ signs0, signs0);
         const int grid_h = __vsub4(grid_pos[1] ^ signs1, signs1);
@@ -2743,15 +2788,14 @@ static __device__ __forceinline__ float vec_dot_iq2_s_q8_1(
     }
     const int sumi = (sumi0 * ls0 + sumi1 * ls1 + (sumi0 + sumi1) / 2) / 4;
 
-    const float d = __half2float(reinterpret_cast<const __half&>(*(const uint16_t*)bq2)) *
-                    bq8_1[iqs / 2].ds.x;
+    const float d =
+        __half2float(reinterpret_cast<const __half&>(*(const uint16_t*)bq2)) * bq8_1[iqs / 2].ds.x;
     return d * sumi;
 }
 
-__global__ void gemv_iq2_s_q8_1_kernel(
-    const block_q8_1_gemv* __restrict__ x_q8,
-    const uint8_t* __restrict__ q_weight, float* __restrict__ out, int K, int N)
-{
+__global__ void gemv_iq2_s_q8_1_kernel(const block_q8_1_gemv* __restrict__ x_q8,
+                                       const uint8_t* __restrict__ q_weight,
+                                       float* __restrict__ out, int K, int N) {
     constexpr int BE = 256, BS = 82;
     int num_blocks_row = (K + BE - 1) / BE;
     const int q8_stride = 8;
@@ -2765,7 +2809,8 @@ __global__ void gemv_iq2_s_q8_1_kernel(
 
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     int lane = threadIdx.x % 32;
-    if (warp_id >= N) return;
+    if (warp_id >= N)
+        return;
     const uint8_t* row_ptr = q_weight + (size_t)warp_id * num_blocks_row * BS;
     float sum = 0.0f;
     // 8 vec_dot tasks per super-block (iqs = 0,2,..,14). Spread them over the
@@ -2784,11 +2829,12 @@ __global__ void gemv_iq2_s_q8_1_kernel(
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 4);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
-    if (lane == 0) out[warp_id] = sum;
+    if (lane == 0)
+        out[warp_id] = sum;
 }
 
-void launch_gemv_iq2_s_q8_1(const float* x, const void* q_weight, float* out,
-                              int K, int N, cudaStream_t stream) {
+void launch_gemv_iq2_s_q8_1(const float* x, const void* q_weight, float* out, int K, int N,
+                            cudaStream_t stream) {
     ensure_gemv_iq_tables();
     auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
     int warps_per_block = 8, threads = warps_per_block * 32;
@@ -2797,17 +2843,17 @@ void launch_gemv_iq2_s_q8_1(const float* x, const void* q_weight, float* out,
         x_q8, static_cast<const uint8_t*>(q_weight), out, K, N);
 }
 
-__global__ void gemv_iq2_s_q8_1_batch_kernel(
-    const block_q8_1_gemv* __restrict__ x_q8,
-    const uint8_t* __restrict__ q_weight, float* __restrict__ out, int M, int K, int N)
-{
+__global__ void gemv_iq2_s_q8_1_batch_kernel(const block_q8_1_gemv* __restrict__ x_q8,
+                                             const uint8_t* __restrict__ q_weight,
+                                             float* __restrict__ out, int M, int K, int N) {
     constexpr int BE = 256, BS = 82, QI = 16;
     int num_blocks_row = (K + BE - 1) / BE;
     const int q8_stride = 8;
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     int lane = threadIdx.x % 32;
     int total_warps = M * N;
-    if (warp_id >= total_warps) return;
+    if (warp_id >= total_warps)
+        return;
     int m = warp_id / N, n = warp_id % N;
     const block_q8_1_gemv* x_row = x_q8 + (size_t)m * num_blocks_row * q8_stride;
     const uint8_t* w_row = q_weight + (size_t)n * num_blocks_row * BS;
@@ -2815,7 +2861,8 @@ __global__ void gemv_iq2_s_q8_1_batch_kernel(
     int blocks_per_thread = (num_blocks_row + 31) / 32;
     for (int b = 0; b < blocks_per_thread; ++b) {
         int bi = b * 32 + lane;
-        if (bi >= num_blocks_row) break;
+        if (bi >= num_blocks_row)
+            break;
         const block_q8_1_gemv* row_q8 = x_row + (size_t)bi * q8_stride;
 #pragma unroll
         for (int iqs = 0; iqs < QI; iqs += 2) {
@@ -2827,11 +2874,12 @@ __global__ void gemv_iq2_s_q8_1_batch_kernel(
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 4);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
-    if (lane == 0) out[m * N + n] = sum;
+    if (lane == 0)
+        out[m * N + n] = sum;
 }
 
-void launch_gemv_iq2_s_q8_1_batch(const float* x, const void* q_weight, float* out,
-                                    int M, int K, int N, cudaStream_t stream) {
+void launch_gemv_iq2_s_q8_1_batch(const float* x, const void* q_weight, float* out, int M, int K,
+                                  int N, cudaStream_t stream) {
     ensure_gemv_iq_tables();
     int k_per_row = (K + 31) / 32;
     int num_q8_blocks = M * k_per_row;
@@ -2862,15 +2910,13 @@ void launch_gemv_iq2_s_q8_1_batch(const float* x, const void* q_weight, float* o
 // order matches the sequential per-expert reference path.
 
 __global__ void moe_expert_iq2_s_gateup_kernel(
-    const block_q8_1_gemv* __restrict__ x_q8,   // [n_tokens, (K+31)/32]
-    const uint8_t* __restrict__ q_gate,          // [n_expert, N, K]
-    const uint8_t* __restrict__ q_up,            // [n_expert, N, K]
-    float* __restrict__ out_gate,                // [n_tokens*k, N]
-    float* __restrict__ out_up,                  // [n_tokens*k, N]
-    const int* __restrict__ expert_indices,      // [n_tokens*k]
-    int K, int N, int n_expert, int n_expert_used, int n_tokens,
-    int rows_per_block)
-{
+    const block_q8_1_gemv* __restrict__ x_q8,  // [n_tokens, (K+31)/32]
+    const uint8_t* __restrict__ q_gate,        // [n_expert, N, K]
+    const uint8_t* __restrict__ q_up,          // [n_expert, N, K]
+    float* __restrict__ out_gate,              // [n_tokens*k, N]
+    float* __restrict__ out_up,                // [n_tokens*k, N]
+    const int* __restrict__ expert_indices,    // [n_tokens*k]
+    int K, int N, int n_expert, int n_expert_used, int n_tokens, int rows_per_block) {
     constexpr int BE = 256, BS = 82, QI = 16;
     int num_blocks_row = (K + BE - 1) / BE;
     int q8_blocks_row = (K + 31) / 32;
@@ -2898,7 +2944,8 @@ __global__ void moe_expert_iq2_s_gateup_kernel(
         int blocks_per_thread = (num_blocks_row + 31) / 32;
         for (int b = 0; b < blocks_per_thread; ++b) {
             int bi = b * 32 + lane;
-            if (bi >= num_blocks_row) break;
+            if (bi >= num_blocks_row)
+                break;
             const block_q8_1_gemv* row_q8 = x_row + (size_t)bi * 8;
 #pragma unroll
             for (int iqs = 0; iqs < QI; iqs += 2) {
@@ -2924,14 +2971,12 @@ __global__ void moe_expert_iq2_s_gateup_kernel(
 }
 
 __global__ void moe_expert_iq2_s_down_kernel(
-    const block_q8_1_gemv* __restrict__ x_q8,   // [n_tokens*k, (K+31)/32]
-    const uint8_t* __restrict__ q_down,          // [n_expert, N, K]
-    float* __restrict__ out,                     // [n_tokens, N]
-    const int* __restrict__ expert_indices,      // [n_tokens*k]
-    const float* __restrict__ expert_weights,    // [n_tokens*k]
-    int K, int N, int n_expert, int n_expert_used, int n_tokens,
-    int rows_per_block)
-{
+    const block_q8_1_gemv* __restrict__ x_q8,  // [n_tokens*k, (K+31)/32]
+    const uint8_t* __restrict__ q_down,        // [n_expert, N, K]
+    float* __restrict__ out,                   // [n_tokens, N]
+    const int* __restrict__ expert_indices,    // [n_tokens*k]
+    const float* __restrict__ expert_weights,  // [n_tokens*k]
+    int K, int N, int n_expert, int n_expert_used, int n_tokens, int rows_per_block) {
     constexpr int BE = 256, BS = 82, QI = 16;
     int num_blocks_row = (K + BE - 1) / BE;
     int q8_blocks_row = (K + 31) / 32;
@@ -2955,13 +3000,14 @@ __global__ void moe_expert_iq2_s_down_kernel(
             int expert = expert_indices[slot];
             float weight = expert_weights[slot];
             const block_q8_1_gemv* x_row = x_q8 + (size_t)slot * q8_blocks_row;
-            const uint8_t* d_row = q_down + (size_t)expert * N * num_blocks_row * BS
-                                   + (size_t)row * num_blocks_row * BS;
+            const uint8_t* d_row = q_down + (size_t)expert * N * num_blocks_row * BS +
+                                   (size_t)row * num_blocks_row * BS;
             float sd = 0.0f;
             int blocks_per_thread = (num_blocks_row + 31) / 32;
             for (int b = 0; b < blocks_per_thread; ++b) {
                 int bi = b * 32 + lane;
-                if (bi >= num_blocks_row) break;
+                if (bi >= num_blocks_row)
+                    break;
                 const block_q8_1_gemv* row_q8 = x_row + (size_t)bi * 8;
 #pragma unroll
                 for (int iqs = 0; iqs < QI; iqs += 2) {
@@ -2975,16 +3021,15 @@ __global__ void moe_expert_iq2_s_down_kernel(
             sd += __shfl_down_sync(0xFFFFFFFF, sd, 1);
             acc += weight * sd;
         }
-        if (lane == 0) out_token[row] = acc;
+        if (lane == 0)
+            out_token[row] = acc;
     }
 }
 
-void launch_moe_expert_iq2_s_gateup(
-    const float* x, const void* q_gate, const void* q_up,
-    float* out_gate, float* out_up, const int* expert_indices,
-    int K, int N, int n_expert, int n_expert_used, int n_tokens,
-    cudaStream_t stream)
-{
+void launch_moe_expert_iq2_s_gateup(const float* x, const void* q_gate, const void* q_up,
+                                    float* out_gate, float* out_up, const int* expert_indices,
+                                    int K, int N, int n_expert, int n_expert_used, int n_tokens,
+                                    cudaStream_t stream) {
     ensure_gemv_iq_tables();
     int q8_blocks_row = (K + 31) / 32;
     size_t q8_bytes = (size_t)n_tokens * q8_blocks_row * sizeof(block_q8_1_gemv);
@@ -3000,17 +3045,14 @@ void launch_moe_expert_iq2_s_gateup(
     int chunks = (N + rows_per_block - 1) / rows_per_block;
     dim3 grid(n_tokens * n_expert_used, chunks);
     moe_expert_iq2_s_gateup_kernel<<<grid, threads, 0, stream>>>(
-        x_q8, static_cast<const uint8_t*>(q_gate), static_cast<const uint8_t*>(q_up),
-        out_gate, out_up, expert_indices, K, N, n_expert, n_expert_used, n_tokens,
-        rows_per_block);
+        x_q8, static_cast<const uint8_t*>(q_gate), static_cast<const uint8_t*>(q_up), out_gate,
+        out_up, expert_indices, K, N, n_expert, n_expert_used, n_tokens, rows_per_block);
 }
 
-void launch_moe_expert_iq2_s_down(
-    const float* x, const void* q_down, float* out,
-    const int* expert_indices, const float* expert_weights,
-    int K, int N, int n_expert, int n_expert_used, int n_tokens,
-    cudaStream_t stream)
-{
+void launch_moe_expert_iq2_s_down(const float* x, const void* q_down, float* out,
+                                  const int* expert_indices, const float* expert_weights, int K,
+                                  int N, int n_expert, int n_expert_used, int n_tokens,
+                                  cudaStream_t stream) {
     ensure_gemv_iq_tables();
     int q8_blocks_row = (K + 31) / 32;
     size_t q8_bytes = (size_t)n_tokens * n_expert_used * q8_blocks_row * sizeof(block_q8_1_gemv);
@@ -3018,8 +3060,8 @@ void launch_moe_expert_iq2_s_down(
     auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
     int num_q8_blocks = n_tokens * n_expert_used * q8_blocks_row;
     int q8_threads = 256, q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
-    quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(
-        x, x_q8, K, n_tokens * n_expert_used);
+    quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K,
+                                                               n_tokens * n_expert_used);
 
     int warps_per_block = 8;
     int rows_per_block = 128;
@@ -3027,8 +3069,8 @@ void launch_moe_expert_iq2_s_down(
     int chunks = (N + rows_per_block - 1) / rows_per_block;
     dim3 grid(n_tokens, chunks);
     moe_expert_iq2_s_down_kernel<<<grid, threads, 0, stream>>>(
-        x_q8, static_cast<const uint8_t*>(q_down), out, expert_indices, expert_weights,
-        K, N, n_expert, n_expert_used, n_tokens, rows_per_block);
+        x_q8, static_cast<const uint8_t*>(q_down), out, expert_indices, expert_weights, K, N,
+        n_expert, n_expert_used, n_tokens, rows_per_block);
 }
 
 // ============================================================================
@@ -3042,27 +3084,33 @@ void launch_moe_expert_iq2_s_down(
 template <DataType DT>
 struct MoeIqTraits;
 
-template <> struct MoeIqTraits<DataType::IQ2_XXS> {
+template <>
+struct MoeIqTraits<DataType::IQ2_XXS> {
     static constexpr int BS = 66;  // 2 + 64
     static constexpr int QI = 16;  // iqs stride 2
 };
-template <> struct MoeIqTraits<DataType::IQ2_S> {
+template <>
+struct MoeIqTraits<DataType::IQ2_S> {
     static constexpr int BS = 82;  // 2 + 64 + 8 + 8
     static constexpr int QI = 16;
 };
-template <> struct MoeIqTraits<DataType::IQ3_XXS> {
+template <>
+struct MoeIqTraits<DataType::IQ3_XXS> {
     static constexpr int BS = 98;  // 2 + 64 + 32
     static constexpr int QI = 16;
 };
-template <> struct MoeIqTraits<DataType::IQ1_M> {
+template <>
+struct MoeIqTraits<DataType::IQ1_M> {
     static constexpr int BS = 56;  // 32 + 16 + 8
     static constexpr int QI = 8;   // iqs stride 1
 };
-template <> struct MoeIqTraits<DataType::IQ1_S> {
-    static constexpr int BS = 50;   // 50 bytes per 256-element block (8 × 32-elem sub-blocks)
-    static constexpr int QI = 8;    // iqs stride 1
+template <>
+struct MoeIqTraits<DataType::IQ1_S> {
+    static constexpr int BS = 50;  // 50 bytes per 256-element block (8 × 32-elem sub-blocks)
+    static constexpr int QI = 8;   // iqs stride 1
 };
-template <> struct MoeIqTraits<DataType::IQ4_XS> {
+template <>
+struct MoeIqTraits<DataType::IQ4_XS> {
     static constexpr int BS = 136;  // 2 + 2 + 4 + 128
     static constexpr int QI = 8;    // iqs stride 1 (32-element sub-blocks)
 };
@@ -3070,7 +3118,8 @@ template <> struct MoeIqTraits<DataType::IQ4_XS> {
 // A/B 调试用: FORGE_MOE_RPB 覆盖每 warp 输出行数 (默认 16)。
 static inline int moe_rows_per_block_env() {
     const char* e = getenv("FORGE_MOE_RPB");
-    if (!e) return 16;
+    if (!e)
+        return 16;
     int v = atoi(e);
     return v > 0 ? v : 16;
 }
@@ -3078,23 +3127,22 @@ static inline int moe_rows_per_block_env() {
 // One (weight row, activation row) dot for a single sub-block index iqs.
 // Forward decls: iq3_xxs / iq1_m definitions live further down in this TU.
 static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
-    const void* __restrict__ vbq, const block_q8_1_gemv* __restrict__ bq8_1,
-    const int& kbx, const int& iqs, const uint32_t* __restrict__ grid);
+    const void* __restrict__ vbq, const block_q8_1_gemv* __restrict__ bq8_1, const int& kbx,
+    const int& iqs, const uint32_t* __restrict__ grid);
 static __device__ __forceinline__ float vec_dot_iq1_m_q8_1(
-    const void* __restrict__ vbq, const block_q8_1_gemv* __restrict__ bq8_1,
-    const int& kbx, const int& iqs);
+    const void* __restrict__ vbq, const block_q8_1_gemv* __restrict__ bq8_1, const int& kbx,
+    const int& iqs);
 static __device__ __forceinline__ float vec_dot_iq1_s_q8_1(
-    const void* __restrict__ vbq, const block_q8_1_gemv* __restrict__ bq8_1,
-    const int& kbx, const int& iqs);
+    const void* __restrict__ vbq, const block_q8_1_gemv* __restrict__ bq8_1, const int& kbx,
+    const int& iqs);
 static __device__ __forceinline__ float vec_dot_iq4_xs_q8_1_moe(
-    const void* __restrict__ vbq, const block_q8_1_gemv* __restrict__ bq8_1,
-    const int& kbx, const int& iqs);
+    const void* __restrict__ vbq, const block_q8_1_gemv* __restrict__ bq8_1, const int& kbx,
+    const int& iqs);
 
 template <DataType DT>
-__device__ __forceinline__ float moe_iq_vec_dot(
-    const uint8_t* __restrict__ w_row, const block_q8_1_gemv* __restrict__ row_q8,
-    const int& bi, const int& iqs)
-{
+__device__ __forceinline__ float moe_iq_vec_dot(const uint8_t* __restrict__ w_row,
+                                                const block_q8_1_gemv* __restrict__ row_q8,
+                                                const int& bi, const int& iqs) {
     if constexpr (DT == DataType::IQ2_XXS)
         return vec_dot_iq2_xxs_q8_1(w_row, row_q8, bi, iqs, d_iq2xxs_grid);
     else if constexpr (DT == DataType::IQ2_S)
@@ -3111,19 +3159,17 @@ __device__ __forceinline__ float moe_iq_vec_dot(
 
 template <DataType DT>
 __global__ void moe_expert_iq_gateup_kernel(
-    const block_q8_1_gemv* __restrict__ x_q8,   // [n_tokens, (K+31)/32]
-    const uint8_t* __restrict__ q_gate,          // [n_expert, N, K]
-    const uint8_t* __restrict__ q_up,            // [n_expert, N, K]
-    float* __restrict__ out_gate,                // [n_tokens*k, N]
-    float* __restrict__ out_up,                  // [n_tokens*k, N]
-    const int* __restrict__ expert_indices,      // [n_tokens*k]
-    int K, int N, int n_expert, int n_expert_used, int n_tokens,
-    int rows_per_block)
-{
+    const block_q8_1_gemv* __restrict__ x_q8,  // [n_tokens, (K+31)/32]
+    const uint8_t* __restrict__ q_gate,        // [n_expert, N, K]
+    const uint8_t* __restrict__ q_up,          // [n_expert, N, K]
+    float* __restrict__ out_gate,              // [n_tokens*k, N]
+    float* __restrict__ out_up,                // [n_tokens*k, N]
+    const int* __restrict__ expert_indices,    // [n_tokens*k]
+    int K, int N, int n_expert, int n_expert_used, int n_tokens, int rows_per_block) {
     constexpr int BS = MoeIqTraits<DT>::BS;
     constexpr int QI = MoeIqTraits<DT>::QI;
-    constexpr int STEP = (DT == DataType::IQ1_M || DT == DataType::IQ1_S ||
-                          DT == DataType::IQ4_XS) ? 1 : 2;
+    constexpr int STEP =
+        (DT == DataType::IQ1_M || DT == DataType::IQ1_S || DT == DataType::IQ4_XS) ? 1 : 2;
     int num_blocks_row = (K + 255) / 256;
     int q8_blocks_row = (K + 31) / 32;
 
@@ -3150,7 +3196,8 @@ __global__ void moe_expert_iq_gateup_kernel(
         int blocks_per_thread = (num_blocks_row + 31) / 32;
         for (int b = 0; b < blocks_per_thread; ++b) {
             int bi = b * 32 + lane;
-            if (bi >= num_blocks_row) break;
+            if (bi >= num_blocks_row)
+                break;
             const block_q8_1_gemv* row_q8 = x_row + (size_t)bi * 8;
 #pragma unroll
             for (int iqs = 0; iqs < QI; iqs += STEP) {
@@ -3177,18 +3224,16 @@ __global__ void moe_expert_iq_gateup_kernel(
 
 template <DataType DT>
 __global__ void moe_expert_iq_down_kernel(
-    const block_q8_1_gemv* __restrict__ x_q8,   // [n_tokens, (K+31)/32]
-    const uint8_t* __restrict__ q_down,          // [n_expert, N, K]
-    float* __restrict__ out,                     // [n_tokens, N]
-    const int* __restrict__ expert_indices,      // [n_tokens*k]
-    const float* __restrict__ expert_weights,    // [n_tokens*k]
-    int K, int N, int n_expert, int n_expert_used, int n_tokens,
-    int rows_per_block)
-{
+    const block_q8_1_gemv* __restrict__ x_q8,  // [n_tokens, (K+31)/32]
+    const uint8_t* __restrict__ q_down,        // [n_expert, N, K]
+    float* __restrict__ out,                   // [n_tokens, N]
+    const int* __restrict__ expert_indices,    // [n_tokens*k]
+    const float* __restrict__ expert_weights,  // [n_tokens*k]
+    int K, int N, int n_expert, int n_expert_used, int n_tokens, int rows_per_block) {
     constexpr int BS = MoeIqTraits<DT>::BS;
     constexpr int QI = MoeIqTraits<DT>::QI;
-    constexpr int STEP = (DT == DataType::IQ1_M || DT == DataType::IQ1_S ||
-                          DT == DataType::IQ4_XS) ? 1 : 2;
+    constexpr int STEP =
+        (DT == DataType::IQ1_M || DT == DataType::IQ1_S || DT == DataType::IQ4_XS) ? 1 : 2;
     int num_blocks_row = (K + 255) / 256;
     int q8_blocks_row = (K + 31) / 32;
 
@@ -3206,8 +3251,8 @@ __global__ void moe_expert_iq_down_kernel(
 
     // K=2048 -> num_blocks_row=8: 单行点积只需 8 lane。把 warp 拆成 4 个
     // 8-lane 子组, 每组并行算不同专家, 消除原实现 lane 8..31 空转 (利用率 25%)。
-    int group = lane / 8;   // 0..3
-    int slane = lane % 8;   // 0..7
+    int group = lane / 8;  // 0..3
+    int slane = lane % 8;  // 0..7
     unsigned group_mask = 0xFFu << (group * 8);
 
     for (int row = row_start + warp_in_block; row < row_end; row += warps_per_block) {
@@ -3219,8 +3264,8 @@ __global__ void moe_expert_iq_down_kernel(
                 int slot = token * n_expert_used + k;
                 int expert = expert_indices[slot];
                 float weight = expert_weights[slot];
-                const uint8_t* d_row = q_down + (size_t)expert * N * num_blocks_row * BS
-                                       + (size_t)row * num_blocks_row * BS;
+                const uint8_t* d_row = q_down + (size_t)expert * N * num_blocks_row * BS +
+                                       (size_t)row * num_blocks_row * BS;
                 // gated_out 按 slot 布局 [n_tokens*k, n_ff], 每个 slot 是各自专家
                 // gate/up 投影的乘积, 数值互不相同: 必须按 slot 索引 x_q8。
                 const block_q8_1_gemv* x_row = x_q8 + (size_t)slot * q8_blocks_row;
@@ -3239,21 +3284,21 @@ __global__ void moe_expert_iq_down_kernel(
                 float wsd = (slane == 0) ? weight * sd : 0.0f;
                 wsd += __shfl_xor_sync(0xFFFFFFFF, wsd, 8);
                 wsd += __shfl_xor_sync(0xFFFFFFFF, wsd, 16);
-                if (lane == 0) acc += wsd;
+                if (lane == 0)
+                    acc += wsd;
             }
         }
-        if (lane == 0) out_token[row] = acc;
+        if (lane == 0)
+            out_token[row] = acc;
     }
 }
 
 // Slot-count-aware grid sizing shared by the launch wrappers below.
 template <DataType DT>
-static void launch_moe_expert_iq_gateup_impl(
-    const float* x, const void* q_gate, const void* q_up,
-    float* out_gate, float* out_up, const int* expert_indices,
-    int K, int N, int n_expert, int n_expert_used, int n_tokens,
-    cudaStream_t stream)
-{
+static void launch_moe_expert_iq_gateup_impl(const float* x, const void* q_gate, const void* q_up,
+                                             float* out_gate, float* out_up,
+                                             const int* expert_indices, int K, int N, int n_expert,
+                                             int n_expert_used, int n_tokens, cudaStream_t stream) {
     ensure_gemv_iq_tables();
     int q8_blocks_row = (K + 31) / 32;
     size_t q8_bytes = (size_t)n_tokens * q8_blocks_row * sizeof(block_q8_1_gemv);
@@ -3269,18 +3314,15 @@ static void launch_moe_expert_iq_gateup_impl(
     int chunks = (N + rows_per_block - 1) / rows_per_block;
     dim3 grid(n_tokens * n_expert_used, chunks);
     moe_expert_iq_gateup_kernel<DT><<<grid, threads, 0, stream>>>(
-        x_q8, static_cast<const uint8_t*>(q_gate), static_cast<const uint8_t*>(q_up),
-        out_gate, out_up, expert_indices, K, N, n_expert, n_expert_used, n_tokens,
-        rows_per_block);
+        x_q8, static_cast<const uint8_t*>(q_gate), static_cast<const uint8_t*>(q_up), out_gate,
+        out_up, expert_indices, K, N, n_expert, n_expert_used, n_tokens, rows_per_block);
 }
 
 template <DataType DT>
-static void launch_moe_expert_iq_down_impl(
-    const float* x, const void* q_down, float* out,
-    const int* expert_indices, const float* expert_weights,
-    int K, int N, int n_expert, int n_expert_used, int n_tokens,
-    cudaStream_t stream)
-{
+static void launch_moe_expert_iq_down_impl(const float* x, const void* q_down, float* out,
+                                           const int* expert_indices, const float* expert_weights,
+                                           int K, int N, int n_expert, int n_expert_used,
+                                           int n_tokens, cudaStream_t stream) {
     ensure_gemv_iq_tables();
     int q8_blocks_row = (K + 31) / 32;
     // gated_out 按 slot 布局 [n_tokens*k, n_ff]: 每个 slot 的 gated 激活互不相同
@@ -3290,7 +3332,8 @@ static void launch_moe_expert_iq_down_impl(
     auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
     int num_q8_blocks = n_tokens * n_expert_used * q8_blocks_row;
     int q8_threads = 256, q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
-    quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, n_tokens * n_expert_used);
+    quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K,
+                                                               n_tokens * n_expert_used);
 
     int warps_per_block = 8;
     static const int rows_per_block = moe_rows_per_block_env();
@@ -3298,94 +3341,90 @@ static void launch_moe_expert_iq_down_impl(
     int chunks = (N + rows_per_block - 1) / rows_per_block;
     dim3 grid(n_tokens, chunks);
     moe_expert_iq_down_kernel<DT><<<grid, threads, 0, stream>>>(
-        x_q8, static_cast<const uint8_t*>(q_down), out, expert_indices, expert_weights,
-        K, N, n_expert, n_expert_used, n_tokens, rows_per_block);
+        x_q8, static_cast<const uint8_t*>(q_down), out, expert_indices, expert_weights, K, N,
+        n_expert, n_expert_used, n_tokens, rows_per_block);
 }
 
-void launch_moe_expert_iq_gateup_dt(
-    DataType dt, const float* x, const void* q_gate, const void* q_up,
-    float* out_gate, float* out_up, const int* expert_indices,
-    int K, int N, int n_expert, int n_expert_used, int n_tokens,
-    cudaStream_t stream)
-{
+void launch_moe_expert_iq_gateup_dt(DataType dt, const float* x, const void* q_gate,
+                                    const void* q_up, float* out_gate, float* out_up,
+                                    const int* expert_indices, int K, int N, int n_expert,
+                                    int n_expert_used, int n_tokens, cudaStream_t stream) {
     stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     switch (dt) {
-        case DataType::IQ2_XXS:
-            launch_moe_expert_iq_gateup_impl<DataType::IQ2_XXS>(
-                x, q_gate, q_up, out_gate, out_up, expert_indices,
-                K, N, n_expert, n_expert_used, n_tokens, stream);
-            break;
-        case DataType::IQ2_S:
-            launch_moe_expert_iq_gateup_impl<DataType::IQ2_S>(
-                x, q_gate, q_up, out_gate, out_up, expert_indices,
-                K, N, n_expert, n_expert_used, n_tokens, stream);
-            break;
-        case DataType::IQ3_XXS:
-            launch_moe_expert_iq_gateup_impl<DataType::IQ3_XXS>(
-                x, q_gate, q_up, out_gate, out_up, expert_indices,
-                K, N, n_expert, n_expert_used, n_tokens, stream);
-            break;
-        case DataType::IQ1_M:
-            launch_moe_expert_iq_gateup_impl<DataType::IQ1_M>(
-                x, q_gate, q_up, out_gate, out_up, expert_indices,
-                K, N, n_expert, n_expert_used, n_tokens, stream);
-            break;
-        case DataType::IQ1_S:
-            launch_moe_expert_iq_gateup_impl<DataType::IQ1_S>(
-                x, q_gate, q_up, out_gate, out_up, expert_indices,
-                K, N, n_expert, n_expert_used, n_tokens, stream);
-            break;
-        case DataType::IQ4_XS:
-            launch_moe_expert_iq_gateup_impl<DataType::IQ4_XS>(
-                x, q_gate, q_up, out_gate, out_up, expert_indices,
-                K, N, n_expert, n_expert_used, n_tokens, stream);
-            break;
-        default:
-            // Caller must fall back to the per-expert path for other dtypes.
-            break;
+    case DataType::IQ2_XXS:
+        launch_moe_expert_iq_gateup_impl<DataType::IQ2_XXS>(x, q_gate, q_up, out_gate, out_up,
+                                                            expert_indices, K, N, n_expert,
+                                                            n_expert_used, n_tokens, stream);
+        break;
+    case DataType::IQ2_S:
+        launch_moe_expert_iq_gateup_impl<DataType::IQ2_S>(x, q_gate, q_up, out_gate, out_up,
+                                                          expert_indices, K, N, n_expert,
+                                                          n_expert_used, n_tokens, stream);
+        break;
+    case DataType::IQ3_XXS:
+        launch_moe_expert_iq_gateup_impl<DataType::IQ3_XXS>(x, q_gate, q_up, out_gate, out_up,
+                                                            expert_indices, K, N, n_expert,
+                                                            n_expert_used, n_tokens, stream);
+        break;
+    case DataType::IQ1_M:
+        launch_moe_expert_iq_gateup_impl<DataType::IQ1_M>(x, q_gate, q_up, out_gate, out_up,
+                                                          expert_indices, K, N, n_expert,
+                                                          n_expert_used, n_tokens, stream);
+        break;
+    case DataType::IQ1_S:
+        launch_moe_expert_iq_gateup_impl<DataType::IQ1_S>(x, q_gate, q_up, out_gate, out_up,
+                                                          expert_indices, K, N, n_expert,
+                                                          n_expert_used, n_tokens, stream);
+        break;
+    case DataType::IQ4_XS:
+        launch_moe_expert_iq_gateup_impl<DataType::IQ4_XS>(x, q_gate, q_up, out_gate, out_up,
+                                                           expert_indices, K, N, n_expert,
+                                                           n_expert_used, n_tokens, stream);
+        break;
+    default:
+        // Caller must fall back to the per-expert path for other dtypes.
+        break;
     }
 }
 
-void launch_moe_expert_iq_down_dt(
-    DataType dt, const float* x, const void* q_down, float* out,
-    const int* expert_indices, const float* expert_weights,
-    int K, int N, int n_expert, int n_expert_used, int n_tokens,
-    cudaStream_t stream)
-{
+void launch_moe_expert_iq_down_dt(DataType dt, const float* x, const void* q_down, float* out,
+                                  const int* expert_indices, const float* expert_weights, int K,
+                                  int N, int n_expert, int n_expert_used, int n_tokens,
+                                  cudaStream_t stream) {
     stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     switch (dt) {
-        case DataType::IQ2_XXS:
-            launch_moe_expert_iq_down_impl<DataType::IQ2_XXS>(
-                x, q_down, out, expert_indices, expert_weights,
-                K, N, n_expert, n_expert_used, n_tokens, stream);
-            break;
-        case DataType::IQ2_S:
-            launch_moe_expert_iq_down_impl<DataType::IQ2_S>(
-                x, q_down, out, expert_indices, expert_weights,
-                K, N, n_expert, n_expert_used, n_tokens, stream);
-            break;
-        case DataType::IQ3_XXS:
-            launch_moe_expert_iq_down_impl<DataType::IQ3_XXS>(
-                x, q_down, out, expert_indices, expert_weights,
-                K, N, n_expert, n_expert_used, n_tokens, stream);
-            break;
-        case DataType::IQ1_M:
-            launch_moe_expert_iq_down_impl<DataType::IQ1_M>(
-                x, q_down, out, expert_indices, expert_weights,
-                K, N, n_expert, n_expert_used, n_tokens, stream);
-            break;
-        case DataType::IQ1_S:
-            launch_moe_expert_iq_down_impl<DataType::IQ1_S>(
-                x, q_down, out, expert_indices, expert_weights,
-                K, N, n_expert, n_expert_used, n_tokens, stream);
-            break;
-        case DataType::IQ4_XS:
-            launch_moe_expert_iq_down_impl<DataType::IQ4_XS>(
-                x, q_down, out, expert_indices, expert_weights,
-                K, N, n_expert, n_expert_used, n_tokens, stream);
-            break;
-        default:
-            break;
+    case DataType::IQ2_XXS:
+        launch_moe_expert_iq_down_impl<DataType::IQ2_XXS>(x, q_down, out, expert_indices,
+                                                          expert_weights, K, N, n_expert,
+                                                          n_expert_used, n_tokens, stream);
+        break;
+    case DataType::IQ2_S:
+        launch_moe_expert_iq_down_impl<DataType::IQ2_S>(x, q_down, out, expert_indices,
+                                                        expert_weights, K, N, n_expert,
+                                                        n_expert_used, n_tokens, stream);
+        break;
+    case DataType::IQ3_XXS:
+        launch_moe_expert_iq_down_impl<DataType::IQ3_XXS>(x, q_down, out, expert_indices,
+                                                          expert_weights, K, N, n_expert,
+                                                          n_expert_used, n_tokens, stream);
+        break;
+    case DataType::IQ1_M:
+        launch_moe_expert_iq_down_impl<DataType::IQ1_M>(x, q_down, out, expert_indices,
+                                                        expert_weights, K, N, n_expert,
+                                                        n_expert_used, n_tokens, stream);
+        break;
+    case DataType::IQ1_S:
+        launch_moe_expert_iq_down_impl<DataType::IQ1_S>(x, q_down, out, expert_indices,
+                                                        expert_weights, K, N, n_expert,
+                                                        n_expert_used, n_tokens, stream);
+        break;
+    case DataType::IQ4_XS:
+        launch_moe_expert_iq_down_impl<DataType::IQ4_XS>(x, q_down, out, expert_indices,
+                                                         expert_weights, K, N, n_expert,
+                                                         n_expert_used, n_tokens, stream);
+        break;
+    default:
+        break;
     }
 }
 
@@ -3396,22 +3435,23 @@ void launch_moe_expert_iq_down_dt(
 // ============================================================================
 
 // Expand 4 sign bits (low nibble of sb) into 4 byte-wide masks (0xFF per set bit).
-__global__ void gemv_iq2_xs_q8_1_kernel(
-    const block_q8_1_gemv* __restrict__ x_q8,
-    const uint8_t* __restrict__ q_weight, float* __restrict__ out, int K, int N)
-{
+__global__ void gemv_iq2_xs_q8_1_kernel(const block_q8_1_gemv* __restrict__ x_q8,
+                                        const uint8_t* __restrict__ q_weight,
+                                        float* __restrict__ out, int K, int N) {
     constexpr int BE = 256, BS = 74, QI = 8;
     int num_blocks_row = (K + BE - 1) / BE;
     const int q8_stride = 8;
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     int lane = threadIdx.x % 32;
-    if (warp_id >= N) return;
+    if (warp_id >= N)
+        return;
     const uint8_t* row_ptr = q_weight + (size_t)warp_id * num_blocks_row * BS;
     float sum = 0.0f;
     int blocks_per_thread = (num_blocks_row + 31) / 32;
     for (int b = 0; b < blocks_per_thread; ++b) {
         int bi = b * 32 + lane;
-        if (bi >= num_blocks_row) break;
+        if (bi >= num_blocks_row)
+            break;
         const block_q8_1_gemv* row_q8 = x_q8 + (size_t)bi * q8_stride;
 #pragma unroll
         for (int iqs = 0; iqs < QI; ++iqs) {
@@ -3423,11 +3463,12 @@ __global__ void gemv_iq2_xs_q8_1_kernel(
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 4);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
-    if (lane == 0) out[warp_id] = sum;
+    if (lane == 0)
+        out[warp_id] = sum;
 }
 
-void launch_gemv_iq2_xs_q8_1(const float* x, const void* q_weight, float* out,
-                              int K, int N, cudaStream_t stream) {
+void launch_gemv_iq2_xs_q8_1(const float* x, const void* q_weight, float* out, int K, int N,
+                             cudaStream_t stream) {
     ensure_gemv_iq_tables();
     auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
     int warps_per_block = 8, threads = warps_per_block * 32;
@@ -3436,17 +3477,17 @@ void launch_gemv_iq2_xs_q8_1(const float* x, const void* q_weight, float* out,
         x_q8, static_cast<const uint8_t*>(q_weight), out, K, N);
 }
 
-__global__ void gemv_iq2_xs_q8_1_batch_kernel(
-    const block_q8_1_gemv* __restrict__ x_q8,
-    const uint8_t* __restrict__ q_weight, float* __restrict__ out, int M, int K, int N)
-{
+__global__ void gemv_iq2_xs_q8_1_batch_kernel(const block_q8_1_gemv* __restrict__ x_q8,
+                                              const uint8_t* __restrict__ q_weight,
+                                              float* __restrict__ out, int M, int K, int N) {
     constexpr int BE = 256, BS = 74, QI = 8;
     int num_blocks_row = (K + BE - 1) / BE;
     const int q8_stride = 8;
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     int lane = threadIdx.x % 32;
     int total_warps = M * N;
-    if (warp_id >= total_warps) return;
+    if (warp_id >= total_warps)
+        return;
     int m = warp_id / N, n = warp_id % N;
     const block_q8_1_gemv* x_row = x_q8 + (size_t)m * num_blocks_row * q8_stride;
     const uint8_t* w_row = q_weight + (size_t)n * num_blocks_row * BS;
@@ -3454,7 +3495,8 @@ __global__ void gemv_iq2_xs_q8_1_batch_kernel(
     int blocks_per_thread = (num_blocks_row + 31) / 32;
     for (int b = 0; b < blocks_per_thread; ++b) {
         int bi = b * 32 + lane;
-        if (bi >= num_blocks_row) break;
+        if (bi >= num_blocks_row)
+            break;
         const block_q8_1_gemv* row_q8 = x_row + (size_t)bi * q8_stride;
 #pragma unroll
         for (int iqs = 0; iqs < QI; ++iqs) {
@@ -3466,11 +3508,12 @@ __global__ void gemv_iq2_xs_q8_1_batch_kernel(
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 4);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
-    if (lane == 0) out[m * N + n] = sum;
+    if (lane == 0)
+        out[m * N + n] = sum;
 }
 
-void launch_gemv_iq2_xs_q8_1_batch(const float* x, const void* q_weight, float* out,
-                                    int M, int K, int N, cudaStream_t stream) {
+void launch_gemv_iq2_xs_q8_1_batch(const float* x, const void* q_weight, float* out, int M, int K,
+                                   int N, cudaStream_t stream) {
     ensure_gemv_iq_tables();
     int k_per_row = (K + 31) / 32;
     int num_q8_blocks = M * k_per_row;
@@ -3495,20 +3538,18 @@ void launch_gemv_iq2_xs_q8_1_batch(const float* x, const void* q_weight, float* 
 // ============================================================================
 
 static __device__ __forceinline__ float vec_dot_iq3_s_q8_1(
-    const void* __restrict__ vbq, const block_q8_1_gemv* __restrict__ bq8_1,
-    const int& kbx, const int& iqs, const uint32_t* __restrict__ grid = c_iq3s_grid)
-{
+    const void* __restrict__ vbq, const block_q8_1_gemv* __restrict__ bq8_1, const int& kbx,
+    const int& iqs, const uint32_t* __restrict__ grid = c_iq3s_grid) {
     const uint8_t* bq3 = (const uint8_t*)vbq + kbx * 110;
     const float d = __half2float(reinterpret_cast<const __half&>(*(const uint16_t*)bq3));
     const int pair = iqs / 2;
     const int half = iqs & 1;
-    const uint8_t* qs = bq3 + 2 + iqs * 8;             // 8 bytes for this sub
+    const uint8_t* qs = bq3 + 2 + iqs * 8;  // 8 bytes for this sub
     const uint8_t qh_byte = bq3[2 + 64 + pair * 2 + half];
     const uint8_t* signs = bq3 + 2 + 64 + 8 + iqs * 4;  // 4 bytes for this sub
     const uint8_t scales_byte = bq3[2 + 64 + 8 + 32 + pair];
-    const float db_f = (half == 0)
-                           ? (float)(1 + 2 * (scales_byte & 0xF))
-                           : (float)(1 + 2 * (scales_byte >> 4));
+    const float db_f =
+        (half == 0) ? (float)(1 + 2 * (scales_byte & 0xF)) : (float)(1 + 2 * (scales_byte >> 4));
 
     const block_q8_1_gemv& q8 = bq8_1[iqs];
     const float d_q8 = q8.ds.x;
@@ -3532,10 +3573,9 @@ static __device__ __forceinline__ float vec_dot_iq3_s_q8_1(
     return d * d_q8 * (float)s_all * db_f;
 }
 
-__global__ void gemv_iq3_s_q8_1_kernel(
-    const block_q8_1_gemv* __restrict__ x_q8,
-    const uint8_t* __restrict__ q_weight, float* __restrict__ out, int K, int N)
-{
+__global__ void gemv_iq3_s_q8_1_kernel(const block_q8_1_gemv* __restrict__ x_q8,
+                                       const uint8_t* __restrict__ q_weight,
+                                       float* __restrict__ out, int K, int N) {
     constexpr int BE = 256, BS = 110, QI = 8;
     int num_blocks_row = (K + BE - 1) / BE;
     const int q8_stride = 8;
@@ -3548,7 +3588,8 @@ __global__ void gemv_iq3_s_q8_1_kernel(
     for (int t = threadIdx.x; t < 512; t += blockDim.x)
         s_iq3s_grid[t] = c_iq3s_grid[t];
     __syncthreads();
-    if (warp_id >= N) return;
+    if (warp_id >= N)
+        return;
     const uint8_t* row_ptr = q_weight + (size_t)warp_id * num_blocks_row * BS;
     float sum = 0.0f;
     if (num_blocks_row <= 32) {
@@ -3560,14 +3601,14 @@ __global__ void gemv_iq3_s_q8_1_kernel(
         for (int t = lane; t < total_tasks; t += 32) {
             const int bi = t / QI;
             const int iqs = t % QI;
-            sum += vec_dot_iq3_s_q8_1(row_ptr, x_q8 + (size_t)bi * q8_stride, bi, iqs,
-                                      s_iq3s_grid);
+            sum += vec_dot_iq3_s_q8_1(row_ptr, x_q8 + (size_t)bi * q8_stride, bi, iqs, s_iq3s_grid);
         }
     } else {
         int blocks_per_thread = (num_blocks_row + 31) / 32;
         for (int b = 0; b < blocks_per_thread; ++b) {
             int bi = b * 32 + lane;
-            if (bi >= num_blocks_row) break;
+            if (bi >= num_blocks_row)
+                break;
             const block_q8_1_gemv* row_q8 = x_q8 + (size_t)bi * q8_stride;
 #pragma unroll
             for (int iqs = 0; iqs < QI; ++iqs) {
@@ -3580,11 +3621,12 @@ __global__ void gemv_iq3_s_q8_1_kernel(
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 4);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
-    if (lane == 0) out[warp_id] = sum;
+    if (lane == 0)
+        out[warp_id] = sum;
 }
 
-void launch_gemv_iq3_s_q8_1(const float* x, const void* q_weight, float* out,
-                             int K, int N, cudaStream_t stream) {
+void launch_gemv_iq3_s_q8_1(const float* x, const void* q_weight, float* out, int K, int N,
+                            cudaStream_t stream) {
     ensure_gemv_iq_tables();
     auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
     int warps_per_block = 8, threads = warps_per_block * 32;
@@ -3593,17 +3635,17 @@ void launch_gemv_iq3_s_q8_1(const float* x, const void* q_weight, float* out,
         x_q8, static_cast<const uint8_t*>(q_weight), out, K, N);
 }
 
-__global__ void gemv_iq3_s_q8_1_batch_kernel(
-    const block_q8_1_gemv* __restrict__ x_q8,
-    const uint8_t* __restrict__ q_weight, float* __restrict__ out, int M, int K, int N)
-{
+__global__ void gemv_iq3_s_q8_1_batch_kernel(const block_q8_1_gemv* __restrict__ x_q8,
+                                             const uint8_t* __restrict__ q_weight,
+                                             float* __restrict__ out, int M, int K, int N) {
     constexpr int BE = 256, BS = 110, QI = 8;
     int num_blocks_row = (K + BE - 1) / BE;
     const int q8_stride = 8;
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     int lane = threadIdx.x % 32;
     int total_warps = M * N;
-    if (warp_id >= total_warps) return;
+    if (warp_id >= total_warps)
+        return;
     int m = warp_id / N, n = warp_id % N;
     const block_q8_1_gemv* x_row = x_q8 + (size_t)m * num_blocks_row * q8_stride;
     const uint8_t* w_row = q_weight + (size_t)n * num_blocks_row * BS;
@@ -3611,7 +3653,8 @@ __global__ void gemv_iq3_s_q8_1_batch_kernel(
     int blocks_per_thread = (num_blocks_row + 31) / 32;
     for (int b = 0; b < blocks_per_thread; ++b) {
         int bi = b * 32 + lane;
-        if (bi >= num_blocks_row) break;
+        if (bi >= num_blocks_row)
+            break;
         const block_q8_1_gemv* row_q8 = x_row + (size_t)bi * q8_stride;
 #pragma unroll
         for (int iqs = 0; iqs < QI; ++iqs) {
@@ -3623,11 +3666,12 @@ __global__ void gemv_iq3_s_q8_1_batch_kernel(
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 4);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
-    if (lane == 0) out[m * N + n] = sum;
+    if (lane == 0)
+        out[m * N + n] = sum;
 }
 
-void launch_gemv_iq3_s_q8_1_batch(const float* x, const void* q_weight, float* out,
-                                   int M, int K, int N, cudaStream_t stream) {
+void launch_gemv_iq3_s_q8_1_batch(const float* x, const void* q_weight, float* out, int M, int K,
+                                  int N, cudaStream_t stream) {
     ensure_gemv_iq_tables();
     int k_per_row = (K + 31) / 32;
     int num_q8_blocks = M * k_per_row;
@@ -3653,20 +3697,17 @@ void launch_gemv_iq3_s_q8_1_batch(const float* x, const void* q_weight, float* o
 // ============================================================================
 
 static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
-    const void* __restrict__ vbq, const block_q8_1_gemv* __restrict__ bq8_1,
-    const int& kbx, const int& iqs, const uint32_t* __restrict__ grid)
-{
+    const void* __restrict__ vbq, const block_q8_1_gemv* __restrict__ bq8_1, const int& kbx,
+    const int& iqs, const uint32_t* __restrict__ grid) {
     const uint8_t* bq3 = (const uint8_t*)vbq + kbx * 98;
-    const int2 q3_packed = make_int2(get_int_b2(bq3 + 2, iqs),
-                                     get_int_b2(bq3 + 2, iqs + 1));
+    const int2 q3_packed = make_int2(get_int_b2(bq3 + 2, iqs), get_int_b2(bq3 + 2, iqs + 1));
     const uint8_t* q3 = (const uint8_t*)&q3_packed;
     const uint32_t aux32 = get_int_b2(bq3 + 2, GEMV_QK_K / 16 + iqs / 2);
 
     int sumi = 0;
 #pragma unroll
     for (int l0 = 0; l0 < 8; l0 += 2) {
-        const int2 grid_pos = make_int2((int)grid[q3[l0 + 0]],
-                                        (int)grid[q3[l0 + 1]]);
+        const int2 grid_pos = make_int2((int)grid[q3[l0 + 0]], (int)grid[q3[l0 + 1]]);
         const uint32_t signs = unpack_ksigns(aux32 >> (7 * l0 / 2));
         const int signs0 = __vcmpne4(signs & 0x08040201, 0);
         const int grid_l = __vsub4(grid_pos.x ^ signs0, signs0);
@@ -3679,15 +3720,14 @@ static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
     }
     const int ls = aux32 >> 28;
     sumi = (ls * sumi + sumi / 2) / 2;
-    const float d = __half2float(reinterpret_cast<const __half&>(*(const uint16_t*)bq3)) *
-                    bq8_1[iqs / 2].ds.x;
+    const float d =
+        __half2float(reinterpret_cast<const __half&>(*(const uint16_t*)bq3)) * bq8_1[iqs / 2].ds.x;
     return d * sumi;
 }
 
-__global__ void gemv_iq3_xxs_q8_1_kernel(
-    const block_q8_1_gemv* __restrict__ x_q8,
-    const uint8_t* __restrict__ q_weight, float* __restrict__ out, int K, int N)
-{
+__global__ void gemv_iq3_xxs_q8_1_kernel(const block_q8_1_gemv* __restrict__ x_q8,
+                                         const uint8_t* __restrict__ q_weight,
+                                         float* __restrict__ out, int K, int N) {
     constexpr int BE = 256, BS = 98;
     int num_blocks_row = (K + BE - 1) / BE;
     const int q8_stride = 8;
@@ -3701,7 +3741,8 @@ __global__ void gemv_iq3_xxs_q8_1_kernel(
 
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     int lane = threadIdx.x % 32;
-    if (warp_id >= N) return;
+    if (warp_id >= N)
+        return;
     const uint8_t* row_ptr = q_weight + (size_t)warp_id * num_blocks_row * BS;
     float sum = 0.0f;
     // 8 vec_dot tasks per super-block (iqs = 0,2,..,14), spread over the warp
@@ -3718,11 +3759,12 @@ __global__ void gemv_iq3_xxs_q8_1_kernel(
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 4);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
-    if (lane == 0) out[warp_id] = sum;
+    if (lane == 0)
+        out[warp_id] = sum;
 }
 
-void launch_gemv_iq3_xxs_q8_1(const float* x, const void* q_weight, float* out,
-                              int K, int N, cudaStream_t stream) {
+void launch_gemv_iq3_xxs_q8_1(const float* x, const void* q_weight, float* out, int K, int N,
+                              cudaStream_t stream) {
     ensure_gemv_iq_tables();
     auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
     int warps_per_block = 8, threads = warps_per_block * 32;
@@ -3731,17 +3773,17 @@ void launch_gemv_iq3_xxs_q8_1(const float* x, const void* q_weight, float* out,
         x_q8, static_cast<const uint8_t*>(q_weight), out, K, N);
 }
 
-__global__ void gemv_iq3_xxs_q8_1_batch_kernel(
-    const block_q8_1_gemv* __restrict__ x_q8,
-    const uint8_t* __restrict__ q_weight, float* __restrict__ out, int M, int K, int N)
-{
+__global__ void gemv_iq3_xxs_q8_1_batch_kernel(const block_q8_1_gemv* __restrict__ x_q8,
+                                               const uint8_t* __restrict__ q_weight,
+                                               float* __restrict__ out, int M, int K, int N) {
     constexpr int BE = 256, BS = 98, QI = 16;
     int num_blocks_row = (K + BE - 1) / BE;
     const int q8_stride = 8;
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     int lane = threadIdx.x % 32;
     int total_warps = M * N;
-    if (warp_id >= total_warps) return;
+    if (warp_id >= total_warps)
+        return;
     int m = warp_id / N, n = warp_id % N;
     const block_q8_1_gemv* x_row = x_q8 + (size_t)m * num_blocks_row * q8_stride;
     const uint8_t* w_row = q_weight + (size_t)n * num_blocks_row * BS;
@@ -3749,7 +3791,8 @@ __global__ void gemv_iq3_xxs_q8_1_batch_kernel(
     int blocks_per_thread = (num_blocks_row + 31) / 32;
     for (int b = 0; b < blocks_per_thread; ++b) {
         int bi = b * 32 + lane;
-        if (bi >= num_blocks_row) break;
+        if (bi >= num_blocks_row)
+            break;
         const block_q8_1_gemv* row_q8 = x_row + (size_t)bi * q8_stride;
 #pragma unroll
         for (int iqs = 0; iqs < QI; iqs += 2) {
@@ -3761,11 +3804,12 @@ __global__ void gemv_iq3_xxs_q8_1_batch_kernel(
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 4);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
-    if (lane == 0) out[m * N + n] = sum;
+    if (lane == 0)
+        out[m * N + n] = sum;
 }
 
-void launch_gemv_iq3_xxs_q8_1_batch(const float* x, const void* q_weight, float* out,
-                                    int M, int K, int N, cudaStream_t stream) {
+void launch_gemv_iq3_xxs_q8_1_batch(const float* x, const void* q_weight, float* out, int M, int K,
+                                    int N, cudaStream_t stream) {
     ensure_gemv_iq_tables();
     int k_per_row = (K + 31) / 32;
     int num_q8_blocks = M * k_per_row;
@@ -3791,9 +3835,8 @@ void launch_gemv_iq3_xxs_q8_1_batch(const float* x, const void* q_weight, float*
 // ============================================================================
 
 static __device__ __forceinline__ float vec_dot_iq1_m_q8_1(
-    const void* __restrict__ vbq, const block_q8_1_gemv* __restrict__ bq8_1,
-    const int& kbx, const int& iqs)
-{
+    const void* __restrict__ vbq, const block_q8_1_gemv* __restrict__ bq8_1, const int& kbx,
+    const int& iqs) {
     const uint8_t* bq1 = (const uint8_t*)vbq + kbx * 56;
     const int qs_packed = get_int_b4(bq1, iqs);
     const uint8_t* qs = (const uint8_t*)&qs_packed;
@@ -3818,8 +3861,7 @@ static __device__ __forceinline__ float vec_dot_iq1_m_q8_1(
     const uint16_t* sc = (const uint16_t*)(bq1 + 48);
     uint16_t scale_bits = (uint16_t)((sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0) |
                                      ((sc[2] >> 4) & 0x0F00) | (sc[3] & 0xF000));
-    const float d = __half2float(reinterpret_cast<const __half&>(scale_bits)) *
-                    bq8_1[iqs].ds.x;
+    const float d = __half2float(reinterpret_cast<const __half&>(scale_bits)) * bq8_1[iqs].ds.x;
     const int tmp = sc[iqs / 2] >> (6 * (iqs % 2));
     const int sc0 = 2 * ((tmp >> 0) & 0x07) + 1;
     const int sc1 = 2 * ((tmp >> 3) & 0x07) + 1;
@@ -3838,9 +3880,8 @@ static __device__ __forceinline__ float vec_dot_iq1_m_q8_1(
 static constexpr float FORGE_IQ1S_DELTA = 0.125f;
 
 static __device__ __forceinline__ float vec_dot_iq1_s_q8_1(
-    const void* __restrict__ vbq, const block_q8_1_gemv* __restrict__ bq8_1,
-    const int& kbx, const int& iqs)
-{
+    const void* __restrict__ vbq, const block_q8_1_gemv* __restrict__ bq8_1, const int& kbx,
+    const int& iqs) {
     const uint8_t* bq1 = (const uint8_t*)vbq + kbx * 50;
 
     const int qs_packed = get_int_b2(bq1 + 2, iqs);  // qs[4*iqs .. 4*iqs+3]
@@ -3851,8 +3892,7 @@ static __device__ __forceinline__ float vec_dot_iq1_s_q8_1(
     int sumy = 0;
 #pragma unroll
     for (int l0 = 0; l0 < 8; l0 += 2) {
-        const uint64_t grid =
-            c_iq1s_grid[qs[l0 / 2] | (((qh >> 3 * (l0 / 2)) & 0x07) << 8)];
+        const uint64_t grid = c_iq1s_grid[qs[l0 / 2] | (((qh >> 3 * (l0 / 2)) & 0x07) << 8)];
         const int grid0 = static_cast<int>(grid);
         const int grid1 = static_cast<int>(grid >> 32);
         const int u0 = get_int_b4(bq8_1[iqs].qs, l0 + 0);
@@ -3863,29 +3903,30 @@ static __device__ __forceinline__ float vec_dot_iq1_s_q8_1(
         sumy = forge_dp4a(u1, 0x01010101, sumy);
     }
 
-    const float d = __half2float(reinterpret_cast<const __half&>(*(const uint16_t*)bq1)) *
-                    bq8_1[iqs].ds.x;
+    const float d =
+        __half2float(reinterpret_cast<const __half&>(*(const uint16_t*)bq1)) * bq8_1[iqs].ds.x;
     const float dl = d * (2.0f * ((qh >> 12) & 0x07) + 1.0f);
     const float delta = (qh & 0x8000) ? -FORGE_IQ1S_DELTA : FORGE_IQ1S_DELTA;
     return dl * (sumi + delta * sumy);
 }
 
-__global__ void gemv_iq1_m_q8_1_kernel(
-    const block_q8_1_gemv* __restrict__ x_q8,
-    const uint8_t* __restrict__ q_weight, float* __restrict__ out, int K, int N)
-{
+__global__ void gemv_iq1_m_q8_1_kernel(const block_q8_1_gemv* __restrict__ x_q8,
+                                       const uint8_t* __restrict__ q_weight,
+                                       float* __restrict__ out, int K, int N) {
     constexpr int BE = 256, BS = 56, QI = 8;
     int num_blocks_row = (K + BE - 1) / BE;
     const int q8_stride = 8;
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     int lane = threadIdx.x % 32;
-    if (warp_id >= N) return;
+    if (warp_id >= N)
+        return;
     const uint8_t* row_ptr = q_weight + (size_t)warp_id * num_blocks_row * BS;
     float sum = 0.0f;
     int blocks_per_thread = (num_blocks_row + 31) / 32;
     for (int b = 0; b < blocks_per_thread; ++b) {
         int bi = b * 32 + lane;
-        if (bi >= num_blocks_row) break;
+        if (bi >= num_blocks_row)
+            break;
         const block_q8_1_gemv* row_q8 = x_q8 + (size_t)bi * q8_stride;
 #pragma unroll
         for (int iqs = 0; iqs < QI; ++iqs) {
@@ -3897,11 +3938,12 @@ __global__ void gemv_iq1_m_q8_1_kernel(
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 4);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
-    if (lane == 0) out[warp_id] = sum;
+    if (lane == 0)
+        out[warp_id] = sum;
 }
 
-void launch_gemv_iq1_m_q8_1(const float* x, const void* q_weight, float* out,
-                            int K, int N, cudaStream_t stream) {
+void launch_gemv_iq1_m_q8_1(const float* x, const void* q_weight, float* out, int K, int N,
+                            cudaStream_t stream) {
     ensure_gemv_iq_tables();
     auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
     int warps_per_block = 8, threads = warps_per_block * 32;
@@ -3910,17 +3952,17 @@ void launch_gemv_iq1_m_q8_1(const float* x, const void* q_weight, float* out,
         x_q8, static_cast<const uint8_t*>(q_weight), out, K, N);
 }
 
-__global__ void gemv_iq1_m_q8_1_batch_kernel(
-    const block_q8_1_gemv* __restrict__ x_q8,
-    const uint8_t* __restrict__ q_weight, float* __restrict__ out, int M, int K, int N)
-{
+__global__ void gemv_iq1_m_q8_1_batch_kernel(const block_q8_1_gemv* __restrict__ x_q8,
+                                             const uint8_t* __restrict__ q_weight,
+                                             float* __restrict__ out, int M, int K, int N) {
     constexpr int BE = 256, BS = 56, QI = 8;
     int num_blocks_row = (K + BE - 1) / BE;
     const int q8_stride = 8;
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     int lane = threadIdx.x % 32;
     int total_warps = M * N;
-    if (warp_id >= total_warps) return;
+    if (warp_id >= total_warps)
+        return;
     int m = warp_id / N, n = warp_id % N;
     const block_q8_1_gemv* x_row = x_q8 + (size_t)m * num_blocks_row * q8_stride;
     const uint8_t* w_row = q_weight + (size_t)n * num_blocks_row * BS;
@@ -3928,7 +3970,8 @@ __global__ void gemv_iq1_m_q8_1_batch_kernel(
     int blocks_per_thread = (num_blocks_row + 31) / 32;
     for (int b = 0; b < blocks_per_thread; ++b) {
         int bi = b * 32 + lane;
-        if (bi >= num_blocks_row) break;
+        if (bi >= num_blocks_row)
+            break;
         const block_q8_1_gemv* row_q8 = x_row + (size_t)bi * q8_stride;
 #pragma unroll
         for (int iqs = 0; iqs < QI; ++iqs) {
@@ -3940,11 +3983,12 @@ __global__ void gemv_iq1_m_q8_1_batch_kernel(
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 4);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
-    if (lane == 0) out[m * N + n] = sum;
+    if (lane == 0)
+        out[m * N + n] = sum;
 }
 
-void launch_gemv_iq1_m_q8_1_batch(const float* x, const void* q_weight, float* out,
-                                  int M, int K, int N, cudaStream_t stream) {
+void launch_gemv_iq1_m_q8_1_batch(const float* x, const void* q_weight, float* out, int M, int K,
+                                  int N, cudaStream_t stream) {
     ensure_gemv_iq_tables();
     int k_per_row = (K + 31) / 32;
     int num_q8_blocks = M * k_per_row;
@@ -3967,22 +4011,24 @@ void launch_gemv_iq1_m_q8_1_batch(const float* x, const void* q_weight, float* o
 // Each warp handles one output row; lanes iterate over 64-element blocks.
 // No FP32 weight materialization: values (code-1)*d are computed on the fly.
 // ============================================================================
-__global__ void gemv_q2_0_kernel(const float* __restrict__ x,
-                                 const uint8_t* __restrict__ q_weight,
+__global__ void gemv_q2_0_kernel(const float* __restrict__ x, const uint8_t* __restrict__ q_weight,
                                  float* __restrict__ out, int K, int N) {
     constexpr int BLK = 64, BLK_BYTES = 18;
     int num_blocks_row = (K + BLK - 1) / BLK;
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     int lane = threadIdx.x % 32;
-    if (warp_id >= N) return;
+    if (warp_id >= N)
+        return;
     const uint8_t* row = q_weight + (size_t)warp_id * num_blocks_row * BLK_BYTES;
     float sum = 0.f;
     int blocks_per_thread = (num_blocks_row + 31) / 32;
     for (int b = 0; b < blocks_per_thread; ++b) {
         int bi = b * 32 + lane;
-        if (bi >= num_blocks_row) break;
+        if (bi >= num_blocks_row)
+            break;
         const uint8_t* bp = row + (size_t)bi * BLK_BYTES;
-        uint16_t db; memcpy(&db, bp, 2);
+        uint16_t db;
+        memcpy(&db, bp, 2);
         float d = __half2float(reinterpret_cast<const __half&>(db));
         const uint8_t* qs = bp + 2;
         const float* xb = x + (size_t)bi * BLK;
@@ -3996,19 +4042,20 @@ __global__ void gemv_q2_0_kernel(const float* __restrict__ x,
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 4);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
-    if (lane == 0) out[warp_id] = sum;
+    if (lane == 0)
+        out[warp_id] = sum;
 }
 
-void launch_gemv_q2_0(const float* x, const void* q_weight, float* out,
-                      int K, int N, cudaStream_t stream) {
+void launch_gemv_q2_0(const float* x, const void* q_weight, float* out, int K, int N,
+                      cudaStream_t stream) {
     int warps_per_block = 8, threads = warps_per_block * 32;
     int grid_blocks = (N + warps_per_block - 1) / warps_per_block;
-    gemv_q2_0_kernel<<<grid_blocks, threads, 0, stream>>>(
-        x, static_cast<const uint8_t*>(q_weight), out, K, N);
+    gemv_q2_0_kernel<<<grid_blocks, threads, 0, stream>>>(x, static_cast<const uint8_t*>(q_weight),
+                                                          out, K, N);
 }
 
-void launch_gemv_q2_0_batch(const float* x, const void* q_weight, float* out,
-                            int M, int K, int N, cudaStream_t stream) {
+void launch_gemv_q2_0_batch(const float* x, const void* q_weight, float* out, int M, int K, int N,
+                            cudaStream_t stream) {
     for (int m = 0; m < M; ++m)
         launch_gemv_q2_0(x + (size_t)m * K, q_weight, out + (size_t)m * N, K, N, stream);
 }
@@ -4021,22 +4068,23 @@ void launch_gemv_q2_0_batch(const float* x, const void* q_weight, float* out,
 // 32-element sub-block sum of x (llama.cpp block_q8_1.s semantics).
 // ============================================================================
 
-__global__ void gemv_iq1_s_q8_1_kernel(
-    const block_q8_1_gemv* __restrict__ x_q8,
-    const uint8_t* __restrict__ q_weight, float* __restrict__ out, int K, int N)
-{
+__global__ void gemv_iq1_s_q8_1_kernel(const block_q8_1_gemv* __restrict__ x_q8,
+                                       const uint8_t* __restrict__ q_weight,
+                                       float* __restrict__ out, int K, int N) {
     constexpr int BE = 256, BS = 50, QI = 8;
     int num_blocks_row = (K + BE - 1) / BE;
     const int q8_stride = 8;
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     int lane = threadIdx.x % 32;
-    if (warp_id >= N) return;
+    if (warp_id >= N)
+        return;
     const uint8_t* row_ptr = q_weight + (size_t)warp_id * num_blocks_row * BS;
     float sum = 0.0f;
     int blocks_per_thread = (num_blocks_row + 31) / 32;
     for (int b = 0; b < blocks_per_thread; ++b) {
         int bi = b * 32 + lane;
-        if (bi >= num_blocks_row) break;
+        if (bi >= num_blocks_row)
+            break;
         const block_q8_1_gemv* row_q8 = x_q8 + (size_t)bi * q8_stride;
 #pragma unroll
         for (int iqs = 0; iqs < QI; ++iqs) {
@@ -4048,11 +4096,12 @@ __global__ void gemv_iq1_s_q8_1_kernel(
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 4);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
-    if (lane == 0) out[warp_id] = sum;
+    if (lane == 0)
+        out[warp_id] = sum;
 }
 
-void launch_gemv_iq1_s_q8_1(const float* x, const void* q_weight, float* out,
-                            int K, int N, cudaStream_t stream) {
+void launch_gemv_iq1_s_q8_1(const float* x, const void* q_weight, float* out, int K, int N,
+                            cudaStream_t stream) {
     ensure_gemv_iq_tables();
     auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
     int warps_per_block = 8, threads = warps_per_block * 32;
@@ -4061,17 +4110,17 @@ void launch_gemv_iq1_s_q8_1(const float* x, const void* q_weight, float* out,
         x_q8, static_cast<const uint8_t*>(q_weight), out, K, N);
 }
 
-__global__ void gemv_iq1_s_q8_1_batch_kernel(
-    const block_q8_1_gemv* __restrict__ x_q8,
-    const uint8_t* __restrict__ q_weight, float* __restrict__ out, int M, int K, int N)
-{
+__global__ void gemv_iq1_s_q8_1_batch_kernel(const block_q8_1_gemv* __restrict__ x_q8,
+                                             const uint8_t* __restrict__ q_weight,
+                                             float* __restrict__ out, int M, int K, int N) {
     constexpr int BE = 256, BS = 50, QI = 8;
     int num_blocks_row = (K + BE - 1) / BE;
     const int q8_stride = 8;
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     int lane = threadIdx.x % 32;
     int total_warps = M * N;
-    if (warp_id >= total_warps) return;
+    if (warp_id >= total_warps)
+        return;
     int m = warp_id / N, n = warp_id % N;
     const block_q8_1_gemv* x_row = x_q8 + (size_t)m * num_blocks_row * q8_stride;
     const uint8_t* w_row = q_weight + (size_t)n * num_blocks_row * BS;
@@ -4079,7 +4128,8 @@ __global__ void gemv_iq1_s_q8_1_batch_kernel(
     int blocks_per_thread = (num_blocks_row + 31) / 32;
     for (int b = 0; b < blocks_per_thread; ++b) {
         int bi = b * 32 + lane;
-        if (bi >= num_blocks_row) break;
+        if (bi >= num_blocks_row)
+            break;
         const block_q8_1_gemv* row_q8 = x_row + (size_t)bi * q8_stride;
 #pragma unroll
         for (int iqs = 0; iqs < QI; ++iqs) {
@@ -4091,11 +4141,12 @@ __global__ void gemv_iq1_s_q8_1_batch_kernel(
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 4);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
-    if (lane == 0) out[m * N + n] = sum;
+    if (lane == 0)
+        out[m * N + n] = sum;
 }
 
-void launch_gemv_iq1_s_q8_1_batch(const float* x, const void* q_weight, float* out,
-                                  int M, int K, int N, cudaStream_t stream) {
+void launch_gemv_iq1_s_q8_1_batch(const float* x, const void* q_weight, float* out, int M, int K,
+                                  int N, cudaStream_t stream) {
     ensure_gemv_iq_tables();
     int k_per_row = (K + 31) / 32;
     int num_q8_blocks = M * k_per_row;
@@ -4122,10 +4173,9 @@ void launch_gemv_iq1_s_q8_1_batch(const float* x, const void* q_weight, float* o
 template <bool BALANCED>
 __global__ void ffn_up_fused_q3k_q4k_kernel(
     const block_q8_1_gemv* __restrict__ x_q8,
-    const uint8_t* __restrict__ q_gate,   // Q3_K weights [N, K]
-    const uint8_t* __restrict__ q_up,     // Q4_K weights [N, K]
-    float* __restrict__ out, int K, int N)
-{
+    const uint8_t* __restrict__ q_gate,  // Q3_K weights [N, K]
+    const uint8_t* __restrict__ q_up,    // Q4_K weights [N, K]
+    float* __restrict__ out, int K, int N) {
     constexpr int Q3K_BE = 256;
     constexpr int Q3K_BS = 110;
     constexpr int Q4K_BS = 144;
@@ -4134,11 +4184,12 @@ __global__ void ffn_up_fused_q3k_q4k_kernel(
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     int lane = threadIdx.x % 32;
 
-    if (warp_id >= N) return;
+    if (warp_id >= N)
+        return;
 
     // Row pointers for gate (Q3_K) and up (Q4_K)
     const uint8_t* gate_row = q_gate + (size_t)warp_id * num_blocks_row * Q3K_BS;
-    const uint8_t* up_row   = q_up   + (size_t)warp_id * num_blocks_row * Q4K_BS;
+    const uint8_t* up_row = q_up + (size_t)warp_id * num_blocks_row * Q4K_BS;
 
     // Q8_1 strides per super-block
     const int q8_stride_q3k = GEMV_QR3_K * GEMV_QI3_K / GEMV_QI8_1;  // = 8
@@ -4164,7 +4215,8 @@ __global__ void ffn_up_fused_q3k_q4k_kernel(
         int blocks_per_thread = (num_blocks_row + 31) / 32;
         for (int b = 0; b < blocks_per_thread; ++b) {
             int bi = b * 32 + lane;
-            if (bi >= num_blocks_row) break;
+            if (bi >= num_blocks_row)
+                break;
             const block_q8_1_gemv* row_q8 = x_q8 + (size_t)bi * q8_stride_q3k;
 #pragma unroll
             for (int iqs = 0; iqs < GEMV_QI3_K; ++iqs)
@@ -4195,8 +4247,8 @@ __global__ void ffn_up_fused_q3k_q4k_kernel(
     }
 }
 
-void launch_ffn_up_fused_q3k_q4k(const float* x, const void* q_gate, const void* q_up,
-                                   float* out, int K, int intermediate_dim, cudaStream_t stream) {
+void launch_ffn_up_fused_q3k_q4k(const float* x, const void* q_gate, const void* q_up, float* out,
+                                 int K, int intermediate_dim, cudaStream_t stream) {
     stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     // Step 1: Quantize x to Q8_1 ONCE (shared by both gate and up)
     auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
@@ -4207,12 +4259,12 @@ void launch_ffn_up_fused_q3k_q4k(const float* x, const void* q_gate, const void*
     int grid_blocks = (intermediate_dim + warps_per_block - 1) / warps_per_block;
     if (ffn_old_task_map())
         ffn_up_fused_q3k_q4k_kernel<false><<<grid_blocks, threads, 0, stream>>>(
-            x_q8, static_cast<const uint8_t*>(q_gate), static_cast<const uint8_t*>(q_up),
-            out, K, intermediate_dim);
+            x_q8, static_cast<const uint8_t*>(q_gate), static_cast<const uint8_t*>(q_up), out, K,
+            intermediate_dim);
     else
         ffn_up_fused_q3k_q4k_kernel<true><<<grid_blocks, threads, 0, stream>>>(
-            x_q8, static_cast<const uint8_t*>(q_gate), static_cast<const uint8_t*>(q_up),
-            out, K, intermediate_dim);
+            x_q8, static_cast<const uint8_t*>(q_gate), static_cast<const uint8_t*>(q_up), out, K,
+            intermediate_dim);
 }
 
 // ============================================================================
@@ -4225,10 +4277,9 @@ void launch_ffn_up_fused_q3k_q4k(const float* x, const void* q_gate, const void*
 template <bool BALANCED>
 __global__ void ffn_up_fused_q3k_q3k_kernel(
     const block_q8_1_gemv* __restrict__ x_q8,
-    const uint8_t* __restrict__ q_gate,   // Q3_K weights [N, K]
-    const uint8_t* __restrict__ q_up,     // Q3_K weights [N, K]
-    float* __restrict__ out, int K, int N)
-{
+    const uint8_t* __restrict__ q_gate,  // Q3_K weights [N, K]
+    const uint8_t* __restrict__ q_up,    // Q3_K weights [N, K]
+    float* __restrict__ out, int K, int N) {
     constexpr int Q3K_BE = 256;
     constexpr int Q3K_BS = 110;
     int num_blocks_row = (K + Q3K_BE - 1) / Q3K_BE;
@@ -4236,11 +4287,12 @@ __global__ void ffn_up_fused_q3k_q3k_kernel(
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     int lane = threadIdx.x % 32;
 
-    if (warp_id >= N) return;
+    if (warp_id >= N)
+        return;
 
     // Row pointers for gate and up (both Q3_K)
     const uint8_t* gate_row = q_gate + (size_t)warp_id * num_blocks_row * Q3K_BS;
-    const uint8_t* up_row   = q_up   + (size_t)warp_id * num_blocks_row * Q3K_BS;
+    const uint8_t* up_row = q_up + (size_t)warp_id * num_blocks_row * Q3K_BS;
 
     const int q8_stride = GEMV_QR3_K * GEMV_QI3_K / GEMV_QI8_1;  // = 8
 
@@ -4261,7 +4313,8 @@ __global__ void ffn_up_fused_q3k_q3k_kernel(
         int blocks_per_thread = (num_blocks_row + 31) / 32;
         for (int b = 0; b < blocks_per_thread; ++b) {
             int bi = b * 32 + lane;
-            if (bi >= num_blocks_row) break;
+            if (bi >= num_blocks_row)
+                break;
             const block_q8_1_gemv* row_q8 = x_q8 + (size_t)bi * q8_stride;
 #pragma unroll
             for (int iqs = 0; iqs < GEMV_QI3_K; ++iqs)
@@ -4291,8 +4344,8 @@ __global__ void ffn_up_fused_q3k_q3k_kernel(
     }
 }
 
-void launch_ffn_up_fused_q3k_q3k(const float* x, const void* q_gate, const void* q_up,
-                                   float* out, int K, int intermediate_dim, cudaStream_t stream) {
+void launch_ffn_up_fused_q3k_q3k(const float* x, const void* q_gate, const void* q_up, float* out,
+                                 int K, int intermediate_dim, cudaStream_t stream) {
     stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     // Step 1: Quantize x to Q8_1 ONCE (shared by both gate and up)
     auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
@@ -4303,12 +4356,12 @@ void launch_ffn_up_fused_q3k_q3k(const float* x, const void* q_gate, const void*
     int grid_blocks = (intermediate_dim + warps_per_block - 1) / warps_per_block;
     if (ffn_old_task_map())
         ffn_up_fused_q3k_q3k_kernel<false><<<grid_blocks, threads, 0, stream>>>(
-            x_q8, static_cast<const uint8_t*>(q_gate), static_cast<const uint8_t*>(q_up),
-            out, K, intermediate_dim);
+            x_q8, static_cast<const uint8_t*>(q_gate), static_cast<const uint8_t*>(q_up), out, K,
+            intermediate_dim);
     else
         ffn_up_fused_q3k_q3k_kernel<true><<<grid_blocks, threads, 0, stream>>>(
-            x_q8, static_cast<const uint8_t*>(q_gate), static_cast<const uint8_t*>(q_up),
-            out, K, intermediate_dim);
+            x_q8, static_cast<const uint8_t*>(q_gate), static_cast<const uint8_t*>(q_up), out, K,
+            intermediate_dim);
 }
 
 // ============================================================================
@@ -4320,21 +4373,21 @@ void launch_ffn_up_fused_q3k_q3k(const float* x, const void* q_gate, const void*
 template <bool BALANCED>
 __global__ void ffn_up_fused_q2k_q2k_kernel(
     const block_q8_1_gemv* __restrict__ x_q8,
-    const uint8_t* __restrict__ q_gate,   // Q2_K weights [N, K]
-    const uint8_t* __restrict__ q_up,     // Q2_K weights [N, K]
-    float* __restrict__ out, int K, int N)
-{
-    constexpr int Q2K_BE = 256;   // elements per super-block
-    constexpr int Q2K_BS = 84;    // bytes per Q2_K block
+    const uint8_t* __restrict__ q_gate,  // Q2_K weights [N, K]
+    const uint8_t* __restrict__ q_up,    // Q2_K weights [N, K]
+    float* __restrict__ out, int K, int N) {
+    constexpr int Q2K_BE = 256;  // elements per super-block
+    constexpr int Q2K_BS = 84;   // bytes per Q2_K block
     int num_blocks_row = (K + Q2K_BE - 1) / Q2K_BE;
 
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     int lane = threadIdx.x % 32;
 
-    if (warp_id >= N) return;
+    if (warp_id >= N)
+        return;
 
     const uint8_t* gate_row = q_gate + (size_t)warp_id * num_blocks_row * Q2K_BS;
-    const uint8_t* up_row   = q_up   + (size_t)warp_id * num_blocks_row * Q2K_BS;
+    const uint8_t* up_row = q_up + (size_t)warp_id * num_blocks_row * Q2K_BS;
 
     const int q8_stride = GEMV_QR2_K * GEMV_QI2_K / GEMV_QI8_1;  // = 8
 
@@ -4355,7 +4408,8 @@ __global__ void ffn_up_fused_q2k_q2k_kernel(
         int blocks_per_thread = (num_blocks_row + 31) / 32;
         for (int b = 0; b < blocks_per_thread; ++b) {
             int bi = b * 32 + lane;
-            if (bi >= num_blocks_row) break;
+            if (bi >= num_blocks_row)
+                break;
             const block_q8_1_gemv* row_q8 = x_q8 + (size_t)bi * q8_stride;
 #pragma unroll
             for (int iqs = 0; iqs < GEMV_QI2_K; ++iqs)
@@ -4385,8 +4439,8 @@ __global__ void ffn_up_fused_q2k_q2k_kernel(
     }
 }
 
-void launch_ffn_up_fused_q2k_q2k(const float* x, const void* q_gate, const void* q_up,
-                                   float* out, int K, int intermediate_dim, cudaStream_t stream) {
+void launch_ffn_up_fused_q2k_q2k(const float* x, const void* q_gate, const void* q_up, float* out,
+                                 int K, int intermediate_dim, cudaStream_t stream) {
     stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     // Step 1: Quantize x to Q8_1 ONCE (shared by both gate and up)
     auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
@@ -4397,12 +4451,12 @@ void launch_ffn_up_fused_q2k_q2k(const float* x, const void* q_gate, const void*
     int grid_blocks = (intermediate_dim + warps_per_block - 1) / warps_per_block;
     if (ffn_old_task_map())
         ffn_up_fused_q2k_q2k_kernel<false><<<grid_blocks, threads, 0, stream>>>(
-            x_q8, static_cast<const uint8_t*>(q_gate), static_cast<const uint8_t*>(q_up),
-            out, K, intermediate_dim);
+            x_q8, static_cast<const uint8_t*>(q_gate), static_cast<const uint8_t*>(q_up), out, K,
+            intermediate_dim);
     else
         ffn_up_fused_q2k_q2k_kernel<true><<<grid_blocks, threads, 0, stream>>>(
-            x_q8, static_cast<const uint8_t*>(q_gate), static_cast<const uint8_t*>(q_up),
-            out, K, intermediate_dim);
+            x_q8, static_cast<const uint8_t*>(q_gate), static_cast<const uint8_t*>(q_up), out, K,
+            intermediate_dim);
 }
 
 // ============================================================================
@@ -4412,12 +4466,10 @@ void launch_ffn_up_fused_q2k_q2k(const float* x, const void* q_gate, const void*
 // Key optimization: quantize x to Q8_1 only once, shared between gate and up.
 // Uses dp4a for int8×int8 dot product instead of FP32 scalar.
 
-__global__ void ffn_up_fused_q4_0_q8_1_kernel(
-    const block_q8_1_gemv* __restrict__ x_q8,
-    const uint8_t* __restrict__ q_w1,
-    const uint8_t* __restrict__ q_w3,
-    float* __restrict__ out, int K, int N)
-{
+__global__ void ffn_up_fused_q4_0_q8_1_kernel(const block_q8_1_gemv* __restrict__ x_q8,
+                                              const uint8_t* __restrict__ q_w1,
+                                              const uint8_t* __restrict__ q_w3,
+                                              float* __restrict__ out, int K, int N) {
     constexpr int Q4_0_BLOCK_SIZE = 18;
     constexpr int BLOCK_ELEMS = 32;
     int num_blocks_row = (K + BLOCK_ELEMS - 1) / BLOCK_ELEMS;
@@ -4425,7 +4477,8 @@ __global__ void ffn_up_fused_q4_0_q8_1_kernel(
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     int lane = threadIdx.x % 32;
 
-    if (warp_id >= N) return;
+    if (warp_id >= N)
+        return;
 
     const uint8_t* w1_row = q_w1 + (size_t)warp_id * num_blocks_row * Q4_0_BLOCK_SIZE;
     const uint8_t* w3_row = q_w3 + (size_t)warp_id * num_blocks_row * Q4_0_BLOCK_SIZE;
@@ -4436,7 +4489,8 @@ __global__ void ffn_up_fused_q4_0_q8_1_kernel(
 
     for (int b = 0; b < blocks_per_thread; ++b) {
         int bi = b * 32 + lane;
-        if (bi >= num_blocks_row) break;
+        if (bi >= num_blocks_row)
+            break;
 
         const block_q8_1_gemv* q8_blk = x_q8 + bi;
         float d8 = q8_blk->ds.x;
@@ -4461,7 +4515,7 @@ __global__ void ffn_up_fused_q4_0_q8_1_kernel(
                 int q4_high = (qs4 >> 4) & 0x0F0F0F0F;
                 int u_low = q8_int[j];
                 int u_high = q8_int[j + 4];
-                int dot_low  = forge_dp4a(q4_low, u_low, 0);
+                int dot_low = forge_dp4a(q4_low, u_low, 0);
                 int dot_high = forge_dp4a(q4_high, u_high, 0);
                 bsum += forge_dp4a(0x01010101, u_low, 0);
                 bsum += forge_dp4a(0x01010101, u_high, 0);
@@ -4490,7 +4544,7 @@ __global__ void ffn_up_fused_q4_0_q8_1_kernel(
                 int q4_high = (qs4 >> 4) & 0x0F0F0F0F;
                 int u_low = q8_int[j];
                 int u_high = q8_int[j + 4];
-                int dot_low  = forge_dp4a(q4_low, u_low, 0);
+                int dot_low = forge_dp4a(q4_low, u_low, 0);
                 int dot_high = forge_dp4a(q4_high, u_high, 0);
                 bsum += forge_dp4a(0x01010101, u_low, 0);
                 bsum += forge_dp4a(0x01010101, u_high, 0);
@@ -4520,8 +4574,8 @@ __global__ void ffn_up_fused_q4_0_q8_1_kernel(
     }
 }
 
-void launch_ffn_up_fused_q4_0_q8_1(const float* x, const void* q_w1, const void* q_w3,
-                                     float* out, int K, int intermediate_dim, cudaStream_t stream) {
+void launch_ffn_up_fused_q4_0_q8_1(const float* x, const void* q_w1, const void* q_w3, float* out,
+                                   int K, int intermediate_dim, cudaStream_t stream) {
     stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     // Step 1: Quantize x to Q8_1 (shared-x slot aware; self-quantizes on miss)
     auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
@@ -4532,8 +4586,8 @@ void launch_ffn_up_fused_q4_0_q8_1(const float* x, const void* q_w1, const void*
     int grid_blocks = (intermediate_dim + warps_per_block - 1) / warps_per_block;
 
     ffn_up_fused_q4_0_q8_1_kernel<<<grid_blocks, threads, 0, stream>>>(
-        x_q8, static_cast<const uint8_t*>(q_w1), static_cast<const uint8_t*>(q_w3),
-        out, K, intermediate_dim);
+        x_q8, static_cast<const uint8_t*>(q_w1), static_cast<const uint8_t*>(q_w3), out, K,
+        intermediate_dim);
 }
 
 // ============================================================================
@@ -4544,11 +4598,8 @@ void launch_ffn_up_fused_q4_0_q8_1(const float* x, const void* q_w1, const void*
 
 template <int ROWS_PER_WARP>
 __global__ void ffn_down_fused_q4_0_q8_1_tiled_kernel(
-    const block_q8_1_gemv* __restrict__ ffn_mid_q8,
-    const uint8_t* __restrict__ q_w2,
-    const float* __restrict__ residual,
-    float* __restrict__ out, int K, int N)
-{
+    const block_q8_1_gemv* __restrict__ ffn_mid_q8, const uint8_t* __restrict__ q_w2,
+    const float* __restrict__ residual, float* __restrict__ out, int K, int N) {
     constexpr int Q4_0_BLOCK_SIZE = 18;
     constexpr int BLOCK_ELEMS = 32;
     int num_blocks_row = (K + BLOCK_ELEMS - 1) / BLOCK_ELEMS;
@@ -4557,7 +4608,8 @@ __global__ void ffn_down_fused_q4_0_q8_1_tiled_kernel(
     int lane = threadIdx.x % 32;
 
     int first_row = global_warp_id * ROWS_PER_WARP;
-    if (first_row >= N) return;
+    if (first_row >= N)
+        return;
 
     float sums[ROWS_PER_WARP];
 #pragma unroll
@@ -4568,7 +4620,8 @@ __global__ void ffn_down_fused_q4_0_q8_1_tiled_kernel(
 
     for (int b = 0; b < blocks_per_thread; ++b) {
         int bi = b * 32 + lane;
-        if (bi >= num_blocks_row) break;
+        if (bi >= num_blocks_row)
+            break;
 
         // Q8_1 block shared across all output rows
         const block_q8_1_gemv* q8_blk = ffn_mid_q8 + bi;
@@ -4587,9 +4640,11 @@ __global__ void ffn_down_fused_q4_0_q8_1_tiled_kernel(
 #pragma unroll
         for (int r = 0; r < ROWS_PER_WARP; ++r) {
             int row = first_row + r;
-            if (row >= N) break;
+            if (row >= N)
+                break;
 
-            const uint8_t* block_ptr = q_w2 + (size_t)row * num_blocks_row * Q4_0_BLOCK_SIZE + (size_t)bi * Q4_0_BLOCK_SIZE;
+            const uint8_t* block_ptr = q_w2 + (size_t)row * num_blocks_row * Q4_0_BLOCK_SIZE +
+                                       (size_t)bi * Q4_0_BLOCK_SIZE;
             uint16_t scale_bits;
             memcpy(&scale_bits, block_ptr, sizeof(uint16_t));
             float scale = __half2float(reinterpret_cast<const __half&>(scale_bits));
@@ -4606,7 +4661,7 @@ __global__ void ffn_down_fused_q4_0_q8_1_tiled_kernel(
                 int q4_high = (qs4 >> 4) & 0x0F0F0F0F;
                 int u_low = q8_int[j];
                 int u_high = q8_int[j + 4];
-                int dot_low  = forge_dp4a(q4_low, u_low, 0);
+                int dot_low = forge_dp4a(q4_low, u_low, 0);
                 int dot_high = forge_dp4a(q4_high, u_high, 0);
                 bsum += forge_dp4a(0x01010101, u_low, 0);
                 bsum += forge_dp4a(0x01010101, u_high, 0);
@@ -4621,7 +4676,8 @@ __global__ void ffn_down_fused_q4_0_q8_1_tiled_kernel(
 #pragma unroll
     for (int r = 0; r < ROWS_PER_WARP; ++r) {
         int row = first_row + r;
-        if (row >= N) break;
+        if (row >= N)
+            break;
 
         float s = sums[r];
         s += __shfl_down_sync(0xFFFFFFFF, s, 16);
@@ -4636,9 +4692,8 @@ __global__ void ffn_down_fused_q4_0_q8_1_tiled_kernel(
     }
 }
 
-void launch_ffn_down_fused_q4_0_q8_1(const float* ffn_mid, const void* q_w2,
-                                       const float* residual, float* out,
-                                       int K, int hidden_dim, cudaStream_t stream) {
+void launch_ffn_down_fused_q4_0_q8_1(const float* ffn_mid, const void* q_w2, const float* residual,
+                                     float* out, int K, int hidden_dim, cudaStream_t stream) {
     // Step 1: Quantize ffn_mid to Q8_1 format
     int num_q8_blocks = (K + 31) / 32;
     int nb = (K + 255) / 256;
@@ -4672,21 +4727,22 @@ void launch_ffn_down_fused_q4_0_q8_1(const float* ffn_mid, const void* q_w2,
 // the K-dimension (split-K); each warp reduces its K-subset, warps combine via
 // shared memory, and a single thread writes out[row]. No memset and no atomicAdd,
 // so the result is deterministic across runs (bit-exact reproducibility).
-__global__ void output_proj_q4_0_q8_1_kernel(
-    const block_q8_1_gemv* __restrict__ x_q8,
-    const uint8_t* __restrict__ q_weight,
-    float* __restrict__ out, int K, int N, int warps_per_row)
-{
+__global__ void output_proj_q4_0_q8_1_kernel(const block_q8_1_gemv* __restrict__ x_q8,
+                                             const uint8_t* __restrict__ q_weight,
+                                             float* __restrict__ out, int K, int N,
+                                             int warps_per_row) {
     constexpr int Q4_0_BLOCK_SIZE = 18;
     constexpr int BLOCK_ELEMS = 32;
     int num_blocks_row = (K + BLOCK_ELEMS - 1) / BLOCK_ELEMS;
 
     int row = blockIdx.x;
-    if (row >= N) return;
+    if (row >= N)
+        return;
 
     int lane = threadIdx.x % 32;
     int sub_warp = threadIdx.x / 32;
-    if (sub_warp >= warps_per_row) return;
+    if (sub_warp >= warps_per_row)
+        return;
 
     const uint8_t* row_ptr = q_weight + (size_t)row * num_blocks_row * Q4_0_BLOCK_SIZE;
 
@@ -4722,7 +4778,7 @@ __global__ void output_proj_q4_0_q8_1_kernel(
             int q4_high = (qs4 >> 4) & 0x0F0F0F0F;
             int u_low = q8_int[j];
             int u_high = q8_int[j + 4];
-            int dot_low  = forge_dp4a(q4_low, u_low, 0);
+            int dot_low = forge_dp4a(q4_low, u_low, 0);
             int dot_high = forge_dp4a(q4_high, u_high, 0);
             bsum += forge_dp4a(0x01010101, u_low, 0);
             bsum += forge_dp4a(0x01010101, u_high, 0);
@@ -4741,7 +4797,8 @@ __global__ void output_proj_q4_0_q8_1_kernel(
 
     // Block reduce via shared memory: one float per warp.
     extern __shared__ float warp_sums[];
-    if (lane == 0) warp_sums[sub_warp] = sum;
+    if (lane == 0)
+        warp_sums[sub_warp] = sum;
     __syncthreads();
 
     if (sub_warp == 0) {
@@ -4760,16 +4817,18 @@ __global__ void output_proj_q4_0_q8_1_kernel(
     }
 }
 
-void launch_output_proj_q4_0_q8_1(const float* x, const void* q_weight, float* out,
-                                    int K, int N, cudaStream_t stream) {
+void launch_output_proj_q4_0_q8_1(const float* x, const void* q_weight, float* out, int K, int N,
+                                  cudaStream_t stream) {
     // Step 1: Quantize x to Q8_1 format
     auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
 
     // Step 2: one block per output row (split-K), cooperative block reduction.
     int num_blocks_row = (K + 31) / 32;
     int warps_per_row = (num_blocks_row + 31) / 32;
-    if (warps_per_row < 1) warps_per_row = 1;
-    if (warps_per_row > 16) warps_per_row = 16;
+    if (warps_per_row < 1)
+        warps_per_row = 1;
+    if (warps_per_row > 16)
+        warps_per_row = 16;
 
     int threads = warps_per_row * 32;
     int blocks = N;
@@ -4786,43 +4845,50 @@ void launch_output_proj_q4_0_q8_1(const float* x, const void* q_weight, float* o
 
 template <DataType DT>
 __global__ void gdn_proj_fused_kernel(
-    const block_q8_1_gemv* __restrict__ x_q8,
-    const uint8_t* __restrict__ w0, const uint8_t* __restrict__ w1,
-    const uint8_t* __restrict__ w2, const uint8_t* __restrict__ w3,
-    float* __restrict__ o0, float* __restrict__ o1,
-    float* __restrict__ o2, float* __restrict__ o3,
-    int n0, int n1, int n2, int total_n, int K)
-{
+    const block_q8_1_gemv* __restrict__ x_q8, const uint8_t* __restrict__ w0,
+    const uint8_t* __restrict__ w1, const uint8_t* __restrict__ w2, const uint8_t* __restrict__ w3,
+    float* __restrict__ o0, float* __restrict__ o1, float* __restrict__ o2, float* __restrict__ o3,
+    int n0, int n1, int n2, int total_n, int K) {
     constexpr int BE = 256;
     constexpr int BS = MoeIqTraits<DT>::BS;
     constexpr int QI = MoeIqTraits<DT>::QI;
-    constexpr int STEP = (DT == DataType::IQ1_M || DT == DataType::IQ1_S ||
-                         DT == DataType::IQ4_XS) ? 1 : 2;
+    constexpr int STEP =
+        (DT == DataType::IQ1_M || DT == DataType::IQ1_S || DT == DataType::IQ4_XS) ? 1 : 2;
     const int num_blocks_row = (K + BE - 1) / BE;
     const int q8_stride = 8;
     const int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     const int lane = threadIdx.x % 32;
-    if (warp_id >= total_n) return;
+    if (warp_id >= total_n)
+        return;
 
     // Map global row -> (segment base pointer, segment-local row).
     const uint8_t* seg_w;
     float* seg_o;
     int local;
     if (warp_id < n0) {
-        seg_w = w0; seg_o = o0; local = warp_id;
+        seg_w = w0;
+        seg_o = o0;
+        local = warp_id;
     } else if (warp_id < n0 + n1) {
-        seg_w = w1; seg_o = o1; local = warp_id - n0;
+        seg_w = w1;
+        seg_o = o1;
+        local = warp_id - n0;
     } else if (warp_id < n0 + n1 + n2) {
-        seg_w = w2; seg_o = o2; local = warp_id - n0 - n1;
+        seg_w = w2;
+        seg_o = o2;
+        local = warp_id - n0 - n1;
     } else {
-        seg_w = w3; seg_o = o3; local = warp_id - n0 - n1 - n2;
+        seg_w = w3;
+        seg_o = o3;
+        local = warp_id - n0 - n1 - n2;
     }
     const uint8_t* row_ptr = seg_w + (size_t)local * num_blocks_row * BS;
     float sum = 0.0f;
     const int blocks_per_thread = (num_blocks_row + 31) / 32;
     for (int b = 0; b < blocks_per_thread; ++b) {
         const int bi = b * 32 + lane;
-        if (bi >= num_blocks_row) break;
+        if (bi >= num_blocks_row)
+            break;
         const block_q8_1_gemv* row_q8 = x_q8 + (size_t)bi * q8_stride;
 #pragma unroll
         for (int iqs = 0; iqs < QI; iqs += STEP) {
@@ -4834,54 +4900,51 @@ __global__ void gdn_proj_fused_kernel(
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 4);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
-    if (lane == 0) seg_o[local] = sum;
+    if (lane == 0)
+        seg_o[local] = sum;
 }
 
 template <DataType DT>
-void launch_gdn_proj_fused_impl(const float* x, const void* const* w,
-                                float* const* outs, const int* Ns, int K,
-                                cudaStream_t stream) {
+void launch_gdn_proj_fused_impl(const float* x, const void* const* w, float* const* outs,
+                                const int* Ns, int K, cudaStream_t stream) {
     ensure_gemv_iq_tables();
     const int n0 = Ns[0], n1 = Ns[1], n2 = Ns[2];
     const int total = Ns[0] + Ns[1] + Ns[2] + Ns[3];
-    if (total <= 0) return;
+    if (total <= 0)
+        return;
 
     auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
 
     int warps_per_block = 8, threads = warps_per_block * 32;
     int grid_blocks = (total + warps_per_block - 1) / warps_per_block;
     gdn_proj_fused_kernel<DT><<<grid_blocks, threads, 0, stream>>>(
-        x_q8,
-        static_cast<const uint8_t*>(w[0]), static_cast<const uint8_t*>(w[1]),
-        static_cast<const uint8_t*>(w[2]), static_cast<const uint8_t*>(w[3]),
-        outs[0], outs[1], outs[2], outs[3],
-        n0, n1, n2, total, K);
+        x_q8, static_cast<const uint8_t*>(w[0]), static_cast<const uint8_t*>(w[1]),
+        static_cast<const uint8_t*>(w[2]), static_cast<const uint8_t*>(w[3]), outs[0], outs[1],
+        outs[2], outs[3], n0, n1, n2, total, K);
 }
 
-void launch_gdn_proj_fused_dt(
-    DataType dt, const float* x,
-    const void* const* w, float* const* outs, const int* Ns,
-    int n_seg, int K, cudaStream_t stream) {
+void launch_gdn_proj_fused_dt(DataType dt, const float* x, const void* const* w, float* const* outs,
+                              const int* Ns, int n_seg, int K, cudaStream_t stream) {
     (void)n_seg;  // fixed 4-lane layout; unused lanes are nullptr/N=0
     switch (dt) {
-        case DataType::IQ2_XXS:
-            launch_gdn_proj_fused_impl<DataType::IQ2_XXS>(x, w, outs, Ns, K, stream);
-            break;
-        case DataType::IQ2_S:
-            launch_gdn_proj_fused_impl<DataType::IQ2_S>(x, w, outs, Ns, K, stream);
-            break;
-        case DataType::IQ3_XXS:
-            launch_gdn_proj_fused_impl<DataType::IQ3_XXS>(x, w, outs, Ns, K, stream);
-            break;
-        case DataType::IQ1_M:
-            launch_gdn_proj_fused_impl<DataType::IQ1_M>(x, w, outs, Ns, K, stream);
-            break;
-        case DataType::IQ1_S:
-            launch_gdn_proj_fused_impl<DataType::IQ1_S>(x, w, outs, Ns, K, stream);
-            break;
-        default:
-            // Caller must fall back to per-weight matmul_transB for other dtypes.
-            break;
+    case DataType::IQ2_XXS:
+        launch_gdn_proj_fused_impl<DataType::IQ2_XXS>(x, w, outs, Ns, K, stream);
+        break;
+    case DataType::IQ2_S:
+        launch_gdn_proj_fused_impl<DataType::IQ2_S>(x, w, outs, Ns, K, stream);
+        break;
+    case DataType::IQ3_XXS:
+        launch_gdn_proj_fused_impl<DataType::IQ3_XXS>(x, w, outs, Ns, K, stream);
+        break;
+    case DataType::IQ1_M:
+        launch_gdn_proj_fused_impl<DataType::IQ1_M>(x, w, outs, Ns, K, stream);
+        break;
+    case DataType::IQ1_S:
+        launch_gdn_proj_fused_impl<DataType::IQ1_S>(x, w, outs, Ns, K, stream);
+        break;
+    default:
+        // Caller must fall back to per-weight matmul_transB for other dtypes.
+        break;
     }
 }
 

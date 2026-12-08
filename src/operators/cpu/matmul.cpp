@@ -1,5 +1,5 @@
-#include <cmath>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -7,11 +7,11 @@
 #include <stdexcept>
 #include <vector>
 
-#include "simd.h"
 #include "forge/logger.h"
 #include "forge/operator_elementwise.h"
 #include "forge/operator_matmul.h"
 #include "forge/perf_profiler.h"
+#include "simd.h"
 
 #ifdef USE_CUDA
 #    include <cuda_runtime.h>
@@ -110,7 +110,8 @@ static inline uint16_t fp32_to_fp16_bits(float f) {
 
 // Type-specific dequantize: Q4_0 weight tensor → FP32
 TensorPtr dequantize_q4_0_weight(const TensorPtr& q_weight) {
-    if (!q_weight || q_weight->dtype() != DataType::Q4_0) return nullptr;
+    if (!q_weight || q_weight->dtype() != DataType::Q4_0)
+        return nullptr;
     int N = static_cast<int>(q_weight->shape()[0]);
     int K = static_cast<int>(q_weight->shape()[1]);
     auto fp32 = std::make_shared<Tensor>(DataType::FP32, q_weight->shape(), q_weight->device());
@@ -128,7 +129,8 @@ TensorPtr dequantize_q4_0_weight(const TensorPtr& q_weight) {
 
 // Type-specific dequantize: Q4_1 weight tensor → FP32
 TensorPtr dequantize_q4_1_weight(const TensorPtr& q_weight) {
-    if (!q_weight || q_weight->dtype() != DataType::Q4_1) return nullptr;
+    if (!q_weight || q_weight->dtype() != DataType::Q4_1)
+        return nullptr;
     int N = static_cast<int>(q_weight->shape()[0]);
     int K = static_cast<int>(q_weight->shape()[1]);
     auto fp32 = std::make_shared<Tensor>(DataType::FP32, q_weight->shape(), q_weight->device());
@@ -207,7 +209,8 @@ TensorPtr quantize_q8_0_weight(const TensorPtr& fp32_weight) {
 
 // Quantize FP32 weight to Q4_0 format (18 bytes per 32 elements)
 TensorPtr quantize_q4_0_weight(const TensorPtr& fp32_weight) {
-    if (!fp32_weight || fp32_weight->dtype() != DataType::FP32) return nullptr;
+    if (!fp32_weight || fp32_weight->dtype() != DataType::FP32)
+        return nullptr;
     int N = static_cast<int>(fp32_weight->shape()[0]);
     int K = static_cast<int>(fp32_weight->shape()[1]);
     constexpr int QK = 32;
@@ -227,7 +230,8 @@ TensorPtr quantize_q4_0_weight(const TensorPtr& fp32_weight) {
                 float amax = 0.0f;
                 for (int j = 0; j < n_el; ++j) {
                     float v = std::abs(row[base + j]);
-                    if (v > amax) amax = v;
+                    if (v > amax)
+                        amax = v;
                 }
                 float d = amax / 7.0f;  // Q4_0 range is [-8, 7]: max representable = 7*d
                 float id = d > 0.0f ? 1.0f / d : 0.0f;
@@ -238,14 +242,20 @@ TensorPtr quantize_q4_0_weight(const TensorPtr& fp32_weight) {
                     uint8_t lo = 0, hi = 0;
                     if (j < n_el) {
                         int q = (int)(row[base + j] * id + (row[base + j] >= 0 ? 0.5f : -0.5f)) + 8;
-                        if (q < 0) q = 0;
-                        if (q > 15) q = 15;
+                        if (q < 0)
+                            q = 0;
+                        if (q > 15)
+                            q = 15;
                         lo = (uint8_t)q;
                     }
                     if (j + 16 < n_el) {
-                        int q = (int)(row[base + 16 + j] * id + (row[base + 16 + j] >= 0 ? 0.5f : -0.5f)) + 8;
-                        if (q < 0) q = 0;
-                        if (q > 15) q = 15;
+                        int q = (int)(row[base + 16 + j] * id +
+                                      (row[base + 16 + j] >= 0 ? 0.5f : -0.5f)) +
+                                8;
+                        if (q < 0)
+                            q = 0;
+                        if (q > 15)
+                            q = 15;
                         hi = (uint8_t)q;
                     }
                     qs[j] = lo | (hi << 4);
@@ -292,10 +302,12 @@ void prewarm_tq1_0_repack(const TensorPtr& weight) {
     const auto& shape = weight->shape();
     if (shape.size() == 2) {
         const int64_t N = shape[0], K = shape[1];
-        if (K % 256 == 0) get_repacked_tq1_0_serial(weight->data(), K, N);
+        if (K % 256 == 0)
+            get_repacked_tq1_0_serial(weight->data(), K, N);
     } else if (shape.size() == 3) {
         const int64_t E = shape[0], N = shape[1], K = shape[2];
-        if (K % 256 != 0 || E > INT32_MAX) return;
+        if (K % 256 != 0 || E > INT32_MAX)
+            return;
         const size_t expert_bytes = static_cast<size_t>(N) * (K / 256) * 54;
         const uint8_t* base = static_cast<const uint8_t*>(weight->data());
         // Experts are independent: parallelize here and keep each build serial
@@ -384,10 +396,12 @@ TensorPtr matmul(const TensorPtr& a, const TensorPtr& b, const TensorPtr& bias) 
         };
         if (M * N > 64) {
             cpu::parallel_for_chunks_dynamic(M, 1, [&](int m0, int m1) {
-                for (int m = m0; m < m1; ++m) gemm_row(m);
+                for (int m = m0; m < m1; ++m)
+                    gemm_row(m);
             });
         } else {
-            for (int m = 0; m < M; ++m) gemm_row(m);
+            for (int m = 0; m < M; ++m)
+                gemm_row(m);
         }
 #else
         PERF_SCOPE("matmul/fp32_gemm_scalar");
@@ -405,10 +419,12 @@ TensorPtr matmul(const TensorPtr& a, const TensorPtr& b, const TensorPtr& bias) 
         };
         if (M * N > 64) {
             cpu::parallel_for_chunks_dynamic(M, 1, [&](int m0, int m1) {
-                for (int m = m0; m < m1; ++m) gemm_row(m);
+                for (int m = m0; m < m1; ++m)
+                    gemm_row(m);
             });
         } else {
-            for (int m = 0; m < M; ++m) gemm_row(m);
+            for (int m = 0; m < M; ++m)
+                gemm_row(m);
         }
 #endif
     }
@@ -423,8 +439,9 @@ TensorPtr matmul(const TensorPtr& a, const TensorPtr& b, const TensorPtr& bias) 
 // ============================================================================
 
 TensorPtr matmul_transB_shared_input(const TensorPtr& input,
-                                      const std::vector<TensorPtr>& weights) {
-    if (weights.empty()) return nullptr;
+                                     const std::vector<TensorPtr>& weights) {
+    if (weights.empty())
+        return nullptr;
 
     int M = static_cast<int>(input->shape()[0]);
     int K = static_cast<int>(input->shape()[1]);
@@ -432,8 +449,8 @@ TensorPtr matmul_transB_shared_input(const TensorPtr& input,
     int n_w = static_cast<int>(weights.size());
     DataType dt = weights[0]->dtype();
 
-    auto out = std::make_shared<Tensor>(DataType::FP32,
-        std::vector<int64_t>{(int64_t)n_w, (int64_t)N}, DeviceType::CPU);
+    auto out = std::make_shared<Tensor>(
+        DataType::FP32, std::vector<int64_t>{(int64_t)n_w, (int64_t)N}, DeviceType::CPU);
     float* o_data = static_cast<float*>(out->data());
 
 #ifdef USE_AVX2
@@ -441,8 +458,7 @@ TensorPtr matmul_transB_shared_input(const TensorPtr& input,
     // Batched fast path requires uniform dtype + shape across all weights.
     // Mixed-precision experts (per-expert dtypes differ) must fall back.
     for (int w = 1; w < n_w && dot_fn; ++w) {
-        if (weights[w]->dtype() != dt ||
-            static_cast<int>(weights[w]->shape()[0]) != N ||
+        if (weights[w]->dtype() != dt || static_cast<int>(weights[w]->shape()[0]) != N ||
             static_cast<int>(weights[w]->shape()[1]) != K) {
             dot_fn = nullptr;
         }
@@ -484,8 +500,7 @@ TensorPtr matmul_transB_shared_input(const TensorPtr& input,
     {
         auto dot_fn = cpu::get_dot_q8k_fn(dt);
         for (int w = 1; w < n_w && dot_fn; ++w) {
-            if (weights[w]->dtype() != dt ||
-                static_cast<int>(weights[w]->shape()[0]) != N ||
+            if (weights[w]->dtype() != dt || static_cast<int>(weights[w]->shape()[0]) != N ||
                 static_cast<int>(weights[w]->shape()[1]) != K) {
                 dot_fn = nullptr;
             }
@@ -531,16 +546,17 @@ TensorPtr matmul_transB_shared_input(const TensorPtr& input,
 }
 
 TensorPtr matmul_transB_batched_pairs(const TensorPtr& inputs,
-                                       const std::vector<TensorPtr>& weights) {
-    if (weights.empty()) return nullptr;
+                                      const std::vector<TensorPtr>& weights) {
+    if (weights.empty())
+        return nullptr;
 
     int n_pairs = static_cast<int>(weights.size());
     int K = static_cast<int>(inputs->shape()[1]);
     int N = static_cast<int>(weights[0]->shape()[0]);
     DataType dt = weights[0]->dtype();
 
-    auto out = std::make_shared<Tensor>(DataType::FP32,
-        std::vector<int64_t>{(int64_t)n_pairs, (int64_t)N}, DeviceType::CPU);
+    auto out = std::make_shared<Tensor>(
+        DataType::FP32, std::vector<int64_t>{(int64_t)n_pairs, (int64_t)N}, DeviceType::CPU);
     float* o_data = static_cast<float*>(out->data());
 
 #ifdef USE_AVX2
@@ -548,8 +564,7 @@ TensorPtr matmul_transB_batched_pairs(const TensorPtr& inputs,
     // Batched fast path requires uniform dtype + shape across all weights.
     // Mixed-precision experts (per-expert dtypes differ) must fall back.
     for (int p = 1; p < n_pairs && dot_fn; ++p) {
-        if (weights[p]->dtype() != dt ||
-            static_cast<int>(weights[p]->shape()[0]) != N ||
+        if (weights[p]->dtype() != dt || static_cast<int>(weights[p]->shape()[0]) != N ||
             static_cast<int>(weights[p]->shape()[1]) != K) {
             dot_fn = nullptr;
         }
@@ -563,7 +578,7 @@ TensorPtr matmul_transB_batched_pairs(const TensorPtr& inputs,
 
         // Quantize each input row to Q8_K (parallelized)
         std::vector<std::vector<cpu::block_q8_K>> q8_bufs(n_pairs,
-            std::vector<cpu::block_q8_K>(nb));
+                                                          std::vector<cpu::block_q8_K>(nb));
         const float* in_data = static_cast<const float*>(inputs->data());
         cpu::parallel_for_chunks(n_pairs, 1, [&](int p0, int p1) {
             for (int p = p0; p < p1; ++p)
@@ -595,8 +610,7 @@ TensorPtr matmul_transB_batched_pairs(const TensorPtr& inputs,
     {
         auto dot_fn = cpu::get_dot_q8k_fn(dt);
         for (int p = 1; p < n_pairs && dot_fn; ++p) {
-            if (weights[p]->dtype() != dt ||
-                static_cast<int>(weights[p]->shape()[0]) != N ||
+            if (weights[p]->dtype() != dt || static_cast<int>(weights[p]->shape()[0]) != N ||
                 static_cast<int>(weights[p]->shape()[1]) != K) {
                 dot_fn = nullptr;
             }
@@ -609,7 +623,7 @@ TensorPtr matmul_transB_batched_pairs(const TensorPtr& inputs,
             const int nb = (K + QK_K - 1) / QK_K;
 
             std::vector<std::vector<cpu::block_q8_K>> q8_bufs(n_pairs,
-                std::vector<cpu::block_q8_K>(nb));
+                                                              std::vector<cpu::block_q8_K>(nb));
             const float* in_data = static_cast<const float*>(inputs->data());
             cpu::parallel_for_chunks(n_pairs, 1, [&](int p0, int p1) {
                 for (int p = p0; p < p1; ++p)
@@ -640,8 +654,8 @@ TensorPtr matmul_transB_batched_pairs(const TensorPtr& inputs,
 
     // Fallback: sequential
     for (int p = 0; p < n_pairs; ++p) {
-        auto in_row = std::make_shared<Tensor>(DataType::FP32,
-            std::vector<int64_t>{1, K}, DeviceType::CPU);
+        auto in_row =
+            std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, K}, DeviceType::CPU);
         memcpy(in_row->data(), static_cast<const float*>(inputs->data()) + (size_t)p * K,
                K * sizeof(float));
         auto sub = ops::matmul_transB(in_row, weights[p]);
@@ -682,12 +696,13 @@ TensorPtr matmul_transB(const TensorPtr& a, const TensorPtr& b, const TensorPtr&
     if (a->device() == DeviceType::CUDA && a->dtype() == DataType::FP16 &&
         b->dtype() == DataType::FP16) {
         if (bias) {
-            throw std::runtime_error("matmul_transB (CUDA FP16): bias is not supported in the "
-                                     "native FP16 path yet (6-A-5 scope: FP16 weight + FP16 "
-                                     "activation).");
+            throw std::runtime_error(
+                "matmul_transB (CUDA FP16): bias is not supported in the "
+                "native FP16 path yet (6-A-5 scope: FP16 weight + FP16 "
+                "activation).");
         }
-        auto out = std::make_shared<Tensor>(DataType::FP16, std::vector<int64_t>{M, N},
-                                            DeviceType::CUDA);
+        auto out =
+            std::make_shared<Tensor>(DataType::FP16, std::vector<int64_t>{M, N}, DeviceType::CUDA);
 #ifdef USE_CUDA
         cuda_matmul_transB(a, b, out, M, K, N, stream);
 #endif
@@ -702,8 +717,9 @@ TensorPtr matmul_transB(const TensorPtr& a, const TensorPtr& b, const TensorPtr&
         // not land on launch_cublas_sgemm (FP32 SIMT, no Tensor Cores).
         if (b->dtype() == DataType::BF16 && a->dtype() == DataType::FP32) {
             if (bias) {
-                throw std::runtime_error("matmul_transB (CUDA BF16 + FP32): bias is not "
-                                         "supported in the native BF16 path yet.");
+                throw std::runtime_error(
+                    "matmul_transB (CUDA BF16 + FP32): bias is not "
+                    "supported in the native BF16 path yet.");
             }
             auto out = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{M, N},
                                                 DeviceType::CUDA);
@@ -719,12 +735,13 @@ TensorPtr matmul_transB(const TensorPtr& a, const TensorPtr& b, const TensorPtr&
                 "' (mixed dtypes fail loudly).");
         }
         if (bias) {
-            throw std::runtime_error("matmul_transB (CUDA BF16): bias is not supported in the "
-                                     "native BF16 path yet (6-B-4 scope: BF16 weight + BF16 "
-                                     "activation).");
+            throw std::runtime_error(
+                "matmul_transB (CUDA BF16): bias is not supported in the "
+                "native BF16 path yet (6-B-4 scope: BF16 weight + BF16 "
+                "activation).");
         }
-        auto out = std::make_shared<Tensor>(DataType::BF16, std::vector<int64_t>{M, N},
-                                            DeviceType::CUDA);
+        auto out =
+            std::make_shared<Tensor>(DataType::BF16, std::vector<int64_t>{M, N}, DeviceType::CUDA);
 #ifdef USE_CUDA
         cuda_matmul_transB(a, b, out, M, K, N, stream);
 #endif
@@ -754,8 +771,8 @@ TensorPtr matmul_transB(const TensorPtr& a, const TensorPtr& b, const TensorPtr&
                     ops::ptq1_0_prepare_activation(a_row, rx.data(), K);
                     cpu::parallel_for_chunks_dynamic(N, 64, [&](int n0, int n1) {
                         for (int n = n0; n < n1; ++n)
-                            o_data[m * N + n] = ops::ptq1_0_row_dot(
-                                q_data + n * row_bytes, rx.data(), K);
+                            o_data[m * N + n] =
+                                ops::ptq1_0_row_dot(q_data + n * row_bytes, rx.data(), K);
                     });
                 }
                 return out;
@@ -763,13 +780,13 @@ TensorPtr matmul_transB(const TensorPtr& a, const TensorPtr& b, const TensorPtr&
 #ifdef USE_AVX2
             if (b->dtype() == DataType::Q4_0) {
                 if (M == 1) {
-#ifdef USE_AVX512_VNNI
+#    ifdef USE_AVX512_VNNI
                     if (forge::cpu::cached_has_avx512_vnni()) {
                         PERF_SCOPE("matmul_transB/q4_0_gemm_decode_vnni");
-                        cpu::gemm_q4_0_decode_vnni(a_data, static_cast<const uint8_t*>(b->data()), o_data,
-                                                    K, N);
+                        cpu::gemm_q4_0_decode_vnni(a_data, static_cast<const uint8_t*>(b->data()),
+                                                   o_data, K, N);
                     } else
-#endif
+#    endif
                     {
                         // Prefer llama-style 8x8 LUT layout, then RM=4 repacked
                         const uint8_t* repacked_8x8 = get_repacked_q4_0_8x8(b->data(), K, N);
@@ -781,22 +798,23 @@ TensorPtr matmul_transB(const TensorPtr& a, const TensorPtr& b, const TensorPtr&
                             const uint8_t* repacked = get_repacked_q4_0(b->data(), K, N);
                             if (repacked) {
                                 PERF_SCOPE("matmul_transB/q4_0_gemm_decode_repacked");
-                                cpu::gemm_q4_0_decode_repacked_f16c_avx2(a_data, repacked, o_data, K, N);
+                                cpu::gemm_q4_0_decode_repacked_f16c_avx2(a_data, repacked, o_data,
+                                                                         K, N);
                             } else {
                                 PERF_SCOPE("matmul_transB/q4_0_gemm_decode");
-                                cpu::gemm_q4_0_decode_f16c_avx2(a_data, static_cast<const uint8_t*>(b->data()), o_data,
-                                                                  K, N);
+                                cpu::gemm_q4_0_decode_f16c_avx2(
+                                    a_data, static_cast<const uint8_t*>(b->data()), o_data, K, N);
                             }
                         }
                     }
                 } else {
-#ifdef USE_AVX512_VNNI
+#    ifdef USE_AVX512_VNNI
                     if (forge::cpu::cached_has_avx512_vnni()) {
                         PERF_SCOPE("matmul_transB/q4_0_gemm_batch_vnni");
-                        cpu::gemm_q4_0_batch_vnni(a_data, static_cast<const uint8_t*>(b->data()), o_data,
-                                                   M, K, N);
+                        cpu::gemm_q4_0_batch_vnni(a_data, static_cast<const uint8_t*>(b->data()),
+                                                  o_data, M, K, N);
                     } else
-#endif
+#    endif
                     {
                         // Prefer llama-style 8x8 LUT layout for large batches:
                         // each weight block is decoded once and reused across all
@@ -806,35 +824,37 @@ TensorPtr matmul_transB(const TensorPtr& a, const TensorPtr& b, const TensorPtr&
                             const uint8_t* repacked_8x8 = get_repacked_q4_0_8x8(b->data(), K, N);
                             if (repacked_8x8) {
                                 PERF_SCOPE("matmul_transB/q4_0_gemm_batch_8x8");
-                                cpu::gemm_q4_0_8x8_batch_avx2(a_data, repacked_8x8, o_data, M, K, N);
+                                cpu::gemm_q4_0_8x8_batch_avx2(a_data, repacked_8x8, o_data, M, K,
+                                                              N);
                             } else {
                                 PERF_SCOPE("matmul_transB/q4_0_gemm_batch");
-                                cpu::gemm_q4_0_batch_avx2(a_data, static_cast<const uint8_t*>(b->data()), o_data,
-                                                            M, K, N);
+                                cpu::gemm_q4_0_batch_avx2(a_data,
+                                                          static_cast<const uint8_t*>(b->data()),
+                                                          o_data, M, K, N);
                             }
                         } else {
                             PERF_SCOPE("matmul_transB/q4_0_gemm_batch");
-                            cpu::gemm_q4_0_batch_avx2(a_data, static_cast<const uint8_t*>(b->data()), o_data,
-                                                        M, K, N);
+                            cpu::gemm_q4_0_batch_avx2(
+                                a_data, static_cast<const uint8_t*>(b->data()), o_data, M, K, N);
                         }
                     }
                 }
             } else if (b->dtype() == DataType::Q8_0) {
                 PERF_SCOPE("matmul_transB/q8_0_maddubs_gemv");
-                cpu::gemv_q8_0_maddubs_transB_avx2(a_data, static_cast<const uint8_t*>(b->data()), o_data,
-                                                     M, K, N);
+                cpu::gemv_q8_0_maddubs_transB_avx2(a_data, static_cast<const uint8_t*>(b->data()),
+                                                   o_data, M, K, N);
             } else if (b->dtype() == DataType::Q4_1) {
                 PERF_SCOPE("matmul_transB/q4_1_maddubs_gemv");
-                cpu::gemv_q4_1_maddubs_transB_avx2(a_data, static_cast<const uint8_t*>(b->data()), o_data,
-                                                     M, K, N);
+                cpu::gemv_q4_1_maddubs_transB_avx2(a_data, static_cast<const uint8_t*>(b->data()),
+                                                   o_data, M, K, N);
             } else if (b->dtype() == DataType::Q5_0) {
                 PERF_SCOPE("matmul_transB/q5_0_maddubs_gemv");
-                cpu::gemv_q5_0_maddubs_transB_avx2(a_data, static_cast<const uint8_t*>(b->data()), o_data,
-                                                     M, K, N);
+                cpu::gemv_q5_0_maddubs_transB_avx2(a_data, static_cast<const uint8_t*>(b->data()),
+                                                   o_data, M, K, N);
             } else if (b->dtype() == DataType::Q5_1) {
                 PERF_SCOPE("matmul_transB/q5_1_maddubs_gemv");
-                cpu::gemv_q5_1_maddubs_transB_avx2(a_data, static_cast<const uint8_t*>(b->data()), o_data,
-                                                     M, K, N);
+                cpu::gemv_q5_1_maddubs_transB_avx2(a_data, static_cast<const uint8_t*>(b->data()),
+                                                   o_data, M, K, N);
             } else if (b->dtype() == DataType::Q4_K) {
                 if (M == 1) {
                     // Decode: llama-style 8-row-interleaved repacked layout +
@@ -847,12 +867,12 @@ TensorPtr matmul_transB(const TensorPtr& a, const TensorPtr& b, const TensorPtr&
                     } else {
                         PERF_SCOPE("matmul_transB/q4_k_gemm");
                         cpu::gemm_q4_K_avx2(a_data, static_cast<const uint8_t*>(b->data()), o_data,
-                                             M, K, N);
+                                            M, K, N);
                     }
                 } else {
                     PERF_SCOPE("matmul_transB/q4_k_gemm");
-                    cpu::gemm_q4_K_avx2(a_data, static_cast<const uint8_t*>(b->data()), o_data,
-                                         M, K, N);
+                    cpu::gemm_q4_K_avx2(a_data, static_cast<const uint8_t*>(b->data()), o_data, M,
+                                        K, N);
                 }
             } else if (b->dtype() == DataType::Q6_K) {
                 if (M == 1) {
@@ -864,57 +884,57 @@ TensorPtr matmul_transB(const TensorPtr& a, const TensorPtr& b, const TensorPtr&
                     } else {
                         PERF_SCOPE("matmul_transB/q6_k_gemm");
                         cpu::gemm_q6_K_avx2(a_data, static_cast<const uint8_t*>(b->data()), o_data,
-                                             M, K, N);
+                                            M, K, N);
                     }
                 } else {
                     PERF_SCOPE("matmul_transB/q6_k_gemm");
-                    cpu::gemm_q6_K_avx2(a_data, static_cast<const uint8_t*>(b->data()), o_data,
-                                         M, K, N);
+                    cpu::gemm_q6_K_avx2(a_data, static_cast<const uint8_t*>(b->data()), o_data, M,
+                                        K, N);
                 }
             } else if (b->dtype() == DataType::Q2_K) {
                 PERF_SCOPE("matmul_transB/q2_k_gemm");
-                cpu::gemm_q2_K_avx2(a_data, static_cast<const uint8_t*>(b->data()), o_data,
-                                     M, K, N);
+                cpu::gemm_q2_K_avx2(a_data, static_cast<const uint8_t*>(b->data()), o_data, M, K,
+                                    N);
             } else if (b->dtype() == DataType::Q3_K) {
                 PERF_SCOPE("matmul_transB/q3_k_gemm");
-                cpu::gemm_q3_K_avx2(a_data, static_cast<const uint8_t*>(b->data()), o_data,
-                                     M, K, N);
+                cpu::gemm_q3_K_avx2(a_data, static_cast<const uint8_t*>(b->data()), o_data, M, K,
+                                    N);
             } else if (b->dtype() == DataType::Q5_K) {
                 PERF_SCOPE("matmul_transB/q5_k_gemm");
-                cpu::gemm_q5_K_avx2(a_data, static_cast<const uint8_t*>(b->data()), o_data,
-                                     M, K, N);
+                cpu::gemm_q5_K_avx2(a_data, static_cast<const uint8_t*>(b->data()), o_data, M, K,
+                                    N);
             } else if (b->dtype() == DataType::IQ2_S) {
                 PERF_SCOPE("matmul_transB/iq2_s_q8k_fused_gemv");
-                gemv_iq2_s_q8k_transB_avx2(a_data, static_cast<const uint8_t*>(b->data()),
-                                            o_data, M, K, N);
+                gemv_iq2_s_q8k_transB_avx2(a_data, static_cast<const uint8_t*>(b->data()), o_data,
+                                           M, K, N);
             } else if (b->dtype() == DataType::IQ2_XXS) {
                 PERF_SCOPE("matmul_transB/iq2_xxs_q8k_fused_gemv");
-                gemv_iq2_xxs_q8k_transB_avx2(a_data, static_cast<const uint8_t*>(b->data()),
-                                             o_data, M, K, N);
+                gemv_iq2_xxs_q8k_transB_avx2(a_data, static_cast<const uint8_t*>(b->data()), o_data,
+                                             M, K, N);
             } else if (b->dtype() == DataType::IQ3_XXS) {
                 PERF_SCOPE("matmul_transB/iq3_xxs_q8k_fused_gemv");
-                gemv_iq3_xxs_q8k_transB_avx2(a_data, static_cast<const uint8_t*>(b->data()),
-                                             o_data, M, K, N);
+                gemv_iq3_xxs_q8k_transB_avx2(a_data, static_cast<const uint8_t*>(b->data()), o_data,
+                                             M, K, N);
             } else if (b->dtype() == DataType::IQ1_M) {
                 PERF_SCOPE("matmul_transB/iq1_m_q8k_fused_gemv");
-                gemv_iq1_m_q8k_transB_avx2(a_data, static_cast<const uint8_t*>(b->data()),
-                                           o_data, M, K, N);
+                gemv_iq1_m_q8k_transB_avx2(a_data, static_cast<const uint8_t*>(b->data()), o_data,
+                                           M, K, N);
             } else if (b->dtype() == DataType::IQ2_XS) {
                 PERF_SCOPE("matmul_transB/iq2_xs_q8k_fused_gemv");
-                gemv_iq2_xs_q8k_transB_avx2(a_data, static_cast<const uint8_t*>(b->data()),
-                                            o_data, M, K, N);
+                gemv_iq2_xs_q8k_transB_avx2(a_data, static_cast<const uint8_t*>(b->data()), o_data,
+                                            M, K, N);
             } else if (b->dtype() == DataType::IQ3_S) {
                 PERF_SCOPE("matmul_transB/iq3_s_q8k_fused_gemv");
-                gemv_iq3_s_q8k_transB_avx2(a_data, static_cast<const uint8_t*>(b->data()),
-                                           o_data, M, K, N);
+                gemv_iq3_s_q8k_transB_avx2(a_data, static_cast<const uint8_t*>(b->data()), o_data,
+                                           M, K, N);
             } else if (b->dtype() == DataType::IQ4_NL) {
                 PERF_SCOPE("matmul_transB/iq4_nl_q8k_fused_gemv");
-                gemv_iq4_nl_q8k_transB_avx2(a_data, static_cast<const uint8_t*>(b->data()),
-                                            o_data, M, K, N);
+                gemv_iq4_nl_q8k_transB_avx2(a_data, static_cast<const uint8_t*>(b->data()), o_data,
+                                            M, K, N);
             } else if (b->dtype() == DataType::IQ4_XS) {
                 PERF_SCOPE("matmul_transB/iq4_xs_q8k_fused_gemv");
-                gemv_iq4_xs_q8k_transB_avx2(a_data, static_cast<const uint8_t*>(b->data()),
-                                            o_data, M, K, N);
+                gemv_iq4_xs_q8k_transB_avx2(a_data, static_cast<const uint8_t*>(b->data()), o_data,
+                                            M, K, N);
             } else if (b->dtype() == DataType::TQ1_0 && !tq1_0_fused_disabled()) {
                 // Maple MoE + attention projections: decode trits in registers
                 // instead of materializing an FP32 row per weight row.
@@ -933,13 +953,14 @@ TensorPtr matmul_transB(const TensorPtr& a, const TensorPtr& b, const TensorPtr&
             if (b->dtype() == DataType::Q4_0) {
                 if (M == 1) {
                     PERF_SCOPE("matmul_transB/q4_0_gemv_neon");
-                    forge::cpu::gemv_q4_0_transB_neon(a_data, static_cast<const uint8_t*>(b->data()), o_data,
-                                                      M, K, N);
+                    forge::cpu::gemv_q4_0_transB_neon(
+                        a_data, static_cast<const uint8_t*>(b->data()), o_data, M, K, N);
                 } else {
                     PERF_SCOPE("matmul_transB/dequant+gemv");
                     auto dequant_fn = get_dequant_row_fn(b->dtype());
                     if (!dequant_fn)
-                        throw std::runtime_error("Unsupported quantized type in matmul_transB: " + dtype_name(b->dtype()));
+                        throw std::runtime_error("Unsupported quantized type in matmul_transB: " +
+                                                 dtype_name(b->dtype()));
                     const uint8_t* q_data = static_cast<const uint8_t*>(b->data());
                     int block_el = dtype_block_elements(b->dtype());
                     int block_bytes = dtype_block_size(b->dtype());
@@ -947,7 +968,9 @@ TensorPtr matmul_transB(const TensorPtr& a, const TensorPtr& b, const TensorPtr&
                     size_t row_bytes = (size_t)blocks_per_row * block_bytes;
                     size_t expected_total = (size_t)N * row_bytes;
                     if (expected_total > b->nbytes()) {
-                        fprintf(stderr, "[ERROR] matmul_transB: expected_total(%zu) > b->nbytes(%zu)! Buffer overflow risk!\n",
+                        fprintf(stderr,
+                                "[ERROR] matmul_transB: expected_total(%zu) > b->nbytes(%zu)! "
+                                "Buffer overflow risk!\n",
                                 expected_total, b->nbytes());
                         fflush(stderr);
                     }
@@ -968,78 +991,78 @@ TensorPtr matmul_transB(const TensorPtr& a, const TensorPtr& b, const TensorPtr&
                 }
             } else if (b->dtype() == DataType::Q8_0) {
                 PERF_SCOPE("matmul_transB/q8_0_gemv_neon");
-                forge::cpu::gemv_q8_0_transB_neon(a_data, static_cast<const uint8_t*>(b->data()), o_data,
-                                                  M, K, N);
+                forge::cpu::gemv_q8_0_transB_neon(a_data, static_cast<const uint8_t*>(b->data()),
+                                                  o_data, M, K, N);
             } else if (b->dtype() == DataType::Q4_1) {
                 PERF_SCOPE("matmul_transB/q4_1_gemv_neon");
-                forge::cpu::gemv_q4_1_transB_neon(a_data, static_cast<const uint8_t*>(b->data()), o_data,
-                                                  M, K, N);
+                forge::cpu::gemv_q4_1_transB_neon(a_data, static_cast<const uint8_t*>(b->data()),
+                                                  o_data, M, K, N);
             } else if (b->dtype() == DataType::Q5_0) {
                 PERF_SCOPE("matmul_transB/q5_0_gemv_neon");
-                forge::cpu::gemv_q5_0_transB_neon(a_data, static_cast<const uint8_t*>(b->data()), o_data,
-                                                  M, K, N);
+                forge::cpu::gemv_q5_0_transB_neon(a_data, static_cast<const uint8_t*>(b->data()),
+                                                  o_data, M, K, N);
             } else if (b->dtype() == DataType::Q5_1) {
                 PERF_SCOPE("matmul_transB/q5_1_gemv_neon");
-                forge::cpu::gemv_q5_1_transB_neon(a_data, static_cast<const uint8_t*>(b->data()), o_data,
-                                                  M, K, N);
+                forge::cpu::gemv_q5_1_transB_neon(a_data, static_cast<const uint8_t*>(b->data()),
+                                                  o_data, M, K, N);
             } else if (b->dtype() == DataType::Q4_K) {
                 PERF_SCOPE("matmul_transB/q4_k_gemm_neon");
-                cpu::gemm_q4_K_neon(a_data, static_cast<const uint8_t*>(b->data()), o_data,
-                                     M, K, N);
+                cpu::gemm_q4_K_neon(a_data, static_cast<const uint8_t*>(b->data()), o_data, M, K,
+                                    N);
             } else if (b->dtype() == DataType::Q6_K) {
                 PERF_SCOPE("matmul_transB/q6_k_gemm_neon");
-                cpu::gemm_q6_K_neon(a_data, static_cast<const uint8_t*>(b->data()), o_data,
-                                     M, K, N);
+                cpu::gemm_q6_K_neon(a_data, static_cast<const uint8_t*>(b->data()), o_data, M, K,
+                                    N);
             } else if (b->dtype() == DataType::Q2_K) {
                 PERF_SCOPE("matmul_transB/q2_k_gemm_neon");
-                cpu::gemm_q2_K_neon(a_data, static_cast<const uint8_t*>(b->data()), o_data,
-                                     M, K, N);
+                cpu::gemm_q2_K_neon(a_data, static_cast<const uint8_t*>(b->data()), o_data, M, K,
+                                    N);
             } else if (b->dtype() == DataType::Q3_K) {
                 PERF_SCOPE("matmul_transB/q3_k_gemm_neon");
-                cpu::gemm_q3_K_neon(a_data, static_cast<const uint8_t*>(b->data()), o_data,
-                                     M, K, N);
+                cpu::gemm_q3_K_neon(a_data, static_cast<const uint8_t*>(b->data()), o_data, M, K,
+                                    N);
             } else if (b->dtype() == DataType::Q5_K) {
                 PERF_SCOPE("matmul_transB/q5_k_gemm_neon");
-                cpu::gemm_q5_K_neon(a_data, static_cast<const uint8_t*>(b->data()), o_data,
-                                     M, K, N);
+                cpu::gemm_q5_K_neon(a_data, static_cast<const uint8_t*>(b->data()), o_data, M, K,
+                                    N);
             } else if (b->dtype() == DataType::IQ2_S) {
                 PERF_SCOPE("matmul_transB/iq2_s_q8k_fused_gemv_neon");
-                forge::cpu::gemv_iq2_s_q8k_transB_neon(a_data, static_cast<const uint8_t*>(b->data()),
-                                                       o_data, M, K, N);
+                forge::cpu::gemv_iq2_s_q8k_transB_neon(
+                    a_data, static_cast<const uint8_t*>(b->data()), o_data, M, K, N);
             } else if (b->dtype() == DataType::IQ2_XS) {
                 PERF_SCOPE("matmul_transB/iq2_xs_q8k_fused_gemv_neon");
-                forge::cpu::gemv_iq2_xs_q8k_transB_neon(a_data, static_cast<const uint8_t*>(b->data()),
-                                                        o_data, M, K, N);
+                forge::cpu::gemv_iq2_xs_q8k_transB_neon(
+                    a_data, static_cast<const uint8_t*>(b->data()), o_data, M, K, N);
             } else if (b->dtype() == DataType::IQ3_S) {
                 PERF_SCOPE("matmul_transB/iq3_s_q8k_fused_gemv_neon");
-                forge::cpu::gemv_iq3_s_q8k_transB_neon(a_data, static_cast<const uint8_t*>(b->data()),
-                                                       o_data, M, K, N);
+                forge::cpu::gemv_iq3_s_q8k_transB_neon(
+                    a_data, static_cast<const uint8_t*>(b->data()), o_data, M, K, N);
             } else if (b->dtype() == DataType::IQ4_NL) {
                 PERF_SCOPE("matmul_transB/iq4_nl_q8k_fused_gemv_neon");
-                forge::cpu::gemv_iq4_nl_q8k_transB_neon(a_data, static_cast<const uint8_t*>(b->data()),
-                                                        o_data, M, K, N);
+                forge::cpu::gemv_iq4_nl_q8k_transB_neon(
+                    a_data, static_cast<const uint8_t*>(b->data()), o_data, M, K, N);
             } else
 #elif defined(USE_VSX)
             if (b->dtype() == DataType::Q4_0) {
                 PERF_SCOPE("matmul_transB/q4_0_gemv_vsx");
-                cpu::gemv_q4_0_transB_vsx(a_data, static_cast<const uint8_t*>(b->data()),
-                                           o_data, M, K, N);
+                cpu::gemv_q4_0_transB_vsx(a_data, static_cast<const uint8_t*>(b->data()), o_data, M,
+                                          K, N);
             } else if (b->dtype() == DataType::Q8_0) {
                 PERF_SCOPE("matmul_transB/q8_0_gemv_vsx");
-                cpu::gemv_q8_0_transB_vsx(a_data, static_cast<const uint8_t*>(b->data()),
-                                           o_data, M, K, N);
+                cpu::gemv_q8_0_transB_vsx(a_data, static_cast<const uint8_t*>(b->data()), o_data, M,
+                                          K, N);
             } else if (b->dtype() == DataType::Q4_1) {
                 PERF_SCOPE("matmul_transB/q4_1_gemv_vsx");
-                cpu::gemv_q4_1_transB_vsx(a_data, static_cast<const uint8_t*>(b->data()),
-                                           o_data, M, K, N);
+                cpu::gemv_q4_1_transB_vsx(a_data, static_cast<const uint8_t*>(b->data()), o_data, M,
+                                          K, N);
             } else if (b->dtype() == DataType::Q5_0) {
                 PERF_SCOPE("matmul_transB/q5_0_gemv_vsx");
-                cpu::gemv_q5_0_transB_vsx(a_data, static_cast<const uint8_t*>(b->data()),
-                                           o_data, M, K, N);
+                cpu::gemv_q5_0_transB_vsx(a_data, static_cast<const uint8_t*>(b->data()), o_data, M,
+                                          K, N);
             } else if (b->dtype() == DataType::Q5_1) {
                 PERF_SCOPE("matmul_transB/q5_1_gemv_vsx");
-                cpu::gemv_q5_1_transB_vsx(a_data, static_cast<const uint8_t*>(b->data()),
-                                           o_data, M, K, N);
+                cpu::gemv_q5_1_transB_vsx(a_data, static_cast<const uint8_t*>(b->data()), o_data, M,
+                                          K, N);
             } else if (b->dtype() == DataType::IQ2_S) {
                 PERF_SCOPE("matmul_transB/iq2_s_q8k_fused_gemv_vsx");
                 cpu::gemv_iq2_s_q8k_transB_vsx(a_data, static_cast<const uint8_t*>(b->data()),
@@ -1077,7 +1100,8 @@ TensorPtr matmul_transB(const TensorPtr& a, const TensorPtr& b, const TensorPtr&
                 PERF_SCOPE("matmul_transB/dequant+gemv");
                 auto dequant_fn = get_dequant_row_fn(b->dtype());
                 if (!dequant_fn)
-                    throw std::runtime_error("Unsupported quantized type in matmul_transB: " + dtype_name(b->dtype()));
+                    throw std::runtime_error("Unsupported quantized type in matmul_transB: " +
+                                             dtype_name(b->dtype()));
                 const uint8_t* q_data = static_cast<const uint8_t*>(b->data());
                 int block_el = dtype_block_elements(b->dtype());
                 int block_bytes = dtype_block_size(b->dtype());
@@ -1085,12 +1109,14 @@ TensorPtr matmul_transB(const TensorPtr& a, const TensorPtr& b, const TensorPtr&
                 size_t row_bytes = (size_t)blocks_per_row * block_bytes;
                 size_t expected_total = (size_t)N * row_bytes;
                 if (expected_total > b->nbytes()) {
-                    fprintf(stderr, "[ERROR] matmul_transB: expected_total(%zu) > b->nbytes(%zu)! Buffer overflow risk!\n",
+                    fprintf(stderr,
+                            "[ERROR] matmul_transB: expected_total(%zu) > b->nbytes(%zu)! Buffer "
+                            "overflow risk!\n",
                             expected_total, b->nbytes());
                     fflush(stderr);
                 }
 #ifdef USE_AVX2
-// For Q4_K/Q6_K: dequantize scalar + AVX2 dot product
+                // For Q4_K/Q6_K: dequantize scalar + AVX2 dot product
                 cpu::parallel_for_chunks_dynamic(N, 64, [&](int n0, int n1) {
                     std::vector<float> row_buf(K);
                     for (int n = n0; n < n1; ++n) {
@@ -1177,7 +1203,7 @@ TensorPtr matmul_transB(const TensorPtr& a, const TensorPtr& b, const TensorPtr&
                                            M, K, N);
             else
                 cpu::gemv_bf16_transB_avx2(a_data, static_cast<const uint16_t*>(b->data()), o_data,
-                                            M, K, N);
+                                           M, K, N);
 #elif defined(USE_AVX2)
             PERF_SCOPE("matmul_transB/f16_gemv_avx2");
             if (b->dtype() == DataType::FP16)
@@ -1185,7 +1211,7 @@ TensorPtr matmul_transB(const TensorPtr& a, const TensorPtr& b, const TensorPtr&
                                            M, K, N);
             else
                 cpu::gemv_bf16_transB_avx2(a_data, static_cast<const uint16_t*>(b->data()), o_data,
-                                            M, K, N);
+                                           M, K, N);
 #else
             // Scalar reference, same widening, so the path still works without AVX2.
             PERF_SCOPE("matmul_transB/f16_gemv_scalar");
@@ -1193,8 +1219,8 @@ TensorPtr matmul_transB(const TensorPtr& a, const TensorPtr& b, const TensorPtr&
                 const float* a_row = a_data + static_cast<size_t>(m) * K;
                 float* o_row = o_data + static_cast<size_t>(m) * N;
                 for (int n = 0; n < N; ++n) {
-                    const uint16_t* b_row = static_cast<const uint16_t*>(b->data()) +
-                                            static_cast<size_t>(n) * K;
+                    const uint16_t* b_row =
+                        static_cast<const uint16_t*>(b->data()) + static_cast<size_t>(n) * K;
                     double acc = 0;
                     for (int k = 0; k < K; ++k) {
                         // Same widening the vector path uses, so the two agree.
@@ -1218,10 +1244,12 @@ TensorPtr matmul_transB(const TensorPtr& a, const TensorPtr& b, const TensorPtr&
                                        N);
 #elif defined(USE_NEON)
             PERF_SCOPE("matmul_transB/fp32_gemv_neon");
-            forge::cpu::gemv_fp32_transB_neon(a_data, static_cast<const float*>(b->data()), o_data, M, K, N);
+            forge::cpu::gemv_fp32_transB_neon(a_data, static_cast<const float*>(b->data()), o_data,
+                                              M, K, N);
 #elif defined(USE_VSX)
             PERF_SCOPE("matmul_transB/fp32_gemv_vsx");
-            cpu::gemv_fp32_transB_vsx(a_data, static_cast<const float*>(b->data()), o_data, M, K, N);
+            cpu::gemv_fp32_transB_vsx(a_data, static_cast<const float*>(b->data()), o_data, M, K,
+                                      N);
 #else
             PERF_SCOPE("matmul_transB/fp32_gemv_scalar");
             const float* b_data = static_cast<const float*>(b->data());
@@ -1239,10 +1267,12 @@ TensorPtr matmul_transB(const TensorPtr& a, const TensorPtr& b, const TensorPtr&
             };
             if (M * N > 64) {
                 cpu::parallel_for_chunks_dynamic(M, 1, [&](int m0, int m1) {
-                    for (int m = m0; m < m1; ++m) gemv_row(m);
+                    for (int m = m0; m < m1; ++m)
+                        gemv_row(m);
                 });
             } else {
-                for (int m = 0; m < M; ++m) gemv_row(m);
+                for (int m = 0; m < M; ++m)
+                    gemv_row(m);
             }
 #endif
         }
@@ -1325,7 +1355,8 @@ TensorPtr ffn_up_fused(const TensorPtr& input, const TensorPtr& w1, const Tensor
         if (M == 1 && w1 && w3 && w1->dtype() == DataType::IQ4_XS &&
             w3->dtype() == DataType::IQ4_XS && !std::getenv("FORGE_NO_IQ4XS_FUSED_FFN_UP")) {
             auto fused = ops::matmul_transB_fused_ffn_up_iq4_xs(input, w1, w3);
-            if (fused) return fused;
+            if (fused)
+                return fused;
         }
 #endif
         auto gate = ops::matmul_transB(input, w1);
@@ -1349,9 +1380,8 @@ TensorPtr matmul_transB_fused_qkv_q8_0(const TensorPtr& input, const TensorPtr& 
     int M = (int)input->shape()[0];
     int K = (int)input->shape()[1];
     int Nq = (int)wq->shape()[0], Nk = (int)wk->shape()[0], Nv = (int)wv->shape()[0];
-    auto out = std::make_shared<Tensor>(DataType::FP32,
-                                        std::vector<int64_t>{(int64_t)M, Nq + Nk + Nv},
-                                        DeviceType::CPU);
+    auto out = std::make_shared<Tensor>(
+        DataType::FP32, std::vector<int64_t>{(int64_t)M, Nq + Nk + Nv}, DeviceType::CPU);
 #ifdef USE_AVX2
     float* od = static_cast<float*>(out->data());
     for (int m = 0; m < M; ++m) {
@@ -1360,8 +1390,8 @@ TensorPtr matmul_transB_fused_qkv_q8_0(const TensorPtr& input, const TensorPtr& 
             static_cast<const float*>(input->data()) + (size_t)m * K,
             static_cast<const uint8_t*>(wq->data()), static_cast<const uint8_t*>(wk->data()),
             static_cast<const uint8_t*>(wv->data()), od + (size_t)m * (Nq + Nk + Nv),
-            od + (size_t)m * (Nq + Nk + Nv) + Nq,
-            od + (size_t)m * (Nq + Nk + Nv) + Nq + Nk, Nq, Nk, Nv, K);
+            od + (size_t)m * (Nq + Nk + Nv) + Nq, od + (size_t)m * (Nq + Nk + Nv) + Nq + Nk, Nq, Nk,
+            Nv, K);
     }
 #else
     throw std::runtime_error("matmul_transB_fused_qkv_q8_0 requires AVX2");
@@ -1385,14 +1415,14 @@ TensorPtr matmul_transB_fused_q_gate_iq2_xxs(const TensorPtr& input, const Tenso
     if (w_q->shape()[1] != K || w_gate->shape()[1] != K)
         throw std::runtime_error("matmul_transB_fused_q_gate_iq2_xxs: K mismatch");
 
-    auto out = std::make_shared<Tensor>(DataType::FP32,
-                                        std::vector<int64_t>{M, static_cast<int64_t>(Nq + Ng)},
-                                        DeviceType::CPU);
+    auto out = std::make_shared<Tensor>(
+        DataType::FP32, std::vector<int64_t>{M, static_cast<int64_t>(Nq + Ng)}, DeviceType::CPU);
 #ifdef USE_AVX2
     PERF_SCOPE("matmul_transB/fused_q_gate_iq2_xxs");
-    cpu::gemv_iq2_xxs_fused_q_gate_avx2(
-        static_cast<const float*>(input->data()), static_cast<const uint8_t*>(w_q->data()),
-        static_cast<const uint8_t*>(w_gate->data()), static_cast<float*>(out->data()), M, K, Nq, Ng);
+    cpu::gemv_iq2_xxs_fused_q_gate_avx2(static_cast<const float*>(input->data()),
+                                        static_cast<const uint8_t*>(w_q->data()),
+                                        static_cast<const uint8_t*>(w_gate->data()),
+                                        static_cast<float*>(out->data()), M, K, Nq, Ng);
 #else
     auto q = ops::matmul_transB(input, w_q);
     auto g = ops::matmul_transB(input, w_gate);
@@ -1421,16 +1451,15 @@ TensorPtr matmul_transB_fused_kv_iq4_xs_q5_k(const TensorPtr& input, const Tenso
     if (w_k->shape()[1] != K || w_v->shape()[1] != K)
         throw std::runtime_error("matmul_transB_fused_kv_iq4_xs_q5_k: K mismatch");
 
-    auto out = std::make_shared<Tensor>(DataType::FP32,
-                                        std::vector<int64_t>{M, static_cast<int64_t>(Nk + Nv)},
-                                        DeviceType::CPU);
+    auto out = std::make_shared<Tensor>(
+        DataType::FP32, std::vector<int64_t>{M, static_cast<int64_t>(Nk + Nv)}, DeviceType::CPU);
 #ifdef USE_AVX2
     PERF_SCOPE("matmul_transB/fused_kv_iq4_xs_q5_k");
     float* od = static_cast<float*>(out->data());
-    cpu::gemv_kv_iq4_xs_q5_k_avx2(
-        static_cast<const float*>(input->data()), static_cast<const uint8_t*>(w_k->data()),
-        static_cast<const uint8_t*>(w_v->data()), od, od + static_cast<size_t>(M) * Nk, M, K, Nk,
-        Nv);
+    cpu::gemv_kv_iq4_xs_q5_k_avx2(static_cast<const float*>(input->data()),
+                                  static_cast<const uint8_t*>(w_k->data()),
+                                  static_cast<const uint8_t*>(w_v->data()), od,
+                                  od + static_cast<size_t>(M) * Nk, M, K, Nk, Nv);
 #else
     auto k = ops::matmul_transB(input, w_k);
     auto v = ops::matmul_transB(input, w_v);
@@ -1481,8 +1510,7 @@ TensorPtr matmul_transB_fused_qkv_q4_0(const TensorPtr& input, const TensorPtr& 
     if (q8 && k8 && v8) {
         for (int m = 0; m < M; ++m) {
             cpu::gemv_q4_0_fused_qkv_8x8_avx2(
-                a_data + m * K, q8, k8, v8,
-                static_cast<float*>(q_out->data()) + m * N_q,
+                a_data + m * K, q8, k8, v8, static_cast<float*>(q_out->data()) + m * N_q,
                 static_cast<float*>(k_out->data()) + m * N_k,
                 static_cast<float*>(v_out->data()) + m * N_v, K, N_q, N_k, N_v);
         }
@@ -1585,8 +1613,8 @@ TensorPtr matmul_transB_fused_ffn_down_residual_q4_0(const TensorPtr& input,
     const uint8_t* w8 = (M == 1) ? get_repacked_q4_0_8x8(weight->data(), K, N) : nullptr;
     if (w8) {
         for (int m = 0; m < M; ++m) {
-            cpu::gemv_q4_0_8x8_residual_avx2(
-                a_data + m * K, w8, r_data + m * N, o_data + m * N, K, N);
+            cpu::gemv_q4_0_8x8_residual_avx2(a_data + m * K, w8, r_data + m * N, o_data + m * N, K,
+                                             N);
         }
     } else {
         for (int m = 0; m < M; ++m) {
@@ -1600,16 +1628,20 @@ TensorPtr matmul_transB_fused_ffn_down_residual_q4_0(const TensorPtr& input,
     const float* r_data = static_cast<const float*>(residual->data());
     float* o_data = static_cast<float*>(out->data());
     for (int m = 0; m < M; ++m) {
-        cpu::gemv_q4_0_transB_neon(a_data + m * K, static_cast<const uint8_t*>(weight->data()), o_data + m * N, 1, K, N);
-        for (int n = 0; n < N; ++n) o_data[m * N + n] += r_data[m * N + n];
+        cpu::gemv_q4_0_transB_neon(a_data + m * K, static_cast<const uint8_t*>(weight->data()),
+                                   o_data + m * N, 1, K, N);
+        for (int n = 0; n < N; ++n)
+            o_data[m * N + n] += r_data[m * N + n];
     }
 #elif defined(USE_VSX)
     const float* a_data = static_cast<const float*>(input->data());
     const float* r_data = static_cast<const float*>(residual->data());
     float* o_data = static_cast<float*>(out->data());
     for (int m = 0; m < M; ++m) {
-        cpu::gemv_q4_0_transB_vsx(a_data + m * K, static_cast<const uint8_t*>(weight->data()), o_data + m * N, 1, K, N);
-        for (int n = 0; n < N; ++n) o_data[m * N + n] += r_data[m * N + n];
+        cpu::gemv_q4_0_transB_vsx(a_data + m * K, static_cast<const uint8_t*>(weight->data()),
+                                  o_data + m * N, 1, K, N);
+        for (int n = 0; n < N; ++n)
+            o_data[m * N + n] += r_data[m * N + n];
     }
 #else
     // Fallback: separate matmul + add
@@ -1646,24 +1678,28 @@ TensorPtr matmul_transB_fused_ffn_down_residual_q4_1(const TensorPtr& input,
 
     for (int m = 0; m < M; ++m) {
         cpu::gemv_q4_1_ffn_down_residual_avx2(a_data + m * K,
-                                               static_cast<const uint8_t*>(weight->data()),
-                                               r_data + m * N, o_data + m * N, K, N);
+                                              static_cast<const uint8_t*>(weight->data()),
+                                              r_data + m * N, o_data + m * N, K, N);
     }
 #elif defined(USE_NEON)
     const float* a_data = static_cast<const float*>(input->data());
     const float* r_data = static_cast<const float*>(residual->data());
     float* o_data = static_cast<float*>(out->data());
     for (int m = 0; m < M; ++m) {
-        cpu::gemv_q4_1_transB_neon(a_data + m * K, static_cast<const uint8_t*>(weight->data()), o_data + m * N, 1, K, N);
-        for (int n = 0; n < N; ++n) o_data[m * N + n] += r_data[m * N + n];
+        cpu::gemv_q4_1_transB_neon(a_data + m * K, static_cast<const uint8_t*>(weight->data()),
+                                   o_data + m * N, 1, K, N);
+        for (int n = 0; n < N; ++n)
+            o_data[m * N + n] += r_data[m * N + n];
     }
 #elif defined(USE_VSX)
     const float* a_data = static_cast<const float*>(input->data());
     const float* r_data = static_cast<const float*>(residual->data());
     float* o_data = static_cast<float*>(out->data());
     for (int m = 0; m < M; ++m) {
-        cpu::gemv_q4_1_transB_vsx(a_data + m * K, static_cast<const uint8_t*>(weight->data()), o_data + m * N, 1, K, N);
-        for (int n = 0; n < N; ++n) o_data[m * N + n] += r_data[m * N + n];
+        cpu::gemv_q4_1_transB_vsx(a_data + m * K, static_cast<const uint8_t*>(weight->data()),
+                                  o_data + m * N, 1, K, N);
+        for (int n = 0; n < N; ++n)
+            o_data[m * N + n] += r_data[m * N + n];
     }
 #else
     out = ops::matmul_transB(input, weight);
@@ -1676,17 +1712,15 @@ TensorPtr matmul_transB_fused_ffn_down_residual_q4_1(const TensorPtr& input,
 // Fused attention output projection + residual for Q4_0 decode.
 // Computes: out = attn_out @ wo + hidden_residual  (single pass)
 TensorPtr matmul_transB_fused_attn_proj_residual_q4_0(const TensorPtr& input,
-                                                       const TensorPtr& weight,
-                                                       const TensorPtr& residual) {
+                                                      const TensorPtr& weight,
+                                                      const TensorPtr& residual) {
     if (input->ndim() != 2 || weight->ndim() != 2 || residual->ndim() != 2)
-        throw std::runtime_error(
-            "matmul_transB_fused_attn_proj_residual_q4_0 expects 2D tensors");
+        throw std::runtime_error("matmul_transB_fused_attn_proj_residual_q4_0 expects 2D tensors");
     if (weight->dtype() != DataType::Q4_0)
         throw std::runtime_error(
             "matmul_transB_fused_attn_proj_residual_q4_0 requires Q4_0 weights");
     if (input->device() != DeviceType::CPU)
-        throw std::runtime_error(
-            "matmul_transB_fused_attn_proj_residual_q4_0 is CPU-only");
+        throw std::runtime_error("matmul_transB_fused_attn_proj_residual_q4_0 is CPU-only");
 
     int M = static_cast<int>(input->shape()[0]);
     int K = static_cast<int>(input->shape()[1]);
@@ -1705,8 +1739,8 @@ TensorPtr matmul_transB_fused_attn_proj_residual_q4_0(const TensorPtr& input,
     const uint8_t* w8 = (M == 1) ? get_repacked_q4_0_8x8(weight->data(), K, N) : nullptr;
     if (w8) {
         for (int m = 0; m < M; ++m) {
-            cpu::gemv_q4_0_8x8_residual_avx2(
-                a_data + m * K, w8, r_data + m * N, o_data + m * N, K, N);
+            cpu::gemv_q4_0_8x8_residual_avx2(a_data + m * K, w8, r_data + m * N, o_data + m * N, K,
+                                             N);
         }
     } else {
         for (int m = 0; m < M; ++m) {
@@ -1720,20 +1754,20 @@ TensorPtr matmul_transB_fused_attn_proj_residual_q4_0(const TensorPtr& input,
     const float* r_data = static_cast<const float*>(residual->data());
     float* o_data = static_cast<float*>(out->data());
     for (int m = 0; m < M; ++m) {
-        cpu::gemv_q4_0_transB_neon(a_data + m * K,
-                                   static_cast<const uint8_t*>(weight->data()),
+        cpu::gemv_q4_0_transB_neon(a_data + m * K, static_cast<const uint8_t*>(weight->data()),
                                    o_data + m * N, 1, K, N);
-        for (int n = 0; n < N; ++n) o_data[m * N + n] += r_data[m * N + n];
+        for (int n = 0; n < N; ++n)
+            o_data[m * N + n] += r_data[m * N + n];
     }
 #elif defined(USE_VSX)
     const float* a_data = static_cast<const float*>(input->data());
     const float* r_data = static_cast<const float*>(residual->data());
     float* o_data = static_cast<float*>(out->data());
     for (int m = 0; m < M; ++m) {
-        cpu::gemv_q4_0_transB_vsx(a_data + m * K,
-                                  static_cast<const uint8_t*>(weight->data()),
+        cpu::gemv_q4_0_transB_vsx(a_data + m * K, static_cast<const uint8_t*>(weight->data()),
                                   o_data + m * N, 1, K, N);
-        for (int n = 0; n < N; ++n) o_data[m * N + n] += r_data[m * N + n];
+        for (int n = 0; n < N; ++n)
+            o_data[m * N + n] += r_data[m * N + n];
     }
 #else
     out = ops::matmul_transB(input, weight);
@@ -1744,17 +1778,15 @@ TensorPtr matmul_transB_fused_attn_proj_residual_q4_0(const TensorPtr& input,
 }
 
 TensorPtr matmul_transB_fused_attn_proj_residual_q4_k(const TensorPtr& input,
-                                                       const TensorPtr& weight,
-                                                       const TensorPtr& residual) {
+                                                      const TensorPtr& weight,
+                                                      const TensorPtr& residual) {
     if (input->ndim() != 2 || weight->ndim() != 2 || residual->ndim() != 2)
-        throw std::runtime_error(
-            "matmul_transB_fused_attn_proj_residual_q4_k expects 2D tensors");
+        throw std::runtime_error("matmul_transB_fused_attn_proj_residual_q4_k expects 2D tensors");
     if (weight->dtype() != DataType::Q4_K)
         throw std::runtime_error(
             "matmul_transB_fused_attn_proj_residual_q4_k requires Q4_K weights");
     if (input->device() != DeviceType::CPU)
-        throw std::runtime_error(
-            "matmul_transB_fused_attn_proj_residual_q4_k is CPU-only");
+        throw std::runtime_error("matmul_transB_fused_attn_proj_residual_q4_k is CPU-only");
 
     int M = static_cast<int>(input->shape()[0]);
     int K = static_cast<int>(input->shape()[1]);
@@ -1771,8 +1803,8 @@ TensorPtr matmul_transB_fused_attn_proj_residual_q4_k(const TensorPtr& input,
 
     for (int m = 0; m < M; ++m) {
         cpu::gemv_q4_k_attn_proj_residual_avx2(a_data + m * K,
-                                                static_cast<const uint8_t*>(weight->data()),
-                                                r_data + m * N, o_data + m * N, K, N);
+                                               static_cast<const uint8_t*>(weight->data()),
+                                               r_data + m * N, o_data + m * N, K, N);
     }
 #elif defined(USE_NEON)
     PERF_SCOPE("matmul_transB/attn_proj_residual_q4_k");
@@ -1801,12 +1833,13 @@ TensorPtr matmul_transB_fused_attn_proj_residual_q4_k(const TensorPtr& input,
 }
 
 TensorPtr matmul_transB_fused_attn_proj_residual_q5_k(const TensorPtr& input,
-                                                       const TensorPtr& weight,
-                                                       const TensorPtr& residual) {
+                                                      const TensorPtr& weight,
+                                                      const TensorPtr& residual) {
     if (input->ndim() != 2 || weight->ndim() != 2 || residual->ndim() != 2)
         throw std::runtime_error("matmul_transB_fused_attn_proj_residual_q5_k expects 2D tensors");
     if (weight->dtype() != DataType::Q5_K)
-        throw std::runtime_error("matmul_transB_fused_attn_proj_residual_q5_k requires Q5_K weights");
+        throw std::runtime_error(
+            "matmul_transB_fused_attn_proj_residual_q5_k requires Q5_K weights");
     if (input->device() != DeviceType::CPU)
         throw std::runtime_error("matmul_transB_fused_attn_proj_residual_q5_k is CPU-only");
     int M = static_cast<int>(input->shape()[0]);
@@ -1823,8 +1856,8 @@ TensorPtr matmul_transB_fused_attn_proj_residual_q5_k(const TensorPtr& input,
 
     for (int m = 0; m < M; ++m) {
         cpu::gemv_q5_k_attn_proj_residual_avx2(a_data + m * K,
-                                                static_cast<const uint8_t*>(weight->data()),
-                                                r_data + m * N, o_data + m * N, K, N);
+                                               static_cast<const uint8_t*>(weight->data()),
+                                               r_data + m * N, o_data + m * N, K, N);
     }
 #elif defined(USE_NEON)
     PERF_SCOPE("matmul_transB/attn_proj_residual_q5_k");
@@ -1832,14 +1865,18 @@ TensorPtr matmul_transB_fused_attn_proj_residual_q5_k(const TensorPtr& input,
     const float* r_data = static_cast<const float*>(residual->data());
     float* o_data = static_cast<float*>(out->data());
     for (int m = 0; m < M; ++m)
-        cpu::gemv_q5_K_attn_proj_residual_neon(a_data + m * K, static_cast<const uint8_t*>(weight->data()), r_data + m * N, o_data + m * N, K, N);
+        cpu::gemv_q5_K_attn_proj_residual_neon(a_data + m * K,
+                                               static_cast<const uint8_t*>(weight->data()),
+                                               r_data + m * N, o_data + m * N, K, N);
 #elif defined(USE_VSX)
     PERF_SCOPE("matmul_transB/attn_proj_residual_q5_k_vsx");
     const float* a_data = static_cast<const float*>(input->data());
     const float* r_data = static_cast<const float*>(residual->data());
     float* o_data = static_cast<float*>(out->data());
     for (int m = 0; m < M; ++m)
-        cpu::gemv_q5_K_attn_proj_residual_vsx(a_data + m * K, static_cast<const uint8_t*>(weight->data()), r_data + m * N, o_data + m * N, K, N);
+        cpu::gemv_q5_K_attn_proj_residual_vsx(a_data + m * K,
+                                              static_cast<const uint8_t*>(weight->data()),
+                                              r_data + m * N, o_data + m * N, K, N);
 #else
     out = ops::matmul_transB(input, weight);
     out = ops::add(residual, out);
@@ -1849,17 +1886,15 @@ TensorPtr matmul_transB_fused_attn_proj_residual_q5_k(const TensorPtr& input,
 }
 
 TensorPtr matmul_transB_fused_attn_proj_residual_q6_k(const TensorPtr& input,
-                                                       const TensorPtr& weight,
-                                                       const TensorPtr& residual) {
+                                                      const TensorPtr& weight,
+                                                      const TensorPtr& residual) {
     if (input->ndim() != 2 || weight->ndim() != 2 || residual->ndim() != 2)
-        throw std::runtime_error(
-            "matmul_transB_fused_attn_proj_residual_q6_k expects 2D tensors");
+        throw std::runtime_error("matmul_transB_fused_attn_proj_residual_q6_k expects 2D tensors");
     if (weight->dtype() != DataType::Q6_K)
         throw std::runtime_error(
             "matmul_transB_fused_attn_proj_residual_q6_k requires Q6_K weights");
     if (input->device() != DeviceType::CPU)
-        throw std::runtime_error(
-            "matmul_transB_fused_attn_proj_residual_q6_k is CPU-only");
+        throw std::runtime_error("matmul_transB_fused_attn_proj_residual_q6_k is CPU-only");
 
     int M = static_cast<int>(input->shape()[0]);
     int K = static_cast<int>(input->shape()[1]);
@@ -1876,21 +1911,27 @@ TensorPtr matmul_transB_fused_attn_proj_residual_q6_k(const TensorPtr& input,
 
     for (int m = 0; m < M; ++m) {
         cpu::gemv_q6_k_attn_proj_residual_avx2(a_data + m * K,
-                                                static_cast<const uint8_t*>(weight->data()),
-                                                r_data + m * N, o_data + m * N, K, N);
+                                               static_cast<const uint8_t*>(weight->data()),
+                                               r_data + m * N, o_data + m * N, K, N);
     }
 #elif defined(USE_NEON)
     PERF_SCOPE("matmul_transB/attn_proj_residual_q6_k");
     const float* a_data = static_cast<const float*>(input->data());
     const float* r_data = static_cast<const float*>(residual->data());
     float* o_data = static_cast<float*>(out->data());
-    for (int m = 0; m < M; ++m) cpu::gemv_q6_K_attn_proj_residual_neon(a_data + m*K, static_cast<const uint8_t*>(weight->data()), r_data + m*N, o_data + m*N, K, N);
+    for (int m = 0; m < M; ++m)
+        cpu::gemv_q6_K_attn_proj_residual_neon(a_data + m * K,
+                                               static_cast<const uint8_t*>(weight->data()),
+                                               r_data + m * N, o_data + m * N, K, N);
 #elif defined(USE_VSX)
     PERF_SCOPE("matmul_transB/attn_proj_residual_q6_k_vsx");
     const float* a_data = static_cast<const float*>(input->data());
     const float* r_data = static_cast<const float*>(residual->data());
     float* o_data = static_cast<float*>(out->data());
-    for (int m = 0; m < M; ++m) cpu::gemv_q6_K_attn_proj_residual_vsx(a_data + m*K, static_cast<const uint8_t*>(weight->data()), r_data + m*N, o_data + m*N, K, N);
+    for (int m = 0; m < M; ++m)
+        cpu::gemv_q6_K_attn_proj_residual_vsx(a_data + m * K,
+                                              static_cast<const uint8_t*>(weight->data()),
+                                              r_data + m * N, o_data + m * N, K, N);
 #else
     out = ops::matmul_transB(input, weight);
     out = ops::add(residual, out);
@@ -1900,16 +1941,15 @@ TensorPtr matmul_transB_fused_attn_proj_residual_q6_k(const TensorPtr& input,
 }
 
 TensorPtr matmul_transB_fused_attn_proj_residual_q2_k(const TensorPtr& input,
-                                                       const TensorPtr& weight,
-                                                       const TensorPtr& residual) {
+                                                      const TensorPtr& weight,
+                                                      const TensorPtr& residual) {
     if (input->ndim() != 2 || weight->ndim() != 2 || residual->ndim() != 2)
         throw std::runtime_error("matmul_transB_fused_attn_proj_residual_q2_k expects 2D tensors");
     if (weight->dtype() != DataType::Q2_K)
         throw std::runtime_error(
             "matmul_transB_fused_attn_proj_residual_q2_k requires Q2_K weights");
     if (input->device() != DeviceType::CPU)
-        throw std::runtime_error(
-            "matmul_transB_fused_attn_proj_residual_q2_k is CPU-only");
+        throw std::runtime_error("matmul_transB_fused_attn_proj_residual_q2_k is CPU-only");
 
     int M = static_cast<int>(input->shape()[0]);
     int K = static_cast<int>(input->shape()[1]);
@@ -1926,19 +1966,25 @@ TensorPtr matmul_transB_fused_attn_proj_residual_q2_k(const TensorPtr& input,
 
     for (int m = 0; m < M; ++m) {
         cpu::gemv_q2_k_attn_proj_residual_avx2(a_data + m * K,
-                                                static_cast<const uint8_t*>(weight->data()),
-                                                r_data + m * N, o_data + m * N, K, N);
+                                               static_cast<const uint8_t*>(weight->data()),
+                                               r_data + m * N, o_data + m * N, K, N);
     }
 #elif defined(USE_NEON)
     const float* a_data = static_cast<const float*>(input->data());
     const float* r_data = static_cast<const float*>(residual->data());
     float* o_data = static_cast<float*>(out->data());
-    for (int m = 0; m < M; ++m) cpu::gemv_q2_K_attn_proj_residual_neon(a_data + m*K, static_cast<const uint8_t*>(weight->data()), r_data + m*N, o_data + m*N, K, N);
+    for (int m = 0; m < M; ++m)
+        cpu::gemv_q2_K_attn_proj_residual_neon(a_data + m * K,
+                                               static_cast<const uint8_t*>(weight->data()),
+                                               r_data + m * N, o_data + m * N, K, N);
 #elif defined(USE_VSX)
     const float* a_data = static_cast<const float*>(input->data());
     const float* r_data = static_cast<const float*>(residual->data());
     float* o_data = static_cast<float*>(out->data());
-    for (int m = 0; m < M; ++m) cpu::gemv_q2_K_attn_proj_residual_vsx(a_data + m*K, static_cast<const uint8_t*>(weight->data()), r_data + m*N, o_data + m*N, K, N);
+    for (int m = 0; m < M; ++m)
+        cpu::gemv_q2_K_attn_proj_residual_vsx(a_data + m * K,
+                                              static_cast<const uint8_t*>(weight->data()),
+                                              r_data + m * N, o_data + m * N, K, N);
 #else
     out = ops::matmul_transB(input, weight);
     out = ops::add(residual, out);
@@ -1948,17 +1994,15 @@ TensorPtr matmul_transB_fused_attn_proj_residual_q2_k(const TensorPtr& input,
 }
 
 TensorPtr matmul_transB_fused_attn_proj_residual_q3_k(const TensorPtr& input,
-                                                       const TensorPtr& weight,
-                                                       const TensorPtr& residual) {
+                                                      const TensorPtr& weight,
+                                                      const TensorPtr& residual) {
     if (input->ndim() != 2 || weight->ndim() != 2 || residual->ndim() != 2)
-        throw std::runtime_error(
-            "matmul_transB_fused_attn_proj_residual_q3_k expects 2D tensors");
+        throw std::runtime_error("matmul_transB_fused_attn_proj_residual_q3_k expects 2D tensors");
     if (weight->dtype() != DataType::Q3_K)
         throw std::runtime_error(
             "matmul_transB_fused_attn_proj_residual_q3_k requires Q3_K weights");
     if (input->device() != DeviceType::CPU)
-        throw std::runtime_error(
-            "matmul_transB_fused_attn_proj_residual_q3_k is CPU-only");
+        throw std::runtime_error("matmul_transB_fused_attn_proj_residual_q3_k is CPU-only");
 
     int M = static_cast<int>(input->shape()[0]);
     int K = static_cast<int>(input->shape()[1]);
@@ -1975,8 +2019,8 @@ TensorPtr matmul_transB_fused_attn_proj_residual_q3_k(const TensorPtr& input,
 
     for (int m = 0; m < M; ++m) {
         cpu::gemv_q3_k_attn_proj_residual_avx2(a_data + m * K,
-                                                static_cast<const uint8_t*>(weight->data()),
-                                                r_data + m * N, o_data + m * N, K, N);
+                                               static_cast<const uint8_t*>(weight->data()),
+                                               r_data + m * N, o_data + m * N, K, N);
     }
 #elif defined(USE_NEON)
     PERF_SCOPE("matmul_transB/attn_proj_residual_q3_k");
@@ -1984,14 +2028,18 @@ TensorPtr matmul_transB_fused_attn_proj_residual_q3_k(const TensorPtr& input,
     const float* r_data = static_cast<const float*>(residual->data());
     float* o_data = static_cast<float*>(out->data());
     for (int m = 0; m < M; ++m)
-        cpu::gemv_q3_K_attn_proj_residual_neon(a_data + m * K, static_cast<const uint8_t*>(weight->data()), r_data + m * N, o_data + m * N, K, N);
+        cpu::gemv_q3_K_attn_proj_residual_neon(a_data + m * K,
+                                               static_cast<const uint8_t*>(weight->data()),
+                                               r_data + m * N, o_data + m * N, K, N);
 #elif defined(USE_VSX)
     PERF_SCOPE("matmul_transB/attn_proj_residual_q3_k_vsx");
     const float* a_data = static_cast<const float*>(input->data());
     const float* r_data = static_cast<const float*>(residual->data());
     float* o_data = static_cast<float*>(out->data());
     for (int m = 0; m < M; ++m)
-        cpu::gemv_q3_K_attn_proj_residual_vsx(a_data + m * K, static_cast<const uint8_t*>(weight->data()), r_data + m * N, o_data + m * N, K, N);
+        cpu::gemv_q3_K_attn_proj_residual_vsx(a_data + m * K,
+                                              static_cast<const uint8_t*>(weight->data()),
+                                              r_data + m * N, o_data + m * N, K, N);
 #else
     out = ops::matmul_transB(input, weight);
     out = ops::add(residual, out);
@@ -2000,9 +2048,11 @@ TensorPtr matmul_transB_fused_attn_proj_residual_q3_k(const TensorPtr& input,
     return out;
 }
 
-TensorPtr matmul_transB_fused_attn_proj_postnorm_residual_iq3_s(
-    const TensorPtr& input, const TensorPtr& weight, const TensorPtr& residual,
-    const TensorPtr& norm_weight, float eps) {
+TensorPtr matmul_transB_fused_attn_proj_postnorm_residual_iq3_s(const TensorPtr& input,
+                                                                const TensorPtr& weight,
+                                                                const TensorPtr& residual,
+                                                                const TensorPtr& norm_weight,
+                                                                float eps) {
     if (input->ndim() != 2 || weight->ndim() != 2 || residual->ndim() != 2)
         throw std::runtime_error(
             "matmul_transB_fused_attn_proj_postnorm_residual_iq3_s expects 2D tensors");
@@ -2020,8 +2070,8 @@ TensorPtr matmul_transB_fused_attn_proj_postnorm_residual_iq3_s(
     const int M = static_cast<int>(input->shape()[0]);
     const int K = static_cast<int>(input->shape()[1]);
     const int N = static_cast<int>(weight->shape()[0]);
-    auto out = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{M, N},
-                                        DeviceType::CPU);
+    auto out =
+        std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{M, N}, DeviceType::CPU);
 
 #ifdef USE_AVX2
     PERF_SCOPE("matmul_transB/attn_proj_postnorm_residual_iq3_s");
@@ -2037,7 +2087,8 @@ TensorPtr matmul_transB_fused_attn_proj_postnorm_residual_iq3_s(
                 float* row = o_data + static_cast<size_t>(m) * N;
                 cpu::rms_norm_row_f32(row, nw, row, N, eps);
                 const float* rrow = r_data + static_cast<size_t>(m) * N;
-                for (int n = 0; n < N; ++n) row[n] += rrow[n];
+                for (int n = 0; n < N; ++n)
+                    row[n] += rrow[n];
             }
         });
     } else {
@@ -2157,80 +2208,91 @@ TensorPtr matmul_transB_fused_qkv_q4_k(const TensorPtr& input, const TensorPtr& 
 // GDN projections (qkv/gate/alpha/beta) are FP32 in GGUF; each was a separate
 // ~1ms GEMV burst with wake/barrier overhead. Shared input `a` is loaded once
 // per k-block and reused across all 4 weight rows.
-FusedQkvZAlphaBeta matmul_transB_fused_qkv_z_ab_fp32(const TensorPtr& input,
-                                                     const TensorPtr& wqkv,
-                                                     const TensorPtr& wz,
-                                                     const TensorPtr& walpha,
+FusedQkvZAlphaBeta matmul_transB_fused_qkv_z_ab_fp32(const TensorPtr& input, const TensorPtr& wqkv,
+                                                     const TensorPtr& wz, const TensorPtr& walpha,
                                                      const TensorPtr& wbeta) {
     if (input->device() != DeviceType::CPU)
         throw std::runtime_error("fp32 fused qkv_z_ab is CPU-only");
     int M = (int)input->shape()[0], K = (int)input->shape()[1];
-    int Nq=(int)wqkv->shape()[0], Nz=(int)wz->shape()[0],
-        Na=(int)walpha->shape()[0], Nb=(int)wbeta->shape()[0];
+    int Nq = (int)wqkv->shape()[0], Nz = (int)wz->shape()[0], Na = (int)walpha->shape()[0],
+        Nb = (int)wbeta->shape()[0];
     FusedQkvZAlphaBeta r;
-    r.qkv=std::make_shared<Tensor>(DataType::FP32,std::vector<int64_t>{M,Nq},DeviceType::CPU);
-    r.z=std::make_shared<Tensor>(DataType::FP32,std::vector<int64_t>{M,Nz},DeviceType::CPU);
-    r.alpha=std::make_shared<Tensor>(DataType::FP32,std::vector<int64_t>{M,Na},DeviceType::CPU);
-    r.beta=std::make_shared<Tensor>(DataType::FP32,std::vector<int64_t>{M,Nb},DeviceType::CPU);
+    r.qkv = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{M, Nq}, DeviceType::CPU);
+    r.z = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{M, Nz}, DeviceType::CPU);
+    r.alpha =
+        std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{M, Na}, DeviceType::CPU);
+    r.beta = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{M, Nb}, DeviceType::CPU);
     PERF_SCOPE("matmul_transB/fused_qkv_z_ab_fp32");
-    const float* a=static_cast<const float*>(input->data());
-    const float* ws[4]={static_cast<const float*>(wqkv->data()),static_cast<const float*>(wz->data()),
-                        static_cast<const float*>(walpha->data()),static_cast<const float*>(wbeta->data())};
-    int Ns[4]={Nq,Nz,Na,Nb};
-    float* outs[4]={static_cast<float*>(r.qkv->data()),static_cast<float*>(r.z->data()),
-                    static_cast<float*>(r.alpha->data()),static_cast<float*>(r.beta->data())};
-    int total=Nq+Nz+Na+Nb;
+    const float* a = static_cast<const float*>(input->data());
+    const float* ws[4] = {
+        static_cast<const float*>(wqkv->data()), static_cast<const float*>(wz->data()),
+        static_cast<const float*>(walpha->data()), static_cast<const float*>(wbeta->data())};
+    int Ns[4] = {Nq, Nz, Na, Nb};
+    float* outs[4] = {static_cast<float*>(r.qkv->data()), static_cast<float*>(r.z->data()),
+                      static_cast<float*>(r.alpha->data()), static_cast<float*>(r.beta->data())};
+    int total = Nq + Nz + Na + Nb;
     // One thread-pool region over all output rows, 4-row AVX2 unroll (same
     // pattern as gemv_fp32_transB_avx2): load `a` once, 4 accumulators.
 #ifdef USE_AVX2
-    cpu::parallel_for_chunks(total, 4, [&](int i0,int i1){
-        for(int idx=i0; idx<i1; idx+=4){
-            int rows = (idx+4<=total)?4:(total-idx);
+    cpu::parallel_for_chunks(total, 4, [&](int i0, int i1) {
+        for (int idx = i0; idx < i1; idx += 4) {
+            int rows = (idx + 4 <= total) ? 4 : (total - idx);
             const float* br[4];
             float* ou[4];
-            for(int j=0;j<4;++j){
-                int g=idx+j, w=0, rem=g;
-                while(w<4 && rem>=Ns[w]){rem-=Ns[w];++w;}
-                br[j]=(w<4)?ws[w]+(size_t)rem*K:nullptr;
-                ou[j]=(w<4)?outs[w]+rem:nullptr;
+            for (int j = 0; j < 4; ++j) {
+                int g = idx + j, w = 0, rem = g;
+                while (w < 4 && rem >= Ns[w]) {
+                    rem -= Ns[w];
+                    ++w;
+                }
+                br[j] = (w < 4) ? ws[w] + (size_t)rem * K : nullptr;
+                ou[j] = (w < 4) ? outs[w] + rem : nullptr;
             }
-            __m256 acc0=_mm256_setzero_ps(),acc1=_mm256_setzero_ps(),
-                   acc2=_mm256_setzero_ps(),acc3=_mm256_setzero_ps();
-            for(int k=0;k+8<=K;k+=8){
-                __m256 av=_mm256_loadu_ps(a+k);
-                acc0=_mm256_fmadd_ps(av,_mm256_loadu_ps(br[0]+k),acc0);
-                if(rows>1) acc1=_mm256_fmadd_ps(av,_mm256_loadu_ps(br[1]+k),acc1);
-                if(rows>2) acc2=_mm256_fmadd_ps(av,_mm256_loadu_ps(br[2]+k),acc2);
-                if(rows>3) acc3=_mm256_fmadd_ps(av,_mm256_loadu_ps(br[3]+k),acc3);
+            __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps(),
+                   acc2 = _mm256_setzero_ps(), acc3 = _mm256_setzero_ps();
+            for (int k = 0; k + 8 <= K; k += 8) {
+                __m256 av = _mm256_loadu_ps(a + k);
+                acc0 = _mm256_fmadd_ps(av, _mm256_loadu_ps(br[0] + k), acc0);
+                if (rows > 1)
+                    acc1 = _mm256_fmadd_ps(av, _mm256_loadu_ps(br[1] + k), acc1);
+                if (rows > 2)
+                    acc2 = _mm256_fmadd_ps(av, _mm256_loadu_ps(br[2] + k), acc2);
+                if (rows > 3)
+                    acc3 = _mm256_fmadd_ps(av, _mm256_loadu_ps(br[3] + k), acc3);
             }
-            for(int j=0;j<rows;++j){
-                __m256 acc = j==0?acc0:(j==1?acc1:(j==2?acc2:acc3));
-                float s=cpu::hsum_avx2(acc);
-                for(int k=(K/8)*8;k<K;++k) s+=a[k]*br[j][k];
-                ou[j][0]=s;
+            for (int j = 0; j < rows; ++j) {
+                __m256 acc = j == 0 ? acc0 : (j == 1 ? acc1 : (j == 2 ? acc2 : acc3));
+                float s = cpu::hsum_avx2(acc);
+                for (int k = (K / 8) * 8; k < K; ++k)
+                    s += a[k] * br[j][k];
+                ou[j][0] = s;
             }
         }
     });
 #else
-    cpu::parallel_for_chunks(total, 4, [&](int i0,int i1){
-        for(int idx=i0; idx<i1; ++idx){
-            int w=0; int rem=idx;
-            while(w<4 && rem>=Ns[w]){rem-=Ns[w];++w;}
-            if(w>=4) break;
-            const float* brow=ws[w]+(size_t)rem*K;
-            float sum=0.f;
-            for(int k=0;k<K;++k) sum+=a[k]*brow[k];
-            outs[w][rem]=sum;
+    cpu::parallel_for_chunks(total, 4, [&](int i0, int i1) {
+        for (int idx = i0; idx < i1; ++idx) {
+            int w = 0;
+            int rem = idx;
+            while (w < 4 && rem >= Ns[w]) {
+                rem -= Ns[w];
+                ++w;
+            }
+            if (w >= 4)
+                break;
+            const float* brow = ws[w] + (size_t)rem * K;
+            float sum = 0.f;
+            for (int k = 0; k < K; ++k)
+                sum += a[k] * brow[k];
+            outs[w][rem] = sum;
         }
     });
 #endif
     return r;
 }
 
-FusedQkvZAlphaBeta matmul_transB_fused_qkv_z_ab(const TensorPtr& input,
-                                                const TensorPtr& wqkv,
-                                                const TensorPtr& wz,
-                                                const TensorPtr& walpha,
+FusedQkvZAlphaBeta matmul_transB_fused_qkv_z_ab(const TensorPtr& input, const TensorPtr& wqkv,
+                                                const TensorPtr& wz, const TensorPtr& walpha,
                                                 const TensorPtr& wbeta) {
     if (input->ndim() != 2 || wqkv->ndim() != 2 || wz->ndim() != 2 || walpha->ndim() != 2 ||
         wbeta->ndim() != 2)
@@ -2259,13 +2321,13 @@ FusedQkvZAlphaBeta matmul_transB_fused_qkv_z_ab(const TensorPtr& input,
     int N_beta = static_cast<int>(wbeta->shape()[0]);
 
     FusedQkvZAlphaBeta r;
-    r.qkv = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{M, N_qkv},
-                                     DeviceType::CPU);
+    r.qkv =
+        std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{M, N_qkv}, DeviceType::CPU);
     r.z = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{M, N_z}, DeviceType::CPU);
-    r.alpha = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{M, N_alpha},
-                                       DeviceType::CPU);
-    r.beta = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{M, N_beta},
-                                      DeviceType::CPU);
+    r.alpha =
+        std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{M, N_alpha}, DeviceType::CPU);
+    r.beta =
+        std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{M, N_beta}, DeviceType::CPU);
 
 #if defined(USE_AVX2)
     PERF_SCOPE("matmul_transB/fused_qkv_z_ab");
@@ -2296,9 +2358,8 @@ FusedQkvZAlphaBeta matmul_transB_fused_qkv_z_ab(const TensorPtr& input,
 // than two plain matmul_transB calls. This variant uses the repacked 8x8
 // layout: one Q8_K activation quantization + one thread region for both
 // weight matrices, then SiLU(gate)*up.
-TensorPtr matmul_transB_fused_ffn_up_q4_k_repacked(const TensorPtr& input,
-                                                    const TensorPtr& w_gate,
-                                                    const TensorPtr& w_up) {
+TensorPtr matmul_transB_fused_ffn_up_q4_k_repacked(const TensorPtr& input, const TensorPtr& w_gate,
+                                                   const TensorPtr& w_up) {
 #ifdef USE_AVX2
     if (input->device() != DeviceType::CPU || w_gate->dtype() != DataType::Q4_K ||
         w_up->dtype() != DataType::Q4_K)
@@ -2307,10 +2368,13 @@ TensorPtr matmul_transB_fused_ffn_up_q4_k_repacked(const TensorPtr& input,
     const int N = (int)w_gate->shape()[0];
     const uint8_t* rg = get_repacked_q4_K(w_gate->data(), K, N);
     const uint8_t* ru = get_repacked_q4_K(w_up->data(), K, N);
-    if (!rg || !ru) return nullptr;
-    if (M != 1 || N % 16 != 0 || K % 256 != 0) return nullptr;
+    if (!rg || !ru)
+        return nullptr;
+    if (M != 1 || N % 16 != 0 || K % 256 != 0)
+        return nullptr;
 
-    auto gate = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{M, N}, DeviceType::CPU);
+    auto gate =
+        std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{M, N}, DeviceType::CPU);
     auto up = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{M, N}, DeviceType::CPU);
     PERF_SCOPE("matmul_transB/fused_ffn_up_q4_k_repacked");
     cpu::gemv_q4_K_8x8_q8_K_avx2_dual(static_cast<const float*>(input->data()), rg, ru,
@@ -2330,15 +2394,19 @@ TensorPtr matmul_transB_fused_ffn_up_q4_k_repacked(const TensorPtr& input,
 TensorPtr matmul_transB_prepacked_q4_k(const TensorPtr& input, const uint8_t* w_repacked, int K,
                                        int N) {
 #ifdef USE_AVX2
-    if (!w_repacked || input->shape()[0] != 1) return nullptr;
-    auto out = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, N},
-                                        DeviceType::CPU);
+    if (!w_repacked || input->shape()[0] != 1)
+        return nullptr;
+    auto out =
+        std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, N}, DeviceType::CPU);
     PERF_SCOPE("matmul_transB/q4_k_gemm_8x8_repacked");
     cpu::gemv_q4_K_8x8_q8_K_avx2(static_cast<const float*>(input->data()), w_repacked,
                                  static_cast<float*>(out->data()), K, N);
     return out;
 #else
-    (void)input; (void)w_repacked; (void)K; (void)N;
+    (void)input;
+    (void)w_repacked;
+    (void)K;
+    (void)N;
     return nullptr;
 #endif
 }
@@ -2346,15 +2414,19 @@ TensorPtr matmul_transB_prepacked_q4_k(const TensorPtr& input, const uint8_t* w_
 TensorPtr matmul_transB_prepacked_q6_k(const TensorPtr& input, const uint8_t* w_repacked, int K,
                                        int N) {
 #ifdef USE_AVX2
-    if (!w_repacked || input->shape()[0] != 1) return nullptr;
-    auto out = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, N},
-                                        DeviceType::CPU);
+    if (!w_repacked || input->shape()[0] != 1)
+        return nullptr;
+    auto out =
+        std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, N}, DeviceType::CPU);
     PERF_SCOPE("matmul_transB/q6_k_gemm_8x8_repacked");
     cpu::gemv_q6_K_8x8_q8_K_avx2(static_cast<const float*>(input->data()), w_repacked,
                                  static_cast<float*>(out->data()), K, N);
     return out;
 #else
-    (void)input; (void)w_repacked; (void)K; (void)N;
+    (void)input;
+    (void)w_repacked;
+    (void)K;
+    (void)N;
     return nullptr;
 #endif
 }
@@ -2390,8 +2462,9 @@ TensorPtr matmul_transB_fused_ffn_up_q4_k(const TensorPtr& input, const TensorPt
     const float* a_data = static_cast<const float*>(input->data());
     float* o_data = static_cast<float*>(out->data());
     for (int m = 0; m < M; ++m) {
-        cpu::gemv_q4_K_fused_ffn_up_neon(a_data + m * K, static_cast<const uint8_t*>(w_gate->data()),
-                                         static_cast<const uint8_t*>(w_up->data()), o_data + m * N, K, N);
+        cpu::gemv_q4_K_fused_ffn_up_neon(
+            a_data + m * K, static_cast<const uint8_t*>(w_gate->data()),
+            static_cast<const uint8_t*>(w_up->data()), o_data + m * N, K, N);
     }
 #elif defined(USE_VSX)
     PERF_SCOPE("matmul_transB/fused_ffn_up_q4_k_vsx");
@@ -2399,7 +2472,8 @@ TensorPtr matmul_transB_fused_ffn_up_q4_k(const TensorPtr& input, const TensorPt
     float* o_data = static_cast<float*>(out->data());
     for (int m = 0; m < M; ++m)
         cpu::gemv_q4_K_fused_ffn_up_vsx(a_data + m * K, static_cast<const uint8_t*>(w_gate->data()),
-                                        static_cast<const uint8_t*>(w_up->data()), o_data + m * N, K, N);
+                                        static_cast<const uint8_t*>(w_up->data()), o_data + m * N,
+                                        K, N);
 #else
     auto gate = ops::matmul_transB(input, w_gate);
     auto up = ops::matmul_transB(input, w_up);
@@ -2410,7 +2484,7 @@ TensorPtr matmul_transB_fused_ffn_up_q4_k(const TensorPtr& input, const TensorPt
 }
 
 TensorPtr matmul_transB_fused_ffn_up_iq2_s(const TensorPtr& input, const TensorPtr& w_gate,
-                                          const TensorPtr& w_up) {
+                                           const TensorPtr& w_up) {
     if (input->ndim() != 2 || w_gate->ndim() != 2 || w_up->ndim() != 2)
         throw std::runtime_error("matmul_transB_fused_ffn_up_iq2_s expects 2D tensors");
     if (w_gate->dtype() != DataType::IQ2_S || w_up->dtype() != DataType::IQ2_S)
@@ -2544,7 +2618,7 @@ TensorPtr matmul_transB_fused_ffn_up_iq4_xs(const TensorPtr& input, const Tensor
 }
 
 TensorPtr matmul_transB_fused_ffn_up_q3_k(const TensorPtr& input, const TensorPtr& w_gate,
-                                         const TensorPtr& w_up) {
+                                          const TensorPtr& w_up) {
     if (input->ndim() != 2 || w_gate->ndim() != 2 || w_up->ndim() != 2)
         throw std::runtime_error("matmul_transB_fused_ffn_up_q3_k expects 2D tensors");
     if (w_gate->dtype() != DataType::Q3_K || w_up->dtype() != DataType::Q3_K)
@@ -2585,7 +2659,8 @@ TensorPtr matmul_transB_fused_ffn_up_q3_k(const TensorPtr& input, const TensorPt
     float* o_data = static_cast<float*>(out->data());
     for (int m = 0; m < M; ++m)
         cpu::gemv_q3_K_fused_ffn_up_vsx(a_data + m * K, static_cast<const uint8_t*>(w_gate->data()),
-                                        static_cast<const uint8_t*>(w_up->data()), o_data + m * N, K, N);
+                                        static_cast<const uint8_t*>(w_up->data()), o_data + m * N,
+                                        K, N);
 #else
     auto gate = ops::matmul_transB(input, w_gate);
     auto up = ops::matmul_transB(input, w_up);
@@ -2596,7 +2671,7 @@ TensorPtr matmul_transB_fused_ffn_up_q3_k(const TensorPtr& input, const TensorPt
 }
 
 TensorPtr matmul_transB_fused_qk_q3_k(const TensorPtr& input, const TensorPtr& wq,
-                                       const TensorPtr& wk) {
+                                      const TensorPtr& wk) {
     if (input->ndim() != 2 || wq->ndim() != 2 || wk->ndim() != 2)
         throw std::runtime_error("matmul_transB_fused_qk_q3_k expects 2D tensors");
     if (wq->dtype() != DataType::Q3_K || wk->dtype() != DataType::Q3_K)
@@ -2618,11 +2693,10 @@ TensorPtr matmul_transB_fused_qk_q3_k(const TensorPtr& input, const TensorPtr& w
     PERF_SCOPE("matmul_transB/fused_qk_q3_k");
     const float* a_data = static_cast<const float*>(input->data());
     for (int m = 0; m < M; ++m) {
-        cpu::gemv_q3_k_fused_qk_avx2(
-            a_data + m * K, static_cast<const uint8_t*>(wq->data()),
-            static_cast<const uint8_t*>(wk->data()),
-            static_cast<float*>(q_out->data()) + m * N_q,
-            static_cast<float*>(k_out->data()) + m * N_k, K, N_q, N_k);
+        cpu::gemv_q3_k_fused_qk_avx2(a_data + m * K, static_cast<const uint8_t*>(wq->data()),
+                                     static_cast<const uint8_t*>(wk->data()),
+                                     static_cast<float*>(q_out->data()) + m * N_q,
+                                     static_cast<float*>(k_out->data()) + m * N_k, K, N_q, N_k);
     }
 #elif defined(USE_NEON)
     q_out = ops::matmul_transB(input, wq);
@@ -2722,12 +2796,13 @@ TensorPtr matmul_transB_fused_qkv_q3_k(const TensorPtr& input, const TensorPtr& 
 }
 
 TensorPtr matmul_transB_fused_qkv_q3_k_q4_k(const TensorPtr& input, const TensorPtr& wq,
-                                             const TensorPtr& wk, const TensorPtr& wv) {
+                                            const TensorPtr& wk, const TensorPtr& wv) {
     if (input->ndim() != 2 || wq->ndim() != 2 || wk->ndim() != 2 || wv->ndim() != 2)
         throw std::runtime_error("matmul_transB_fused_qkv_q3_k_q4_k expects 2D tensors");
     if (wq->dtype() != DataType::Q3_K || wk->dtype() != DataType::Q3_K ||
         wv->dtype() != DataType::Q4_K)
-        throw std::runtime_error("matmul_transB_fused_qkv_q3_k_q4_k requires Q3_K (Q,K) + Q4_K (V)");
+        throw std::runtime_error(
+            "matmul_transB_fused_qkv_q3_k_q4_k requires Q3_K (Q,K) + Q4_K (V)");
     if (input->device() != DeviceType::CPU)
         throw std::runtime_error("matmul_transB_fused_qkv_q3_k_q4_k is CPU-only");
 
@@ -2793,14 +2868,16 @@ TensorPtr matmul_transB_fused_ffn_down_residual_q6_k(const TensorPtr& input,
     if (input->ndim() != 2 || weight->ndim() != 2 || residual->ndim() != 2)
         throw std::runtime_error("matmul_transB_fused_ffn_down_residual_q6_k expects 2D tensors");
     if (weight->dtype() != DataType::Q6_K)
-        throw std::runtime_error("matmul_transB_fused_ffn_down_residual_q6_k requires Q6_K weights");
+        throw std::runtime_error(
+            "matmul_transB_fused_ffn_down_residual_q6_k requires Q6_K weights");
     if (input->device() != DeviceType::CPU)
         throw std::runtime_error("matmul_transB_fused_ffn_down_residual_q6_k is CPU-only");
 
     int M = static_cast<int>(input->shape()[0]);
     int K = static_cast<int>(input->shape()[1]);
     int N = static_cast<int>(weight->shape()[0]);
-    auto out = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{M, N}, DeviceType::CPU);
+    auto out =
+        std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{M, N}, DeviceType::CPU);
 
 #ifdef USE_AVX2
     PERF_SCOPE("matmul_transB/ffn_down_residual_q6_k");
@@ -2808,28 +2885,33 @@ TensorPtr matmul_transB_fused_ffn_down_residual_q6_k(const TensorPtr& input,
     const float* r_data = static_cast<const float*>(residual->data());
     float* o_data = static_cast<float*>(out->data());
     for (int m = 0; m < M; ++m)
-        cpu::gemv_q6_k_ffn_down_residual_avx2(a_data + m * K, static_cast<const uint8_t*>(weight->data()), r_data + m * N, o_data + m * N, K, N);
+        cpu::gemv_q6_k_ffn_down_residual_avx2(a_data + m * K,
+                                              static_cast<const uint8_t*>(weight->data()),
+                                              r_data + m * N, o_data + m * N, K, N);
 #elif defined(USE_NEON)
     PERF_SCOPE("matmul_transB/ffn_down_residual_q6_k");
     const float* a_data = static_cast<const float*>(input->data());
     const float* r_data = static_cast<const float*>(residual->data());
     float* o_data = static_cast<float*>(out->data());
     for (int m = 0; m < M; ++m)
-        cpu::gemv_q6_K_ffn_down_residual_neon(a_data + m * K, static_cast<const uint8_t*>(weight->data()), r_data + m * N, o_data + m * N, K, N);
+        cpu::gemv_q6_K_ffn_down_residual_neon(a_data + m * K,
+                                              static_cast<const uint8_t*>(weight->data()),
+                                              r_data + m * N, o_data + m * N, K, N);
 #elif defined(USE_VSX)
     PERF_SCOPE("matmul_transB/ffn_down_residual_q6_k_vsx");
     const float* a_data = static_cast<const float*>(input->data());
     const float* r_data = static_cast<const float*>(residual->data());
     float* o_data = static_cast<float*>(out->data());
     for (int m = 0; m < M; ++m)
-        cpu::gemv_q6_K_ffn_down_residual_vsx(a_data + m * K, static_cast<const uint8_t*>(weight->data()), r_data + m * N, o_data + m * N, K, N);
+        cpu::gemv_q6_K_ffn_down_residual_vsx(a_data + m * K,
+                                             static_cast<const uint8_t*>(weight->data()),
+                                             r_data + m * N, o_data + m * N, K, N);
 #else
     out = ops::matmul_transB(input, weight);
     out = ops::add(residual, out);
 #endif
     return out;
 }
-
 
 TensorPtr matmul_transB_fused_ffn_down_residual_q4_k(const TensorPtr& input,
                                                      const TensorPtr& weight,
@@ -2857,8 +2939,8 @@ TensorPtr matmul_transB_fused_ffn_down_residual_q4_k(const TensorPtr& input,
 
     for (int m = 0; m < M; ++m) {
         cpu::gemv_q4_k_ffn_down_residual_avx2(a_data + m * K,
-                                               static_cast<const uint8_t*>(weight->data()),
-                                               r_data + m * N, o_data + m * N, K, N);
+                                              static_cast<const uint8_t*>(weight->data()),
+                                              r_data + m * N, o_data + m * N, K, N);
     }
 #elif defined(USE_NEON)
     PERF_SCOPE("matmul_transB/ffn_down_residual_q4_k");
@@ -2866,14 +2948,18 @@ TensorPtr matmul_transB_fused_ffn_down_residual_q4_k(const TensorPtr& input,
     const float* r_data = static_cast<const float*>(residual->data());
     float* o_data = static_cast<float*>(out->data());
     for (int m = 0; m < M; ++m)
-        cpu::gemv_q4_K_ffn_down_residual_neon(a_data + m * K, static_cast<const uint8_t*>(weight->data()), r_data + m * N, o_data + m * N, K, N);
+        cpu::gemv_q4_K_ffn_down_residual_neon(a_data + m * K,
+                                              static_cast<const uint8_t*>(weight->data()),
+                                              r_data + m * N, o_data + m * N, K, N);
 #elif defined(USE_VSX)
     PERF_SCOPE("matmul_transB/ffn_down_residual_q4_k_vsx");
     const float* a_data = static_cast<const float*>(input->data());
     const float* r_data = static_cast<const float*>(residual->data());
     float* o_data = static_cast<float*>(out->data());
     for (int m = 0; m < M; ++m)
-        cpu::gemv_q4_K_ffn_down_residual_vsx(a_data + m * K, static_cast<const uint8_t*>(weight->data()), r_data + m * N, o_data + m * N, K, N);
+        cpu::gemv_q4_K_ffn_down_residual_vsx(a_data + m * K,
+                                             static_cast<const uint8_t*>(weight->data()),
+                                             r_data + m * N, o_data + m * N, K, N);
 #else
     out = ops::matmul_transB(input, weight);
     out = ops::add(residual, out);
@@ -2945,8 +3031,8 @@ TensorPtr matmul_transB_fused_ffn_down_residual_q5_k(const TensorPtr& input,
 
     for (int m = 0; m < M; ++m) {
         cpu::gemv_q5_k_ffn_down_residual_avx2(a_data + m * K,
-                                               static_cast<const uint8_t*>(weight->data()),
-                                               r_data + m * N, o_data + m * N, K, N);
+                                              static_cast<const uint8_t*>(weight->data()),
+                                              r_data + m * N, o_data + m * N, K, N);
     }
 #elif defined(USE_NEON)
     PERF_SCOPE("matmul_transB/ffn_down_residual_q5_k");
@@ -2954,14 +3040,18 @@ TensorPtr matmul_transB_fused_ffn_down_residual_q5_k(const TensorPtr& input,
     const float* r_data = static_cast<const float*>(residual->data());
     float* o_data = static_cast<float*>(out->data());
     for (int m = 0; m < M; ++m)
-        cpu::gemv_q5_K_ffn_down_residual_neon(a_data + m * K, static_cast<const uint8_t*>(weight->data()), r_data + m * N, o_data + m * N, K, N);
+        cpu::gemv_q5_K_ffn_down_residual_neon(a_data + m * K,
+                                              static_cast<const uint8_t*>(weight->data()),
+                                              r_data + m * N, o_data + m * N, K, N);
 #elif defined(USE_VSX)
     PERF_SCOPE("matmul_transB/ffn_down_residual_q5_k_vsx");
     const float* a_data = static_cast<const float*>(input->data());
     const float* r_data = static_cast<const float*>(residual->data());
     float* o_data = static_cast<float*>(out->data());
     for (int m = 0; m < M; ++m)
-        cpu::gemv_q5_K_ffn_down_residual_vsx(a_data + m * K, static_cast<const uint8_t*>(weight->data()), r_data + m * N, o_data + m * N, K, N);
+        cpu::gemv_q5_K_ffn_down_residual_vsx(a_data + m * K,
+                                             static_cast<const uint8_t*>(weight->data()),
+                                             r_data + m * N, o_data + m * N, K, N);
 #else
     out = ops::matmul_transB(input, weight);
     out = ops::add(residual, out);
@@ -2996,8 +3086,8 @@ TensorPtr matmul_transB_fused_ffn_down_residual_q2_k(const TensorPtr& input,
 
     for (int m = 0; m < M; ++m) {
         cpu::gemv_q2_k_ffn_down_residual_avx2(a_data + m * K,
-                                               static_cast<const uint8_t*>(weight->data()),
-                                               r_data + m * N, o_data + m * N, K, N);
+                                              static_cast<const uint8_t*>(weight->data()),
+                                              r_data + m * N, o_data + m * N, K, N);
     }
 #elif defined(USE_NEON)
     PERF_SCOPE("matmul_transB/ffn_down_residual_q2_k");
@@ -3005,14 +3095,18 @@ TensorPtr matmul_transB_fused_ffn_down_residual_q2_k(const TensorPtr& input,
     const float* r_data = static_cast<const float*>(residual->data());
     float* o_data = static_cast<float*>(out->data());
     for (int m = 0; m < M; ++m)
-        cpu::gemv_q2_K_ffn_down_residual_neon(a_data + m * K, static_cast<const uint8_t*>(weight->data()), r_data + m * N, o_data + m * N, K, N);
+        cpu::gemv_q2_K_ffn_down_residual_neon(a_data + m * K,
+                                              static_cast<const uint8_t*>(weight->data()),
+                                              r_data + m * N, o_data + m * N, K, N);
 #elif defined(USE_VSX)
     PERF_SCOPE("matmul_transB/ffn_down_residual_q2_k_vsx");
     const float* a_data = static_cast<const float*>(input->data());
     const float* r_data = static_cast<const float*>(residual->data());
     float* o_data = static_cast<float*>(out->data());
     for (int m = 0; m < M; ++m)
-        cpu::gemv_q2_K_ffn_down_residual_vsx(a_data + m * K, static_cast<const uint8_t*>(weight->data()), r_data + m * N, o_data + m * N, K, N);
+        cpu::gemv_q2_K_ffn_down_residual_vsx(a_data + m * K,
+                                             static_cast<const uint8_t*>(weight->data()),
+                                             r_data + m * N, o_data + m * N, K, N);
 #else
     out = ops::matmul_transB(input, weight);
     out = ops::add(residual, out);
@@ -3047,8 +3141,8 @@ TensorPtr matmul_transB_fused_ffn_down_residual_q3_k(const TensorPtr& input,
 
     for (int m = 0; m < M; ++m) {
         cpu::gemv_q3_k_ffn_down_residual_avx2(a_data + m * K,
-                                               static_cast<const uint8_t*>(weight->data()),
-                                               r_data + m * N, o_data + m * N, K, N);
+                                              static_cast<const uint8_t*>(weight->data()),
+                                              r_data + m * N, o_data + m * N, K, N);
     }
 #elif defined(USE_NEON)
     PERF_SCOPE("matmul_transB/ffn_down_residual_q3_k");
@@ -3056,14 +3150,18 @@ TensorPtr matmul_transB_fused_ffn_down_residual_q3_k(const TensorPtr& input,
     const float* r_data = static_cast<const float*>(residual->data());
     float* o_data = static_cast<float*>(out->data());
     for (int m = 0; m < M; ++m)
-        cpu::gemv_q3_K_ffn_down_residual_neon(a_data + m * K, static_cast<const uint8_t*>(weight->data()), r_data + m * N, o_data + m * N, K, N);
+        cpu::gemv_q3_K_ffn_down_residual_neon(a_data + m * K,
+                                              static_cast<const uint8_t*>(weight->data()),
+                                              r_data + m * N, o_data + m * N, K, N);
 #elif defined(USE_VSX)
     PERF_SCOPE("matmul_transB/ffn_down_residual_q3_k_vsx");
     const float* a_data = static_cast<const float*>(input->data());
     const float* r_data = static_cast<const float*>(residual->data());
     float* o_data = static_cast<float*>(out->data());
     for (int m = 0; m < M; ++m)
-        cpu::gemv_q3_K_ffn_down_residual_vsx(a_data + m * K, static_cast<const uint8_t*>(weight->data()), r_data + m * N, o_data + m * N, K, N);
+        cpu::gemv_q3_K_ffn_down_residual_vsx(a_data + m * K,
+                                             static_cast<const uint8_t*>(weight->data()),
+                                             r_data + m * N, o_data + m * N, K, N);
 #else
     out = ops::matmul_transB(input, weight);
     out = ops::add(residual, out);
@@ -3087,16 +3185,16 @@ TensorPtr matmul_transB_fused_ffn_down_residual_iq3_xxs(const TensorPtr& input,
     const int M = static_cast<int>(input->shape()[0]);
     const int K = static_cast<int>(input->shape()[1]);
     const int N = static_cast<int>(weight->shape()[0]);
-    auto out = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{M, N},
-                                        DeviceType::CPU);
+    auto out =
+        std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{M, N}, DeviceType::CPU);
 
 #ifdef USE_AVX2
     PERF_SCOPE("matmul_transB/ffn_down_residual_iq3_xxs");
     const float* a_data = static_cast<const float*>(input->data());
     const float* r_data = static_cast<const float*>(residual->data());
     float* o_data = static_cast<float*>(out->data());
-    gemv_iq3_xxs_q8k_transB_avx2(a_data, static_cast<const uint8_t*>(weight->data()),
-                                 o_data, M, K, N);
+    gemv_iq3_xxs_q8k_transB_avx2(a_data, static_cast<const uint8_t*>(weight->data()), o_data, M, K,
+                                 N);
     for (size_t i = 0; i < static_cast<size_t>(M) * N; ++i)
         o_data[i] += r_data[i];
 #else
@@ -3106,9 +3204,11 @@ TensorPtr matmul_transB_fused_ffn_down_residual_iq3_xxs(const TensorPtr& input,
     return out;
 }
 
-TensorPtr matmul_transB_fused_ffn_down_postnorm_residual_iq3_xxs(
-    const TensorPtr& input, const TensorPtr& weight, const TensorPtr& residual,
-    const TensorPtr& norm_weight, float eps) {
+TensorPtr matmul_transB_fused_ffn_down_postnorm_residual_iq3_xxs(const TensorPtr& input,
+                                                                 const TensorPtr& weight,
+                                                                 const TensorPtr& residual,
+                                                                 const TensorPtr& norm_weight,
+                                                                 float eps) {
     if (input->ndim() != 2 || weight->ndim() != 2 || residual->ndim() != 2)
         throw std::runtime_error(
             "matmul_transB_fused_ffn_down_postnorm_residual_iq3_xxs expects 2D tensors");
@@ -3126,16 +3226,16 @@ TensorPtr matmul_transB_fused_ffn_down_postnorm_residual_iq3_xxs(
     const int M = static_cast<int>(input->shape()[0]);
     const int K = static_cast<int>(input->shape()[1]);
     const int N = static_cast<int>(weight->shape()[0]);
-    auto out = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{M, N},
-                                        DeviceType::CPU);
+    auto out =
+        std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{M, N}, DeviceType::CPU);
 
 #ifdef USE_AVX2
     PERF_SCOPE("matmul_transB/ffn_down_postnorm_residual_iq3_xxs");
     const float* a_data = static_cast<const float*>(input->data());
     const float* r_data = static_cast<const float*>(residual->data());
     float* o_data = static_cast<float*>(out->data());
-    gemv_iq3_xxs_q8k_transB_avx2(a_data, static_cast<const uint8_t*>(weight->data()),
-                                 o_data, M, K, N);
+    gemv_iq3_xxs_q8k_transB_avx2(a_data, static_cast<const uint8_t*>(weight->data()), o_data, M, K,
+                                 N);
     const float* nw = norm_weight ? static_cast<const float*>(norm_weight->data()) : nullptr;
     // Sandwich-norm order: rms_norm(raw_down) + residual, not down + residual.
     if (std::getenv("FORGE_FUSED_NORM_SCALAR") || M != 1) {
@@ -3144,7 +3244,8 @@ TensorPtr matmul_transB_fused_ffn_down_postnorm_residual_iq3_xxs(
                 float* row = o_data + static_cast<size_t>(m) * N;
                 cpu::rms_norm_row_f32(row, nw, row, N, eps);
                 const float* rrow = r_data + static_cast<size_t>(m) * N;
-                for (int n = 0; n < N; ++n) row[n] += rrow[n];
+                for (int n = 0; n < N; ++n)
+                    row[n] += rrow[n];
             }
         });
     } else {
@@ -3193,13 +3294,13 @@ TensorPtr matmul_transB_fused_ffn_up_q4_0(const TensorPtr& input, const TensorPt
 
     if (gate_8x8 && up_8x8) {
         for (int m = 0; m < M; ++m) {
-            cpu::gemv_q4_0_fused_ffn_up_8x8_avx2(
-                a_data + m * K, gate_8x8, up_8x8, o_data + m * N, K, N);
+            cpu::gemv_q4_0_fused_ffn_up_8x8_avx2(a_data + m * K, gate_8x8, up_8x8, o_data + m * N,
+                                                 K, N);
         }
     } else if (repacked_gate && repacked_up) {
         for (int m = 0; m < M; ++m) {
-            cpu::gemv_q4_0_fused_ffn_up_repacked_avx2(
-                a_data + m * K, repacked_gate, repacked_up, o_data + m * N, K, N);
+            cpu::gemv_q4_0_fused_ffn_up_repacked_avx2(a_data + m * K, repacked_gate, repacked_up,
+                                                      o_data + m * N, K, N);
         }
     } else {
         for (int m = 0; m < M; ++m) {
@@ -3228,7 +3329,7 @@ TensorPtr matmul_transB_fused_ffn_up_q4_0(const TensorPtr& input, const TensorPt
 }
 
 TensorPtr matmul_transB_fused_ffn_up_iq3_s(const TensorPtr& input, const TensorPtr& w_gate,
-                                          const TensorPtr& w_up) {
+                                           const TensorPtr& w_up) {
     if (input->ndim() != 2 || w_gate->ndim() != 2 || w_up->ndim() != 2)
         throw std::runtime_error("matmul_transB_fused_ffn_up_iq3_s expects 2D tensors");
     if (w_gate->dtype() != DataType::IQ3_S || w_up->dtype() != DataType::IQ3_S)
@@ -3263,7 +3364,7 @@ TensorPtr matmul_transB_fused_ffn_up_iq3_s(const TensorPtr& input, const TensorP
 }
 
 TensorPtr matmul_transB_fused_ffn_up_q5_k(const TensorPtr& input, const TensorPtr& w_gate,
-                                         const TensorPtr& w_up) {
+                                          const TensorPtr& w_up) {
     if (input->ndim() != 2 || w_gate->ndim() != 2 || w_up->ndim() != 2)
         throw std::runtime_error("matmul_transB_fused_ffn_up_q5_k expects 2D tensors");
     if (w_gate->dtype() != DataType::Q5_K || w_up->dtype() != DataType::Q5_K)
@@ -3284,22 +3385,26 @@ TensorPtr matmul_transB_fused_ffn_up_q5_k(const TensorPtr& input, const TensorPt
     float* o_data = static_cast<float*>(out->data());
 
     for (int m = 0; m < M; ++m) {
-        gemv_q5_k_fused_ffn_up_avx2(
-            a_data + m * K, static_cast<const uint8_t*>(w_gate->data()),
-            static_cast<const uint8_t*>(w_up->data()), o_data + m * N, K, N);
+        gemv_q5_k_fused_ffn_up_avx2(a_data + m * K, static_cast<const uint8_t*>(w_gate->data()),
+                                    static_cast<const uint8_t*>(w_up->data()), o_data + m * N, K,
+                                    N);
     }
 #elif defined(USE_NEON)
     PERF_SCOPE("matmul_transB/fused_ffn_up_q5_k");
     const float* a_data = static_cast<const float*>(input->data());
     float* o_data = static_cast<float*>(out->data());
     for (int m = 0; m < M; ++m)
-        cpu::gemv_q5_K_fused_ffn_up_neon(a_data + m * K, static_cast<const uint8_t*>(w_gate->data()), static_cast<const uint8_t*>(w_up->data()), o_data + m * N, K, N);
+        cpu::gemv_q5_K_fused_ffn_up_neon(
+            a_data + m * K, static_cast<const uint8_t*>(w_gate->data()),
+            static_cast<const uint8_t*>(w_up->data()), o_data + m * N, K, N);
 #elif defined(USE_VSX)
     PERF_SCOPE("matmul_transB/fused_ffn_up_q5_k_vsx");
     const float* a_data = static_cast<const float*>(input->data());
     float* o_data = static_cast<float*>(out->data());
     for (int m = 0; m < M; ++m)
-        cpu::gemv_q5_K_fused_ffn_up_vsx(a_data + m * K, static_cast<const uint8_t*>(w_gate->data()), static_cast<const uint8_t*>(w_up->data()), o_data + m * N, K, N);
+        cpu::gemv_q5_K_fused_ffn_up_vsx(a_data + m * K, static_cast<const uint8_t*>(w_gate->data()),
+                                        static_cast<const uint8_t*>(w_up->data()), o_data + m * N,
+                                        K, N);
 #else
     auto gate = ops::matmul_transB(input, w_gate);
     auto up = ops::matmul_transB(input, w_up);
@@ -3310,7 +3415,7 @@ TensorPtr matmul_transB_fused_ffn_up_q5_k(const TensorPtr& input, const TensorPt
 }
 
 TensorPtr matmul_transB_fused_ffn_up_q2_k(const TensorPtr& input, const TensorPtr& w_gate,
-                                           const TensorPtr& w_up) {
+                                          const TensorPtr& w_up) {
     if (input->ndim() != 2 || w_gate->ndim() != 2 || w_up->ndim() != 2)
         throw std::runtime_error("matmul_transB_fused_ffn_up_q2_k expects 2D tensors");
     if (w_gate->dtype() != DataType::Q2_K || w_up->dtype() != DataType::Q2_K)
@@ -3331,22 +3436,26 @@ TensorPtr matmul_transB_fused_ffn_up_q2_k(const TensorPtr& input, const TensorPt
     float* o_data = static_cast<float*>(out->data());
 
     for (int m = 0; m < M; ++m) {
-        gemv_q2_k_fused_ffn_up_avx2(
-            a_data + m * K, static_cast<const uint8_t*>(w_gate->data()),
-            static_cast<const uint8_t*>(w_up->data()), o_data + m * N, K, N);
+        gemv_q2_k_fused_ffn_up_avx2(a_data + m * K, static_cast<const uint8_t*>(w_gate->data()),
+                                    static_cast<const uint8_t*>(w_up->data()), o_data + m * N, K,
+                                    N);
     }
 #elif defined(USE_NEON)
     PERF_SCOPE("matmul_transB/fused_ffn_up_q2_k");
     const float* a_data = static_cast<const float*>(input->data());
     float* o_data = static_cast<float*>(out->data());
     for (int m = 0; m < M; ++m)
-        cpu::gemv_q2_K_fused_ffn_up_neon(a_data + m * K, static_cast<const uint8_t*>(w_gate->data()), static_cast<const uint8_t*>(w_up->data()), o_data + m * N, K, N);
+        cpu::gemv_q2_K_fused_ffn_up_neon(
+            a_data + m * K, static_cast<const uint8_t*>(w_gate->data()),
+            static_cast<const uint8_t*>(w_up->data()), o_data + m * N, K, N);
 #elif defined(USE_VSX)
     PERF_SCOPE("matmul_transB/fused_ffn_up_q2_k_vsx");
     const float* a_data = static_cast<const float*>(input->data());
     float* o_data = static_cast<float*>(out->data());
     for (int m = 0; m < M; ++m)
-        cpu::gemv_q2_K_fused_ffn_up_vsx(a_data + m * K, static_cast<const uint8_t*>(w_gate->data()), static_cast<const uint8_t*>(w_up->data()), o_data + m * N, K, N);
+        cpu::gemv_q2_K_fused_ffn_up_vsx(a_data + m * K, static_cast<const uint8_t*>(w_gate->data()),
+                                        static_cast<const uint8_t*>(w_up->data()), o_data + m * N,
+                                        K, N);
 #else
     auto gate = ops::matmul_transB(input, w_gate);
     auto up = ops::matmul_transB(input, w_up);
@@ -3391,12 +3500,22 @@ TensorPtr matmul_transB_fused_qkv_q5_k(const TensorPtr& input, const TensorPtr& 
     PERF_SCOPE("matmul_transB/fused_qkv_q5_k");
     const float* a_data = static_cast<const float*>(input->data());
     for (int m = 0; m < M; ++m)
-        cpu::gemv_q5_K_fused_qkv_neon(a_data + m * K, static_cast<const uint8_t*>(wq->data()), static_cast<const uint8_t*>(wk->data()), static_cast<const uint8_t*>(wv->data()), static_cast<float*>(q_out->data()) + m * N_q, static_cast<float*>(k_out->data()) + m * N_k, static_cast<float*>(v_out->data()) + m * N_v, K, N_q, N_k, N_v);
+        cpu::gemv_q5_K_fused_qkv_neon(
+            a_data + m * K, static_cast<const uint8_t*>(wq->data()),
+            static_cast<const uint8_t*>(wk->data()), static_cast<const uint8_t*>(wv->data()),
+            static_cast<float*>(q_out->data()) + m * N_q,
+            static_cast<float*>(k_out->data()) + m * N_k,
+            static_cast<float*>(v_out->data()) + m * N_v, K, N_q, N_k, N_v);
 #elif defined(USE_VSX)
     PERF_SCOPE("matmul_transB/fused_qkv_q5_k_vsx");
     const float* a_data = static_cast<const float*>(input->data());
     for (int m = 0; m < M; ++m)
-        cpu::gemv_q5_K_fused_qkv_vsx(a_data + m * K, static_cast<const uint8_t*>(wq->data()), static_cast<const uint8_t*>(wk->data()), static_cast<const uint8_t*>(wv->data()), static_cast<float*>(q_out->data()) + m * N_q, static_cast<float*>(k_out->data()) + m * N_k, static_cast<float*>(v_out->data()) + m * N_v, K, N_q, N_k, N_v);
+        cpu::gemv_q5_K_fused_qkv_vsx(
+            a_data + m * K, static_cast<const uint8_t*>(wq->data()),
+            static_cast<const uint8_t*>(wk->data()), static_cast<const uint8_t*>(wv->data()),
+            static_cast<float*>(q_out->data()) + m * N_q,
+            static_cast<float*>(k_out->data()) + m * N_k,
+            static_cast<float*>(v_out->data()) + m * N_v, K, N_q, N_k, N_v);
 #else
     q_out = ops::matmul_transB(input, wq);
     k_out = ops::matmul_transB(input, wk);
@@ -3456,12 +3575,22 @@ TensorPtr matmul_transB_fused_qkv_q2_k(const TensorPtr& input, const TensorPtr& 
     PERF_SCOPE("matmul_transB/fused_qkv_q2_k");
     const float* a_data = static_cast<const float*>(input->data());
     for (int m = 0; m < M; ++m)
-        cpu::gemv_q2_K_fused_qkv_neon(a_data + m * K, static_cast<const uint8_t*>(wq->data()), static_cast<const uint8_t*>(wk->data()), static_cast<const uint8_t*>(wv->data()), static_cast<float*>(q_out->data()) + m * N_q, static_cast<float*>(k_out->data()) + m * N_k, static_cast<float*>(v_out->data()) + m * N_v, K, N_q, N_k, N_v);
+        cpu::gemv_q2_K_fused_qkv_neon(
+            a_data + m * K, static_cast<const uint8_t*>(wq->data()),
+            static_cast<const uint8_t*>(wk->data()), static_cast<const uint8_t*>(wv->data()),
+            static_cast<float*>(q_out->data()) + m * N_q,
+            static_cast<float*>(k_out->data()) + m * N_k,
+            static_cast<float*>(v_out->data()) + m * N_v, K, N_q, N_k, N_v);
 #elif defined(USE_VSX)
     PERF_SCOPE("matmul_transB/fused_qkv_q2_k_vsx");
     const float* a_data = static_cast<const float*>(input->data());
     for (int m = 0; m < M; ++m)
-        cpu::gemv_q2_K_fused_qkv_vsx(a_data + m * K, static_cast<const uint8_t*>(wq->data()), static_cast<const uint8_t*>(wk->data()), static_cast<const uint8_t*>(wv->data()), static_cast<float*>(q_out->data()) + m * N_q, static_cast<float*>(k_out->data()) + m * N_k, static_cast<float*>(v_out->data()) + m * N_v, K, N_q, N_k, N_v);
+        cpu::gemv_q2_K_fused_qkv_vsx(
+            a_data + m * K, static_cast<const uint8_t*>(wq->data()),
+            static_cast<const uint8_t*>(wk->data()), static_cast<const uint8_t*>(wv->data()),
+            static_cast<float*>(q_out->data()) + m * N_q,
+            static_cast<float*>(k_out->data()) + m * N_k,
+            static_cast<float*>(v_out->data()) + m * N_v, K, N_q, N_k, N_v);
 #else
     q_out = ops::matmul_transB(input, wq);
     k_out = ops::matmul_transB(input, wk);

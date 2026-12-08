@@ -7,7 +7,7 @@
 #include <unordered_map>
 #include <vector>
 #if defined(_MSC_VER)
-#include <malloc.h>
+#    include <malloc.h>
 #endif
 
 namespace forge {
@@ -59,13 +59,11 @@ struct Pool {
     // about (both handed-out and cached), so deallocate() is self-describing.
     std::unordered_map<void*, size_t> sizes;
 
-    size_t cached = 0;   // bytes currently sitting in the free list
-    size_t allocs = 0;   // total allocate() calls
-    size_t hits = 0;     // allocate() calls served from the free list
+    size_t cached = 0;  // bytes currently sitting in the free list
+    size_t allocs = 0;  // total allocate() calls
+    size_t hits = 0;    // allocate() calls served from the free list
 
-    static size_t align_up(size_t bytes) {
-        return (bytes + kAlignment - 1) & ~(kAlignment - 1);
-    }
+    static size_t align_up(size_t bytes) { return (bytes + kAlignment - 1) & ~(kAlignment - 1); }
 };
 
 Pool& pool() {

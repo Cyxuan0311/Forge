@@ -15,9 +15,10 @@
 // The formats are addressed through traits rather than an if/else so both sides
 // collapse at compile time and the inner loops stay as tight as before.
 
+#include <cuda_fp16.h>
+
 #include <cstdint>
 #include <cstdio>
-#include <cuda_fp16.h>
 
 #include "cuda_attn_common.cuh"
 
@@ -52,17 +53,19 @@ struct FmtQ8_0 {
         const float sc = __half2float(reinterpret_cast<const __half&>(sb));
         const int8_t* qs = reinterpret_cast<const int8_t*>(p + sizeof(__half));
 #pragma unroll
-        for (int i = 0; i < 32; ++i) acc += q[off + i] * (qs[i] * sc);
+        for (int i = 0; i < 32; ++i)
+            acc += q[off + i] * (qs[i] * sc);
     }
 
     static __device__ __forceinline__ void accum_block(const uint8_t* p, float w, float corr,
-                                                      float* acc, int off) {
+                                                       float* acc, int off) {
         uint16_t sb;
         memcpy(&sb, p, sizeof(uint16_t));
         const float sc = __half2float(reinterpret_cast<const __half&>(sb));
         const int8_t* qs = reinterpret_cast<const int8_t*>(p + sizeof(__half));
 #pragma unroll
-        for (int i = 0; i < 32; ++i) acc[off + i] = acc[off + i] * corr + w * (qs[i] * sc);
+        for (int i = 0; i < 32; ++i)
+            acc[off + i] = acc[off + i] * corr + w * (qs[i] * sc);
     }
 };
 
@@ -94,7 +97,7 @@ struct FmtQ4_0 {
     }
 
     static __device__ __forceinline__ void accum_block(const uint8_t* p, float w, float corr,
-                                                      float* acc, int off) {
+                                                       float* acc, int off) {
         uint16_t sb;
         memcpy(&sb, p, sizeof(uint16_t));
         const float sc = __half2float(reinterpret_cast<const __half&>(sb));
@@ -125,7 +128,7 @@ struct FmtF16 {
     }
 
     static __device__ __forceinline__ void accum_block(const uint8_t* p, float w, float corr,
-                                                      float* acc, int off) {
+                                                       float* acc, int off) {
         const __half* h = reinterpret_cast<const __half*>(p);
 #pragma unroll
         for (int i = 0; i < 8; ++i)
@@ -148,7 +151,8 @@ __device__ __forceinline__ const uint8_t* paged_kv_row(const uint8_t* base,
                                                        void* const* __restrict__ page_ptrs,
                                                        int page_size, size_t row_bytes, int j,
                                                        int ring_pages = 0) {
-    if (page_ids == nullptr) return base + (size_t)j * row_bytes;
+    if (page_ids == nullptr)
+        return base + (size_t)j * row_bytes;
     int page_idx = j / page_size;
     if (ring_pages > 0) {
         page_idx %= ring_pages;
@@ -167,16 +171,12 @@ __device__ __forceinline__ const uint8_t* paged_kv_row(const uint8_t* base,
 // kernel expects KV data -- which is precisely what segfaulted asymmetric paged
 // KV before the selector learned to refuse it.
 template <int HEAD_DIM, int NUM_WARPS, typename KFmt, typename VFmt, bool PAGED = false>
-__global__ void fused_attn_mixed_decode_kernel(const float* __restrict__ Q,
-                                               const uint8_t* __restrict__ q_K,
-                                               const uint8_t* __restrict__ q_V,
-                                               float* __restrict__ O, int kv_len, int num_heads,
-                                               int num_kv_heads, size_t k_row_size,
-                                               size_t v_row_size, const float* __restrict__ mask_row,
-                                               void* const* k_pages = nullptr,
-                                               void* const* v_pages = nullptr,
-                                               const int32_t* page_ids = nullptr,
-                                               int page_size = 0, int ring_pages = 0) {
+__global__ void fused_attn_mixed_decode_kernel(
+    const float* __restrict__ Q, const uint8_t* __restrict__ q_K, const uint8_t* __restrict__ q_V,
+    float* __restrict__ O, int kv_len, int num_heads, int num_kv_heads, size_t k_row_size,
+    size_t v_row_size, const float* __restrict__ mask_row, void* const* k_pages = nullptr,
+    void* const* v_pages = nullptr, const int32_t* page_ids = nullptr, int page_size = 0,
+    int ring_pages = 0) {
     const int h = blockIdx.x;
     if (h >= num_heads)
         return;
@@ -198,7 +198,8 @@ __global__ void fused_attn_mixed_decode_kernel(const float* __restrict__ Q,
     const size_t v_head_off = (size_t)kv_h * V_BLOCKS * VFmt::BYTES;
 
     __shared__ float s_q[HEAD_DIM];
-    for (int d = tid; d < HEAD_DIM; d += block_size) s_q[d] = Q[h * HEAD_DIM + d];
+    for (int d = tid; d < HEAD_DIM; d += block_size)
+        s_q[d] = Q[h * HEAD_DIM + d];
     __syncthreads();
 
     const float scale = 1.0f / sqrtf(static_cast<float>(HEAD_DIM));
@@ -207,18 +208,20 @@ __global__ void fused_attn_mixed_decode_kernel(const float* __restrict__ Q,
     float local_sum = 0.0f;
     float local_acc[HEAD_DIM];
 #pragma unroll
-    for (int d = 0; d < HEAD_DIM; ++d) local_acc[d] = 0.0f;
+    for (int d = 0; d < HEAD_DIM; ++d)
+        local_acc[d] = 0.0f;
 
     for (int j = tid; j < kv_len; j += block_size) {
-        if (mask_row != nullptr && mask_row[j] < -1e20f) continue;
+        if (mask_row != nullptr && mask_row[j] < -1e20f)
+            continue;
 
         const uint8_t* k_row =
-            PAGED ? paged_kv_row(nullptr, page_ids, k_pages, page_size, k_row_size, j,
-                                 ring_pages) + k_head_off
+            PAGED ? paged_kv_row(nullptr, page_ids, k_pages, page_size, k_row_size, j, ring_pages) +
+                        k_head_off
                   : q_K + (size_t)j * k_row_size + k_head_off;
         const uint8_t* v_row =
-            PAGED ? paged_kv_row(nullptr, page_ids, v_pages, page_size, v_row_size, j,
-                                 ring_pages) + v_head_off
+            PAGED ? paged_kv_row(nullptr, page_ids, v_pages, page_size, v_row_size, j, ring_pages) +
+                        v_head_off
                   : q_V + (size_t)j * v_row_size + v_head_off;
 
         float dot = 0.0f;
@@ -226,7 +229,8 @@ __global__ void fused_attn_mixed_decode_kernel(const float* __restrict__ Q,
         for (int bi = 0; bi < K_BLOCKS; ++bi)
             KFmt::dot_block(k_row + bi * KFmt::BYTES, s_q, bi * KFmt::ELEMS, dot);
         dot *= scale;
-        if (mask_row != nullptr) dot += mask_row[j];
+        if (mask_row != nullptr)
+            dot += mask_row[j];
 
         const float new_max = fmaxf(local_max, dot);
         const float correction = expf(local_max - new_max);
@@ -245,9 +249,11 @@ __global__ void fused_attn_mixed_decode_kernel(const float* __restrict__ Q,
     float warp_sum = warp_reduce_sum(local_sum * rescale);
     float warp_acc[HEAD_DIM];
 #pragma unroll
-    for (int d = 0; d < HEAD_DIM; ++d) warp_acc[d] = local_acc[d] * rescale;
+    for (int d = 0; d < HEAD_DIM; ++d)
+        warp_acc[d] = local_acc[d] * rescale;
 #pragma unroll
-    for (int d = 0; d < HEAD_DIM; ++d) warp_acc[d] = warp_reduce_sum(warp_acc[d]);
+    for (int d = 0; d < HEAD_DIM; ++d)
+        warp_acc[d] = warp_reduce_sum(warp_acc[d]);
 
     __shared__ float s_warp_max[NUM_WARPS];
     __shared__ float s_warp_sum[NUM_WARPS];
@@ -257,7 +263,8 @@ __global__ void fused_attn_mixed_decode_kernel(const float* __restrict__ Q,
         s_warp_max[warp_id] = warp_max;
         s_warp_sum[warp_id] = warp_sum;
     }
-    for (int d = lane; d < HEAD_DIM; d += 32) s_warp_acc[warp_id * HEAD_DIM + d] = warp_acc[d];
+    for (int d = lane; d < HEAD_DIM; d += 32)
+        s_warp_acc[warp_id * HEAD_DIM + d] = warp_acc[d];
     __syncthreads();
 
     cross_warp_merge_and_write<HEAD_DIM, NUM_WARPS>(s_warp_max, s_warp_sum, s_warp_acc, O, h, lane);
@@ -278,19 +285,26 @@ bool launch_paged_flash_attention_gqa_decode_mixed(const float* Q, void* const* 
                                                    cudaStream_t stream, int ring_pages) {
     const int blocks = num_heads;
 
-#define LAUNCH_PAGED(HD, KF, VF)                                                              \
-    fused_attn_mixed_decode_kernel<HD, 4, KF, VF, true><<<blocks, 128, 0, stream>>>(           \
-        Q, nullptr, nullptr, O, kv_len, num_heads, num_kv_heads, k_row_size, v_row_size,       \
-        mask_row, k_pages, v_pages, page_ids, page_size, ring_pages)
+#define LAUNCH_PAGED(HD, KF, VF)                                                                   \
+    fused_attn_mixed_decode_kernel<HD, 4, KF, VF, true><<<blocks, 128, 0, stream>>>(               \
+        Q, nullptr, nullptr, O, kv_len, num_heads, num_kv_heads, k_row_size, v_row_size, mask_row, \
+        k_pages, v_pages, page_ids, page_size, ring_pages)
 
-#define LAUNCH_PAGED_HD(KF, VF)                     \
-    do {                                            \
-        switch (head_dim) {                         \
-        case 64:  LAUNCH_PAGED(64, KF, VF); break;  \
-        case 96:  LAUNCH_PAGED(96, KF, VF); break;  \
-        case 128: LAUNCH_PAGED(128, KF, VF); break; \
-        default: return false;                      \
-        }                                           \
+#define LAUNCH_PAGED_HD(KF, VF)        \
+    do {                               \
+        switch (head_dim) {            \
+        case 64:                       \
+            LAUNCH_PAGED(64, KF, VF);  \
+            break;                     \
+        case 96:                       \
+            LAUNCH_PAGED(96, KF, VF);  \
+            break;                     \
+        case 128:                      \
+            LAUNCH_PAGED(128, KF, VF); \
+            break;                     \
+        default:                       \
+            return false;              \
+        }                              \
     } while (0)
 
     if (k_fmt == 0 && v_fmt == 0) {
@@ -335,9 +349,9 @@ bool launch_paged_flash_attention_gqa_decode_mixed(const float* Q, void* const* 
 bool launch_fused_flash_attention_gqa_decode_mixed(const float* Q, const void* q_K, const void* q_V,
                                                    float* O, int kv_len, int num_heads,
                                                    int num_kv_heads, int head_dim,
-                                                   size_t k_row_size, size_t v_row_size,
-                                                   int k_fmt, int v_fmt,
-                                                   const float* mask_row, cudaStream_t stream);
+                                                   size_t k_row_size, size_t v_row_size, int k_fmt,
+                                                   int v_fmt, const float* mask_row,
+                                                   cudaStream_t stream);
 
 namespace forge {
 namespace cuda {
@@ -345,25 +359,32 @@ namespace cuda {
 bool launch_fused_flash_attention_gqa_decode_mixed(const float* Q, const void* q_K, const void* q_V,
                                                    float* O, int kv_len, int num_heads,
                                                    int num_kv_heads, int head_dim,
-                                                   size_t k_row_size, size_t v_row_size,
-                                                   int k_fmt, int v_fmt, const float* mask_row,
+                                                   size_t k_row_size, size_t v_row_size, int k_fmt,
+                                                   int v_fmt, const float* mask_row,
                                                    cudaStream_t stream) {
     const int blocks = num_heads;
     const auto K = static_cast<const uint8_t*>(q_K);
     const auto V = static_cast<const uint8_t*>(q_V);
 
-#define LAUNCH_MIXED(HD, NW, KF, VF)                                                       \
-    fused_attn_mixed_decode_kernel<HD, NW, KF, VF><<<blocks, 128, 0, stream>>>(            \
+#define LAUNCH_MIXED(HD, NW, KF, VF)                                            \
+    fused_attn_mixed_decode_kernel<HD, NW, KF, VF><<<blocks, 128, 0, stream>>>( \
         Q, K, V, O, kv_len, num_heads, num_kv_heads, k_row_size, v_row_size, mask_row)
 
-#define LAUNCH_MIXED_HD(KF, VF)                      \
-    do {                                             \
-        switch (head_dim) {                          \
-        case 64:  LAUNCH_MIXED(64, 4, KF, VF); break;  \
-        case 96:  LAUNCH_MIXED(96, 4, KF, VF); break;  \
-        case 128: LAUNCH_MIXED(128, 4, KF, VF); break; \
-        default: return false;                       \
-        }                                            \
+#define LAUNCH_MIXED_HD(KF, VF)           \
+    do {                                  \
+        switch (head_dim) {               \
+        case 64:                          \
+            LAUNCH_MIXED(64, 4, KF, VF);  \
+            break;                        \
+        case 96:                          \
+            LAUNCH_MIXED(96, 4, KF, VF);  \
+            break;                        \
+        case 128:                         \
+            LAUNCH_MIXED(128, 4, KF, VF); \
+            break;                        \
+        default:                          \
+            return false;                 \
+        }                                 \
     } while (0)
 
     // fmt codes: 0 = q8_0, 1 = q4_0, 2 = f16 (must match the dispatch table below)

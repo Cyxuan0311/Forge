@@ -16,28 +16,45 @@ int main(int argc, char** argv) {
     std::string codes_path = argc > 2 ? argv[2] : "/tmp/s2_codes.bin";
 
     forge::GgufModel model;
-    if (!model.load(model_path)) { std::fprintf(stderr, "load failed\n"); return 1; }
+    if (!model.load(model_path)) {
+        std::fprintf(stderr, "load failed\n");
+        return 1;
+    }
     auto cfg = forge::tts::s2pro::S2ProConfig::from(model);
     std::fprintf(stderr, "cfg: dim=%d layers=%d latent=%d ncb=%d residual=%d sr=%d\n",
-                 cfg.embedding_length, cfg.block_count, cfg.latent_dim,
-                 cfg.num_codebooks, cfg.quantizer_residual_codebooks, cfg.sample_rate);
+                 cfg.embedding_length, cfg.block_count, cfg.latent_dim, cfg.num_codebooks,
+                 cfg.quantizer_residual_codebooks, cfg.sample_rate);
 
     forge::tts::s2pro::S2ProCodec codec;
     std::string err;
-    if (!codec.load(model, cfg, &err)) { std::fprintf(stderr, "codec load: %s\n", err.c_str()); return 1; }
+    if (!codec.load(model, cfg, &err)) {
+        std::fprintf(stderr, "codec load: %s\n", err.c_str());
+        return 1;
+    }
 
     FILE* f = std::fopen(codes_path.c_str(), "rb");
-    if (!f) { std::fprintf(stderr, "no codes file\n"); return 1; }
+    if (!f) {
+        std::fprintf(stderr, "no codes file\n");
+        return 1;
+    }
     int ncb = cfg.num_codebooks;
     // read frames from file size
-    std::fseek(f, 0, SEEK_END); long bytes = std::ftell(f); std::fseek(f, 0, SEEK_SET);
+    std::fseek(f, 0, SEEK_END);
+    long bytes = std::ftell(f);
+    std::fseek(f, 0, SEEK_SET);
     int nf = (int)(bytes / sizeof(int32_t) / ncb);
     std::vector<int32_t> codes((size_t)ncb * nf);
-    if (std::fread(codes.data(), sizeof(int32_t), codes.size(), f) != codes.size()) { std::fclose(f); return 1; }
+    if (std::fread(codes.data(), sizeof(int32_t), codes.size(), f) != codes.size()) {
+        std::fclose(f);
+        return 1;
+    }
     std::fclose(f);
 
     std::vector<float> audio;
-    if (!codec.decode(codes.data(), nf, &audio, &err)) { std::fprintf(stderr, "decode: %s\n", err.c_str()); return 1; }
+    if (!codec.decode(codes.data(), nf, &audio, &err)) {
+        std::fprintf(stderr, "decode: %s\n", err.c_str());
+        return 1;
+    }
     std::fprintf(stderr, "decoded %zu samples from %d frames\n", audio.size(), nf);
 
     const char* gold = "/tmp/zr_s2_audio.bin";
@@ -50,8 +67,11 @@ int main(int argc, char** argv) {
             double sa = 0, sb = 0, sab = 0, da = 0, db = 0;
             float mx = 0;
             for (size_t i = 0; i < audio.size(); ++i) {
-                sa += audio[i]; sb += ga[i]; sab += (double)audio[i] * ga[i];
-                da += (double)audio[i] * audio[i]; db += (double)ga[i] * ga[i];
+                sa += audio[i];
+                sb += ga[i];
+                sab += (double)audio[i] * ga[i];
+                da += (double)audio[i] * audio[i];
+                db += (double)ga[i] * ga[i];
                 mx = std::max(mx, std::fabs(audio[i] - ga[i]));
             }
             double n = (double)audio.size();

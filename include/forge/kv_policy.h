@@ -37,15 +37,18 @@ inline KVWritePolicy kv_write_policy_from_env() {
 // instead of silently downgrading to the default (out may be null).
 inline bool kv_write_policy_from_string(const std::string& v, KVWritePolicy* out) {
     if (v == "write_back" || v == "write-back") {
-        if (out) *out = KVWritePolicy::WriteBack;
+        if (out)
+            *out = KVWritePolicy::WriteBack;
         return true;
     }
     if (v == "write_through" || v == "write-through") {
-        if (out) *out = KVWritePolicy::WriteThrough;
+        if (out)
+            *out = KVWritePolicy::WriteThrough;
         return true;
     }
     if (v == "off" || v == "none" || v == "disabled") {
-        if (out) *out = KVWritePolicy::Off;
+        if (out)
+            *out = KVWritePolicy::Off;
         return true;
     }
     return false;

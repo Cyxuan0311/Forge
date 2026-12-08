@@ -64,8 +64,10 @@ uint16_t f32_to_f16(float f) {
     const uint32_t sign = (x >> 16) & 0x8000u;
     int32_t exp = static_cast<int32_t>((x >> 23) & 0xFFu) - 127 + 15;
     const uint32_t man = x & 0x7FFFFFu;
-    if (exp <= 0) return static_cast<uint16_t>(sign);
-    if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+    if (exp <= 0)
+        return static_cast<uint16_t>(sign);
+    if (exp >= 31)
+        return static_cast<uint16_t>(sign | 0x7C00u);
     return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (man >> 13));
 }
 float f16_to_f32(uint16_t h) {
@@ -73,8 +75,10 @@ float f16_to_f32(uint16_t h) {
     const uint32_t exp = (h >> 10) & 0x1Fu;
     const uint32_t mant = h & 0x3FFu;
     float s = sign ? -1.0f : 1.0f;
-    if (exp == 0) return (mant == 0) ? 0.0f : std::ldexp(static_cast<float>(mant), -24) * s;
-    if (exp == 31) return std::numeric_limits<float>::infinity() * s;
+    if (exp == 0)
+        return (mant == 0) ? 0.0f : std::ldexp(static_cast<float>(mant), -24) * s;
+    if (exp == 31)
+        return std::numeric_limits<float>::infinity() * s;
     return std::ldexp(static_cast<float>(mant + 1024), static_cast<int>(exp) - 25) * s;
 }
 
@@ -95,9 +99,11 @@ void ref_gqa_prefill_fp32(const float* Q, const float* K, const float* V, float*
             std::vector<double> scores(kv_len, -1e30);
             double mx = -1e30;
             for (int j = 0; j < kv_len; ++j) {
-                if (mask == nullptr && causal && j > q_pos) continue;
+                if (mask == nullptr && causal && j > q_pos)
+                    continue;
                 const float m_val = mask ? mask[(size_t)qi * kv_len + j] : 0.0f;
-                if (m_val < -1e20f) continue;
+                if (m_val < -1e20f)
+                    continue;
                 double dot = 0.0;
                 for (int d = 0; d < hd; ++d) {
                     const float kv = K[(size_t)j * nkv * hd + kvh * hd + d];
@@ -116,8 +122,7 @@ void ref_gqa_prefill_fp32(const float* Q, const float* K, const float* V, float*
             for (int d = 0; d < hd; ++d) {
                 double acc = 0.0;
                 for (int j = 0; j < kv_len; ++j)
-                    acc += scores[j] *
-                           static_cast<double>(V[(size_t)j * nkv * hd + kvh * hd + d]);
+                    acc += scores[j] * static_cast<double>(V[(size_t)j * nkv * hd + kvh * hd + d]);
                 orow[d] = static_cast<float>(acc / sum);
             }
         }
@@ -135,7 +140,8 @@ struct DevBuf {
         }
     }
     ~DevBuf() {
-        if (p) cudaFree(p);
+        if (p)
+            cudaFree(p);
     }
     DevBuf(const DevBuf&) = delete;
     DevBuf& operator=(const DevBuf&) = delete;
@@ -143,21 +149,26 @@ struct DevBuf {
 
 std::vector<uint16_t> to_host(const DevBuf& d, size_t count) {
     std::vector<uint16_t> out(count);
-    if (d.p) cudaMemcpy(out.data(), d.p, count * 2, cudaMemcpyDeviceToHost);
+    if (d.p)
+        cudaMemcpy(out.data(), d.p, count * 2, cudaMemcpyDeviceToHost);
     return out;
 }
 
 void to_host_f32(const DevBuf& d, std::vector<float>& out) {
     auto codes = to_host(d, out.size());
-    for (size_t i = 0; i < out.size(); ++i) out[i] = f16_to_f32(codes[i]);
+    for (size_t i = 0; i < out.size(); ++i)
+        out[i] = f16_to_f32(codes[i]);
 }
 
 // Which arm the production entry is expected to pick. `extended` mirrors
 // FORGE_MMA_PREFILL_HD; the extension is opt-in so the default stays bitwise.
 bool expect_mma(int hd, bool causal, const void* mask, bool extended) {
-    if (!causal || mask != nullptr) return false;
-    if (hd == 64) return true;
-    if (!extended) return false;
+    if (!causal || mask != nullptr)
+        return false;
+    if (hd == 64)
+        return true;
+    if (!extended)
+        return false;
     return hd == 96 || hd == 128;
 }
 
@@ -191,7 +202,8 @@ void run_case(const Shape& s, bool extended, std::mt19937& rng, char* msg, size_
 
     DevBuf dq(nq * 2), dk(nkv * 2), dv(nkv * 2), dm(mc.size() * 2 ? mc.size() * 2 : 2);
     DevBuf o_prod(no * 2), o_vec(no * 2), o_mma(no * 2), o_stream(no * 2);
-    if (!dq.p || !dk.p || !dv.p || !dm.p) return;
+    if (!dq.p || !dk.p || !dv.p || !dm.p)
+        return;
     // Deterministic failure if a requested arm refuses to launch: an unwritten
     // output stays a known sentinel instead of whatever was in VRAM.
     cudaMemset(o_prod.p, 0, no * 2);
@@ -201,7 +213,8 @@ void run_case(const Shape& s, bool extended, std::mt19937& rng, char* msg, size_
     cudaMemcpy(dq.p, qc.data(), nq * 2, cudaMemcpyHostToDevice);
     cudaMemcpy(dk.p, kc.data(), nkv * 2, cudaMemcpyHostToDevice);
     cudaMemcpy(dv.p, vc.data(), nkv * 2, cudaMemcpyHostToDevice);
-    if (!mc.empty()) cudaMemcpy(dm.p, mc.data(), mc.size() * 2, cudaMemcpyHostToDevice);
+    if (!mc.empty())
+        cudaMemcpy(dm.p, mc.data(), mc.size() * 2, cudaMemcpyHostToDevice);
 
     const __half* Q = static_cast<const __half*>(dq.p);
     const __half* K = static_cast<const __half*>(dk.p);
@@ -209,12 +222,14 @@ void run_case(const Shape& s, bool extended, std::mt19937& rng, char* msg, size_
     const __half* MASK = mc.empty() ? nullptr : static_cast<const __half*>(dm.p);
 
     // CPU reference must see the SAME FP16-rounded bytes the GPU reads.
-    for (size_t i = 0; i < nq; ++i) qf[i] = f16_to_f32(qc[i]);
+    for (size_t i = 0; i < nq; ++i)
+        qf[i] = f16_to_f32(qc[i]);
     for (size_t i = 0; i < nkv; ++i) {
         kf[i] = f16_to_f32(kc[i]);
         vf[i] = f16_to_f32(vc[i]);
     }
-    for (size_t i = 0; i < mc.size(); ++i) mf[i] = f16_to_f32(mc[i]);
+    for (size_t i = 0; i < mc.size(); ++i)
+        mf[i] = f16_to_f32(mc[i]);
 
     // Frozen vectorized baseline.
     forge::cuda::launch_flash_attention_gqa_prefill_fp16_vectorized(
@@ -226,21 +241,21 @@ void run_case(const Shape& s, bool extended, std::mt19937& rng, char* msg, size_
     const bool in_wmma_scope = expect_mma(s.hd, s.causal, MASK, extended);
     if (in_wmma_scope) {
         forge::cuda::launch_flash_attention_gqa_prefill_mma_cfg(
-            Q, K, V, static_cast<__half*>(o_mma.p), s.q, s.kv, s.nh, s.nkv, s.hd, s.causal, 64,
-            16, 4, 0);
+            Q, K, V, static_cast<__half*>(o_mma.p), s.q, s.kv, s.nh, s.nkv, s.hd, s.causal, 64, 16,
+            4, 0);
     }
     // stream A/B on the production entry.
     cudaStream_t cs = nullptr;
     CHECK(cudaStreamCreate(&cs) == cudaSuccess, "cudaStreamCreate");
-    forge::cuda::launch_flash_attention_gqa_prefill_fp16(
-        Q, K, V, static_cast<__half*>(o_stream.p), s.q, s.kv, s.nh, s.nkv, s.hd, MASK, s.causal,
-        cs);
+    forge::cuda::launch_flash_attention_gqa_prefill_fp16(Q, K, V, static_cast<__half*>(o_stream.p),
+                                                         s.q, s.kv, s.nh, s.nkv, s.hd, MASK,
+                                                         s.causal, cs);
     cudaStreamSynchronize(cs);
     cudaDeviceSynchronize();
     cudaStreamDestroy(cs);
     const cudaError_t ce = cudaGetLastError();
-    std::snprintf(msg, msgcap, "q=%d kv=%d nh=%d nkv=%d hd=%d causal=%d mask=%d : cuda_err=%s",
-                  s.q, s.kv, s.nh, s.nkv, s.hd, s.causal ? 1 : 0, s.masked ? 1 : 0,
+    std::snprintf(msg, msgcap, "q=%d kv=%d nh=%d nkv=%d hd=%d causal=%d mask=%d : cuda_err=%s", s.q,
+                  s.kv, s.nh, s.nkv, s.hd, s.causal ? 1 : 0, s.masked ? 1 : 0,
                   cudaGetErrorString(ce));
     CHECK(ce == cudaSuccess, msg);
 
@@ -248,10 +263,11 @@ void run_case(const Shape& s, bool extended, std::mt19937& rng, char* msg, size_
     std::vector<float> ref(no);
     to_host_f32(o_prod, got_prod);
     to_host_f32(o_vec, got_vec);
-    if (in_wmma_scope) to_host_f32(o_mma, got_mma);
+    if (in_wmma_scope)
+        to_host_f32(o_mma, got_mma);
     // CPU reference works on the FP32 inputs (before f16 rounding).
-    ref_gqa_prefill_fp32(qf.data(), kf.data(), vf.data(), ref.data(), s.q, s.kv, s.nh, s.nkv,
-                         s.hd, s.causal, mf.empty() ? nullptr : mf.data());
+    ref_gqa_prefill_fp32(qf.data(), kf.data(), vf.data(), ref.data(), s.q, s.kv, s.nh, s.nkv, s.hd,
+                         s.causal, mf.empty() ? nullptr : mf.data());
 
     // Tolerance: FP16 I/O + FP32 math. Inputs are rounded to f16, so allow a
     // little more than the in-file reference used in test_attention_fp16.cpp.
@@ -261,13 +277,14 @@ void run_case(const Shape& s, bool extended, std::mt19937& rng, char* msg, size_
         d_prod = std::max(d_prod, std::fabs(got_prod[i] - ref[i]));
         d_vec = std::max(d_vec, std::fabs(got_vec[i] - ref[i]));
         d_prod_vec = std::max(d_prod_vec, std::fabs(got_prod[i] - got_vec[i]));
-        if (in_wmma_scope) d_prod_mma = std::max(d_prod_mma, std::fabs(got_prod[i] - got_mma[i]));
+        if (in_wmma_scope)
+            d_prod_mma = std::max(d_prod_mma, std::fabs(got_prod[i] - got_mma[i]));
     }
     std::snprintf(msg, msgcap,
                   "q=%d kv=%d nh=%d nkv=%d hd=%d causal=%d mask=%d : prod/ref=%.3e "
                   "vec/ref=%.3e prod-vs-vec=%.3e prod-vs-mma=%.3e",
-                  s.q, s.kv, s.nh, s.nkv, s.hd, s.causal ? 1 : 0, s.masked ? 1 : 0, d_prod,
-                  d_vec, d_prod_vec, d_prod_mma);
+                  s.q, s.kv, s.nh, s.nkv, s.hd, s.causal ? 1 : 0, s.masked ? 1 : 0, d_prod, d_vec,
+                  d_prod_vec, d_prod_mma);
     CHECK(d_prod < tol_ref, msg);
     CHECK(d_vec < tol_ref, msg);
 
@@ -276,13 +293,13 @@ void run_case(const Shape& s, bool extended, std::mt19937& rng, char* msg, size_
     auto cp = to_host(o_prod, no), cv = to_host(o_vec, no);
     if (in_wmma_scope) {
         auto cm = to_host(o_mma, no);
-        std::snprintf(msg, msgcap, "routing q=%d hd=%d expected=wmma(64,16,4) bitwise", s.q,
-                      s.hd);
+        std::snprintf(msg, msgcap, "routing q=%d hd=%d expected=wmma(64,16,4) bitwise", s.q, s.hd);
         CHECK(cp == cm, msg);
         CHECK(d_prod_vec < 5e-3f, msg);  // wmma is NOT bitwise vs vectorized
     } else {
-        std::snprintf(msg, msgcap, "routing q=%d hd=%d causal=%d mask=%d expected=vectorized "
-                                   "bitwise (prod-vs-vec=%.3e)",
+        std::snprintf(msg, msgcap,
+                      "routing q=%d hd=%d causal=%d mask=%d expected=vectorized "
+                      "bitwise (prod-vs-vec=%.3e)",
                       s.q, s.hd, s.causal ? 1 : 0, s.masked ? 1 : 0, d_prod_vec);
         CHECK(cp == cv, msg);
     }
@@ -292,10 +309,11 @@ void run_case(const Shape& s, bool extended, std::mt19937& rng, char* msg, size_
     std::snprintf(msg, msgcap, "stream A/B q=%d hd=%d bitwise", s.q, s.hd);
     CHECK(cp == cstream, msg);
 
-    std::printf("  q=%-3d kv=%-3d nh=%-2d nkv=%-2d hd=%-3d causal=%d mask=%d  "
-                "prod/ref=%.2e vec/ref=%.2e prod-vec=%.2e  %s\n",
-                s.q, s.kv, s.nh, s.nkv, s.hd, s.causal ? 1 : 0, s.masked ? 1 : 0, d_prod, d_vec,
-                d_prod_vec, in_wmma_scope ? "wmma" : "vectorized");
+    std::printf(
+        "  q=%-3d kv=%-3d nh=%-2d nkv=%-2d hd=%-3d causal=%d mask=%d  "
+        "prod/ref=%.2e vec/ref=%.2e prod-vec=%.2e  %s\n",
+        s.q, s.kv, s.nh, s.nkv, s.hd, s.causal ? 1 : 0, s.masked ? 1 : 0, d_prod, d_vec, d_prod_vec,
+        in_wmma_scope ? "wmma" : "vectorized");
 }
 
 }  // namespace
@@ -323,7 +341,8 @@ int main() {
     for (int hd : hds) {
         for (int q : qs) {
             for (int kv : kvs) {
-                if (kv < q) continue;
+                if (kv < q)
+                    continue;
                 const auto& gm = geoms[(q / 16 + kv / 16) % 3];
                 run_case(Shape{q, kv, gm[0], gm[1], hd, true, false}, extended, rng, msg,
                          sizeof(msg));

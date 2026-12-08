@@ -86,8 +86,7 @@ void test_rid_reuse_race() {
     // erase(rid) this deleted B's entry; release_if_owner must refuse.
     check(!forge::batch_release_if_owner(table, 2, a),
           "A's tail cleanup refuses to delete B's entry");
-    check(table.find(2) != table.end() && table[2] == b,
-          "B's entry survives A's cleanup");
+    check(table.find(2) != table.end() && table[2] == b, "B's entry survives A's cleanup");
 
     // B finishes: its completion notification must still be deliverable.
     auto b_delivered = forge::batch_claim_finished(table, 2);
@@ -129,8 +128,7 @@ void test_interleaved_many_rounds() {
 
         // Previous round's worker is late and cleans up now.
         if (pending_late_cleanup) {
-            (void)forge::batch_release_if_owner(table, 1 + ((round - 1) % 4),
-                                                pending_late_cleanup);
+            (void)forge::batch_release_if_owner(table, 1 + ((round - 1) % 4), pending_late_cleanup);
             pending_late_cleanup.reset();
         }
 

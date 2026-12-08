@@ -71,8 +71,7 @@ void test_host_roundtrip() {
     const auto k = make_pattern(4096, 1);
     const auto v = make_pattern(2048, 2);
 
-    check(sw.offload(0, 7, k.data(), k.size(), v.data(), v.size(),
-                     KVBlockSwapper::CopyKind::Host),
+    check(sw.offload(0, 7, k.data(), k.size(), v.data(), v.size(), KVBlockSwapper::CopyKind::Host),
           "offload stores the page");
     check(sw.has(0, 7), "page is present after offload");
     check(sw.nbytes() == k.size() + v.size(), "host bytes accounted");
@@ -86,17 +85,15 @@ void test_host_roundtrip() {
 
     // A second offload of the same page must refresh, not fail.
     const auto k3 = make_pattern(4096, 99);
-    check(sw.offload(0, 7, k3.data(), k3.size(), v.data(), v.size(),
-                     KVBlockSwapper::CopyKind::Host),
-          "re-offload of an existing page is accepted");
+    check(
+        sw.offload(0, 7, k3.data(), k3.size(), v.data(), v.size(), KVBlockSwapper::CopyKind::Host),
+        "re-offload of an existing page is accepted");
     std::vector<uint8_t> k4(k.size(), 0);
-    sw.bring_back(0, 7, k4.data(), k4.size(), v2.data(), v2.size(),
-                  KVBlockSwapper::CopyKind::Host);
+    sw.bring_back(0, 7, k4.data(), k4.size(), v2.data(), v2.size(), KVBlockSwapper::CopyKind::Host);
     check(k4 == k3, "re-offload overwrote the stored copy");
 
     // Size mismatch must be rejected, not silently reinterpreted.
-    check(!sw.offload(0, 7, k3.data(), 16, v.data(), v.size(),
-                      KVBlockSwapper::CopyKind::Host),
+    check(!sw.offload(0, 7, k3.data(), 16, v.data(), v.size(), KVBlockSwapper::CopyKind::Host),
           "size mismatch on an existing page is rejected");
     check(!sw.bring_back(0, 999, k4.data(), k4.size(), v2.data(), v2.size(),
                          KVBlockSwapper::CopyKind::Host),
@@ -135,8 +132,7 @@ void test_device_roundtrip() {
           "seed device values");
 
     // This is the call that used to std::memcpy from a device pointer.
-    check(sw.offload(0, 3, k_d, k_h.size(), v_d, v_h.size(),
-                     KVBlockSwapper::CopyKind::Device),
+    check(sw.offload(0, 3, k_d, k_h.size(), v_d, v_h.size(), KVBlockSwapper::CopyKind::Device),
           "offload accepts device memory");
     check(sw.has(0, 3), "device page is present after offload");
 
@@ -169,8 +165,7 @@ void test_device_roundtrip() {
 
     // bring_back straight into device memory (the device-kind path).
     cudaMemset(k_d, 0x22, k_h.size());
-    check(sw.bring_back(0, 3, k_d, k_h.size(), v_d, v_h.size(),
-                        KVBlockSwapper::CopyKind::Device),
+    check(sw.bring_back(0, 3, k_d, k_h.size(), v_d, v_h.size(), KVBlockSwapper::CopyKind::Device),
           "bring_back accepts a device destination");
     cudaMemcpy(back_k.data(), k_d, k_h.size(), cudaMemcpyDeviceToHost);
     check(back_k == k_h, "device-kind bring_back wrote the right bytes");

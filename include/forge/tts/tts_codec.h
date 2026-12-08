@@ -30,9 +30,9 @@ namespace tts {
 
 struct TtsCodecConfig {
     // Code predictor (gen_code graph)
-    int n_acoustic = 15;         // extra codes per frame (frame = code0 + 15)
-    int codebook_size = 2048;    // vocab of each RVQ codebook
-    int code_dim = 1024;         // predictor hidden size
+    int n_acoustic = 15;       // extra codes per frame (frame = code0 + 15)
+    int codebook_size = 2048;  // vocab of each RVQ codebook
+    int code_dim = 1024;       // predictor hidden size
     int predictor_layers = 5;
     int predictor_heads = 16;
     float predictor_eps = 1e-6f;
@@ -44,16 +44,16 @@ struct TtsCodecConfig {
     int tfm_heads = 16;
     float tfm_eps = 1e-5f;
     float tfm_rope_theta = 1e4f;
-    int window_frames = 72;      // frames per decode window (SWA size)
+    int window_frames = 72;  // frames per decode window (SWA size)
 
     // Audio
     int sample_rate = 24000;
-    int frame_hop = 1920;        // waveform samples per frame (24k / 12.5Hz)
+    int frame_hop = 1920;  // waveform samples per frame (24k / 12.5Hz)
 };
 
 struct TtsCodecSampling {
-    int top_k = 50;              // top-k for predictor code sampling (0 = off)
-    float top_p = 1.0f;          // nucleus for predictor code sampling (1 = off)
+    int top_k = 50;      // top-k for predictor code sampling (0 = off)
+    float top_p = 1.0f;  // nucleus for predictor code sampling (1 = off)
     uint64_t seed = 1234;
 };
 

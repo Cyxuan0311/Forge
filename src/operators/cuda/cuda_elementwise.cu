@@ -1,13 +1,13 @@
-#include <cmath>
-#include <cstdio>
-
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 
+#include <cmath>
+#include <cstdio>
+
 #include "cuda_elementwise.h"
-#include "forge/fp8_utils.h"
 #include "forge/cuda_stream_route.h"  // CUDA Graph capture stream routing
+#include "forge/fp8_utils.h"
 
 namespace forge {
 namespace cuda {
@@ -30,8 +30,8 @@ void launch_add_bias(const float* data, const float* bias, float* out, int n, cu
 // whole [rows, cols] matrix instead of a per-row add_bias launch, which the
 // vision tower needs (1600 rows x 4 GEMMs x 24 blocks would otherwise be ~150k
 // launches per image).
-__global__ void add_bias_row_kernel(const float* data, const float* bias, float* out, long long rows,
-                                    int cols) {
+__global__ void add_bias_row_kernel(const float* data, const float* bias, float* out,
+                                    long long rows, int cols) {
     long long idx = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
     long long total = rows * cols;
     if (idx < total) {
@@ -46,8 +46,8 @@ void launch_add_bias_row(const float* data, const float* bias, float* out, int r
     long long total = static_cast<long long>(rows) * cols;
     int threads = 256;
     long long blocks = (total + threads - 1) / threads;
-    add_bias_row_kernel<<<static_cast<unsigned int>(blocks), threads, 0, stream>>>(
-        data, bias, out, rows, cols);
+    add_bias_row_kernel<<<static_cast<unsigned int>(blocks), threads, 0, stream>>>(data, bias, out,
+                                                                                   rows, cols);
 }
 
 __global__ void multiply_kernel(const float* a, const float* b, float* out, int n) {
@@ -81,19 +81,19 @@ __global__ void situ_multiply_kernel(const float* gate, const float* up, float* 
         float g = gate[idx];
         float silu_part = situ_beta * tanhf(g / situ_beta) / (1.0f + expf(-g));
         float u = up[idx];
-        float up_part = situ_linear_beta > 0.0f ? situ_linear_beta * tanhf(u / situ_linear_beta) : u;
+        float up_part =
+            situ_linear_beta > 0.0f ? situ_linear_beta * tanhf(u / situ_linear_beta) : u;
         out[idx] = silu_part * up_part;
     }
 }
 
-void launch_situ_multiply(const float* gate, const float* up, float* out,
-                          float situ_beta, float situ_linear_beta, int n,
-                          cudaStream_t stream) {
+void launch_situ_multiply(const float* gate, const float* up, float* out, float situ_beta,
+                          float situ_linear_beta, int n, cudaStream_t stream) {
     stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     int threads = 256;
     int blocks = (n + threads - 1) / threads;
-    situ_multiply_kernel<<<blocks, threads, 0, stream>>>(gate, up, out, situ_beta,
-                                                         situ_linear_beta, n);
+    situ_multiply_kernel<<<blocks, threads, 0, stream>>>(gate, up, out, situ_beta, situ_linear_beta,
+                                                         n);
 }
 
 __global__ void silu_multiply_clamped_kernel(const float* gate, const float* up, float* out, int n,
@@ -138,13 +138,13 @@ __global__ void gelu_multiply_kernel(const float* gate, const float* up, float* 
 // supplies the (per-step) row offset from device memory so the call is
 // capture-safe under CUDA Graph.
 __global__ void gelu_mul_per_layer_kernel(const float* __restrict__ gate,
-                                          const float* __restrict__ ple,
-                                          float* __restrict__ out, int seq_len, int n_per,
-                                          int n_layer, int layer_idx, int row_offset,
-                                          const int* __restrict__ row_offset_dev) {
+                                          const float* __restrict__ ple, float* __restrict__ out,
+                                          int seq_len, int n_per, int n_layer, int layer_idx,
+                                          int row_offset, const int* __restrict__ row_offset_dev) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     const int n = seq_len * n_per;
-    if (idx >= n) return;
+    if (idx >= n)
+        return;
     const int s = idx / n_per;
     const int d = idx % n_per;
     const int ro = row_offset_dev ? *row_offset_dev : row_offset;
@@ -161,12 +161,13 @@ void launch_gelu_multiply(const float* gate, const float* up, float* out, int n,
     gelu_multiply_kernel<<<blocks, threads, 0, stream>>>(gate, up, out, n);
 }
 
-void launch_gelu_mul_per_layer(const float* gate,   // [seq, n_per]
-                               const float* ple,    // [n_tokens, n_per * n_layer] per-layer embeddings
-                               float* out,          // [seq, n_per]
-                               int seq_len, int n_per, int n_layer, int layer_idx, int row_offset,
-                               const int* row_offset_dev,  // optional device scalar (capture-safe)
-                               cudaStream_t stream) {
+void launch_gelu_mul_per_layer(
+    const float* gate,  // [seq, n_per]
+    const float* ple,   // [n_tokens, n_per * n_layer] per-layer embeddings
+    float* out,         // [seq, n_per]
+    int seq_len, int n_per, int n_layer, int layer_idx, int row_offset,
+    const int* row_offset_dev,  // optional device scalar (capture-safe)
+    cudaStream_t stream) {
     stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     int threads = 256;
     int blocks = (seq_len * n_per + threads - 1) / threads;
@@ -285,8 +286,8 @@ void launch_multiply_fp16(const __half* a, const __half* b, __half* out, int n,
 // of each element, BF16 output) -- mirrors the 6-A-8.0 FP16 policy. These are
 // the residual-add and gate*up/scale nodes of BF16 graphs; ADD / MUL retire
 // from require_no_bf16 with this step.
-__global__ void add_bf16_kernel(const __nv_bfloat16* a, const __nv_bfloat16* b,
-                                __nv_bfloat16* out, int n) {
+__global__ void add_bf16_kernel(const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* out,
+                                int n) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx < n) {
         out[idx] = __float2bfloat16(__bfloat162float(a[idx]) + __bfloat162float(b[idx]));
@@ -310,7 +311,7 @@ __global__ void multiply_bf16_kernel(const __nv_bfloat16* a, const __nv_bfloat16
 }
 
 void launch_multiply_bf16(const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* out, int n,
-                           cudaStream_t stream) {
+                          cudaStream_t stream) {
     stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     int threads = 256;
     int blocks = (n + threads - 1) / threads;
@@ -362,11 +363,13 @@ void launch_scale_to(const float* x, float* y, float s, int n, cudaStream_t stre
 
 __global__ void add_inplace_kernel(float* dst, const float* src, int n) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < n) dst[idx] += src[idx];
+    if (idx < n)
+        dst[idx] += src[idx];
 }
 
 void launch_add_inplace(float* dst, const float* src, int n, cudaStream_t stream) {
-    if (n <= 0) return;
+    if (n <= 0)
+        return;
     stream = ::forge::cuda::route(stream);
     const int threads = 256;
     const int blocks = (n + threads - 1) / threads;
@@ -376,14 +379,16 @@ void launch_add_inplace(float* dst, const float* src, int n, cudaStream_t stream
 __global__ void add_scaled_rows_kernel(float* dst, const float* src, const float* scale,
                                        long long n, int cols) {
     long long idx = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (idx >= n) return;
+    if (idx >= n)
+        return;
     const float s = scale ? scale[static_cast<int>(idx % cols)] : 1.0f;
     dst[idx] += src[idx] * s;
 }
 
-void launch_add_scaled_rows(float* dst, const float* src, const float* scale,
-                            int rows, int cols, cudaStream_t stream) {
-    if (rows <= 0 || cols <= 0) return;
+void launch_add_scaled_rows(float* dst, const float* src, const float* scale, int rows, int cols,
+                            cudaStream_t stream) {
+    if (rows <= 0 || cols <= 0)
+        return;
     stream = ::forge::cuda::route(stream);
     const long long n = static_cast<long long>(rows) * cols;
     const int threads = 256;
@@ -392,15 +397,17 @@ void launch_add_scaled_rows(float* dst, const float* src, const float* scale,
         dst, src, scale, n, cols);
 }
 
-__global__ void add_bias_rows_inplace_kernel(float* data, const float* bias,
-                                             long long n, int cols) {
+__global__ void add_bias_rows_inplace_kernel(float* data, const float* bias, long long n,
+                                             int cols) {
     long long idx = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (idx < n) data[idx] += bias[static_cast<int>(idx % cols)];
+    if (idx < n)
+        data[idx] += bias[static_cast<int>(idx % cols)];
 }
 
 void launch_add_bias_rows_inplace(float* data, const float* bias, int rows, int cols,
                                   cudaStream_t stream) {
-    if (rows <= 0 || cols <= 0) return;
+    if (rows <= 0 || cols <= 0)
+        return;
     stream = ::forge::cuda::route(stream);
     const long long n = static_cast<long long>(rows) * cols;
     const int threads = 256;
@@ -411,11 +418,13 @@ void launch_add_bias_rows_inplace(float* data, const float* bias, int rows, int 
 
 __global__ void clamp_kernel(const float* src, float* dst, int n, float lo, float hi) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < n) dst[idx] = fminf(hi, fmaxf(lo, src[idx]));
+    if (idx < n)
+        dst[idx] = fminf(hi, fmaxf(lo, src[idx]));
 }
 
 void launch_clamp(const float* src, float* dst, int n, float lo, float hi, cudaStream_t stream) {
-    if (n <= 0) return;
+    if (n <= 0)
+        return;
     stream = ::forge::cuda::route(stream);
     const int threads = 256;
     const int blocks = (n + threads - 1) / threads;
@@ -424,11 +433,13 @@ void launch_clamp(const float* src, float* dst, int n, float lo, float hi, cudaS
 
 __global__ void tanh_inplace_kernel(float* x, int n) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < n) x[idx] = tanhf(x[idx]);
+    if (idx < n)
+        x[idx] = tanhf(x[idx]);
 }
 
 void launch_tanh_inplace(float* x, int n, cudaStream_t stream) {
-    if (n <= 0) return;
+    if (n <= 0)
+        return;
     stream = ::forge::cuda::route(stream);
     const int threads = 256;
     const int blocks = (n + threads - 1) / threads;
@@ -437,41 +448,41 @@ void launch_tanh_inplace(float* x, int n, cudaStream_t stream) {
 
 // GELU(tanh) activation + element-wise multiply with per-layer embedding slice
 // x[i] = gelu_tanh(x[i]) * y[offset + i] for each token row
-__global__ void gelu_tanh_multiply_kernel(
-    float* __restrict__ x,
-    const float* __restrict__ y,
-    int n_per,          // elements per token row in x
-    int n_layer,        // number of layers
-    int layer_idx,      // which layer's embedding slice to use
-    int seq_len,        // number of token rows
-    int n_total)        // total elements in x (seq_len * n_per)
+__global__ void gelu_tanh_multiply_kernel(float* __restrict__ x, const float* __restrict__ y,
+                                          int n_per,      // elements per token row in x
+                                          int n_layer,    // number of layers
+                                          int layer_idx,  // which layer's embedding slice to use
+                                          int seq_len,    // number of token rows
+                                          int n_total)    // total elements in x (seq_len * n_per)
 {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= n_total) return;
+    if (idx >= n_total)
+        return;
 
-    int s = idx / n_per;     // which token row
-    int d = idx % n_per;     // position within the row
+    int s = idx / n_per;  // which token row
+    int d = idx % n_per;  // position within the row
 
     float v = x[idx];
     float gelu = 0.5f * v * (1.0f + tanhf(0.7978845608f * (v + 0.044715f * v * v * v)));
     x[idx] = gelu * y[s * n_per * n_layer + layer_idx * n_per + d];
 }
 
-void launch_gelu_tanh_multiply(float* x, const float* y, int n_per, int n_layer,
-                               int layer_idx, int seq_len, cudaStream_t stream) {
+void launch_gelu_tanh_multiply(float* x, const float* y, int n_per, int n_layer, int layer_idx,
+                               int seq_len, cudaStream_t stream) {
     stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     int n_total = seq_len * n_per;
     int threads = 256;
     int blocks = (n_total + threads - 1) / threads;
-    gelu_tanh_multiply_kernel<<<blocks, threads, 0, stream>>>(
-        x, y, n_per, n_layer, layer_idx, seq_len, n_total);
+    gelu_tanh_multiply_kernel<<<blocks, threads, 0, stream>>>(x, y, n_per, n_layer, layer_idx,
+                                                              seq_len, n_total);
 }
 
-__global__ void split_q_gate_kernel(const float* q_full, float* q, float* gate,
-                                     int seq_len, int num_heads, int head_dim) {
+__global__ void split_q_gate_kernel(const float* q_full, float* q, float* gate, int seq_len,
+                                    int num_heads, int head_dim) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     int total = seq_len * num_heads * head_dim;
-    if (idx >= total) return;
+    if (idx >= total)
+        return;
 
     int d = idx % head_dim;
     int h = (idx / head_dim) % num_heads;
@@ -482,14 +493,14 @@ __global__ void split_q_gate_kernel(const float* q_full, float* q, float* gate,
     gate[idx] = q_full[src_idx + head_dim];
 }
 
-void launch_split_q_gate(const float* q_full, float* q, float* gate,
-                         int seq_len, int num_heads, int head_dim,
-                         cudaStream_t stream) {
+void launch_split_q_gate(const float* q_full, float* q, float* gate, int seq_len, int num_heads,
+                         int head_dim, cudaStream_t stream) {
     stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     int n = seq_len * num_heads * head_dim;
     int threads = 256;
     int blocks = (n + threads - 1) / threads;
-    split_q_gate_kernel<<<blocks, threads, 0, stream>>>(q_full, q, gate, seq_len, num_heads, head_dim);
+    split_q_gate_kernel<<<blocks, threads, 0, stream>>>(q_full, q, gate, seq_len, num_heads,
+                                                        head_dim);
 }
 
 __global__ void sigmoid_multiply_kernel(const float* gate, float* data, int n) {
@@ -499,8 +510,7 @@ __global__ void sigmoid_multiply_kernel(const float* gate, float* data, int n) {
     }
 }
 
-void launch_sigmoid_multiply(const float* gate, float* data, int n,
-                             cudaStream_t stream) {
+void launch_sigmoid_multiply(const float* gate, float* data, int n, cudaStream_t stream) {
     stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     int threads = 256;
     int blocks = (n + threads - 1) / threads;
@@ -571,8 +581,7 @@ __global__ void sigmoid_mul_kernel(const float* __restrict__ gate, const float* 
         out[idx] = x[idx] * (1.0f / (1.0f + expf(-gate[idx])));
 }
 
-void launch_sigmoid_mul(const float* gate, const float* x, float* out, int n,
-                        cudaStream_t stream) {
+void launch_sigmoid_mul(const float* gate, const float* x, float* out, int n, cudaStream_t stream) {
     stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     int threads = 256;
     int blocks = (n + threads - 1) / threads;
@@ -582,9 +591,9 @@ void launch_sigmoid_mul(const float* gate, const float* x, float* out, int n,
 // LFM3 per-head gated attention (out-of-place): out[s,h*head_dim+d] =
 // x[s,h*head_dim+d] * sigmoid(gate[s,h]). gate is [M, n_head]; x is
 // [M, n_head*head_dim].
-__global__ void sigmoid_mul_head_kernel(const float* __restrict__ gate,
-                                        const float* __restrict__ x, float* __restrict__ out,
-                                        int num_heads, int head_dim, int n) {
+__global__ void sigmoid_mul_head_kernel(const float* __restrict__ gate, const float* __restrict__ x,
+                                        float* __restrict__ out, int num_heads, int head_dim,
+                                        int n) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= n)
         return;
@@ -596,7 +605,7 @@ __global__ void sigmoid_mul_head_kernel(const float* __restrict__ gate,
 }
 
 void launch_sigmoid_mul_head(const float* gate, const float* x, float* out, int seq_len,
-                            int num_heads, int head_dim, cudaStream_t stream) {
+                             int num_heads, int head_dim, cudaStream_t stream) {
     stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     int n = seq_len * num_heads * head_dim;
     int threads = 256;
@@ -672,17 +681,17 @@ __global__ void gelu_multiply_kernel_fp8(const uint8_t* gate, const uint8_t* up,
 // ---- vec16 gated FP8 (128-bit load/store of gate+up, paired hw cvt) ----
 // Per-element results are bit-identical to the scalar kernels. ngroups = n / 16;
 // the launcher runs the scalar kernel over the [ngroups*16, n) tail.
-__global__ void silu_multiply_kernel_fp8_vec16(const uint8_t* gate, const uint8_t* up,
-                                                uint8_t* out, int ngroups) {
+__global__ void silu_multiply_kernel_fp8_vec16(const uint8_t* gate, const uint8_t* up, uint8_t* out,
+                                               int ngroups) {
     int g = blockIdx.x * blockDim.x + threadIdx.x;
     if (g >= ngroups)
         return;
     uint4 gv = reinterpret_cast<const uint4*>(gate)[g];
     uint4 uv = reinterpret_cast<const uint4*>(up)[g];
     float4 g0 = fp8x4_to_float4_act(gv.x), g1 = fp8x4_to_float4_act(gv.y),
-            g2 = fp8x4_to_float4_act(gv.z), g3 = fp8x4_to_float4_act(gv.w);
+           g2 = fp8x4_to_float4_act(gv.z), g3 = fp8x4_to_float4_act(gv.w);
     float4 u0 = fp8x4_to_float4_act(uv.x), u1 = fp8x4_to_float4_act(uv.y),
-            u2 = fp8x4_to_float4_act(uv.z), u3 = fp8x4_to_float4_act(uv.w);
+           u2 = fp8x4_to_float4_act(uv.z), u3 = fp8x4_to_float4_act(uv.w);
     float4 o0 = make_float4(silu_mul_f(g0.x, u0.x), silu_mul_f(g0.y, u0.y), silu_mul_f(g0.z, u0.z),
                             silu_mul_f(g0.w, u0.w));
     float4 o1 = make_float4(silu_mul_f(g1.x, u1.x), silu_mul_f(g1.y, u1.y), silu_mul_f(g1.z, u1.z),
@@ -699,17 +708,17 @@ __global__ void silu_multiply_kernel_fp8_vec16(const uint8_t* gate, const uint8_
     reinterpret_cast<uint4*>(out)[g] = ov;
 }
 
-__global__ void gelu_multiply_kernel_fp8_vec16(const uint8_t* gate, const uint8_t* up,
-                                                uint8_t* out, int ngroups) {
+__global__ void gelu_multiply_kernel_fp8_vec16(const uint8_t* gate, const uint8_t* up, uint8_t* out,
+                                               int ngroups) {
     int g = blockIdx.x * blockDim.x + threadIdx.x;
     if (g >= ngroups)
         return;
     uint4 gv = reinterpret_cast<const uint4*>(gate)[g];
     uint4 uv = reinterpret_cast<const uint4*>(up)[g];
     float4 g0 = fp8x4_to_float4_act(gv.x), g1 = fp8x4_to_float4_act(gv.y),
-            g2 = fp8x4_to_float4_act(gv.z), g3 = fp8x4_to_float4_act(gv.w);
+           g2 = fp8x4_to_float4_act(gv.z), g3 = fp8x4_to_float4_act(gv.w);
     float4 u0 = fp8x4_to_float4_act(uv.x), u1 = fp8x4_to_float4_act(uv.y),
-            u2 = fp8x4_to_float4_act(uv.z), u3 = fp8x4_to_float4_act(uv.w);
+           u2 = fp8x4_to_float4_act(uv.z), u3 = fp8x4_to_float4_act(uv.w);
     float4 o0 = make_float4(gelu_mul_f(g0.x, u0.x), gelu_mul_f(g0.y, u0.y), gelu_mul_f(g0.z, u0.z),
                             gelu_mul_f(g0.w, u0.w));
     float4 o1 = make_float4(gelu_mul_f(g1.x, u1.x), gelu_mul_f(g1.y, u1.y), gelu_mul_f(g1.z, u1.z),

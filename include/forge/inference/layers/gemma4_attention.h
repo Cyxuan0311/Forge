@@ -43,9 +43,9 @@ private:
     // attend() 尾部的 KV 读取 + attention kernel 段: 为一条已过 RoPE 的 query
     // 序列解析 K/V(paged 按序列物化 / contiguous 读 filled rows, SWA 读侧窗口),
     // 执行 GQA attention。供 attend() 与 attend_batch() 共用。
-    TensorPtr attend_kv(const TensorPtr& q_rope, const ModelConfig& cfg, int layer_idx,
-                        int seq_id, int seq_len, bool is_swa_layer, bool has_kv,
-                        int num_heads, int num_kv_heads, int head_dim, DeviceType dev);
+    TensorPtr attend_kv(const TensorPtr& q_rope, const ModelConfig& cfg, int layer_idx, int seq_id,
+                        int seq_len, bool is_swa_layer, bool has_kv, int num_heads,
+                        int num_kv_heads, int head_dim, DeviceType dev);
 
     // 分页 decode 融合路径: 直接按 page 表读取 K/V 并执行 flash decode 内核,
     // 不再逐序列物化 K/V(物化是分页路径 decode 的主要开销: 每层每序列都要
@@ -66,10 +66,9 @@ private:
     // 逐 query 下界(而非统一切掉前 total_len - n_swa 行)是关键: 统一切法会丢掉
     // 除最后一个 query 外所有 query 的最旧有效 key, 且当 prefill 块本身长于窗口时
     // 会让靠前的 query 可见集为空 -> 全 -inf -> NaN 输出。
-    TensorPtr attend_paged_prefill(const TensorPtr& q_rope, const ModelConfig& cfg,
-                                   int read_layer, int seq_id, int total_len, bool read_is_swa,
-                                   int num_heads, int attn_num_kv_heads, int attn_head_dim,
-                                   DeviceType dev);
+    TensorPtr attend_paged_prefill(const TensorPtr& q_rope, const ModelConfig& cfg, int read_layer,
+                                   int seq_id, int total_len, bool read_is_swa, int num_heads,
+                                   int attn_num_kv_heads, int attn_head_dim, DeviceType dev);
 
     // 整批融合 decode: 一次 RoPE + 一次 rows*num_heads 的批式分页 decode 内核。
     // 每序列各发一次 attention 时, 网格只有 num_heads 个 block(小 GPU 上填不满
@@ -81,11 +80,11 @@ private:
     // gb 非空 = CUDA Graph 捕获模式: 行数取 gb->rows_cap(补齐行), 全部逐行参数
     // 来自 runner 预上传的设备数组, KV 写用批式 scatter_rows(位置/页表运行期读),
     // 且不做任何 host 侧存储记账(捕获区内非法; runner 图外两相完成)。
-    TensorPtr attend_paged_decode_batch(const TensorPtr& q, const TensorPtr& k,
-                                        const TensorPtr& v, const InferenceBatch& batch,
-                                        const ModelConfig& cfg, int layer_idx, bool is_swa_layer,
-                                        bool has_kv, int num_heads, int num_kv_heads, int head_dim,
-                                        float theta, const float* d_freq_factors,
+    TensorPtr attend_paged_decode_batch(const TensorPtr& q, const TensorPtr& k, const TensorPtr& v,
+                                        const InferenceBatch& batch, const ModelConfig& cfg,
+                                        int layer_idx, bool is_swa_layer, bool has_kv,
+                                        int num_heads, int num_kv_heads, int head_dim, float theta,
+                                        const float* d_freq_factors,
                                         const GraphBatchState* gb = nullptr);
 
     // 批量 decode 的跨层固定 scratch: Q/K 的 RoPE 输出与逐行设备参数数组。
@@ -95,11 +94,11 @@ private:
         void* d_kv_len = nullptr;    // int32_t [rows]: 每序列可见 KV 长度
         void* d_kv_start = nullptr;  // int32_t [rows]: SWA 逐行窗口起点
         void* d_page_ids = nullptr;  // const int32_t* [rows]: 每序列页表
-        int rows = 0;                 // 上述设备数组的容量
-        int q_elems = 0;              // q_rope 每行元素数
-        int k_elems = 0;              // k_rope 每行元素数
-        TensorPtr q_rope;             // [rows, num_heads * head_dim] FP32 CUDA
-        TensorPtr k_rope;             // [rows, num_kv_heads * head_dim] FP32 CUDA
+        int rows = 0;                // 上述设备数组的容量
+        int q_elems = 0;             // q_rope 每行元素数
+        int k_elems = 0;             // k_rope 每行元素数
+        TensorPtr q_rope;            // [rows, num_heads * head_dim] FP32 CUDA
+        TensorPtr k_rope;            // [rows, num_kv_heads * head_dim] FP32 CUDA
         ~BatchScratch();
         bool reserve(int n_rows, int q_elems, int k_elems);
     };
@@ -114,6 +113,5 @@ private:
     TensorPtr rope_freqs_;
     TensorPtr rope_freqs_cpu_;
 };
-
 
 }  // namespace forge

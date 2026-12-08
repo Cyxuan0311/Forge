@@ -22,11 +22,12 @@
 // without torch/flashinfer installed. The oracle dir is argv[1], else
 // $FORGE_ORACLE_DIR, else ./oracle. The ctest passes ${CMAKE_BINARY_DIR}/oracle.
 
+#include <dirent.h>
+
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <dirent.h>
 #include <string>
 #include <vector>
 
@@ -59,13 +60,20 @@ static const uint32_t kOracleVersion = 1;
 
 static KVCacheDType code_to_dt(uint32_t c) {
     switch (c) {
-        case 0: return KVCacheDType::FP32;
-        case 1: return KVCacheDType::F16;
-        case 2: return KVCacheDType::Q8_0;
-        case 3: return KVCacheDType::Q4_0;
-        case 4: return KVCacheDType::Q4_K;
-        case 5: return KVCacheDType::FP8_E4M3;
-        default: return KVCacheDType::FP32;
+    case 0:
+        return KVCacheDType::FP32;
+    case 1:
+        return KVCacheDType::F16;
+    case 2:
+        return KVCacheDType::Q8_0;
+    case 3:
+        return KVCacheDType::Q4_0;
+    case 4:
+        return KVCacheDType::Q4_K;
+    case 5:
+        return KVCacheDType::FP8_E4M3;
+    default:
+        return KVCacheDType::FP32;
     }
 }
 
@@ -76,14 +84,16 @@ struct OracleCase {
 };
 
 static bool read_u32(const uint8_t*& p, size_t& rem, uint32_t& out) {
-    if (rem < 4) return false;
+    if (rem < 4)
+        return false;
     std::memcpy(&out, p, 4);
     p += 4;
     rem -= 4;
     return true;
 }
 static bool read_floats(const uint8_t*& p, size_t& rem, std::vector<float>& out, size_t n) {
-    if (rem < n * 4) return false;
+    if (rem < n * 4)
+        return false;
     out.resize(n);
     std::memcpy(out.data(), p, n * 4);
     p += n * 4;
@@ -93,19 +103,23 @@ static bool read_floats(const uint8_t*& p, size_t& rem, std::vector<float>& out,
 
 static bool load_oracle(const std::string& path, OracleCase& oc) {
     FILE* f = std::fopen(path.c_str(), "rb");
-    if (!f) return false;
+    if (!f)
+        return false;
     std::fseek(f, 0, SEEK_END);
     long sz = std::ftell(f);
     std::fseek(f, 0, SEEK_SET);
     std::vector<uint8_t> buf(static_cast<size_t>(sz));
     size_t rd = std::fread(buf.data(), 1, static_cast<size_t>(sz), f);
     std::fclose(f);
-    if (rd != static_cast<size_t>(sz)) return false;
+    if (rd != static_cast<size_t>(sz))
+        return false;
     const uint8_t* p = buf.data();
     size_t rem = buf.size();
     uint32_t magic, version, tk, tv, hd, nkv, nh, kvlen;
-    if (!read_u32(p, rem, magic) || magic != kOracleMagic) return false;
-    if (!read_u32(p, rem, version) || version != kOracleVersion) return false;
+    if (!read_u32(p, rem, magic) || magic != kOracleMagic)
+        return false;
+    if (!read_u32(p, rem, version) || version != kOracleVersion)
+        return false;
     if (!read_u32(p, rem, tk) || !read_u32(p, rem, tv) || !read_u32(p, rem, hd) ||
         !read_u32(p, rem, nkv) || !read_u32(p, rem, nh) || !read_u32(p, rem, kvlen))
         return false;
@@ -116,52 +130,66 @@ static bool load_oracle(const std::string& path, OracleCase& oc) {
     oc.nh = static_cast<int>(nh);
     oc.kv_len = static_cast<int>(kvlen);
     const size_t kv_dim = static_cast<size_t>(nkv) * hd;
-    if (!read_floats(p, rem, oc.q, static_cast<size_t>(nh) * hd)) return false;
+    if (!read_floats(p, rem, oc.q, static_cast<size_t>(nh) * hd))
+        return false;
     // The golden K/V are stored token-major: [kv_len][nkv][head_dim] = kv_len*kv_dim.
-    if (!read_floats(p, rem, oc.k, static_cast<size_t>(kvlen) * kv_dim)) return false;
-    if (!read_floats(p, rem, oc.v, static_cast<size_t>(kvlen) * kv_dim)) return false;
-    if (!read_floats(p, rem, oc.o_ref, static_cast<size_t>(nh) * hd)) return false;
+    if (!read_floats(p, rem, oc.k, static_cast<size_t>(kvlen) * kv_dim))
+        return false;
+    if (!read_floats(p, rem, oc.v, static_cast<size_t>(kvlen) * kv_dim))
+        return false;
+    if (!read_floats(p, rem, oc.o_ref, static_cast<size_t>(nh) * hd))
+        return false;
     return true;
 }
 
 #ifdef USE_CUDA
-#include "forge/cuda_kernels.h"
-#include <cuda_runtime.h>
+#    include <cuda_runtime.h>
+
+#    include "forge/cuda_kernels.h"
 
 // --- borrowed verbatim from test_attention_backends.cpp: quant + dispatch ---
 static void quantize_row_engine(KVCacheDType dt, const float* src, uint8_t* dst, int n) {
     switch (dt) {
-        case KVCacheDType::F16:
-            cuda::launch_quantize_f16_matrix(src, dst, 1, n, 0);
-            return;
-        case KVCacheDType::Q8_0:
-            cuda::launch_quantize_q8_0_matrix(src, dst, 1, n, 0);
-            return;
-        case KVCacheDType::Q4_0:
-            cuda::launch_quantize_q4_0_matrix(src, dst, 1, n, 0);
-            return;
-        default:
-            break;
+    case KVCacheDType::F16:
+        cuda::launch_quantize_f16_matrix(src, dst, 1, n, 0);
+        return;
+    case KVCacheDType::Q8_0:
+        cuda::launch_quantize_q8_0_matrix(src, dst, 1, n, 0);
+        return;
+    case KVCacheDType::Q4_0:
+        cuda::launch_quantize_q4_0_matrix(src, dst, 1, n, 0);
+        return;
+    default:
+        break;
     }
     KVCache::quantize_row(dt, src, dst, n);
 }
 
 static int fmt_code(KVCacheDType d) {
     switch (d) {
-        case KVCacheDType::Q8_0: return 0;
-        case KVCacheDType::Q4_0: return 1;
-        case KVCacheDType::F16:  return 2;
-        default: return -1;
+    case KVCacheDType::Q8_0:
+        return 0;
+    case KVCacheDType::Q4_0:
+        return 1;
+    case KVCacheDType::F16:
+        return 2;
+    default:
+        return -1;
     }
 }
 
 static const char* dt_name(KVCacheDType d) {
     switch (d) {
-        case KVCacheDType::FP32: return "fp32";
-        case KVCacheDType::F16:  return "f16";
-        case KVCacheDType::Q8_0: return "q8_0";
-        case KVCacheDType::Q4_0: return "q4_0";
-        default: return "?";
+    case KVCacheDType::FP32:
+        return "fp32";
+    case KVCacheDType::F16:
+        return "f16";
+    case KVCacheDType::Q8_0:
+        return "q8_0";
+    case KVCacheDType::Q4_0:
+        return "q4_0";
+    default:
+        return "?";
     }
 }
 
@@ -175,43 +203,47 @@ static const char* dt_name(KVCacheDType d) {
 // garbage, far outside even the q4_0 tolerance.
 static float tol_for(CudaAttnBackend b) {
     switch (b) {
-        case CudaAttnBackend::FusedFp16:       return 1.5e-3f;  // both engines FP16
-        case CudaAttnBackend::Fp32Materialize: return 2e-2f;   // FP16 oracle vs FP32 kernel
-        case CudaAttnBackend::FusedQ8_0:        return 3e-2f;   // 8-bit quant floor
-        case CudaAttnBackend::FusedQ4_0:
-        case CudaAttnBackend::FusedMixed:       return 3e-1f;  // 4-bit quant floor
-        default:                                return 3e-2f;
+    case CudaAttnBackend::FusedFp16:
+        return 1.5e-3f;  // both engines FP16
+    case CudaAttnBackend::Fp32Materialize:
+        return 2e-2f;  // FP16 oracle vs FP32 kernel
+    case CudaAttnBackend::FusedQ8_0:
+        return 3e-2f;  // 8-bit quant floor
+    case CudaAttnBackend::FusedQ4_0:
+    case CudaAttnBackend::FusedMixed:
+        return 3e-1f;  // 4-bit quant floor
+    default:
+        return 3e-2f;
     }
 }
 
 static bool dispatch_backend(CudaAttnBackend backend, const float* d_q, float* d_o,
                              const uint8_t* d_kq, const uint8_t* d_vq, const float* d_kf,
-                             const float* d_vf, size_t kstride, size_t vstride,
-                             KVCacheDType tk, KVCacheDType tv, int kv_len, int nh, int nkv,
-                             int head_dim) {
+                             const float* d_vf, size_t kstride, size_t vstride, KVCacheDType tk,
+                             KVCacheDType tv, int kv_len, int nh, int nkv, int head_dim) {
     switch (backend) {
-        case CudaAttnBackend::Fp32Materialize:
-            cuda::launch_flash_attention_gqa_decode(d_q, d_kf, d_vf, d_o, kv_len, nh, nkv,
-                                                    head_dim, nullptr);
-            return true;
-        case CudaAttnBackend::FusedFp16:
-            cuda::launch_fused_flash_attention_gqa_decode_f16(d_q, d_kq, d_vq, d_o, kv_len, nh,
-                                                             nkv, head_dim, kstride);
-            return true;
-        case CudaAttnBackend::FusedQ4_0:
-            cuda::launch_fused_flash_attention_gqa_decode_q4_0(d_q, d_kq, d_vq, d_o, kv_len, nh,
-                                                              nkv, head_dim, kstride);
-            return true;
-        case CudaAttnBackend::FusedQ8_0:
-            cuda::launch_fused_flash_attention_gqa_decode_q8_0(d_q, d_kq, d_vq, d_o, kv_len, nh,
-                                                              nkv, head_dim, kstride);
-            return true;
-        case CudaAttnBackend::FusedMixed:
-            return cuda::launch_fused_flash_attention_gqa_decode_mixed(
-                d_q, d_kq, d_vq, d_o, kv_len, nh, nkv, head_dim, kstride, vstride, fmt_code(tk),
-                fmt_code(tv));
-        default:
-            return false;
+    case CudaAttnBackend::Fp32Materialize:
+        cuda::launch_flash_attention_gqa_decode(d_q, d_kf, d_vf, d_o, kv_len, nh, nkv, head_dim,
+                                                nullptr);
+        return true;
+    case CudaAttnBackend::FusedFp16:
+        cuda::launch_fused_flash_attention_gqa_decode_f16(d_q, d_kq, d_vq, d_o, kv_len, nh, nkv,
+                                                          head_dim, kstride);
+        return true;
+    case CudaAttnBackend::FusedQ4_0:
+        cuda::launch_fused_flash_attention_gqa_decode_q4_0(d_q, d_kq, d_vq, d_o, kv_len, nh, nkv,
+                                                           head_dim, kstride);
+        return true;
+    case CudaAttnBackend::FusedQ8_0:
+        cuda::launch_fused_flash_attention_gqa_decode_q8_0(d_q, d_kq, d_vq, d_o, kv_len, nh, nkv,
+                                                           head_dim, kstride);
+        return true;
+    case CudaAttnBackend::FusedMixed:
+        return cuda::launch_fused_flash_attention_gqa_decode_mixed(d_q, d_kq, d_vq, d_o, kv_len, nh,
+                                                                   nkv, head_dim, kstride, vstride,
+                                                                   fmt_code(tk), fmt_code(tv));
+    default:
+        return false;
     }
 }
 
@@ -266,20 +298,20 @@ static void run_oracle_case(const OracleCase& oc, const std::string& name) {
     // FusedMixed (asymmetric KV). The earlier "illegal access on q8_0/f16" was
     // a misattributed sticky error from the host-pointer quantize calls; now
     // that quantization runs on the device, FusedMixed launches cleanly.
-    const CudaAttnBackend targets[] = {CudaAttnBackend::Fp32Materialize,
-                                       CudaAttnBackend::FusedFp16,
-                                       CudaAttnBackend::FusedQ4_0,
-                                       CudaAttnBackend::FusedQ8_0,
+    const CudaAttnBackend targets[] = {CudaAttnBackend::Fp32Materialize, CudaAttnBackend::FusedFp16,
+                                       CudaAttnBackend::FusedQ4_0, CudaAttnBackend::FusedQ8_0,
                                        CudaAttnBackend::FusedMixed};
     char msg[320];
     for (auto backend : targets) {
-        if (!backend_capable(backend, p)) continue;  // table rejects -> not exercised
+        if (!backend_capable(backend, p))
+            continue;  // table rejects -> not exercised
         setenv("FORGE_ATTN_BACKEND", attn_backend_name(backend), 1);
         const CudaAttnBackend chosen = choose_attention_backend(p);
         std::snprintf(msg, sizeof(msg), "%s oracle override %s -> %s", name.c_str(),
                       attn_backend_name(backend), attn_backend_name(chosen));
         CHECK(chosen == backend, msg);
-        if (chosen != backend) continue;
+        if (chosen != backend)
+            continue;
 
         cudaDeviceSynchronize();
         (void)cudaGetLastError();  // flush pending async error before attributing to this dispatch
@@ -288,7 +320,8 @@ static void run_oracle_case(const OracleCase& oc, const std::string& name) {
         std::snprintf(msg, sizeof(msg), "%s oracle %s launches", name.c_str(),
                       attn_backend_name(backend));
         CHECK(launched, msg);
-        if (!launched) continue;
+        if (!launched)
+            continue;
         cudaDeviceSynchronize();
         {
             cudaError_t ce = cudaGetLastError();
@@ -311,9 +344,10 @@ static void run_oracle_case(const OracleCase& oc, const std::string& name) {
         // absolute deviation is pure FP16 rounding noise (~4e-4).
         const float wrel = wabs / (omax + 1e-3f);
         const float tol = tol_for(backend);
-        std::snprintf(msg, sizeof(msg),
-                      "%s oracle %s vs flashinfer (abs=%.2e rel=%.2e gotmax=%.2e orefmax=%.2e tol=%.2e)",
-                      name.c_str(), attn_backend_name(backend), wabs, wrel, gmax, omax, tol);
+        std::snprintf(
+            msg, sizeof(msg),
+            "%s oracle %s vs flashinfer (abs=%.2e rel=%.2e gotmax=%.2e orefmax=%.2e tol=%.2e)",
+            name.c_str(), attn_backend_name(backend), wabs, wrel, gmax, omax, tol);
         CHECK(wabs < tol && wrel < tol, msg);
         cudaMemset(d_o, 0, static_cast<size_t>(nh) * hd * sizeof(float));
     }
@@ -364,7 +398,8 @@ static void run_oracle_case(const OracleCase& oc, const std::string& name) {
 int main(int argc, char** argv) {
     std::printf("=== forge-attention-oracle-test (FlashInfer external oracle) ===\n");
     const char* dir = (argc > 1) ? argv[1] : std::getenv("FORGE_ORACLE_DIR");
-    if (!dir) dir = "./oracle";
+    if (!dir)
+        dir = "./oracle";
 
     std::vector<std::string> files;
 #ifdef USE_CUDA
@@ -373,8 +408,7 @@ int main(int argc, char** argv) {
         struct dirent* e;
         while ((e = readdir(d)) != nullptr) {
             std::string nm = e->d_name;
-            if (nm.rfind("attn_oracle_", 0) == 0 &&
-                nm.compare(nm.size() - 4, 4, ".bin") == 0)
+            if (nm.rfind("attn_oracle_", 0) == 0 && nm.compare(nm.size() - 4, 4, ".bin") == 0)
                 files.push_back(std::string(dir) + "/" + nm);
         }
         closedir(d);

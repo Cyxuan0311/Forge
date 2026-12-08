@@ -123,8 +123,7 @@ struct KVCacheStorage {
     //
     // `base` must stay alive and unmoved for the lifetime of this storage; the
     // caller owns it. `total_bytes` must be at least max_rows * row_bytes.
-    void adopt_device_buffer(KVCacheDType dt, void* base, size_t total_bytes,
-                             size_t row_bytes);
+    void adopt_device_buffer(KVCacheDType dt, void* base, size_t total_bytes, size_t row_bytes);
 
     // True when this storage wraps a buffer owned by someone else, so free()
     // must not cudaFree it.
@@ -435,7 +434,7 @@ private:
     std::vector<DeviceType> layer_devices_;       // per-layer device (empty = all on device_)
     KVCacheDType kv_dtype_ = KVCacheDType::FP32;  // legacy: max(type_k, type_v)
     KVCacheTypeConfig kv_config_;                 // per-K/V type config
-    int max_seqs_ = 32;  // max concurrent sequences (uint32_t bitmask supports up to 32)
+    int max_seqs_ = 32;         // max concurrent sequences (uint32_t bitmask supports up to 32)
     uint64_t write_epoch_ = 0;  // bumped on reset() / rewinding writes (see write_epoch())
 
     // Ring buffer mode (SWA sliding window)

@@ -4,9 +4,9 @@
 #include <memory>
 #include <vector>
 
+#include "forge/sampler.h"
 #include "forge/speculative.h"
 #include "forge/tensor.h"
-#include "forge/sampler.h"
 
 namespace forge {
 

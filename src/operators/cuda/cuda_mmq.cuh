@@ -22,17 +22,17 @@ namespace cuda {
 // MMQ Constants
 // ============================================================================
 
-#define MMQ_TILE_NE_K  32    // K tile size in elements (same as llama.cpp)
-#define MMQ_ITER_K     256   // K iteration step (one Q_K block = 256 elements)
-#define MMQ_NWARPS     8     // Warps per CUDA block
+#define MMQ_TILE_NE_K 32  // K tile size in elements (same as llama.cpp)
+#define MMQ_ITER_K 256    // K iteration step (one Q_K block = 256 elements)
+#define MMQ_NWARPS 8      // Warps per CUDA block
 
 // Tile sizes for Ampere+ dp4a path
-#define MMQ_I_Q3K  64
-#define MMQ_J_Q3K  32
-#define MMQ_I_Q4K  64
-#define MMQ_J_Q4K  32
-#define MMQ_I_Q5K  64
-#define MMQ_J_Q5K  32
+#define MMQ_I_Q3K 64
+#define MMQ_J_Q3K 32
+#define MMQ_I_Q4K 64
+#define MMQ_J_Q4K 32
+#define MMQ_I_Q5K 64
+#define MMQ_J_Q5K 32
 #define MMQ_I_Q4_0 64
 #define MMQ_J_Q4_0 32
 #define MMQ_I_Q8_0 64
@@ -48,21 +48,21 @@ namespace cuda {
 // Note: GEMV_QI8_1 = 8 is "ints per scale", not elements per block.
 // Standard block_q8_1_gemv has 32 int8 elements + 1 half2 scale = 36 bytes.
 // MMQ groups 4 such blocks: 4*32=128 int8 + 4 scales = 144 bytes.
-#define MMQ_QK8_1_MMQ  (4 * 32)  // 128
+#define MMQ_QK8_1_MMQ (4 * 32)  // 128
 
 // Q4_0-specific MMQ constants (32-element blocks, not 256 like K-types)
-#define MMQ_QR4_0  2   // QR = QK / (4*QI), Q4_0: 32/(4*4) = 2
-#define MMQ_QI4_0  4   // ints per Q4_0 scale group (32 elements / 4 bits per value per int = 4)
+#define MMQ_QR4_0 2  // QR = QK / (4*QI), Q4_0: 32/(4*4) = 2
+#define MMQ_QI4_0 4  // ints per Q4_0 scale group (32 elements / 4 bits per value per int = 4)
 
 // Q8_0-specific MMQ constants: 32-element blocks, one fp16 scale + 32 raw
 // int8 values (34 B/block). Values are stored as plain 4B ints (8 int8 per
 // int), so unlike Q4_0 there is no unpacking and no bias term in the dot.
-#define MMQ_QI8_0  8   // ints per Q8_0 scale group (32 int8 elements / 4 per int = 8)
+#define MMQ_QI8_0 8  // ints per Q8_0 scale group (32 int8 elements / 4 per int = 8)
 
 // tile_y stride: padded to avoid bank conflicts
 // Each tile_y row = 32-byte scales area + 128 int8 = 160 B = 40 ints
 // (scales area grew to 32 B with the fp32 DS4/Q8_K alignment fix)
-#define MMQ_TILE_Y_K   (MMQ_TILE_NE_K + MMQ_TILE_NE_K / (GEMV_QI8_1 / 2))
+#define MMQ_TILE_Y_K (MMQ_TILE_NE_K + MMQ_TILE_NE_K / (GEMV_QI8_1 / 2))
 
 // ============================================================================
 // block_q8_1_mmq layout
@@ -83,11 +83,11 @@ enum mmq_q8_1_ds_layout {
 // path's Q8_K alignment fix already eliminated.
 struct block_q8_1_mmq {
     union {
-        float   d4[4];    // D4 layout: d0, d1, d2, d3 (all equal per-256 d)
-        float2  ds4[4];   // DS4 layout: (d,s0), (d,s1), (d,s2), (d,s3); s = d * bsum
+        float d4[4];    // D4 layout: d0, d1, d2, d3 (all equal per-256 d)
+        float2 ds4[4];  // DS4 layout: (d,s0), (d,s1), (d,s2), (d,s3); s = d * bsum
         // D2S6 layout: d0, d1, then EIGHT 16-value partial sums s0..s7
         // (the Q2_K dot consumes them as half2 pairs at slots 2..9).
-        half    d2s6[16];
+        half d2s6[16];
     };
     int8_t qs[MMQ_QK8_1_MMQ];  // 128 quantized int8 values
 };
@@ -132,9 +132,7 @@ static __host__ __device__ constexpr tile_x_sizes mmq_txs_q5_k() {
 //    padded so index i*8 + i/4 + kbxd (max 8I - 1) never leaves the region)
 template <int I>
 static __host__ __device__ constexpr tile_x_sizes mmq_txs_q4_0() {
-    return tile_x_sizes{I * (MMQ_TILE_NE_K + 1),
-                        I * (MMQ_TILE_NE_K / MMQ_QI4_0) + I / 2,
-                        0};
+    return tile_x_sizes{I * (MMQ_TILE_NE_K + 1), I * (MMQ_TILE_NE_K / MMQ_QI4_0) + I / 2, 0};
 }
 
 // Q8_0: qs = I*(2*MMQ_TILE_NE_K + 1), dm = I*(2*MMQ_TILE_NE_K/QI8_0) + I/2, sc = 0
@@ -143,8 +141,7 @@ static __host__ __device__ constexpr tile_x_sizes mmq_txs_q4_0() {
 //    same 8-per-window density, pad i/QI8_0 like Q4_0 pads i/QI4_0)
 template <int I>
 static __host__ __device__ constexpr tile_x_sizes mmq_txs_q8_0() {
-    return tile_x_sizes{I * (2 * MMQ_TILE_NE_K + 1),
-                        I * (2 * MMQ_TILE_NE_K / MMQ_QI8_0) + I / 2,
+    return tile_x_sizes{I * (2 * MMQ_TILE_NE_K + 1), I * (2 * MMQ_TILE_NE_K / MMQ_QI8_0) + I / 2,
                         0};
 }
 
@@ -160,9 +157,7 @@ static __host__ __device__ constexpr tile_x_sizes mmq_txs_q6_k() {
 //   (2-bit packed values, half2 pre-multiplied d*scale pairs, no separate scales)
 template <int I>
 static __host__ __device__ constexpr tile_x_sizes mmq_txs_q2_k() {
-    return tile_x_sizes{I * (2 * MMQ_TILE_NE_K + 1),
-                        I * (MMQ_TILE_NE_K + 1),
-                        0};
+    return tile_x_sizes{I * (2 * MMQ_TILE_NE_K + 1), I * (MMQ_TILE_NE_K + 1), 0};
 }
 
 // Total shared memory for tile_x in bytes
@@ -210,22 +205,22 @@ static constexpr int mmq_tile_x_bytes_q2_k() {
 // Q3_K × Q8_1 MMQ: VDR = 2 (one q8_1_mmq block of 32 activations per dot;
 // must match llama.cpp so each call spans exactly ONE activation scale --
 // a value of 8 smeared four different per-32-block d's into one multiplier)
-#define VDR_Q3_K_Q8_1_MMQ  2
+#define VDR_Q3_K_Q8_1_MMQ 2
 
 // Q4_K × Q8_1 MMQ: VDR = 8
-#define VDR_Q4_K_Q8_1_MMQ  8
+#define VDR_Q4_K_Q8_1_MMQ 8
 
 // Q5_K × Q8_1 MMQ: VDR = 8
-#define VDR_Q5_K_Q8_1_MMQ  8
+#define VDR_Q5_K_Q8_1_MMQ 8
 
 // Q4_0 × Q8_1 MMQ: VDR = 4
-#define VDR_Q4_0_Q8_1_MMQ  4
+#define VDR_Q4_0_Q8_1_MMQ 4
 
 // Q6_K × Q8_1 MMQ: VDR = 8
-#define VDR_Q6_K_Q8_1_MMQ  8
+#define VDR_Q6_K_Q8_1_MMQ 8
 
 // Q2_K × Q8_1 MMQ: VDR = 4
-#define VDR_Q2_K_Q8_1_MMQ  4
+#define VDR_Q2_K_Q8_1_MMQ 4
 
 }  // namespace cuda
 }  // namespace forge

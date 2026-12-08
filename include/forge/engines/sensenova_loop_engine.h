@@ -32,16 +32,14 @@ public:
 protected:
     // One execution layer: plain Qwen35 layer or one mHC-wrapped attention+FFN
     // pair. Used by both the imperative loop and the whole-layer graph builder.
-    TensorPtr forward_layer(const TensorPtr& hidden,
-                            const LayerExecutionContext& lctx) override;
+    TensorPtr forward_layer(const TensorPtr& hidden, const LayerExecutionContext& lctx) override;
 
 private:
     // Run one mHC-wrapped attention or FFN sublayer for the current token(s).
     // a, b are the two residual streams (updated in place). w/bias are the
     // router tensors for this sublayer; norm_w is the sublayer input norm.
-    void mhcSublayer(TensorPtr& a, TensorPtr& b, int layer_idx,
-                     const TensorPtr& w, const TensorPtr& bias,
-                     const TensorPtr& norm_w, bool is_attn,
+    void mhcSublayer(TensorPtr& a, TensorPtr& b, int layer_idx, const TensorPtr& w,
+                     const TensorPtr& bias, const TensorPtr& norm_w, bool is_attn,
                      const ForwardRequest& req, DeviceTarget dev);
 
     const ModelConfig* sn_cfg_ = nullptr;

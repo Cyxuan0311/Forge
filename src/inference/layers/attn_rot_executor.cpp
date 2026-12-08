@@ -177,8 +177,8 @@ bool hadamard_rotate(const TensorPtr& x, int order) {
 #ifdef USE_CUDA
     if (x->device() == DeviceType::CUDA) {
         return cuda::launch_hadamard_rotate(static_cast<const float*>(x->data()),
-                                            static_cast<float*>(x->data()),
-                                            static_cast<int>(vecs), order);
+                                            static_cast<float*>(x->data()), static_cast<int>(vecs),
+                                            order);
     }
 #endif
     float* p = static_cast<float*>(x->data());

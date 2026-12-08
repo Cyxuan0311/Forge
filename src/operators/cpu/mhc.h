@@ -8,8 +8,8 @@ namespace forge {
 namespace cpu {
 
 // a,b [seq,d]; w [2*d,8]; bias [8]; packed [seq,d+6].
-void mhc_route_cpu(const float* a, const float* b, const float* w, const float* bias,
-                   float* packed, int seq, int d);
+void mhc_route_cpu(const float* a, const float* b, const float* w, const float* bias, float* packed,
+                   int seq, int d);
 
 // a,b,x [seq,d]; packed [seq,d+6]; merged [seq,2*d].
 void mhc_merge_cpu(const float* a, const float* b, const float* x, const float* packed,

@@ -4,16 +4,15 @@
 #include <cmath>
 #include <cstring>
 
+#include "forge/fp16_compat.h"
 #include "forge/gguf_model.h"
 #include "forge/tensor.h"
-#include "forge/fp16_compat.h"
 #include "forge/tts/common/nn_utils.h"
 #include "forge/tts/s2pro/s2pro_config.h"
 
 namespace forge {
 namespace tts {
 namespace s2pro {
-
 
 namespace {
 
@@ -32,7 +31,8 @@ inline void gemmM(const float* x, int rows, int in, const S2ProBackbone::Mat& m,
         for (int o = 0; o < m.out; ++o) {
             const uint16_t* wr = m.h.data() + (size_t)o * in;
             float s = 0.0f;
-            for (int i = 0; i < in; ++i) s += xr[i] * h2f(wr[i]);
+            for (int i = 0; i < in; ++i)
+                s += xr[i] * h2f(wr[i]);
             yr[o] = s;
         }
     }
@@ -44,7 +44,8 @@ inline void to_half(const std::vector<float>& f, std::vector<uint16_t>& h) {
 }
 inline float rms_norm(const float* x, const float* w, int n, float eps) {
     double ss = 0.0;
-    for (int i = 0; i < n; ++i) ss += (double)x[i] * x[i];
+    for (int i = 0; i < n; ++i)
+        ss += (double)x[i] * x[i];
     return 1.0f / std::sqrt((float)(ss / n) + eps);
 }
 // RoPE NORMAL (adjacent pairs), applied per head over head_dim.
@@ -81,12 +82,14 @@ bool S2ProBackbone::load(GgufModel& model, const S2ProConfig& cfg, std::string* 
     // q_norm gives head_dim explicitly if present
     {
         auto t = model.get_tensor("layers.0.attention.q_norm.weight");
-        if (t) head_dim_ = (int)t->numel();
+        if (t)
+            head_dim_ = (int)t->numel();
     }
     fast_dim_ = cfg.fast_embedding_length;
     fast_n_head_ = cfg.fast_head_count;
     fast_n_kv_ = cfg.fast_head_count_kv;
-    fast_head_dim_ = cfg.fast_head_dim > 0 ? cfg.fast_head_dim : (fast_dim_ / std::max(1, fast_n_head_));
+    fast_head_dim_ =
+        cfg.fast_head_dim > 0 ? cfg.fast_head_dim : (fast_dim_ / std::max(1, fast_n_head_));
     fast_rope_base_ = cfg.fast_rope_freq_base;
     fast_eps_ = cfg.fast_rms_norm_eps;
     has_fast_ = cfg.fast_block_count > 0;
@@ -96,16 +99,24 @@ bool S2ProBackbone::load(GgufModel& model, const S2ProConfig& cfg, std::string* 
         return t ? load_weight_f32(t) : std::vector<float>{};
     };
     auto mat = [&](const std::string& n) -> Mat {
-        Mat m; m.d = get(n);
+        Mat m;
+        m.d = get(n);
         auto sh = model.get_tensor_shape(n);
-        if (sh.size() >= 2) { m.out = (int)sh[0]; m.in = (int)sh[1]; }
+        if (sh.size() >= 2) {
+            m.out = (int)sh[0];
+            m.in = (int)sh[1];
+        }
         return m;
     };
     // Big transformer weights -> FP16 storage to stay within RAM.
     auto mat16 = [&](const std::string& n) -> Mat {
-        Mat m; m.d = get(n);
+        Mat m;
+        m.d = get(n);
         auto sh = model.get_tensor_shape(n);
-        if (sh.size() >= 2) { m.out = (int)sh[0]; m.in = (int)sh[1]; }
+        if (sh.size() >= 2) {
+            m.out = (int)sh[0];
+            m.in = (int)sh[1];
+        }
         to_half(m.d, m.h);
         std::vector<float>().swap(m.d);  // release FP32 immediately
         return m;
@@ -126,8 +137,15 @@ bool S2ProBackbone::load(GgufModel& model, const S2ProConfig& cfg, std::string* 
         L.w3 = mat16(s + ".feed_forward.w3.weight");
         L.attn_norm = get(s + ".attention_norm.weight");
         L.ffn_norm = get(s + ".ffn_norm.weight");
-        if (has_qk_norm_) { L.q_norm = get(s + ".attention.q_norm.weight"); L.k_norm = get(s + ".attention.k_norm.weight"); }
-        if (L.wqkv.h.empty() || L.wo.h.empty()) { if (err) *err = "s2pro backbone: missing layer " + s; return false; }
+        if (has_qk_norm_) {
+            L.q_norm = get(s + ".attention.q_norm.weight");
+            L.k_norm = get(s + ".attention.k_norm.weight");
+        }
+        if (L.wqkv.h.empty() || L.wo.h.empty()) {
+            if (err)
+                *err = "s2pro backbone: missing layer " + s;
+            return false;
+        }
         layers_.push_back(std::move(L));
     }
 
@@ -136,7 +154,8 @@ bool S2ProBackbone::load(GgufModel& model, const S2ProConfig& cfg, std::string* 
         fast_out_ = mat("fast_output.weight");
         fast_norm_ = get("fast_norm.weight");
         auto pj = model.get_tensor("fast_project_in.weight");
-        if (pj) fast_project_in_ = load_weight_f32(pj);
+        if (pj)
+            fast_project_in_ = load_weight_f32(pj);
         for (int il = 0; il < cfg.fast_block_count; ++il) {
             std::string s = "fast_layers." + std::to_string(il);
             FastLayer L;
@@ -168,10 +187,12 @@ void S2ProBackbone::set_max_seq(int n) {
     }
     n_past_ = 0;
 }
-void S2ProBackbone::reset() { n_past_ = 0; }
+void S2ProBackbone::reset() {
+    n_past_ = 0;
+}
 
-void S2ProBackbone::slowForward(const int32_t* flat, int n_tokens,
-                                std::vector<float>& hidden, std::vector<float>& logits) {
+void S2ProBackbone::slowForward(const int32_t* flat, int n_tokens, std::vector<float>& hidden,
+                                std::vector<float>& logits) {
     const int q_size = n_head_ * head_dim_;
     const int kv_size = n_kv_ * head_dim_;
     const float attn_scale = 1.0f / std::sqrt((float)head_dim_);
@@ -186,12 +207,14 @@ void S2ProBackbone::slowForward(const int32_t* flat, int n_tokens,
         bool is_sem = (sem >= sem_begin_ && sem <= sem_end_);
         float scale = (scale_cb_ && is_sem) ? sem_scale : 1.0f;
         if (sem >= 0 && sem < vocab_size_)
-            for (int d = 0; d < dim_; ++d) x[(size_t)t * dim_ + d] = h2f(emb_.h[(size_t)sem * dim_ + d]) * scale;
+            for (int d = 0; d < dim_; ++d)
+                x[(size_t)t * dim_ + d] = h2f(emb_.h[(size_t)sem * dim_ + d]) * scale;
         if (is_sem) {
             for (int cb = 0; cb < nb_cb_; ++cb) {
                 int v = flat[t * codebook_dim + cb + 1] + cb * codebook_size_;
                 if (v >= 0 && v < (int)(cb_emb_.h.size() / dim_))
-                    for (int d = 0; d < dim_; ++d) x[(size_t)t * dim_ + d] += h2f(cb_emb_.h[(size_t)v * dim_ + d]) * scale;
+                    for (int d = 0; d < dim_; ++d)
+                        x[(size_t)t * dim_ + d] += h2f(cb_emb_.h[(size_t)v * dim_ + d]) * scale;
             }
         }
     }
@@ -201,31 +224,46 @@ void S2ProBackbone::slowForward(const int32_t* flat, int n_tokens,
         std::vector<float> xn = x;
         for (int t = 0; t < n_tokens; ++t) {
             float sc = rms_norm(xn.data() + (size_t)t * dim_, L.attn_norm.data(), dim_, eps_);
-            for (int d = 0; d < dim_; ++d) xn[(size_t)t * dim_ + d] *= sc;
+            for (int d = 0; d < dim_; ++d)
+                xn[(size_t)t * dim_ + d] *= sc;
         }
         std::vector<float> qkv((size_t)n_tokens * L.wqkv.out);
         gemmM(xn.data(), n_tokens, dim_, L.wqkv, qkv.data());
-        std::vector<float> q((size_t)n_tokens * q_size), k((size_t)n_tokens * kv_size), v((size_t)n_tokens * kv_size);
+        std::vector<float> q((size_t)n_tokens * q_size), k((size_t)n_tokens * kv_size),
+            v((size_t)n_tokens * kv_size);
         for (int t = 0; t < n_tokens; ++t) {
             const float* b = qkv.data() + (size_t)t * L.wqkv.out;
             std::memcpy(q.data() + (size_t)t * q_size, b, q_size * sizeof(float));
             std::memcpy(k.data() + (size_t)t * kv_size, b + q_size, kv_size * sizeof(float));
-            std::memcpy(v.data() + (size_t)t * kv_size, b + q_size + kv_size, kv_size * sizeof(float));
+            std::memcpy(v.data() + (size_t)t * kv_size, b + q_size + kv_size,
+                        kv_size * sizeof(float));
         }
         if (has_qk_norm_) {
             for (int t = 0; t < n_tokens; ++t) {
-                float sq = rms_norm(q.data() + (size_t)t * q_size, L.q_norm.data(), head_dim_, eps_);
-                float sk = rms_norm(k.data() + (size_t)t * kv_size, L.k_norm.data(), head_dim_, eps_);
-                for (int h = 0; h < n_head_; ++h) { float* p = q.data() + (size_t)t*q_size + h*head_dim_; for(int d=0;d<head_dim_;++d) p[d]*=sq; }
-                for (int h = 0; h < n_kv_; ++h) { float* p = k.data() + (size_t)t*kv_size + h*head_dim_; for(int d=0;d<head_dim_;++d) p[d]*=sk; }
+                float sq =
+                    rms_norm(q.data() + (size_t)t * q_size, L.q_norm.data(), head_dim_, eps_);
+                float sk =
+                    rms_norm(k.data() + (size_t)t * kv_size, L.k_norm.data(), head_dim_, eps_);
+                for (int h = 0; h < n_head_; ++h) {
+                    float* p = q.data() + (size_t)t * q_size + h * head_dim_;
+                    for (int d = 0; d < head_dim_; ++d)
+                        p[d] *= sq;
+                }
+                for (int h = 0; h < n_kv_; ++h) {
+                    float* p = k.data() + (size_t)t * kv_size + h * head_dim_;
+                    for (int d = 0; d < head_dim_; ++d)
+                        p[d] *= sk;
+                }
             }
         }
         rope(q, n_tokens, n_head_, head_dim_, rope_base_);
         rope(k, n_tokens, n_kv_, head_dim_, rope_base_);
         // write K,V into cache at n_past_
         for (int t = 0; t < n_tokens; ++t) {
-            std::memcpy(kc_[il].data() + (size_t)(n_past_ + t) * kv_size, k.data() + (size_t)t * kv_size, kv_size * sizeof(float));
-            std::memcpy(vc_[il].data() + (size_t)(n_past_ + t) * kv_size, v.data() + (size_t)t * kv_size, kv_size * sizeof(float));
+            std::memcpy(kc_[il].data() + (size_t)(n_past_ + t) * kv_size,
+                        k.data() + (size_t)t * kv_size, kv_size * sizeof(float));
+            std::memcpy(vc_[il].data() + (size_t)(n_past_ + t) * kv_size,
+                        v.data() + (size_t)t * kv_size, kv_size * sizeof(float));
         }
         // attention over cached K,V [0, total)
         std::vector<float> attn((size_t)n_tokens * q_size, 0.0f);
@@ -239,30 +277,37 @@ void S2ProBackbone::slowForward(const int32_t* flat, int n_tokens,
                 for (int j = 0; j <= qi; ++j) {
                     const float* kj = kc_[il].data() + (size_t)j * kv_size + kh * head_dim_;
                     float s = 0.0f;
-                    for (int d = 0; d < head_dim_; ++d) s += qh[d] * kj[d];
+                    for (int d = 0; d < head_dim_; ++d)
+                        s += qh[d] * kj[d];
                     sc[j] = s * attn_scale;
                 }
                 float mx = *std::max_element(sc.begin(), sc.begin() + qi + 1);
                 double sum = 0.0;
-                for (int j = 0; j <= qi; ++j) { sc[j] = std::exp(sc[j] - mx); sum += sc[j]; }
+                for (int j = 0; j <= qi; ++j) {
+                    sc[j] = std::exp(sc[j] - mx);
+                    sum += sc[j];
+                }
                 float inv = (float)(1.0 / sum);
                 float* out = attn.data() + (size_t)t * q_size + h * head_dim_;
                 for (int j = 0; j <= qi; ++j) {
                     float p = sc[j] * inv;
                     const float* vj = vc_[il].data() + (size_t)j * kv_size + kh * head_dim_;
-                    for (int d = 0; d < head_dim_; ++d) out[d] += p * vj[d];
+                    for (int d = 0; d < head_dim_; ++d)
+                        out[d] += p * vj[d];
                 }
             }
         }
         std::vector<float> ao((size_t)n_tokens * dim_);
         gemmM(attn.data(), n_tokens, q_size, L.wo, ao.data());
         for (int t = 0; t < n_tokens; ++t)
-            for (int d = 0; d < dim_; ++d) x[(size_t)t * dim_ + d] += ao[(size_t)t * dim_ + d];
+            for (int d = 0; d < dim_; ++d)
+                x[(size_t)t * dim_ + d] += ao[(size_t)t * dim_ + d];
         // FFN (SwiGLU)
         std::vector<float> hn = x;
         for (int t = 0; t < n_tokens; ++t) {
             float sc = rms_norm(hn.data() + (size_t)t * dim_, L.ffn_norm.data(), dim_, eps_);
-            for (int d = 0; d < dim_; ++d) hn[(size_t)t * dim_ + d] *= sc;
+            for (int d = 0; d < dim_; ++d)
+                hn[(size_t)t * dim_ + d] *= sc;
         }
         int ff = L.w1.out;
         std::vector<float> g((size_t)n_tokens * ff), u((size_t)n_tokens * ff);
@@ -271,19 +316,25 @@ void S2ProBackbone::slowForward(const int32_t* flat, int n_tokens,
         silu_mul_inplace(g.data(), u.data(), g.size());
         std::vector<float> fo((size_t)n_tokens * dim_);
         gemmM(g.data(), n_tokens, ff, L.w2, fo.data());
-        for (size_t i = 0; i < fo.size(); ++i) x[i] += fo[i];
+        for (size_t i = 0; i < fo.size(); ++i)
+            x[i] += fo[i];
     }
     // final norm, last token hidden, logits
     float fn = rms_norm(x.data() + (size_t)(n_tokens - 1) * dim_, final_norm_.data(), dim_, eps_);
     hidden.assign(dim_, 0.0f);
-    for (int d = 0; d < dim_; ++d) hidden[d] = x[(size_t)(n_tokens - 1) * dim_ + d] * fn;
+    for (int d = 0; d < dim_; ++d)
+        hidden[d] = x[(size_t)(n_tokens - 1) * dim_ + d] * fn;
     logits.assign(vocab_size_, 0.0f);
     gemmM(hidden.data(), 1, dim_, emb_, logits.data());
 }
 
-bool S2ProBackbone::prefill(const int32_t* flat, int n_tokens,
-                            std::vector<float>& hidden, std::vector<float>& logits, std::string* err) {
-    if (n_past_ + n_tokens > max_seq_) { if (err) *err = "s2pro: KV cache overflow"; return false; }
+bool S2ProBackbone::prefill(const int32_t* flat, int n_tokens, std::vector<float>& hidden,
+                            std::vector<float>& logits, std::string* err) {
+    if (n_past_ + n_tokens > max_seq_) {
+        if (err)
+            *err = "s2pro: KV cache overflow";
+        return false;
+    }
     slowForward(flat, n_tokens, hidden, logits);
     n_past_ += n_tokens;
     return true;
@@ -301,22 +352,28 @@ bool S2ProBackbone::fast_decode(const std::vector<float>& hidden_in, const int32
     std::vector<float> x((size_t)n_tokens * fast_dim_, 0.0f);
     // token 0 = projected hidden
     if (!fast_project_in_.empty())
-        linear_rows(hidden_in.data(), 1, dim_, fast_project_in_.data(), nullptr, fast_dim_, x.data());
-    else std::memcpy(x.data(), hidden_in.data(), dim_ * sizeof(float));
+        linear_rows(hidden_in.data(), 1, dim_, fast_project_in_.data(), nullptr, fast_dim_,
+                    x.data());
+    else
+        std::memcpy(x.data(), hidden_in.data(), dim_ * sizeof(float));
     for (int i = 0; i < n_prefix; ++i) {
         int id = prefix[i];
         if (id >= 0 && id < (int)(fast_emb_.d.size() / fast_dim_))
-            std::memcpy(x.data() + (size_t)(i + 1) * fast_dim_, fast_emb_.d.data() + (size_t)id * fast_dim_, fast_dim_ * sizeof(float));
+            std::memcpy(x.data() + (size_t)(i + 1) * fast_dim_,
+                        fast_emb_.d.data() + (size_t)id * fast_dim_, fast_dim_ * sizeof(float));
     }
     for (const FastLayer& L : fast_layers_) {
         std::vector<float> xn = x;
         for (int t = 0; t < n_tokens; ++t) {
-            float sc = rms_norm(xn.data() + (size_t)t * fast_dim_, L.attn_norm.data(), fast_dim_, fast_eps_);
-            for (int d = 0; d < fast_dim_; ++d) xn[(size_t)t * fast_dim_ + d] *= sc;
+            float sc = rms_norm(xn.data() + (size_t)t * fast_dim_, L.attn_norm.data(), fast_dim_,
+                                fast_eps_);
+            for (int d = 0; d < fast_dim_; ++d)
+                xn[(size_t)t * fast_dim_ + d] *= sc;
         }
         std::vector<float> qkv((size_t)n_tokens * L.wqkv.out);
         gemmM(xn.data(), n_tokens, fast_dim_, L.wqkv, qkv.data());
-        std::vector<float> q((size_t)n_tokens * qs), k((size_t)n_tokens * kvs), v((size_t)n_tokens * kvs);
+        std::vector<float> q((size_t)n_tokens * qs), k((size_t)n_tokens * kvs),
+            v((size_t)n_tokens * kvs);
         for (int t = 0; t < n_tokens; ++t) {
             const float* b = qkv.data() + (size_t)t * L.wqkv.out;
             std::memcpy(q.data() + (size_t)t * qs, b, qs * sizeof(float));
@@ -335,26 +392,35 @@ bool S2ProBackbone::fast_decode(const std::vector<float>& hidden_in, const int32
                 for (int j = 0; j <= t; ++j) {
                     const float* kj = k.data() + (size_t)j * kvs + kh * fast_head_dim_;
                     float s = 0.0f;
-                    for (int d = 0; d < fast_head_dim_; ++d) s += qh[d] * kj[d];
+                    for (int d = 0; d < fast_head_dim_; ++d)
+                        s += qh[d] * kj[d];
                     sc[j] = s * scale;
                 }
                 float mx = *std::max_element(sc.begin(), sc.end());
-                double sum = 0; for (float z : sc) { z = std::exp(z - mx); sum += z; }
+                double sum = 0;
+                for (float z : sc) {
+                    z = std::exp(z - mx);
+                    sum += z;
+                }
                 float inv = (float)(1.0 / sum);
                 float* out = attn.data() + (size_t)t * qs + h * fast_head_dim_;
                 for (int j = 0; j <= t; ++j) {
                     float p = std::exp(sc[j] - mx) * inv;
                     const float* vj = v.data() + (size_t)j * kvs + kh * fast_head_dim_;
-                    for (int d = 0; d < fast_head_dim_; ++d) out[d] += p * vj[d];
+                    for (int d = 0; d < fast_head_dim_; ++d)
+                        out[d] += p * vj[d];
                 }
             }
         std::vector<float> ao((size_t)n_tokens * fast_dim_);
         gemmM(attn.data(), n_tokens, qs, L.wo, ao.data());
-        for (size_t i = 0; i < x.size(); ++i) x[i] += ao[i];
+        for (size_t i = 0; i < x.size(); ++i)
+            x[i] += ao[i];
         std::vector<float> hn = x;
         for (int t = 0; t < n_tokens; ++t) {
-            float sc = rms_norm(hn.data() + (size_t)t * fast_dim_, L.ffn_norm.data(), fast_dim_, fast_eps_);
-            for (int d = 0; d < fast_dim_; ++d) hn[(size_t)t * fast_dim_ + d] *= sc;
+            float sc = rms_norm(hn.data() + (size_t)t * fast_dim_, L.ffn_norm.data(), fast_dim_,
+                                fast_eps_);
+            for (int d = 0; d < fast_dim_; ++d)
+                hn[(size_t)t * fast_dim_ + d] *= sc;
         }
         int ff = L.w1.out;
         std::vector<float> g((size_t)n_tokens * ff), u((size_t)n_tokens * ff);
@@ -363,11 +429,14 @@ bool S2ProBackbone::fast_decode(const std::vector<float>& hidden_in, const int32
         silu_mul_inplace(g.data(), u.data(), g.size());
         std::vector<float> fo((size_t)n_tokens * fast_dim_);
         gemmM(g.data(), n_tokens, ff, L.w2, fo.data());
-        for (size_t i = 0; i < fo.size(); ++i) x[i] += fo[i];
+        for (size_t i = 0; i < fo.size(); ++i)
+            x[i] += fo[i];
     }
-    float fn = rms_norm(x.data() + (size_t)(n_tokens - 1) * fast_dim_, fast_norm_.data(), fast_dim_, fast_eps_);
+    float fn = rms_norm(x.data() + (size_t)(n_tokens - 1) * fast_dim_, fast_norm_.data(), fast_dim_,
+                        fast_eps_);
     std::vector<float> last(fast_dim_);
-    for (int d = 0; d < fast_dim_; ++d) last[d] = x[(size_t)(n_tokens - 1) * fast_dim_ + d] * fn;
+    for (int d = 0; d < fast_dim_; ++d)
+        last[d] = x[(size_t)(n_tokens - 1) * fast_dim_ + d] * fn;
     logits.assign(fast_out_.out, 0.0f);
     linear_rows(last.data(), 1, fast_dim_, fast_out_.d.data(), nullptr, fast_out_.out,
                 logits.data());

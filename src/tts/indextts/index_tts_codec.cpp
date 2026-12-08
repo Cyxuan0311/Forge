@@ -13,18 +13,19 @@ namespace indextts {
 
 namespace {
 
-constexpr int kDim = 1024;   // hidden_size
-constexpr int kVDim = 384;   // vocos dim
-constexpr int kFF = 2048;    // vocos intermediate
+constexpr int kDim = 1024;  // hidden_size
+constexpr int kVDim = 384;  // vocos dim
+constexpr int kFF = 2048;   // vocos intermediate
 constexpr int kLayers = 12;
 constexpr int kCodebook = 8192;
-constexpr int kDim8 = 8;     // codebook_dim
+constexpr int kDim8 = 8;  // codebook_dim
 
 }  // namespace
 
 bool IndexTtsCodec::load(GgufModel& gguf, std::string* err) {
     w_.clear();
-    if (!w_.load(gguf, "codec.", err)) return false;
+    if (!w_.load(gguf, "codec.", err))
+        return false;
     if (!w_.require("model.decoder.0.embed.weight", err) ||
         !w_.require("model.quantizer.quantizers.0.codebook.weight", err))
         return false;
@@ -37,23 +38,32 @@ bool IndexTtsCodec::decode(const int64_t* codes, int n_codes, std::vector<float>
 
     // 1. codebook lookup: emb[t,c] = codebook[codes[t], c], shape [T,8].
     const auto* cb = w_.get(P + "quantizer.quantizers.0.codebook.weight");
-    if (!cb) { if (err) *err = "codec: missing codebook"; return false; }
+    if (!cb) {
+        if (err)
+            *err = "codec: missing codebook";
+        return false;
+    }
     std::vector<float> emb(static_cast<size_t>(n_codes) * kDim8);
     for (int t = 0; t < n_codes; ++t) {
         const int64_t code = codes[t];
         if (code < 0 || code >= kCodebook) {
-            if (err) *err = "codec: code out of range";
+            if (err)
+                *err = "codec: code out of range";
             return false;
         }
-        std::memcpy(&emb[static_cast<size_t>(t) * kDim8],
-                    &(*cb)[static_cast<size_t>(code) * kDim8], kDim8 * sizeof(float));
+        std::memcpy(&emb[static_cast<size_t>(t) * kDim8], &(*cb)[static_cast<size_t>(code) * kDim8],
+                    kDim8 * sizeof(float));
     }
 
     // 2. out_project (weight-norm conv1d 8->1024, k=1): input [8,T] -> [1024,T].
     const auto* og = w_.get(P + "quantizer.quantizers.0.out_project.weight_g");
     const auto* ov = w_.get(P + "quantizer.quantizers.0.out_project.weight_v");
     const auto* ob = w_.get(P + "quantizer.quantizers.0.out_project.bias");
-    if (!og || !ov) { if (err) *err = "codec: missing out_project"; return false; }
+    if (!og || !ov) {
+        if (err)
+            *err = "codec: missing out_project";
+        return false;
+    }
     std::vector<float> out_w = fold_weight_norm(*og, *ov);  // [1024,8,1]
     // transpose emb [T,8] -> [8,T] for conv1d
     std::vector<float> embc(static_cast<size_t>(kDim8) * n_codes);
@@ -62,8 +72,8 @@ bool IndexTtsCodec::decode(const int64_t* codes, int n_codes, std::vector<float>
             embc[static_cast<size_t>(c) * n_codes + t] = emb[static_cast<size_t>(t) * kDim8 + c];
     std::vector<float> q(static_cast<size_t>(kDim) * n_codes);
     int t_out = 0;
-    conv1d(embc.data(), kDim8, n_codes, out_w.data(), ob ? ob->data() : nullptr,
-           kDim, 1, 1, 0, 1, 1, q.data(), t_out);
+    conv1d(embc.data(), kDim8, n_codes, out_w.data(), ob ? ob->data() : nullptr, kDim, 1, 1, 0, 1,
+           1, q.data(), t_out);
 
     // 3. Vocos decoder backbone: input [1024,T].
     // embed conv7 (1024->384, pad=3) -> LN -> 12 ConvNeXtBlocks -> final LN
@@ -71,10 +81,14 @@ bool IndexTtsCodec::decode(const int64_t* codes, int n_codes, std::vector<float>
     const auto* embed_b = w_.get(P + "decoder.0.embed.bias");
     const auto* norm_w = w_.get(P + "decoder.0.norm.weight");
     const auto* norm_b = w_.get(P + "decoder.0.norm.bias");
-    if (!embed_w || !norm_w) { if (err) *err = "codec: missing decoder embed/norm"; return false; }
+    if (!embed_w || !norm_w) {
+        if (err)
+            *err = "codec: missing decoder embed/norm";
+        return false;
+    }
     std::vector<float> x(static_cast<size_t>(kVDim) * n_codes);
-    conv1d(q.data(), kDim, n_codes, embed_w->data(), embed_b->data(),
-           kVDim, 7, 1, 3, 1, 1, x.data(), t_out);
+    conv1d(q.data(), kDim, n_codes, embed_w->data(), embed_b->data(), kVDim, 7, 1, 3, 1, 1,
+           x.data(), t_out);
     // [384,T] -> [T,384] for LN (LN over channel dim)
     std::vector<float> xt(static_cast<size_t>(n_codes) * kVDim);
     for (int t = 0; t < n_codes; ++t)
@@ -98,12 +112,13 @@ bool IndexTtsCodec::decode(const int64_t* codes, int n_codes, std::vector<float>
         const auto* p2b = w_.get(B + "pwconv2.bias");
         const auto* gamma = w_.get(B + "gamma");
         if (!dw || !lnw || !p1w || !p2w || !gamma) {
-            if (err) *err = "codec: missing convnext block " + std::to_string(li);
+            if (err)
+                *err = "codec: missing convnext block " + std::to_string(li);
             return false;
         }
         std::vector<float> y(static_cast<size_t>(kVDim) * n_codes);
-        conv1d(x.data(), kVDim, n_codes, dw->data(), dbb ? dbb->data() : nullptr,
-               kVDim, 7, 1, 3, 1, kVDim, y.data(), t_out);  // depthwise
+        conv1d(x.data(), kVDim, n_codes, dw->data(), dbb ? dbb->data() : nullptr, kVDim, 7, 1, 3, 1,
+               kVDim, y.data(), t_out);  // depthwise
         // LN over channels
         std::vector<float> yt(static_cast<size_t>(n_codes) * kVDim);
         for (int t = 0; t < n_codes; ++t)
@@ -130,7 +145,11 @@ bool IndexTtsCodec::decode(const int64_t* codes, int n_codes, std::vector<float>
     {
         const auto* fw = w_.get(P + "decoder.0.final_layer_norm.weight");
         const auto* fb = w_.get(P + "decoder.0.final_layer_norm.bias");
-        if (!fw || !fb) { if (err) *err = "codec: missing final LN"; return false; }
+        if (!fw || !fb) {
+            if (err)
+                *err = "codec: missing final LN";
+            return false;
+        }
         std::vector<float> xt(static_cast<size_t>(n_codes) * kVDim);
         for (int t = 0; t < n_codes; ++t)
             for (int c = 0; c < kVDim; ++c)
@@ -143,7 +162,11 @@ bool IndexTtsCodec::decode(const int64_t* codes, int n_codes, std::vector<float>
     // decoder.1: Linear(384->1024) over [T,384] -> [T,1024]
     const auto* linw = w_.get(P + "decoder.1.weight");
     const auto* linb = w_.get(P + "decoder.1.bias");
-    if (!linw) { if (err) *err = "codec: missing decoder.1"; return false; }
+    if (!linw) {
+        if (err)
+            *err = "codec: missing decoder.1";
+        return false;
+    }
     std::vector<float> dec(static_cast<size_t>(n_codes) * kDim);
     {
         std::vector<float> xt(static_cast<size_t>(n_codes) * kVDim);
@@ -168,7 +191,11 @@ bool IndexTtsCodec::decode(const int64_t* codes, int n_codes, std::vector<float>
             upc[static_cast<size_t>(c) * T2 + t] = up[static_cast<size_t>(t) * kDim + c];
     const auto* upw = w_.get(P + "up.weight");
     const auto* upb = w_.get(P + "up.bias");
-    if (!upw || !upb) { if (err) *err = "codec: missing up"; return false; }
+    if (!upw || !upb) {
+        if (err)
+            *err = "codec: missing up";
+        return false;
+    }
     std::vector<float> y(static_cast<size_t>(kDim) * T2);
     conv1d(upc.data(), kDim, T2, upw->data(), upb->data(), kDim, 3, 1, 1, 1, 1, y.data(), t_out);
     out.resize(static_cast<size_t>(T2) * kDim);

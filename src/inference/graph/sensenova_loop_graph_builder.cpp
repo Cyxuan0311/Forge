@@ -12,7 +12,9 @@ namespace forge {
 namespace {
 
 // GraphNode::input_indices uses negative encoding for node references.
-inline int ref(int node_idx) { return -(node_idx + 1); }
+inline int ref(int node_idx) {
+    return -(node_idx + 1);
+}
 
 // LayerExecutionContext holds a const ForwardRequest&, so the request must live
 // on the closure's stack frame for the whole call.
@@ -49,9 +51,10 @@ int SensenovaLoopGraphBuilder::build_layer(const GraphBuildContext& bctx) {
     const DeviceType dev = bctx.device;
     return bctx.graph.add_node(
         "sensenova_layer", "sensenova_layer", {bctx.hidden_idx},
-        [engine, runtime, cfg, lw, layer_idx, seq_len, dev](
-            const std::vector<TensorPtr>& inputs) -> TensorPtr {
-            if (!engine) return inputs.empty() ? nullptr : inputs[0];
+        [engine, runtime, cfg, lw, layer_idx, seq_len,
+         dev](const std::vector<TensorPtr>& inputs) -> TensorPtr {
+            if (!engine)
+                return inputs.empty() ? nullptr : inputs[0];
             ForwardRequest req = make_lctx_req(runtime, seq_len);
             LayerExecutionContext lctx = make_lctx(cfg, lw, req, layer_idx, dev);
             return engine->graph_forward_layer(inputs.empty() ? nullptr : inputs[0], lctx);
@@ -73,8 +76,8 @@ int SensenovaLoopGraphBuilder::build_output(ComputeGraph& graph, int hidden_idx,
     if (!output_weight && cfg.tie_embeddings)
         output_weight = weights.token_embedding;
     int out_w_idx = graph.add_input(output_weight);
-    return graph.add_node("output_proj", OpType::OUTPUT_PROJ, {ref(norm_idx), out_w_idx},
-                          nullptr, dev);
+    return graph.add_node("output_proj", OpType::OUTPUT_PROJ, {ref(norm_idx), out_w_idx}, nullptr,
+                          dev);
 }
 
 }  // namespace forge

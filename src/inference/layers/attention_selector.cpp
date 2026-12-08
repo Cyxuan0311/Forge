@@ -1,8 +1,7 @@
 #include "forge/attention_selector.h"
 
-#include <stdexcept>
-
 #include <cstdio>
+#include <stdexcept>
 
 #include "forge/attention_backend.h"
 #include "forge/kv_cache_dtype.h"
@@ -20,8 +19,8 @@ AttentionPath choose_attention_path(const AttentionProblem& p) {
         if (p.q_dtype == DataType::FP16 || p.q_dtype == DataType::BF16) {
             throw std::runtime_error(
                 "choose_attention_path: attention sinks require an FP32 softmax path, "
-                "but the native-FP16/BF16 kernels have no sink support (q dtype="
-                + dtype_name(p.q_dtype) + ").");
+                "but the native-FP16/BF16 kernels have no sink support (q dtype=" +
+                dtype_name(p.q_dtype) + ").");
         }
         return (p.seq_len == 1) ? AttentionPath::CUDA_FP32_DECODE
                                 : AttentionPath::CUDA_FP32_PREFILL;
@@ -45,8 +44,7 @@ AttentionPath choose_attention_path(const AttentionProblem& p) {
     // Locked rule: q FP16 selects the F16 path by seq_len; q FP32 keeps every
     // existing branch below untouched (no dtype-if inside CUDA_FP32_* cases).
     if (p.q_dtype == DataType::FP16) {
-        return (p.seq_len == 1) ? AttentionPath::CUDA_F16_DECODE
-                                : AttentionPath::CUDA_F16_PREFILL;
+        return (p.seq_len == 1) ? AttentionPath::CUDA_F16_DECODE : AttentionPath::CUDA_F16_PREFILL;
     }
 
     // 6-B-6: native BF16-Q decode (decode-first). q BF16 + seq_len == 1 selects
@@ -86,15 +84,15 @@ AttentionPath choose_attention_path(const AttentionProblem& p) {
         if (problem.paged && p.has_quantized_kv && p.kv_type_k != p.kv_type_v) {
             const bool hd_ok = p.head_dim == 64 || p.head_dim == 96 || p.head_dim == 128;
             const auto fmt_ok = [](KVCacheDType d) {
-                return d == KVCacheDType::Q8_0 || d == KVCacheDType::Q4_0 ||
-                       d == KVCacheDType::F16;
+                return d == KVCacheDType::Q8_0 || d == KVCacheDType::Q4_0 || d == KVCacheDType::F16;
             };
             if (!hd_ok) {
                 throw std::runtime_error(
                     std::string("asymmetric KV cache (K=") + kv_cache_dtype_name(p.kv_type_k) +
                     ", V=" + kv_cache_dtype_name(p.kv_type_v) +
                     ") with --paged-kv needs a paged mixed-dtype kernel, which covers "
-                    "head_dim 64/96/128; this is head_dim " + std::to_string(p.head_dim) + ".");
+                    "head_dim 64/96/128; this is head_dim " +
+                    std::to_string(p.head_dim) + ".");
             }
             if (!fmt_ok(p.kv_type_k) || !fmt_ok(p.kv_type_v)) {
                 throw std::runtime_error(

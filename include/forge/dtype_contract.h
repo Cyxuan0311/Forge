@@ -35,31 +35,31 @@ namespace forge {
 // explicit landing here retires them op-by-op (op_supports_lowp).
 inline bool is_native_execution_dtype(DataType dt) {
     switch (dt) {
-        case DataType::FP32:
-        case DataType::INT8:
-        case DataType::INT32:
-        case DataType::Q4_0:
-        case DataType::Q4_1:
-        case DataType::Q4_K:
-        case DataType::Q8_0:
-        case DataType::Q5_0:
-        case DataType::Q5_1:
-        case DataType::Q2_K:
-        case DataType::Q3_K:
-        case DataType::Q5_K:
-        case DataType::Q6_K:
-        case DataType::IQ2_S:
-        case DataType::IQ2_XXS:
-        case DataType::IQ2_XS:
-        case DataType::IQ3_S:
-        case DataType::IQ4_NL:
-        case DataType::IQ4_XS:
-        case DataType::PTQ1_0:
-            return true;
-        case DataType::FP16:
-        case DataType::BF16:
-        case DataType::FP8_E4M3:
-            return false;  // lowp: need a real dtype-specific kernel (op_supports_lowp)
+    case DataType::FP32:
+    case DataType::INT8:
+    case DataType::INT32:
+    case DataType::Q4_0:
+    case DataType::Q4_1:
+    case DataType::Q4_K:
+    case DataType::Q8_0:
+    case DataType::Q5_0:
+    case DataType::Q5_1:
+    case DataType::Q2_K:
+    case DataType::Q3_K:
+    case DataType::Q5_K:
+    case DataType::Q6_K:
+    case DataType::IQ2_S:
+    case DataType::IQ2_XXS:
+    case DataType::IQ2_XS:
+    case DataType::IQ3_S:
+    case DataType::IQ4_NL:
+    case DataType::IQ4_XS:
+    case DataType::PTQ1_0:
+        return true;
+    case DataType::FP16:
+    case DataType::BF16:
+    case DataType::FP8_E4M3:
+        return false;  // lowp: need a real dtype-specific kernel (op_supports_lowp)
     }
     return false;  // unknown future dtypes: reject loudly (whitelist semantics)
 }
@@ -97,17 +97,17 @@ inline bool is_native_execution_dtype(DataType dt) {
 //        vectorized kernel and the original contract.
 inline bool op_supports_lowp(OpType op) {
     switch (op) {
-        case OpType::RMS_NORM:
-        case OpType::SILU:
-        case OpType::GELU:
-        case OpType::GELU_TANH:
-        case OpType::MUL_MAT_TRANSB:
-        case OpType::FLASH_ATTN_GQA:
-        case OpType::ADD:
-        case OpType::MUL:
-            return true;
-        default:
-            return false;
+    case OpType::RMS_NORM:
+    case OpType::SILU:
+    case OpType::GELU:
+    case OpType::GELU_TANH:
+    case OpType::MUL_MAT_TRANSB:
+    case OpType::FLASH_ATTN_GQA:
+    case OpType::ADD:
+    case OpType::MUL:
+        return true;
+    default:
+        return false;
     }
 }
 
@@ -137,14 +137,14 @@ inline bool op_supports_lowp(OpType op) {
 //     GELU/GELU_TANH/gated take the legacy W2 eager path.
 inline bool op_supports_fp8(OpType op) {
     switch (op) {
-        case OpType::RMS_NORM:    // 6-C-2
-        case OpType::SILU:        // 6-C-3 (+ gated silu_multiply reuses the gate)
-        case OpType::GELU:        // 6-C-3 (+ gated gelu_multiply reuses the gate)
-        case OpType::GELU_TANH:   // 6-C-3
-        case OpType::MUL_MAT_TRANSB:  // 6-C-4.1d (W8A8 FP8 GEMM, FP32 out)
-            return true;
-        default:
-            return false;
+    case OpType::RMS_NORM:        // 6-C-2
+    case OpType::SILU:            // 6-C-3 (+ gated silu_multiply reuses the gate)
+    case OpType::GELU:            // 6-C-3 (+ gated gelu_multiply reuses the gate)
+    case OpType::GELU_TANH:       // 6-C-3
+    case OpType::MUL_MAT_TRANSB:  // 6-C-4.1d (W8A8 FP8 GEMM, FP32 out)
+        return true;
+    default:
+        return false;
     }
 }
 
@@ -185,8 +185,7 @@ inline void require_dtype_supported(const char* where, OpType op, DataType dt) {
 // __nv_bfloat16 kernels land (each retirement whitelists one op here).
 [[noreturn]] inline void throw_bf16_unsupported(const char* where, OpType op) {
     throw std::runtime_error(
-        std::string(where) + ": dtype 'bf16' has no native kernel for op '" +
-        op_type_name(op) +
+        std::string(where) + ": dtype 'bf16' has no native kernel for op '" + op_type_name(op) +
         "'. Phase 6-B-1 rejects BF16 explicitly instead of reinterpreting the buffer as "
         "float (which silently produced wrong results). Convert to FP32 at the operator "
         "boundary, or wait for the native BF16 kernel -- see docs/optimization_plan_zh.md "
@@ -209,8 +208,7 @@ inline void require_no_bf16(const char* where, OpType op, DataType dt) {
 // the op_supports_fp8 ledger as native FP8 kernels land (6-C-2+).
 [[noreturn]] inline void throw_fp8_unsupported(const char* where, OpType op) {
     throw std::runtime_error(
-        std::string(where) + ": dtype 'fp8_e4m3' has no native kernel for op '" +
-        op_type_name(op) +
+        std::string(where) + ": dtype 'fp8_e4m3' has no native kernel for op '" + op_type_name(op) +
         "'. Phase 6-C-1 rejects FP8 explicitly instead of reinterpreting the buffer as "
         "float/half (which silently produced wrong results). Convert to FP32 at the "
         "operator boundary, or wait for the native FP8 kernel -- see "

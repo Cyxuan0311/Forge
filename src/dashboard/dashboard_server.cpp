@@ -24,10 +24,10 @@
 #include <sstream>
 #include <thread>
 
+#include "dashboard/launcher.h"
 #include "forge/backend.h"
 #include "forge/batch_fallback.h"
 #include "forge/dashboard.h"
-#include "dashboard/launcher.h"
 
 #ifdef _WIN32
 #    include <io.h>
@@ -432,14 +432,14 @@ bool DashboardServer::start(const DashboardArgs& args, std::string& error) {
     impl_->svr.Get("/api/launch", [&](const httplib::Request&, httplib::Response& res) {
         const forge::LaunchStatus s = impl_->launcher.status();
         res.set_content(json{{"running", s.running},
-                            {"pid", s.pid},
-                            {"host", s.host},
-                            {"port", s.port},
-                            {"model", s.model},
-                            {"started_at", s.started_at},
-                            {"logs", s.logs},
-                            {"error", s.error}}
-                              .dump(),
+                             {"pid", s.pid},
+                             {"host", s.host},
+                             {"port", s.port},
+                             {"model", s.model},
+                             {"started_at", s.started_at},
+                             {"logs", s.logs},
+                             {"error", s.error}}
+                            .dump(),
                         "application/json");
     });
 

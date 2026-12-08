@@ -3,13 +3,13 @@
 #include <cstring>
 
 #include "forge/cuda_kernels.h"
-#include "forge/inference/graph/graph_decode_kit.h"
-#include "forge/kv_memory.h"
 #include "forge/inference/forward_request.h"
+#include "forge/inference/graph/graph_decode_kit.h"
 #include "forge/inference/layer_execution_context.h"
 #include "forge/inference/layers/ffn_executor.h"
 #include "forge/inference/layers/norm_executor.h"
 #include "forge/inference/layers/qwen3vl_full_attention.h"
+#include "forge/kv_memory.h"
 #include "forge/op_enum.h"
 #include "forge/operators.h"
 
@@ -71,8 +71,8 @@ int Qwen3vlGraphBuilder::build_layer(const GraphBuildContext& bctx) {
                                       {ref(normed_idx), graph.add_input(w), graph.add_input(bias)},
                                       nullptr, dev);
             }
-            return graph.add_node(name, OpType::MUL_MAT_TRANSB, {ref(normed_idx), graph.add_input(w)},
-                                  nullptr, dev);
+            return graph.add_node(name, OpType::MUL_MAT_TRANSB,
+                                  {ref(normed_idx), graph.add_input(w)}, nullptr, dev);
         };
         int q_idx = proj("q_proj", lw.wq(), lw.bq());
         int k_idx = proj("k_proj", lw.wk(), lw.bk());
@@ -103,8 +103,7 @@ int Qwen3vlGraphBuilder::build_layer(const GraphBuildContext& bctx) {
         int attn_idx = emit_flash_attn_node(bctx, q_rope_idx, kv, kcfg);
 
         int proj_idx = graph.add_node("out_proj", OpType::MUL_MAT_TRANSB,
-                                       {ref(attn_idx), graph.add_input(lw.wo())}, nullptr,
-                                       dev);
+                                      {ref(attn_idx), graph.add_input(lw.wo())}, nullptr, dev);
         after_attn_idx =
             graph.add_node("residual_add", OpType::ADD, {hidden_idx, ref(proj_idx)}, nullptr, dev);
     } else {
@@ -114,14 +113,14 @@ int Qwen3vlGraphBuilder::build_layer(const GraphBuildContext& bctx) {
             "full_attn", "full_attn", {ref(normed_idx)},
             [full_attn = std::move(full_attn), &cfg, &lw, runtime, layer_idx, seq_len,
              dev](const std::vector<TensorPtr>& inputs) mutable -> TensorPtr {
-                ForwardRequest req = ForwardRequest::from_hidden(seq_len, runtime->start_pos,
-                                                                 runtime->seq_id);
+                ForwardRequest req =
+                    ForwardRequest::from_hidden(seq_len, runtime->start_pos, runtime->seq_id);
                 LayerExecutionContext lctx{cfg, lw, req, layer_idx, dev};
                 return full_attn.attend(inputs[0], lctx);
             },
             dev);
-        after_attn_idx = graph.add_node("residual_add", OpType::ADD, {hidden_idx, ref(attn_out_idx)},
-                                        nullptr, dev);
+        after_attn_idx = graph.add_node("residual_add", OpType::ADD,
+                                        {hidden_idx, ref(attn_out_idx)}, nullptr, dev);
     }
 
     // Phase 11: FFN 半段改用公共 kit 的 typed 构件（ffn_norm -> FFN_UP_FUSED ->
@@ -133,8 +132,8 @@ int Qwen3vlGraphBuilder::build_layer(const GraphBuildContext& bctx) {
 }
 
 int Qwen3vlGraphBuilder::build_output(ComputeGraph& graph, int hidden_idx,
-                                     const ModelWeights& weights, const ModelConfig& cfg,
-                                     DeviceType dev) {
+                                      const ModelWeights& weights, const ModelConfig& cfg,
+                                      DeviceType dev) {
     int out_norm_w_idx = graph.add_input(weights.output_norm);
     float out_eps = cfg.rms_norm_eps;
     int32_t out_eps_params[OP_PARAMS_MAX_SIZE / sizeof(int32_t)] = {};

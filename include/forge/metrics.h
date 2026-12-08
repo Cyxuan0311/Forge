@@ -57,8 +57,8 @@
 #include <vector>
 
 #include "forge/batch_fallback.h"  // BatchFallbackReason / kBatchFallbackReasonCount
-#include "forge/generator.h"   // GenerationResult full definition (finish reads its fields)
-#include "forge/speculative.h" // SpeculativeStats::acceptance_rate()
+#include "forge/generator.h"       // GenerationResult full definition (finish reads its fields)
+#include "forge/speculative.h"     // SpeculativeStats::acceptance_rate()
 
 namespace forge {
 
@@ -491,7 +491,8 @@ double read_cpu_pct(int interval_ms);
 // translation unit that calls finish removes the cross-target static-library
 // symbol dependency entirely. The (std::max) parentheses dodge the min/max
 // macros windows.h defines.
-inline void MetricsRegistry::RequestScope::finish(const GenerationResult& result, RequestStatus status) {
+inline void MetricsRegistry::RequestScope::finish(const GenerationResult& result,
+                                                  RequestStatus status) {
     if (!recording_ || finished_)
         return;
     finished_ = true;

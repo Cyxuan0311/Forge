@@ -49,8 +49,10 @@ static float golden_decode(uint16_t h) {
     const int s = (h & 0x8000u) ? -1 : 1;
     const uint32_t e = (h >> 10) & 0x1Fu;
     const uint32_t m = h & 0x3FFu;
-    if (e == 0) return static_cast<float>(s) * std::ldexp(static_cast<float>(m), -24);
-    if (e == 31) return m ? NAN : static_cast<float>(s) * INFINITY;
+    if (e == 0)
+        return static_cast<float>(s) * std::ldexp(static_cast<float>(m), -24);
+    if (e == 31)
+        return m ? NAN : static_cast<float>(s) * INFINITY;
     return static_cast<float>(s) *
            std::ldexp(1.0f + static_cast<float>(m) / 1024.0f, static_cast<int>(e) - 15);
 }
@@ -92,7 +94,8 @@ int main() {
         std::memcpy(&got, q.data(), sizeof(got));
         char msg[160];
         std::snprintf(msg, sizeof(msg), "encode %-46s -> 0x%04x", c.name, c.bits);
-        if (got != c.bits) std::printf("      [got 0x%04x, f=%.9e]\n", got, c.f);
+        if (got != c.bits)
+            std::printf("      [got 0x%04x, f=%.9e]\n", got, c.f);
         check(got == c.bits, msg);
     }
 
@@ -117,7 +120,8 @@ int main() {
         }
         char msg[160];
         std::snprintf(msg, sizeof(msg), "decode 0x%04x %-42s -> %.9e", c.bits, c.name, got);
-        if (!ok) std::printf("      [expected %.9e]\n", expect);
+        if (!ok)
+            std::printf("      [expected %.9e]\n", expect);
         check(ok, msg);
     }
 
@@ -137,12 +141,16 @@ int main() {
         uint16_t got = 0;
         std::memcpy(&got, q2.data(), sizeof(got));
         if (got != h) {
-            if (rt_bad == 0) { first_bad = h; first_got = got; }
+            if (rt_bad == 0) {
+                first_bad = h;
+                first_got = got;
+            }
             ++rt_bad;
         }
     }
     std::printf("      subnormal round-trip: %d/1023 mismatches", rt_bad);
-    if (rt_bad) std::printf(" (first 0x%04x -> 0x%04x)", first_bad, first_got);
+    if (rt_bad)
+        std::printf(" (first 0x%04x -> 0x%04x)", first_bad, first_got);
     std::printf("\n");
     check(rt_bad == 0, "all 1023 subnormal codes round-trip bit-identically");
 
@@ -157,7 +165,8 @@ int main() {
         float fp = 0, fn = 0;
         KVCache::dequantize_row(KVCacheDType::F16, qp.data(), &fp, 1);
         KVCache::dequantize_row(KVCacheDType::F16, qn.data(), &fn, 1);
-        if (fn != -fp) ++sign_bad;
+        if (fn != -fp)
+            ++sign_bad;
     }
     check(sign_bad == 0, "signed subnormal decode is exactly antisymmetric");
 

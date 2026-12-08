@@ -3,13 +3,12 @@
 #include <cstdint>
 #include <cstring>
 
+#include "cpu/common/thread_pool.h"
+#include "cpu/simd.h"
 #include "forge/cuda_kernels.h"
 #include "forge/dtype_contract.h"
 #include "forge/operator_attention.h"
 #include "forge/perf_profiler.h"
-
-#include "cpu/simd.h"
-#include "cpu/common/thread_pool.h"
 
 #ifdef USE_CUDA
 #    include <cuda_runtime.h>
@@ -29,14 +28,13 @@ namespace ops {
 // Layouts (row-major):
 //   q: [q_len, num_heads, head_dim],  k/v: [kv_len, num_kv_heads, head_dim]
 //   out: [q_len, num_heads, head_dim]  (flattened; q_stride == out stride)
-static void flash_attn_prefill_head(
-    const float* q_data, const float* k_data, const float* v_data,
-    float* out_data, int q_len, int kv_len, int num_heads, int num_kv_heads,
-    int head_dim, int h, const float* mask_data, bool causal, float scale,
-    const float* sinks = nullptr) {
+static void flash_attn_prefill_head(const float* q_data, const float* k_data, const float* v_data,
+                                    float* out_data, int q_len, int kv_len, int num_heads,
+                                    int num_kv_heads, int head_dim, int h, const float* mask_data,
+                                    bool causal, float scale, const float* sinks = nullptr) {
     const int kv_group_size = num_heads / num_kv_heads;
     const int kv_h = h / kv_group_size;
-    const int q_stride  = num_heads * head_dim;
+    const int q_stride = num_heads * head_dim;
     const int kv_stride = num_kv_heads * head_dim;
 
     constexpr int BLOCK_Q = 64;
@@ -80,7 +78,8 @@ static void flash_attn_prefill_head(
             // == tile_kv, and KQ rows below are indexed with the same stride.
             for (int tk = 0; tk < tile_kv; ++tk) {
                 const float* kr = k_head + (size_t)(ic + tk) * kv_stride;
-                for (int d = 0; d < head_dim; ++d) K_f32[(size_t)d * tile_kv + tk] = kr[d];
+                for (int d = 0; d < head_dim; ++d)
+                    K_f32[(size_t)d * tile_kv + tk] = kr[d];
             }
             std::memset(KQ.data(), 0, (size_t)BLOCK_Q * BLOCK_KV * sizeof(float));
             forge::cpu::simd_gemm(KQ.data(), Q_q.data(), K_f32.data(), tile_q, head_dim, tile_kv);
@@ -93,10 +92,16 @@ static void flash_attn_prefill_head(
                     float s = row[tk] * scale;
                     if (mask_data) {
                         float m = mask_data[(size_t)(i + tq) * kv_len + (ic + tk)];
-                        if (m < -1e20f) { row[tk] = -1e30f; continue; }
+                        if (m < -1e20f) {
+                            row[tk] = -1e30f;
+                            continue;
+                        }
                         s += m;
                     } else if (causal) {
-                        if ((ic + tk) > q_abs) { row[tk] = -1e30f; continue; }
+                        if ((ic + tk) > q_abs) {
+                            row[tk] = -1e30f;
+                            continue;
+                        }
                     }
                     row[tk] = s;
                 }
@@ -107,7 +112,8 @@ static void flash_attn_prefill_head(
             for (int tq = 0; tq < tile_q; ++tq) {
                 float* row = KQ.data() + (size_t)tq * tile_kv;
                 float tile_max = -1e30f;
-                for (int tk = 0; tk < tile_kv; ++tk) tile_max = std::max(tile_max, row[tk]);
+                for (int tk = 0; tk < tile_kv; ++tk)
+                    tile_max = std::max(tile_max, row[tk]);
                 if (tile_max == -1e30f) {
                     // Fully masked row in this tile: zero its scores so the P*V
                     // GEMM below contributes nothing for it. Leaving the -1e30
@@ -120,7 +126,8 @@ static void flash_attn_prefill_head(
                     // q_len == kv_len a fully-masked last tile is fully masked
                     // for ALL rows, any_valid stays false and the GEMM is
                     // skipped, which is why the bug stayed hidden until now.
-                    for (int tk = 0; tk < tile_kv; ++tk) row[tk] = 0.0f;
+                    for (int tk = 0; tk < tile_kv; ++tk)
+                        row[tk] = 0.0f;
                     continue;
                 }
                 any_valid = true;
@@ -142,12 +149,14 @@ static void flash_attn_prefill_head(
                 }
                 S[tq] += row_sum;
             }
-            if (!any_valid) continue;
+            if (!any_valid)
+                continue;
 
             // Pack V tile: V32[tk*head_dim + d] = v[kv_h][ic+tk][d]
             for (int tk = 0; tk < tile_kv; ++tk) {
                 const float* vr = v_head + (size_t)(ic + tk) * kv_stride;
-                std::memcpy(V32.data() + (size_t)tk * head_dim, vr, (size_t)head_dim * sizeof(float));
+                std::memcpy(V32.data() + (size_t)tk * head_dim, vr,
+                            (size_t)head_dim * sizeof(float));
             }
             // VKQ32 += P * V  (P is stored back in KQ)
             forge::cpu::simd_gemm(VKQ32.data(), KQ.data(), V32.data(), tile_q, tile_kv, head_dim);
@@ -157,7 +166,8 @@ static void flash_attn_prefill_head(
         for (int tq = 0; tq < tile_q; ++tq) {
             float inv = 1.0f / (S[tq] + 1e-30f);
             float* orow = out_head + (size_t)(i + tq) * q_stride;
-            for (int d = 0; d < head_dim; ++d) orow[d] = VKQ32[(size_t)tq * head_dim + d] * inv;
+            for (int d = 0; d < head_dim; ++d)
+                orow[d] = VKQ32[(size_t)tq * head_dim + d] * inv;
         }
     }
 }
@@ -176,13 +186,14 @@ static void flash_attn_prefill_head(
 // partials per (head, query row). Layout/online softmax mirrors
 // flash_attn_prefill_head; only the KV range and the final store differ
 // (partials instead of normalized output).
-static void flash_attn_prefill_head_partial(
-    const float* q_data, const float* k_data, const float* v_data, int q_len, int kv_len,
-    int num_heads, int num_kv_heads, int head_dim, int h, int kv_lo, int kv_hi,
-    float* partial_chunk, const float* mask_data, bool causal, float scale) {
+static void flash_attn_prefill_head_partial(const float* q_data, const float* k_data,
+                                            const float* v_data, int q_len, int kv_len,
+                                            int num_heads, int num_kv_heads, int head_dim, int h,
+                                            int kv_lo, int kv_hi, float* partial_chunk,
+                                            const float* mask_data, bool causal, float scale) {
     const int kv_group_size = num_heads / num_kv_heads;
     const int kv_h = h / kv_group_size;
-    const int q_stride  = num_heads * head_dim;
+    const int q_stride = num_heads * head_dim;
     const int kv_stride = num_kv_heads * head_dim;
     const int row_elems = head_dim + 2;
 
@@ -209,7 +220,10 @@ static void flash_attn_prefill_head_partial(
             const float* qr = q_head + (size_t)(i + tq) * q_stride;
             std::memcpy(Q_q.data() + (size_t)tq * head_dim, qr, (size_t)head_dim * sizeof(float));
         }
-        for (int tq = 0; tq < tile_q; ++tq) { M[tq] = -1e30f; S[tq] = 0.0f; }
+        for (int tq = 0; tq < tile_q; ++tq) {
+            M[tq] = -1e30f;
+            S[tq] = 0.0f;
+        }
         std::memset(VKQ32.data(), 0, (size_t)tile_q * head_dim * sizeof(float));
 
         for (int ic = kv_lo; ic < kv_hi; ic += BLOCK_KV) {
@@ -217,7 +231,8 @@ static void flash_attn_prefill_head_partial(
 
             for (int tk = 0; tk < tile_kv; ++tk) {
                 const float* kr = k_head + (size_t)(ic + tk) * kv_stride;
-                for (int d = 0; d < head_dim; ++d) K_f32[(size_t)d * tile_kv + tk] = kr[d];
+                for (int d = 0; d < head_dim; ++d)
+                    K_f32[(size_t)d * tile_kv + tk] = kr[d];
             }
             std::memset(KQ.data(), 0, (size_t)BLOCK_Q * BLOCK_KV * sizeof(float));
             forge::cpu::simd_gemm(KQ.data(), Q_q.data(), K_f32.data(), tile_q, head_dim, tile_kv);
@@ -229,10 +244,16 @@ static void flash_attn_prefill_head_partial(
                     float s = row[tk] * scale;
                     if (mask_data) {
                         float m = mask_data[(size_t)(i + tq) * kv_len + (ic + tk)];
-                        if (m < -1e20f) { row[tk] = -1e30f; continue; }
+                        if (m < -1e20f) {
+                            row[tk] = -1e30f;
+                            continue;
+                        }
                         s += m;
                     } else if (causal) {
-                        if ((ic + tk) > q_abs) { row[tk] = -1e30f; continue; }
+                        if ((ic + tk) > q_abs) {
+                            row[tk] = -1e30f;
+                            continue;
+                        }
                     }
                     row[tk] = s;
                 }
@@ -242,12 +263,14 @@ static void flash_attn_prefill_head_partial(
             for (int tq = 0; tq < tile_q; ++tq) {
                 float* row = KQ.data() + (size_t)tq * tile_kv;
                 float tile_max = -1e30f;
-                for (int tk = 0; tk < tile_kv; ++tk) tile_max = std::max(tile_max, row[tk]);
+                for (int tk = 0; tk < tile_kv; ++tk)
+                    tile_max = std::max(tile_max, row[tk]);
                 if (tile_max == -1e30f) {
                     // Fully masked row in this tile: zero its scores so the P*V
                     // GEMM contributes nothing (same accumulator-poisoning bug
                     // as flash_attn_prefill_head — see the comment there).
-                    for (int tk = 0; tk < tile_kv; ++tk) row[tk] = 0.0f;
+                    for (int tk = 0; tk < tile_kv; ++tk)
+                        row[tk] = 0.0f;
                     continue;
                 }
                 any_valid = true;
@@ -267,11 +290,13 @@ static void flash_attn_prefill_head_partial(
                 }
                 S[tq] += row_sum;
             }
-            if (!any_valid) continue;
+            if (!any_valid)
+                continue;
 
             for (int tk = 0; tk < tile_kv; ++tk) {
                 const float* vr = v_head + (size_t)(ic + tk) * kv_stride;
-                std::memcpy(V32.data() + (size_t)tk * head_dim, vr, (size_t)head_dim * sizeof(float));
+                std::memcpy(V32.data() + (size_t)tk * head_dim, vr,
+                            (size_t)head_dim * sizeof(float));
             }
             forge::cpu::simd_gemm(VKQ32.data(), KQ.data(), V32.data(), tile_q, tile_kv, head_dim);
         }
@@ -282,7 +307,8 @@ static void flash_attn_prefill_head_partial(
             partial_chunk[prow + 0] = M[tq];
             partial_chunk[prow + 1] = S[tq];
             const float* vk = VKQ32.data() + (size_t)tq * head_dim;
-            for (int d = 0; d < head_dim; ++d) partial_chunk[prow + 2 + d] = vk[d];
+            for (int d = 0; d < head_dim; ++d)
+                partial_chunk[prow + 2 + d] = vk[d];
         }
     }
 }
@@ -310,7 +336,8 @@ static void flash_attn_prefill_head_splitkv(const float* q_data, const float* k_
     // below still cap this for large q_len / many heads.
     int num_kv_chunks = std::max(1, (nth * 3 + num_heads - 1) / num_heads);
     // Keep each chunk reasonably sized for the GEMM tiling (>= BLOCK_KV).
-    while (num_kv_chunks > 1 && (kv_len / num_kv_chunks) < 64) --num_kv_chunks;
+    while (num_kv_chunks > 1 && (kv_len / num_kv_chunks) < 64)
+        --num_kv_chunks;
     // Memory guard (~256 MB) on the partial buffer.
     {
         const size_t budget_floats = (256ULL * 1024 * 1024) / sizeof(float);
@@ -327,8 +354,7 @@ static void flash_attn_prefill_head_splitkv(const float* q_data, const float* k_
         forge::cpu::parallel_for_chunks(num_heads, 1, [&](int h0, int h1) {
             for (int h = h0; h < h1; ++h) {
                 flash_attn_prefill_head(q_data, k_data, v_data, out_data, q_len, kv_len, num_heads,
-                                        num_kv_heads, head_dim, h, mask_data, causal, scale,
-                                        sinks);
+                                        num_kv_heads, head_dim, h, mask_data, causal, scale, sinks);
             }
         });
         return;
@@ -338,15 +364,15 @@ static void flash_attn_prefill_head_splitkv(const float* q_data, const float* k_
 
     forge::cpu::parallel_for_chunks(num_heads * num_kv_chunks, 1, [&](int hc0, int hc1) {
         for (int hc = hc0; hc < hc1; ++hc) {
-        const int h = hc / num_kv_chunks;
-        const int c = hc % num_kv_chunks;
-        const int chunk = (kv_len + num_kv_chunks - 1) / num_kv_chunks;
-        const int kv_lo = c * chunk;
-        const int kv_hi = std::min(kv_lo + chunk, kv_len);
-        float* pchunk = partials.data() + (size_t)((h * num_kv_chunks + c) * q_len) * row_elems;
-        flash_attn_prefill_head_partial(q_data, k_data, v_data, q_len, kv_len, num_heads,
-                                        num_kv_heads, head_dim, h, kv_lo, kv_hi, pchunk,
-                                        mask_data, causal, scale);
+            const int h = hc / num_kv_chunks;
+            const int c = hc % num_kv_chunks;
+            const int chunk = (kv_len + num_kv_chunks - 1) / num_kv_chunks;
+            const int kv_lo = c * chunk;
+            const int kv_hi = std::min(kv_lo + chunk, kv_len);
+            float* pchunk = partials.data() + (size_t)((h * num_kv_chunks + c) * q_len) * row_elems;
+            flash_attn_prefill_head_partial(q_data, k_data, v_data, q_len, kv_len, num_heads,
+                                            num_kv_heads, head_dim, h, kv_lo, kv_hi, pchunk,
+                                            mask_data, causal, scale);
         }
     });
 
@@ -357,29 +383,37 @@ static void flash_attn_prefill_head_splitkv(const float* q_data, const float* k_
         for (int i = 0; i < q_len; ++i) {
             float m_g = -1e30f;
             for (int c = 0; c < num_kv_chunks; ++c) {
-                const float* pc = partials.data() +
-                    (size_t)((h * num_kv_chunks + c) * q_len + i) * row_elems;
-                if (pc[0] > m_g) m_g = pc[0];
+                const float* pc =
+                    partials.data() + (size_t)((h * num_kv_chunks + c) * q_len + i) * row_elems;
+                if (pc[0] > m_g)
+                    m_g = pc[0];
             }
             float* orow = out_head + (size_t)i * num_heads * head_dim;
             // Attention-sink (flint-style): fold the per-head sink logit into
             // the merged softmax as a virtual position (weight exp(sink-m), acc 0).
-            if (sinks) m_g = std::max(m_g, sinks[h]);
-            if (m_g == -1e30f) { std::memset(orow, 0, head_dim * sizeof(float)); continue; }
+            if (sinks)
+                m_g = std::max(m_g, sinks[h]);
+            if (m_g == -1e30f) {
+                std::memset(orow, 0, head_dim * sizeof(float));
+                continue;
+            }
             std::memset(acc.data(), 0, head_dim * sizeof(float));
             float l_g = sinks ? std::exp(sinks[h] - m_g) : 0.0f;
             for (int c = 0; c < num_kv_chunks; ++c) {
-                const float* pc = partials.data() +
-                    (size_t)((h * num_kv_chunks + c) * q_len + i) * row_elems;
+                const float* pc =
+                    partials.data() + (size_t)((h * num_kv_chunks + c) * q_len + i) * row_elems;
                 const float m_c = pc[0];
-                if (m_c == -1e30f) continue;
+                if (m_c == -1e30f)
+                    continue;
                 const float w = std::exp(m_c - m_g);
                 l_g += pc[1] * w;
                 const float* ac = pc + 2;
-                for (int d = 0; d < head_dim; ++d) acc[d] += ac[d] * w;
+                for (int d = 0; d < head_dim; ++d)
+                    acc[d] += ac[d] * w;
             }
             const float inv = 1.0f / (l_g + 1e-30f);
-            for (int d = 0; d < head_dim; ++d) orow[d] = acc[d] * inv;
+            for (int d = 0; d < head_dim; ++d)
+                orow[d] = acc[d] * inv;
         }
     }
 }
@@ -476,7 +510,8 @@ TensorPtr scaled_dot_product_attention(const TensorPtr& q, const TensorPtr& k, c
 TensorPtr scaled_dot_product_attention_2d(const TensorPtr& q, const TensorPtr& k,
                                           const TensorPtr& v, int seq_len, int num_heads,
                                           int head_dim, const TensorPtr& mask, bool causal) {
-    return scaled_dot_product_attention_2d(q, k, v, seq_len, seq_len, num_heads, head_dim, mask, causal);
+    return scaled_dot_product_attention_2d(q, k, v, seq_len, seq_len, num_heads, head_dim, mask,
+                                           causal);
 }
 
 TensorPtr scaled_dot_product_attention_2d(const TensorPtr& q, const TensorPtr& k,
@@ -546,31 +581,34 @@ TensorPtr scaled_dot_product_attention_2d(const TensorPtr& q, const TensorPtr& k
             // Single-chunk fallback: serial per-head online softmax.
             forge::cpu::parallel_for_chunks(num_heads, 1, [&](int h0, int h1) {
                 for (int h = h0; h < h1; ++h) {
-                const float* q_row = q_data + h * head_dim;
-                float* out_row = host_out.data() + h * head_dim;
-                float max_val = -1e30f, sum_exp = 0.0f;
-                std::memset(out_row, 0, head_dim * sizeof(float));
-                for (int j = 0; j < kv_len; ++j) {
-                    const float* k_row = k_data + (int64_t)j * num_heads * head_dim + h * head_dim;
-                    float score = forge::cpu::dot_f32(q_row, k_row, head_dim) * scale;
-                    if (mask_data) {
-                        float m = mask_data[j];
-                        if (m < -1e20f) continue;  // skip masked positions
-                        score += m;
+                    const float* q_row = q_data + h * head_dim;
+                    float* out_row = host_out.data() + h * head_dim;
+                    float max_val = -1e30f, sum_exp = 0.0f;
+                    std::memset(out_row, 0, head_dim * sizeof(float));
+                    for (int j = 0; j < kv_len; ++j) {
+                        const float* k_row =
+                            k_data + (int64_t)j * num_heads * head_dim + h * head_dim;
+                        float score = forge::cpu::dot_f32(q_row, k_row, head_dim) * scale;
+                        if (mask_data) {
+                            float m = mask_data[j];
+                            if (m < -1e20f)
+                                continue;  // skip masked positions
+                            score += m;
+                        }
+                        float new_max = std::max(max_val, score);
+                        float rescale = std::exp(max_val - new_max);
+                        if (new_max > max_val) {
+                            sum_exp *= rescale;
+                            forge::cpu::scale_f32(out_row, head_dim, rescale);
+                        }
+                        float exp_score = std::exp(score - new_max);
+                        sum_exp += exp_score;
+                        const float* v_row =
+                            v_data + (int64_t)j * num_heads * head_dim + h * head_dim;
+                        forge::cpu::fmadd_f32(out_row, v_row, head_dim, exp_score);
+                        max_val = new_max;
                     }
-                    float new_max = std::max(max_val, score);
-                    float rescale = std::exp(max_val - new_max);
-                    if (new_max > max_val) {
-                        sum_exp *= rescale;
-                        forge::cpu::scale_f32(out_row, head_dim, rescale);
-                    }
-                    float exp_score = std::exp(score - new_max);
-                    sum_exp += exp_score;
-                    const float* v_row = v_data + (int64_t)j * num_heads * head_dim + h * head_dim;
-                    forge::cpu::fmadd_f32(out_row, v_row, head_dim, exp_score);
-                    max_val = new_max;
-                }
-                forge::cpu::scale_f32(out_row, head_dim, 1.0f / (sum_exp + 1e-30f));
+                    forge::cpu::scale_f32(out_row, head_dim, 1.0f / (sum_exp + 1e-30f));
                 }
             });
         } else {
@@ -579,44 +617,47 @@ TensorPtr scaled_dot_product_attention_2d(const TensorPtr& q, const TensorPtr& k
 
             forge::cpu::parallel_for_chunks(num_heads * num_kv_chunks, 1, [&](int hc0, int hc1) {
                 for (int hc = hc0; hc < hc1; ++hc) {
-                const int h = hc / num_kv_chunks;
-                const int c = hc % num_kv_chunks;
-                const float* q_row = q_data + h * head_dim;
-                const int j0 = c * KV_CHUNK;
-                const int j1 = std::min(j0 + KV_CHUNK, kv_len);
-                const int64_t base = (int64_t)hc * pstride;
+                    const int h = hc / num_kv_chunks;
+                    const int c = hc % num_kv_chunks;
+                    const float* q_row = q_data + h * head_dim;
+                    const int j0 = c * KV_CHUNK;
+                    const int j1 = std::min(j0 + KV_CHUNK, kv_len);
+                    const int64_t base = (int64_t)hc * pstride;
 
-                float m_c = -1e30f;
-                float l_c = 0.0f;
-                float* acc = partials.data() + base + 2;
-                std::memset(acc, 0, head_dim * sizeof(float));
+                    float m_c = -1e30f;
+                    float l_c = 0.0f;
+                    float* acc = partials.data() + base + 2;
+                    std::memset(acc, 0, head_dim * sizeof(float));
 
-                for (int j = j0; j < j1; ++j) {
-                    const float* k_row = k_data + (int64_t)j * num_heads * head_dim + h * head_dim;
-                    float dot = forge::cpu::dot_f32(q_row, k_row, head_dim);
-                    float score = dot * scale;
+                    for (int j = j0; j < j1; ++j) {
+                        const float* k_row =
+                            k_data + (int64_t)j * num_heads * head_dim + h * head_dim;
+                        float dot = forge::cpu::dot_f32(q_row, k_row, head_dim);
+                        float score = dot * scale;
 
-                    if (mask_data) {
-                        float m = mask_data[j];
-                        if (m < -1e20f) continue;  // skip masked positions
-                        score += m;
+                        if (mask_data) {
+                            float m = mask_data[j];
+                            if (m < -1e20f)
+                                continue;  // skip masked positions
+                            score += m;
+                        }
+
+                        float new_max = std::max(m_c, score);
+                        float rescale = std::exp(m_c - new_max);
+                        if (new_max > m_c) {
+                            l_c *= rescale;
+                            forge::cpu::scale_f32(acc, head_dim, rescale);
+                        }
+                        float exp_score = std::exp(score - new_max);
+                        l_c += exp_score;
+
+                        const float* v_row =
+                            v_data + (int64_t)j * num_heads * head_dim + h * head_dim;
+                        forge::cpu::fmadd_f32(acc, v_row, head_dim, exp_score);
+                        m_c = new_max;
                     }
-
-                    float new_max = std::max(m_c, score);
-                    float rescale = std::exp(m_c - new_max);
-                    if (new_max > m_c) {
-                        l_c *= rescale;
-                        forge::cpu::scale_f32(acc, head_dim, rescale);
-                    }
-                    float exp_score = std::exp(score - new_max);
-                    l_c += exp_score;
-
-                    const float* v_row = v_data + (int64_t)j * num_heads * head_dim + h * head_dim;
-                    forge::cpu::fmadd_f32(acc, v_row, head_dim, exp_score);
-                    m_c = new_max;
-                }
-                partials[base] = m_c;
-                partials[base + 1] = l_c;
+                    partials[base] = m_c;
+                    partials[base + 1] = l_c;
                 }
             });
 
@@ -628,13 +669,15 @@ TensorPtr scaled_dot_product_attention_2d(const TensorPtr& q, const TensorPtr& k
                 float m_g = -1e30f;
                 for (int c = 0; c < num_kv_chunks; ++c) {
                     const int64_t base = ((int64_t)h * num_kv_chunks + c) * pstride;
-                    if (partials[base] > m_g) m_g = partials[base];
+                    if (partials[base] > m_g)
+                        m_g = partials[base];
                 }
                 float l_g = 0.0f;
                 for (int c = 0; c < num_kv_chunks; ++c) {
                     const int64_t base = ((int64_t)h * num_kv_chunks + c) * pstride;
                     const float m_c = partials[base];
-                    if (m_c == -1e30f) continue;  // fully masked chunk
+                    if (m_c == -1e30f)
+                        continue;  // fully masked chunk
                     const float w = std::exp(m_c - m_g);
                     l_g += partials[base + 1] * w;
                     const float* acc = partials.data() + base + 2;
@@ -777,21 +820,20 @@ TensorPtr scaled_dot_product_attention_2d_gqa(const TensorPtr& q, const TensorPt
             mask_ptr = static_cast<const float*>(mask_cuda->data());
         }
 
-        bool cuda_decode_supported = (head_dim == 16 || head_dim == 32 || head_dim == 64 ||
-                                       head_dim == 96 || head_dim == 128 || head_dim == 256 ||
-                                       head_dim == 512);
+        bool cuda_decode_supported =
+            (head_dim == 16 || head_dim == 32 || head_dim == 64 || head_dim == 96 ||
+             head_dim == 128 || head_dim == 256 || head_dim == 512);
 
         if (q_len == 1 && cuda_decode_supported) {
             // Decode path (supported head_dim)
-            cuda::launch_flash_attention_gqa_decode(q_data, k_data, v_data, out_data,
-                                                     kv_len, num_heads, num_kv_heads, head_dim,
-                                                     mask_ptr, nullptr, nullptr, sinks);
+            cuda::launch_flash_attention_gqa_decode(q_data, k_data, v_data, out_data, kv_len,
+                                                    num_heads, num_kv_heads, head_dim, mask_ptr,
+                                                    nullptr, nullptr, sinks);
             return out;
         } else if (q_len > 1) {
             // Prefill path
-            cuda::launch_flash_attention_gqa(q_data, k_data, v_data, out_data,
-                                              q_len, kv_len, num_heads, num_kv_heads, head_dim,
-                                              mask_ptr, causal);
+            cuda::launch_flash_attention_gqa(q_data, k_data, v_data, out_data, q_len, kv_len,
+                                             num_heads, num_kv_heads, head_dim, mask_ptr, causal);
             return out;
         }
         // Fall through to CPU path for unsupported head_dim in decode mode
@@ -828,37 +870,38 @@ TensorPtr scaled_dot_product_attention_2d_gqa(const TensorPtr& q, const TensorPt
             // Single-chunk fallback: serial per-head online softmax.
             forge::cpu::parallel_for_chunks(num_heads, 1, [&](int h0, int h1) {
                 for (int h = h0; h < h1; ++h) {
-                const int kv_h = h / kv_group_size;
-                const float* q_row = q_data + h * head_dim;
-                float* out_row = host_out.data() + h * head_dim;
-                // Attention-sink init (flint-style): the per-head sink logit is
-                // a virtual first position (m=sinks[h], l=1, acc=0).
-                float max_val = sinks ? sinks[h] : -1e30f;
-                float sum_exp = sinks ? 1.0f : 0.0f;
-                std::memset(out_row, 0, head_dim * sizeof(float));
-                for (int j = 0; j < kv_len; ++j) {
-                    const float* k_row =
-                        k_data + (int64_t)j * num_kv_heads * head_dim + kv_h * head_dim;
-                    float score = forge::cpu::dot_f32(q_row, k_row, head_dim) * scale;
-                    if (mask_data) {
-                        float m = mask_data[j];
-                        if (m < -1e20f) continue;  // skip masked positions
-                        score += m;
+                    const int kv_h = h / kv_group_size;
+                    const float* q_row = q_data + h * head_dim;
+                    float* out_row = host_out.data() + h * head_dim;
+                    // Attention-sink init (flint-style): the per-head sink logit is
+                    // a virtual first position (m=sinks[h], l=1, acc=0).
+                    float max_val = sinks ? sinks[h] : -1e30f;
+                    float sum_exp = sinks ? 1.0f : 0.0f;
+                    std::memset(out_row, 0, head_dim * sizeof(float));
+                    for (int j = 0; j < kv_len; ++j) {
+                        const float* k_row =
+                            k_data + (int64_t)j * num_kv_heads * head_dim + kv_h * head_dim;
+                        float score = forge::cpu::dot_f32(q_row, k_row, head_dim) * scale;
+                        if (mask_data) {
+                            float m = mask_data[j];
+                            if (m < -1e20f)
+                                continue;  // skip masked positions
+                            score += m;
+                        }
+                        float new_max = std::max(max_val, score);
+                        float rescale = std::exp(max_val - new_max);
+                        if (new_max > max_val) {
+                            sum_exp *= rescale;
+                            forge::cpu::scale_f32(out_row, head_dim, rescale);
+                        }
+                        float exp_score = std::exp(score - new_max);
+                        sum_exp += exp_score;
+                        const float* v_row =
+                            v_data + (int64_t)j * num_kv_heads * head_dim + kv_h * head_dim;
+                        forge::cpu::fmadd_f32(out_row, v_row, head_dim, exp_score);
+                        max_val = new_max;
                     }
-                    float new_max = std::max(max_val, score);
-                    float rescale = std::exp(max_val - new_max);
-                    if (new_max > max_val) {
-                        sum_exp *= rescale;
-                        forge::cpu::scale_f32(out_row, head_dim, rescale);
-                    }
-                    float exp_score = std::exp(score - new_max);
-                    sum_exp += exp_score;
-                    const float* v_row =
-                        v_data + (int64_t)j * num_kv_heads * head_dim + kv_h * head_dim;
-                    forge::cpu::fmadd_f32(out_row, v_row, head_dim, exp_score);
-                    max_val = new_max;
-                }
-                forge::cpu::scale_f32(out_row, head_dim, 1.0f / (sum_exp + 1e-30f));
+                    forge::cpu::scale_f32(out_row, head_dim, 1.0f / (sum_exp + 1e-30f));
                 }
             });
         } else {
@@ -867,47 +910,48 @@ TensorPtr scaled_dot_product_attention_2d_gqa(const TensorPtr& q, const TensorPt
 
             forge::cpu::parallel_for_chunks(num_heads * num_kv_chunks, 1, [&](int hc0, int hc1) {
                 for (int hc = hc0; hc < hc1; ++hc) {
-                const int h = hc / num_kv_chunks;
-                const int c = hc % num_kv_chunks;
-                const int kv_h = h / kv_group_size;
-                const float* q_row = q_data + h * head_dim;
-                const int j0 = c * KV_CHUNK;
-                const int j1 = std::min(j0 + KV_CHUNK, kv_len);
-                const int64_t base = (int64_t)hc * pstride;
+                    const int h = hc / num_kv_chunks;
+                    const int c = hc % num_kv_chunks;
+                    const int kv_h = h / kv_group_size;
+                    const float* q_row = q_data + h * head_dim;
+                    const int j0 = c * KV_CHUNK;
+                    const int j1 = std::min(j0 + KV_CHUNK, kv_len);
+                    const int64_t base = (int64_t)hc * pstride;
 
-                float m_c = -1e30f;
-                float l_c = 0.0f;
-                float* acc = partials.data() + base + 2;
-                std::memset(acc, 0, head_dim * sizeof(float));
+                    float m_c = -1e30f;
+                    float l_c = 0.0f;
+                    float* acc = partials.data() + base + 2;
+                    std::memset(acc, 0, head_dim * sizeof(float));
 
-                for (int j = j0; j < j1; ++j) {
-                    const float* k_row =
-                        k_data + (int64_t)j * num_kv_heads * head_dim + kv_h * head_dim;
-                    float dot = forge::cpu::dot_f32(q_row, k_row, head_dim);
-                    float score = dot * scale;
+                    for (int j = j0; j < j1; ++j) {
+                        const float* k_row =
+                            k_data + (int64_t)j * num_kv_heads * head_dim + kv_h * head_dim;
+                        float dot = forge::cpu::dot_f32(q_row, k_row, head_dim);
+                        float score = dot * scale;
 
-                    if (mask_data) {
-                        float m = mask_data[j];
-                        if (m < -1e20f) continue;  // skip masked positions
-                        score += m;
+                        if (mask_data) {
+                            float m = mask_data[j];
+                            if (m < -1e20f)
+                                continue;  // skip masked positions
+                            score += m;
+                        }
+
+                        float new_max = std::max(m_c, score);
+                        float rescale = std::exp(m_c - new_max);
+                        if (new_max > m_c) {
+                            l_c *= rescale;
+                            forge::cpu::scale_f32(acc, head_dim, rescale);
+                        }
+                        float exp_score = std::exp(score - new_max);
+                        l_c += exp_score;
+
+                        const float* v_row =
+                            v_data + (int64_t)j * num_kv_heads * head_dim + kv_h * head_dim;
+                        forge::cpu::fmadd_f32(acc, v_row, head_dim, exp_score);
+                        m_c = new_max;
                     }
-
-                    float new_max = std::max(m_c, score);
-                    float rescale = std::exp(m_c - new_max);
-                    if (new_max > m_c) {
-                        l_c *= rescale;
-                        forge::cpu::scale_f32(acc, head_dim, rescale);
-                    }
-                    float exp_score = std::exp(score - new_max);
-                    l_c += exp_score;
-
-                    const float* v_row =
-                        v_data + (int64_t)j * num_kv_heads * head_dim + kv_h * head_dim;
-                    forge::cpu::fmadd_f32(acc, v_row, head_dim, exp_score);
-                    m_c = new_max;
-                }
-                partials[base] = m_c;
-                partials[base + 1] = l_c;
+                    partials[base] = m_c;
+                    partials[base + 1] = l_c;
                 }
             });
 
@@ -919,16 +963,19 @@ TensorPtr scaled_dot_product_attention_2d_gqa(const TensorPtr& q, const TensorPt
                 float m_g = -1e30f;
                 for (int c = 0; c < num_kv_chunks; ++c) {
                     const int64_t base = ((int64_t)h * num_kv_chunks + c) * pstride;
-                    if (partials[base] > m_g) m_g = partials[base];
+                    if (partials[base] > m_g)
+                        m_g = partials[base];
                 }
                 // Attention-sink (flint-style): fold the per-head sink logit
                 // into the merged softmax as a virtual position.
-                if (sinks) m_g = std::max(m_g, sinks[h]);
+                if (sinks)
+                    m_g = std::max(m_g, sinks[h]);
                 float l_g = sinks ? std::exp(sinks[h] - m_g) : 0.0f;
                 for (int c = 0; c < num_kv_chunks; ++c) {
                     const int64_t base = ((int64_t)h * num_kv_chunks + c) * pstride;
                     const float m_c = partials[base];
-                    if (m_c == -1e30f) continue;  // fully masked chunk
+                    if (m_c == -1e30f)
+                        continue;  // fully masked chunk
                     const float w = std::exp(m_c - m_g);
                     l_g += partials[base + 1] * w;
                     const float* acc = partials.data() + base + 2;
@@ -945,8 +992,8 @@ TensorPtr scaled_dot_product_attention_2d_gqa(const TensorPtr& q, const TensorPt
         // per-head tiled attention when heads saturate the cores).
         PERF_SCOPE("attention/qk_dot");
         flash_attn_prefill_head_splitkv(q_data, k_data, v_data, host_out.data(), q_len, kv_len,
-                                        num_heads, num_kv_heads, head_dim, mask_data, causal,
-                                        scale, sinks);
+                                        num_heads, num_kv_heads, head_dim, mask_data, causal, scale,
+                                        sinks);
     }
 
     std::memcpy(out->data(), host_out.data(), host_out.size() * sizeof(float));

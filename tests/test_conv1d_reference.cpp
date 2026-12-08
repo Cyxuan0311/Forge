@@ -31,7 +31,8 @@ int g_failures = 0;
 
 void check(bool ok, const char* what) {
     std::printf("  %s: %s\n", ok ? "ok  " : "FAIL", what);
-    if (!ok) ++g_failures;
+    if (!ok)
+        ++g_failures;
 }
 
 bool near(float a, float b, float tol = 1e-4f) {
@@ -52,11 +53,10 @@ std::vector<float> flatten(const TensorPtr& t) {
 
 // Independent reference following llama.cpp's semantics. `x` is the raw
 // (pre-conv) input and is NOT modified; `state` is updated in place.
-void ref_conv1d(const std::vector<float>& x, const std::vector<float>& w,
-                std::vector<float>& state, int seq_len, int dim, int k_size,
-                std::vector<float>& out) {
+void ref_conv1d(const std::vector<float>& x, const std::vector<float>& w, std::vector<float>& state,
+                int seq_len, int dim, int k_size, std::vector<float>& out) {
     const int state_len = k_size - 1;
-    out.assign((size_t) seq_len * dim, 0.0f);
+    out.assign((size_t)seq_len * dim, 0.0f);
 
     for (int s = 0; s < seq_len; ++s) {
         for (int c = 0; c < dim; ++c) {
@@ -71,7 +71,8 @@ void ref_conv1d(const std::vector<float>& x, const std::vector<float>& w,
 
             // state shift: keep the RAW input, not the SiLU output
             const float raw = x[s * dim + c];
-            for (int k = 0; k < state_len - 1; ++k) state[k * dim + c] = state[(k + 1) * dim + c];
+            for (int k = 0; k < state_len - 1; ++k)
+                state[k * dim + c] = state[(k + 1) * dim + c];
             state[(state_len - 1) * dim + c] = raw;
         }
     }
@@ -80,8 +81,8 @@ void ref_conv1d(const std::vector<float>& x, const std::vector<float>& w,
 void test_conv_window_and_state() {
     std::printf("[1] depthwise causal conv1d vs llama.cpp reference\n");
 
-    const int dim = 2;       // d_inner
-    const int k_size = 4;    // d_conv
+    const int dim = 2;     // d_inner
+    const int k_size = 4;  // d_conv
     const int seq_len = 2;
 
     // state layout [time * dim + channel], 3 (k_size-1) timesteps of history
@@ -105,28 +106,34 @@ void test_conv_window_and_state() {
 
     bool ok_out = true;
     for (size_t i = 0; i < want.size(); ++i) {
-        if (!near(got[i], want[i])) ok_out = false;
+        if (!near(got[i], want[i]))
+            ok_out = false;
     }
     check(ok_out, "conv+SiLU output matches reference (tap order & window)");
     if (!ok_out) {
         std::printf("      want:");
-        for (float v : want) std::printf(" %.5f", v);
+        for (float v : want)
+            std::printf(" %.5f", v);
         std::printf("\n      got :");
-        for (float v : got) std::printf(" %.5f", v);
+        for (float v : got)
+            std::printf(" %.5f", v);
         std::printf("\n");
     }
 
     // The state must hold the raw pre-conv inputs after processing.
     bool ok_state = true;
     for (size_t i = 0; i < ref_state.size(); ++i) {
-        if (!near(state[i], ref_state[i])) ok_state = false;
+        if (!near(state[i], ref_state[i]))
+            ok_state = false;
     }
     check(ok_state, "conv state stores RAW pre-conv input (not post-SiLU)");
     if (!ok_state) {
         std::printf("      want state:");
-        for (float v : ref_state) std::printf(" %.5f", v);
+        for (float v : ref_state)
+            std::printf(" %.5f", v);
         std::printf("\n      got  state:");
-        for (float v : state) std::printf(" %.5f", v);
+        for (float v : state)
+            std::printf(" %.5f", v);
         std::printf("\n");
     }
 }

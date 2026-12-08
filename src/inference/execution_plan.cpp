@@ -12,64 +12,92 @@ namespace {
 
 const char* to_string(EngineKind k) {
     switch (k) {
-        case EngineKind::Generic:      return "generic";
-        case EngineKind::DeepSeekMLA:  return "deepseek_mla";
-        case EngineKind::Qwen35Hybrid: return "qwen35_hybrid";
-        case EngineKind::Gemma4:       return "gemma4";
-        case EngineKind::Phimoe:       return "phimoe";
-        case EngineKind::Bailingmoe3:  return "bailingmoe3";
-        case EngineKind::Flint:        return "flint";
-        case EngineKind::MiniCpm5:     return "minicpm5_moe";
+    case EngineKind::Generic:
+        return "generic";
+    case EngineKind::DeepSeekMLA:
+        return "deepseek_mla";
+    case EngineKind::Qwen35Hybrid:
+        return "qwen35_hybrid";
+    case EngineKind::Gemma4:
+        return "gemma4";
+    case EngineKind::Phimoe:
+        return "phimoe";
+    case EngineKind::Bailingmoe3:
+        return "bailingmoe3";
+    case EngineKind::Flint:
+        return "flint";
+    case EngineKind::MiniCpm5:
+        return "minicpm5_moe";
     }
     return "?";
 }
 
 const char* to_string(AttentionKind k) {
     switch (k) {
-        case AttentionKind::GQA:       return "gqa";
-        case AttentionKind::MLA:       return "mla";
-        case AttentionKind::HybridSSM: return "hybrid_ssm";
+    case AttentionKind::GQA:
+        return "gqa";
+    case AttentionKind::MLA:
+        return "mla";
+    case AttentionKind::HybridSSM:
+        return "hybrid_ssm";
     }
     return "?";
 }
 
 const char* to_string(FfnKind k) {
     switch (k) {
-        case FfnKind::SiLUGated: return "silu_gated";
-        case FfnKind::GeGLU:     return "geglu";
-        case FfnKind::SimpleGELU:return "simple_gelu";
-        case FfnKind::MoE:       return "moe";
+    case FfnKind::SiLUGated:
+        return "silu_gated";
+    case FfnKind::GeGLU:
+        return "geglu";
+    case FfnKind::SimpleGELU:
+        return "simple_gelu";
+    case FfnKind::MoE:
+        return "moe";
     }
     return "?";
 }
 
 const char* to_string(RopeKind k) {
     switch (k) {
-        case RopeKind::None:         return "none";
-        case RopeKind::Standard:     return "standard";
-        case RopeKind::NeoX:         return "neox";
-        case RopeKind::MRoPE:        return "mrope";
-        case RopeKind::Proportional: return "proportional";
+    case RopeKind::None:
+        return "none";
+    case RopeKind::Standard:
+        return "standard";
+    case RopeKind::NeoX:
+        return "neox";
+    case RopeKind::MRoPE:
+        return "mrope";
+    case RopeKind::Proportional:
+        return "proportional";
     }
     return "?";
 }
 
 const char* to_string(MemoryKind k) {
     switch (k) {
-        case MemoryKind::KV:         return "kv";
-        case MemoryKind::MLA:        return "mla";
-        case MemoryKind::Hybrid:     return "hybrid";
-        case MemoryKind::PerLayerKV: return "per_layer_kv";
+    case MemoryKind::KV:
+        return "kv";
+    case MemoryKind::MLA:
+        return "mla";
+    case MemoryKind::Hybrid:
+        return "hybrid";
+    case MemoryKind::PerLayerKV:
+        return "per_layer_kv";
     }
     return "?";
 }
 
 FfnKind ffn_kind_from(const ModelConfig& cfg) {
     switch (cfg.ffn_type) {
-        case FFNType::SiLUGated:  return FfnKind::SiLUGated;
-        case FFNType::GeGLU:      return FfnKind::GeGLU;
-        case FFNType::SimpleGELU: return FfnKind::SimpleGELU;
-        case FFNType::MoE:        return FfnKind::MoE;
+    case FFNType::SiLUGated:
+        return FfnKind::SiLUGated;
+    case FFNType::GeGLU:
+        return FfnKind::GeGLU;
+    case FFNType::SimpleGELU:
+        return FfnKind::SimpleGELU;
+    case FFNType::MoE:
+        return FfnKind::MoE;
     }
     return FfnKind::SiLUGated;
 }
@@ -101,27 +129,43 @@ std::string ExecutionPlan::plan_id() const {
     id += to_string(rope_kind);
     id += "+";
     id += to_string(memory_kind);
-    if (norm_kind == NormType::LayerNorm) id += "+layernorm";
-    if (has_qk_norm)              id += "+qk_norm";
-    if (has_qkv_bias)             id += "+qkv_bias";
-    if (has_norm_bias)            id += "+norm_bias";
-    if (use_parallel_residual)    id += "+parallel_residual";
-    if (use_embedding_scale)      id += "+emb_scale";
-    if (has_post_attention_norm)  id += "+post_attn_norm";
-    if (has_post_ffn_norm)        id += "+post_ffn_norm";
+    if (norm_kind == NormType::LayerNorm)
+        id += "+layernorm";
+    if (has_qk_norm)
+        id += "+qk_norm";
+    if (has_qkv_bias)
+        id += "+qkv_bias";
+    if (has_norm_bias)
+        id += "+norm_bias";
+    if (use_parallel_residual)
+        id += "+parallel_residual";
+    if (use_embedding_scale)
+        id += "+emb_scale";
+    if (has_post_attention_norm)
+        id += "+post_attn_norm";
+    if (has_post_ffn_norm)
+        id += "+post_ffn_norm";
     return id;
 }
 
 const char* engine_name_for(EngineKind kind) {
     switch (kind) {
-        case EngineKind::Generic:      return "llama";
-        case EngineKind::DeepSeekMLA:  return "deepseek_v2";
-        case EngineKind::Qwen35Hybrid: return "qwen35";
-        case EngineKind::Gemma4:       return "gemma4";
-        case EngineKind::Phimoe:       return "phimoe";
-        case EngineKind::Bailingmoe3:  return "bailingmoe3";
-        case EngineKind::Flint:        return "flint";
-        case EngineKind::MiniCpm5:     return "minicpm5_moe";
+    case EngineKind::Generic:
+        return "llama";
+    case EngineKind::DeepSeekMLA:
+        return "deepseek_v2";
+    case EngineKind::Qwen35Hybrid:
+        return "qwen35";
+    case EngineKind::Gemma4:
+        return "gemma4";
+    case EngineKind::Phimoe:
+        return "phimoe";
+    case EngineKind::Bailingmoe3:
+        return "bailingmoe3";
+    case EngineKind::Flint:
+        return "flint";
+    case EngineKind::MiniCpm5:
+        return "minicpm5_moe";
     }
     return "llama";
 }
@@ -251,9 +295,15 @@ ExecutionPlan build_execution_plan_from_capability(const std::string& arch) {
     cfg.has_post_attention_norm = cap.has_post_attention_norm;
     cfg.has_post_ffn_norm = cap.has_post_ffn_norm;
     switch (cap.ffn_activation) {
-        case ActivationType::GeGLU: cfg.ffn_type = FFNType::GeGLU; break;
-        case ActivationType::GELU:  cfg.ffn_type = FFNType::SimpleGELU; break;
-        default:                    cfg.ffn_type = FFNType::SiLUGated; break;
+    case ActivationType::GeGLU:
+        cfg.ffn_type = FFNType::GeGLU;
+        break;
+    case ActivationType::GELU:
+        cfg.ffn_type = FFNType::SimpleGELU;
+        break;
+    default:
+        cfg.ffn_type = FFNType::SiLUGated;
+        break;
     }
 
     return build_execution_plan(arch, cfg);

@@ -19,13 +19,13 @@
 // the nullptr dispatch entry again and thinks it is an opportunity, this fails
 // them before they spend the day on it. It asserts the roof, not a magic number.
 
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
-
-#include <cuda_bf16.h>
-#include <cuda_runtime.h>
 
 #include "forge/cuda_kernels.h"
 
@@ -40,14 +40,14 @@ void check(bool cond, const char* what) {
     }
 }
 
-#define CUDA_OK(expr)                                                                             \
-    do {                                                                                          \
-        cudaError_t err_ = (expr);                                                                \
-        if (err_ != cudaSuccess) {                                                                \
-            std::fprintf(stderr, "CUDA error %s at %s:%d\n", cudaGetErrorString(err_), __FILE__,   \
-                         __LINE__);                                                                \
-            std::exit(1);                                                                          \
-        }                                                                                         \
+#define CUDA_OK(expr)                                                                            \
+    do {                                                                                         \
+        cudaError_t err_ = (expr);                                                               \
+        if (err_ != cudaSuccess) {                                                               \
+            std::fprintf(stderr, "CUDA error %s at %s:%d\n", cudaGetErrorString(err_), __FILE__, \
+                         __LINE__);                                                              \
+            std::exit(1);                                                                        \
+        }                                                                                        \
     } while (0)
 
 // A read-only bandwidth probe, used only as a sanity scale for the numbers printed
@@ -101,8 +101,7 @@ double cublas_weight_gbs(int M, int K, int N, float* out_ms) {
     CUDA_OK(cudaMalloc(&dB, hB.size() * sizeof(__nv_bfloat16)));
     CUDA_OK(cudaMalloc(&dC, (size_t)M * N * sizeof(float)));
     CUDA_OK(cudaMemcpy(dA, hA.data(), hA.size() * sizeof(float), cudaMemcpyHostToDevice));
-    CUDA_OK(cudaMemcpy(dB, hB.data(), hB.size() * sizeof(__nv_bfloat16),
-                       cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(dB, hB.data(), hB.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
 
     cudaEvent_t t0, t1;
     CUDA_OK(cudaEventCreate(&t0));
@@ -152,7 +151,7 @@ int main() {
     struct Case {
         int M, K, N;
         const char* what;
-        double min_gbs;     // 0 = do not gate on bandwidth
+        double min_gbs;  // 0 = do not gate on bandwidth
         double max_ms;
     };
     const Case cases[] = {
@@ -171,9 +170,10 @@ int main() {
     for (const auto& c : cases) {
         float ms = 0.f;
         const double gbs = cublas_weight_gbs(c.M, c.K, c.N, &ms);
-        std::printf("cublas fp32xbf16  M=%-2d K=%-5d N=%-6d %-32s: %.3f ms, %6.1f GB/s "
-                    "(%3.0f%% of %.1f GB/s roof)\n",
-                    c.M, c.K, c.N, c.what, ms, gbs, 100.0 * gbs / roof, roof);
+        std::printf(
+            "cublas fp32xbf16  M=%-2d K=%-5d N=%-6d %-32s: %.3f ms, %6.1f GB/s "
+            "(%3.0f%% of %.1f GB/s roof)\n",
+            c.M, c.K, c.N, c.what, ms, gbs, 100.0 * gbs / roof, roof);
         if (c.min_gbs > 0.0)
             check(gbs >= c.min_gbs,
                   "the cuBLAS bf16 path streams a bandwidth-bound matrix near the roof, so "

@@ -33,59 +33,60 @@
 namespace {
 
 void print_usage() {
-    std::cout
-        << "Usage: forge-tts -m <model.gguf> (-p <text> | --codes <file>) [options]\n"
-        << "\n"
-        << "Required:\n"
-        << "  -m, --model <path>       backbone GGUF (qwen3tts, or llama for Orpheus)\n"
-        << "  -p, --prompt <text>      text to synthesize\n"
-        << "\n"
-        << "Model selection:\n"
-        << "      --engine <name>      force an engine (qwen3tts, orpheus, indextts2.5,\n"
-        << "                           zonos3, s2pro); inferred from paths when omitted\n"
-        << "      --mmproj <path>      qwen3tts codec GGUF\n"
-        << "      --snac <path>        orpheus SNAC decoder blob (convert_snac.py)\n"
-        << "      --codes <path>       decode a codes file straight through the audio\n"
-        << "                           decoder, skipping the backbone (format is\n"
-        << "                           engine-specific)\n"
-        << "\n"
-        << "Utterance:\n"
-        << "      --voice <name>       orpheus voice tag, e.g. tara\n"
-        << "      --tts-lang <name>    language hint (qwen3tts: chinese; indextts2.5:\n"
-        << "                           zh, en, ja, es, ar, ...)\n"
-        << "      --tts-speaker <name> qwen3tts speaker token, or 'none' to disable\n"
-        << "      --ref-audio <path>   reference WAV for zero-shot cloning\n"
-        << "                           (indextts2.5)\n"
-        << "      --tokenizer <path>   tokenizer vocabulary; family-specific:\n"
-        << "                           - s2pro: HuggingFace tokenizer.json (Qwen3 BPE)\n"
-        << "                           - indextts2.5: .tiktoken vocab, e.g.\n"
-        << "                             multilingual_zh_ja_yue_char_del.tiktoken\n"
-        << "      --text-tokens <ids>  comma-separated pre-tokenized text ids\n"
-        << "                           (skips the tokenizer)\n"
-        << "  -n, --max-frames <n>     frame cap (unset = the engine's default)\n"
-        << "\n"
-        << "Sampling (unset = the engine's default):\n"
-        << "      --temp <f>           temperature\n"
-        << "      --top-k <n>          top-k\n"
-        << "      --top-p <f>          nucleus\n"
-        << "      --repeat-penalty <f> repetition penalty\n"
-        << "      --repeat-last-n <n>  penalty window (<=0 = full history)\n"
-        << "      --seed <n>           sampling seed\n"
-        << "\n"
-        << "Runtime:\n"
-        << "  -ngl, --n-gpu-layers <n> backbone layers on GPU (0 = CPU)\n"
-        << "  -t, --threads <n>        CPU threads (default: context auto)\n"
-        << "  -o, --output <path>      output WAV file (default: out.wav)\n"
-        << "  -v, --verbose            increase logging (repeatable)\n"
-        << "  -h, --help               this help\n";
+    std::cout << "Usage: forge-tts -m <model.gguf> (-p <text> | --codes <file>) [options]\n"
+              << "\n"
+              << "Required:\n"
+              << "  -m, --model <path>       backbone GGUF (qwen3tts, or llama for Orpheus)\n"
+              << "  -p, --prompt <text>      text to synthesize\n"
+              << "\n"
+              << "Model selection:\n"
+              << "      --engine <name>      force an engine (qwen3tts, orpheus, indextts2.5,\n"
+              << "                           zonos3, s2pro); inferred from paths when omitted\n"
+              << "      --mmproj <path>      qwen3tts codec GGUF\n"
+              << "      --snac <path>        orpheus SNAC decoder blob (convert_snac.py)\n"
+              << "      --codes <path>       decode a codes file straight through the audio\n"
+              << "                           decoder, skipping the backbone (format is\n"
+              << "                           engine-specific)\n"
+              << "\n"
+              << "Utterance:\n"
+              << "      --voice <name>       orpheus voice tag, e.g. tara\n"
+              << "      --tts-lang <name>    language hint (qwen3tts: chinese; indextts2.5:\n"
+              << "                           zh, en, ja, es, ar, ...)\n"
+              << "      --tts-speaker <name> qwen3tts speaker token, or 'none' to disable\n"
+              << "      --ref-audio <path>   reference WAV for zero-shot cloning\n"
+              << "                           (indextts2.5)\n"
+              << "      --tokenizer <path>   tokenizer vocabulary; family-specific:\n"
+              << "                           - s2pro: HuggingFace tokenizer.json (Qwen3 BPE)\n"
+              << "                           - indextts2.5: .tiktoken vocab, e.g.\n"
+              << "                             multilingual_zh_ja_yue_char_del.tiktoken\n"
+              << "      --text-tokens <ids>  comma-separated pre-tokenized text ids\n"
+              << "                           (skips the tokenizer)\n"
+              << "  -n, --max-frames <n>     frame cap (unset = the engine's default)\n"
+              << "\n"
+              << "Sampling (unset = the engine's default):\n"
+              << "      --temp <f>           temperature\n"
+              << "      --top-k <n>          top-k\n"
+              << "      --top-p <f>          nucleus\n"
+              << "      --repeat-penalty <f> repetition penalty\n"
+              << "      --repeat-last-n <n>  penalty window (<=0 = full history)\n"
+              << "      --seed <n>           sampling seed\n"
+              << "\n"
+              << "Runtime:\n"
+              << "  -ngl, --n-gpu-layers <n> backbone layers on GPU (0 = CPU)\n"
+              << "  -t, --threads <n>        CPU threads (default: context auto)\n"
+              << "  -o, --output <path>      output WAV file (default: out.wav)\n"
+              << "  -v, --verbose            increase logging (repeatable)\n"
+              << "  -h, --help               this help\n";
 }
 
 void write_wav16(const std::string& path, const std::vector<float>& samples, int sample_rate) {
     std::vector<int16_t> pcm(samples.size());
     for (size_t i = 0; i < samples.size(); ++i) {
         float v = samples[i];
-        if (v > 1.0f) v = 1.0f;
-        if (v < -1.0f) v = -1.0f;
+        if (v > 1.0f)
+            v = 1.0f;
+        if (v < -1.0f)
+            v = -1.0f;
         pcm[i] = (int16_t)std::lrintf(v * 32767.0f);
     }
 
@@ -121,7 +122,8 @@ void write_wav16(const std::string& path, const std::vector<float>& samples, int
 
 std::string trim_str(const std::string& s) {
     size_t b = s.find_first_not_of(" \t\r\n");
-    if (b == std::string::npos) return "";
+    if (b == std::string::npos)
+        return "";
     size_t e = s.find_last_not_of(" \t\r\n");
     return s.substr(b, e - b + 1);
 }
@@ -141,30 +143,45 @@ struct Overrides {
 
 void apply_overrides(forge::TtsRunConfig* cfg, const Overrides& ov) {
     auto& sc = cfg->sampling;
-    if (ov.temperature) sc.temperature = *ov.temperature;
-    if (ov.top_k) sc.top_k = *ov.top_k;
-    if (ov.top_p) sc.top_p = *ov.top_p;
-    if (ov.repeat_penalty) sc.repeat_penalty = *ov.repeat_penalty;
-    if (ov.repeat_last_n) sc.repeat_last_n = *ov.repeat_last_n;
-    if (ov.seed) sc.seed = *ov.seed;
+    if (ov.temperature)
+        sc.temperature = *ov.temperature;
+    if (ov.top_k)
+        sc.top_k = *ov.top_k;
+    if (ov.top_p)
+        sc.top_p = *ov.top_p;
+    if (ov.repeat_penalty)
+        sc.repeat_penalty = *ov.repeat_penalty;
+    if (ov.repeat_last_n)
+        sc.repeat_last_n = *ov.repeat_last_n;
+    if (ov.seed)
+        sc.seed = *ov.seed;
 
-    if (ov.max_frames) cfg->max_frames = *ov.max_frames;
-    if (ov.n_gpu_layers) cfg->backbone.n_gpu_layers = *ov.n_gpu_layers;
-    if (ov.threads) cfg->backbone.threads = *ov.threads;
+    if (ov.max_frames)
+        cfg->max_frames = *ov.max_frames;
+    if (ov.n_gpu_layers)
+        cfg->backbone.n_gpu_layers = *ov.n_gpu_layers;
+    if (ov.threads)
+        cfg->backbone.threads = *ov.threads;
 
-    if (!ov.voice.empty()) cfg->voice = ov.voice;
-    if (!ov.language.empty()) cfg->language = ov.language;
+    if (!ov.voice.empty())
+        cfg->voice = ov.voice;
+    if (!ov.language.empty())
+        cfg->language = ov.language;
     if (ov.speaker_clear) {
         cfg->speaker.clear();
     } else if (!ov.speaker.empty()) {
         cfg->speaker = ov.speaker;
     }
-    if (!ov.ref_audio.empty()) cfg->ref_audio = ov.ref_audio;
-    if (!ov.tokenizer.empty()) cfg->tokenizer_path = ov.tokenizer;
-    if (!ov.backend.empty()) cfg->family_options["backend"] = ov.backend;
+    if (!ov.ref_audio.empty())
+        cfg->ref_audio = ov.ref_audio;
+    if (!ov.tokenizer.empty())
+        cfg->tokenizer_path = ov.tokenizer;
+    if (!ov.backend.empty())
+        cfg->family_options["backend"] = ov.backend;
     for (const auto& kv : ov.family_opts) {
         size_t eq = kv.find('=');
-        if (eq == std::string::npos) continue;
+        if (eq == std::string::npos)
+            continue;
         cfg->family_options[kv.substr(0, eq)] = kv.substr(eq + 1);
     }
     if (!ov.text_tokens.empty()) {
@@ -172,9 +189,11 @@ void apply_overrides(forge::TtsRunConfig* cfg, const Overrides& ov) {
         size_t i = 0;
         while (i < ov.text_tokens.size()) {
             size_t j = ov.text_tokens.find(',', i);
-            if (j == std::string::npos) j = ov.text_tokens.size();
+            if (j == std::string::npos)
+                j = ov.text_tokens.size();
             const std::string part = trim_str(ov.text_tokens.substr(i, j - i));
-            if (!part.empty()) cfg->text_tokens.push_back(std::stoi(part));
+            if (!part.empty())
+                cfg->text_tokens.push_back(std::stoi(part));
             i = j + 1;
         }
     }
@@ -188,7 +207,8 @@ void print_result(const std::string& engine, const std::string& output, const fo
         std::cout << "  prefill " << r.prefill_rows << " rows in " << r.prefill_ms << " ms\n";
     }
     std::cout << "  decode " << r.decode_ms << " ms";
-    if (r.codec_ms > 0.0) std::cout << ", codec " << r.codec_ms << " ms";
+    if (r.codec_ms > 0.0)
+        std::cout << ", codec " << r.codec_ms << " ms";
     std::cout << ", RTF " << r.rtf << " -> " << output << "\n";
 }
 
@@ -279,7 +299,8 @@ int main(int argc, char** argv) {
         print_usage();
         return 1;
     }
-    if (ov.speaker == "none") ov.speaker_clear = true;
+    if (ov.speaker == "none")
+        ov.speaker_clear = true;
 
     forge::Logger::instance().set_level(
         static_cast<forge::LogLevel>(std::min<int>(verbose + 1, (int)forge::LogLevel::TRACE)));

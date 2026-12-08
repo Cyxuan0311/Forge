@@ -22,7 +22,9 @@
 namespace forge {
 
 // 图内节点引用使用负数编码, 与 GraphNode::input_indices 约定一致。
-inline int ref(int node_idx) { return -(node_idx + 1); }
+inline int ref(int node_idx) {
+    return -(node_idx + 1);
+}
 
 namespace {
 
@@ -35,7 +37,7 @@ namespace {
 // Scratch is thread_local: decode is sequential per thread and the closure is
 // never captured (compute_fn), so no capture-time allocation occurs.
 TensorPtr phimoe_moe_ffn(const LayerWeights& lw, const ModelConfig& cfg,
-                          const TensorPtr& ffn_normed, int seq_len, int layer_idx) {
+                         const TensorPtr& ffn_normed, int seq_len, int layer_idx) {
     const int n_expert = cfg.n_expert;
     const int n_expert_used = cfg.n_expert_used > 0 ? cfg.n_expert_used : 1;
     const int hidden_dim = cfg.hidden_dim;
@@ -45,8 +47,8 @@ TensorPtr phimoe_moe_ffn(const LayerWeights& lw, const ModelConfig& cfg,
         auto check_err = [](const char* tag) {
             cudaError_t e = cudaGetLastError();
             if (e != cudaSuccess)
-                throw std::runtime_error(std::string("phimoe_moe_ffn[") + tag + "]: " +
-                                         cudaGetErrorString(e));
+                throw std::runtime_error(std::string("phimoe_moe_ffn[") + tag +
+                                         "]: " + cudaGetErrorString(e));
         };
 
         static thread_local TensorPtr router_indices, router_weights, router_softmax;
@@ -54,33 +56,29 @@ TensorPtr phimoe_moe_ffn(const LayerWeights& lw, const ModelConfig& cfg,
         const int n_ids = seq_len * n_expert_used;
         const int n_sm = seq_len * n_expert;
         if (!router_indices || router_indices->numel() < n_ids) {
-            router_indices = std::make_shared<Tensor>(DataType::INT32,
-                                                      std::vector<int64_t>{n_ids}, DeviceType::CUDA);
-            router_weights = std::make_shared<Tensor>(DataType::FP32,
-                                                      std::vector<int64_t>{n_ids}, DeviceType::CUDA);
-            router_softmax = std::make_shared<Tensor>(DataType::FP32,
-                                                      std::vector<int64_t>{n_sm}, DeviceType::CUDA);
-            packed_dev = std::make_shared<Tensor>(DataType::INT32,
-                                                  std::vector<int64_t>{(int64_t)n_ids * 2},
-                                                  DeviceType::CUDA);
-            packed_h = std::make_shared<Tensor>(DataType::INT32,
-                                                std::vector<int64_t>{(int64_t)n_ids * 2},
-                                                DeviceType::CPU);
+            router_indices = std::make_shared<Tensor>(DataType::INT32, std::vector<int64_t>{n_ids},
+                                                      DeviceType::CUDA);
+            router_weights = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{n_ids},
+                                                      DeviceType::CUDA);
+            router_softmax = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{n_sm},
+                                                      DeviceType::CUDA);
+            packed_dev = std::make_shared<Tensor>(
+                DataType::INT32, std::vector<int64_t>{(int64_t)n_ids * 2}, DeviceType::CUDA);
+            packed_h = std::make_shared<Tensor>(
+                DataType::INT32, std::vector<int64_t>{(int64_t)n_ids * 2}, DeviceType::CPU);
         }
         if (!expert_out || expert_out->numel() < (size_t)seq_len * hidden_dim) {
-            expert_out = std::make_shared<Tensor>(DataType::FP32,
-                                                   std::vector<int64_t>{seq_len, hidden_dim},
-                                                   DeviceType::CUDA);
+            expert_out = std::make_shared<Tensor>(
+                DataType::FP32, std::vector<int64_t>{seq_len, hidden_dim}, DeviceType::CUDA);
         }
 
         auto router_logits = ops::matmul_transB(ffn_normed, lw.ffn_gate_inp());
         check_err("router_logits");
 
-        cuda::launch_moe_router(static_cast<const float*>(router_logits->data()),
-                                static_cast<int*>(router_indices->data()),
-                                static_cast<float*>(router_weights->data()),
-                                static_cast<float*>(router_softmax->data()), n_expert,
-                                n_expert_used, seq_len);
+        cuda::launch_moe_router(
+            static_cast<const float*>(router_logits->data()),
+            static_cast<int*>(router_indices->data()), static_cast<float*>(router_weights->data()),
+            static_cast<float*>(router_softmax->data()), n_expert, n_expert_used, seq_len);
         check_err("router");
 
         {
@@ -92,16 +90,19 @@ TensorPtr phimoe_moe_ffn(const LayerWeights& lw, const ModelConfig& cfg,
         }
         char* packed = static_cast<char*>(packed_h->data());
         const int* idx_data = reinterpret_cast<const int*>(packed);
-        const float* w_data = reinterpret_cast<const float*>(packed + (size_t)n_ids * sizeof(int32_t));
+        const float* w_data =
+            reinterpret_cast<const float*>(packed + (size_t)n_ids * sizeof(int32_t));
 
         expert_out->zero_();
         check_err("zero_");
         float* out_data = static_cast<float*>(expert_out->data());
 
         auto extract_expert_2d = [](const TensorPtr& w3d, int expert_idx) -> TensorPtr {
-            if (!w3d) return nullptr;
+            if (!w3d)
+                return nullptr;
             auto& shp = w3d->shape();
-            if (shp.size() < 2) return w3d;
+            if (shp.size() < 2)
+                return w3d;
             if (shp.size() == 3 && expert_idx < shp[0]) {
                 auto expert_slice = w3d->slice(0, expert_idx, expert_idx + 1);
                 return std::make_shared<Tensor>(Tensor::from_buffer(
@@ -120,7 +121,8 @@ TensorPtr phimoe_moe_ffn(const LayerWeights& lw, const ModelConfig& cfg,
                 auto gate_w = extract_expert_2d(lw.ffn_gate_exps(), expert_idx);
                 auto up_w = extract_expert_2d(lw.ffn_up_exps(), expert_idx);
                 auto down_w = extract_expert_2d(lw.ffn_down_exps(), expert_idx);
-                if (!gate_w || !up_w || !down_w) continue;
+                if (!gate_w || !up_w || !down_w)
+                    continue;
                 auto gate = ops::matmul_transB(token_hidden, gate_w);
                 check_err("gate gemv");
                 auto up = ops::matmul_transB(token_hidden, up_w);
@@ -145,16 +147,17 @@ TensorPtr phimoe_moe_ffn(const LayerWeights& lw, const ModelConfig& cfg,
     const float* logits_data = static_cast<const float*>(logits_cpu->data());
     const float* ffn_in_data = static_cast<const float*>(ffn_in_cpu->data());
 
-    auto expert_out = std::make_shared<Tensor>(DataType::FP32,
-                                               std::vector<int64_t>{seq_len, hidden_dim},
-                                               DeviceType::CPU);
+    auto expert_out = std::make_shared<Tensor>(
+        DataType::FP32, std::vector<int64_t>{seq_len, hidden_dim}, DeviceType::CPU);
     float* expert_out_data = static_cast<float*>(expert_out->data());
     std::fill_n(expert_out_data, (size_t)seq_len * hidden_dim, 0.0f);
 
     auto extract_expert_2d = [&](const TensorPtr& w3d, int expert_idx) -> TensorPtr {
-        if (!w3d) return nullptr;
+        if (!w3d)
+            return nullptr;
         auto& shp = w3d->shape();
-        if (shp.size() < 2) return w3d;
+        if (shp.size() < 2)
+            return w3d;
         if (shp.size() == 3 && expert_idx < shp[0]) {
             auto expert_slice = w3d->slice(0, expert_idx, expert_idx + 1);
             return std::make_shared<Tensor>(Tensor::from_buffer(
@@ -169,14 +172,16 @@ TensorPtr phimoe_moe_ffn(const LayerWeights& lw, const ModelConfig& cfg,
         float max_logit = -std::numeric_limits<float>::infinity();
         for (int e = 0; e < n_expert; ++e) {
             probs[e] = logits_data[s * n_expert + e];
-            if (probs[e] > max_logit) max_logit = probs[e];
+            if (probs[e] > max_logit)
+                max_logit = probs[e];
         }
         float sum_exp = 0.0f;
         for (int e = 0; e < n_expert; ++e) {
             probs[e] = std::exp(probs[e] - max_logit);
             sum_exp += probs[e];
         }
-        for (int e = 0; e < n_expert; ++e) probs[e] /= sum_exp;
+        for (int e = 0; e < n_expert; ++e)
+            probs[e] /= sum_exp;
 
         std::vector<int> indices(n_expert);
         std::iota(indices.begin(), indices.end(), 0);
@@ -184,7 +189,8 @@ TensorPtr phimoe_moe_ffn(const LayerWeights& lw, const ModelConfig& cfg,
                           [&](int a, int b) { return probs[a] > probs[b]; });
 
         float topk_sum = 0.0f;
-        for (int k = 0; k < n_expert_used; ++k) topk_sum += probs[indices[k]];
+        for (int k = 0; k < n_expert_used; ++k)
+            topk_sum += probs[indices[k]];
 
         std::vector<TensorPtr> gate_w_k(n_expert_used), up_w_k(n_expert_used),
             down_w_k(n_expert_used);
@@ -197,23 +203,23 @@ TensorPtr phimoe_moe_ffn(const LayerWeights& lw, const ModelConfig& cfg,
             route_w[k] = probs[expert_idx] / topk_sum;
         }
 
-        auto token_hidden = std::make_shared<Tensor>(DataType::FP32,
-                                                     std::vector<int64_t>{1, hidden_dim},
-                                                     DeviceType::CPU);
+        auto token_hidden = std::make_shared<Tensor>(
+            DataType::FP32, std::vector<int64_t>{1, hidden_dim}, DeviceType::CPU);
         std::memcpy(token_hidden->data(), ffn_in_data + s * hidden_dim, hidden_dim * sizeof(float));
         float* out_row = expert_out_data + s * hidden_dim;
 
         std::vector<TensorPtr> gate_up_w;
         gate_up_w.reserve(2 * n_expert_used);
-        for (int k = 0; k < n_expert_used; ++k) gate_up_w.push_back(gate_w_k[k]);
-        for (int k = 0; k < n_expert_used; ++k) gate_up_w.push_back(up_w_k[k]);
+        for (int k = 0; k < n_expert_used; ++k)
+            gate_up_w.push_back(gate_w_k[k]);
+        for (int k = 0; k < n_expert_used; ++k)
+            gate_up_w.push_back(up_w_k[k]);
         auto gate_up_out = ops::matmul_transB_shared_input(token_hidden, gate_up_w);
         const int n_ff = static_cast<int>(gate_w_k[0]->shape()[0]);
         const float* gu_data = static_cast<const float*>(gate_up_out->data());
 
-        auto gated_stack = std::make_shared<Tensor>(DataType::FP32,
-                                                    std::vector<int64_t>{n_expert_used, n_ff},
-                                                    DeviceType::CPU);
+        auto gated_stack = std::make_shared<Tensor>(
+            DataType::FP32, std::vector<int64_t>{n_expert_used, n_ff}, DeviceType::CPU);
         float* gated_data = static_cast<float*>(gated_stack->data());
         for (int k = 0; k < n_expert_used; ++k) {
             const float* gate_row = gu_data + (size_t)k * n_ff;
@@ -230,7 +236,8 @@ TensorPtr phimoe_moe_ffn(const LayerWeights& lw, const ModelConfig& cfg,
         for (int k = 0; k < n_expert_used; ++k) {
             const float w = route_w[k];
             const float* er_data = do_data + (size_t)k * hidden_dim;
-            for (int d = 0; d < hidden_dim; ++d) out_row[d] += w * er_data[d];
+            for (int d = 0; d < hidden_dim; ++d)
+                out_row[d] += w * er_data[d];
         }
     }
     return expert_out;
@@ -257,28 +264,31 @@ int PhimoeGraphBuilder::build_layer(const GraphBuildContext& bctx) {
     int attn_w_idx = graph.add_input(lw.attn_norm());
     int32_t eps_params[OP_PARAMS_MAX_SIZE / sizeof(int32_t)] = {};
     std::memcpy(eps_params, &cfg.rms_norm_eps, sizeof(float));
-    int normed_idx = graph.add_node("attn_norm", OpType::RMS_NORM, {hidden_idx, attn_w_idx},
-                                    eps_params, dev);
+    int normed_idx =
+        graph.add_node("attn_norm", OpType::RMS_NORM, {hidden_idx, attn_w_idx}, eps_params, dev);
     if (lw.attn_norm_bias()) {
         int bias_idx = graph.add_input(lw.attn_norm_bias());
-        normed_idx = graph.add_node("attn_norm_bias", OpType::ADD_BIAS,
-                                    {ref(normed_idx), bias_idx}, nullptr, dev);
+        normed_idx = graph.add_node("attn_norm_bias", OpType::ADD_BIAS, {ref(normed_idx), bias_idx},
+                                    nullptr, dev);
     }
 
     // ---- 2. QKV projection (+ qkv bias) ----
     int wq_idx = graph.add_input(lw.wq());
     std::vector<int> q_inputs = {ref(normed_idx), wq_idx};
-    if (lw.bq()) q_inputs.push_back(graph.add_input(lw.bq()));
+    if (lw.bq())
+        q_inputs.push_back(graph.add_input(lw.bq()));
     int q_idx = graph.add_node("q_proj", OpType::MUL_MAT_TRANSB, q_inputs, nullptr, dev);
 
     int wk_idx = graph.add_input(lw.wk());
     std::vector<int> k_inputs = {ref(normed_idx), wk_idx};
-    if (lw.bk()) k_inputs.push_back(graph.add_input(lw.bk()));
+    if (lw.bk())
+        k_inputs.push_back(graph.add_input(lw.bk()));
     int k_idx = graph.add_node("k_proj", OpType::MUL_MAT_TRANSB, k_inputs, nullptr, dev);
 
     int wv_idx = graph.add_input(lw.wv());
     std::vector<int> v_inputs = {ref(normed_idx), wv_idx};
-    if (lw.bv()) v_inputs.push_back(graph.add_input(lw.bv()));
+    if (lw.bv())
+        v_inputs.push_back(graph.add_input(lw.bv()));
     int v_idx = graph.add_node("v_proj", OpType::MUL_MAT_TRANSB, v_inputs, nullptr, dev);
 
     // ---- 3. RoPE ----
@@ -294,10 +304,11 @@ int PhimoeGraphBuilder::build_layer(const GraphBuildContext& bctx) {
     // ---- 6. Output projection (+ bias) + residual ----
     int wo_idx = graph.add_input(lw.wo());
     std::vector<int> wo_inputs = {ref(attn_idx), wo_idx};
-    if (lw.bo()) wo_inputs.push_back(graph.add_input(lw.bo()));
+    if (lw.bo())
+        wo_inputs.push_back(graph.add_input(lw.bo()));
     int proj_idx = graph.add_node("out_proj", OpType::MUL_MAT_TRANSB, wo_inputs, nullptr, dev);
-    int after_attn_idx = graph.add_node("residual_add", OpType::ADD,
-                                        {hidden_idx, ref(proj_idx)}, nullptr, dev);
+    int after_attn_idx =
+        graph.add_node("residual_add", OpType::ADD, {hidden_idx, ref(proj_idx)}, nullptr, dev);
 
     // ---- 7. FFN norm (+ bias) ----
     int ffn_w_idx = graph.add_input(lw.ffn_norm());
@@ -320,10 +331,8 @@ int PhimoeGraphBuilder::build_layer(const GraphBuildContext& bctx) {
     const bool moe_typed =
         dev == DeviceType::CUDA && gate3d_chk && up3d_chk && down3d_chk &&
         gate3d_chk->dtype() == up3d_chk->dtype() &&
-        ((gate3d_chk->dtype() == DataType::IQ2_XS &&
-          down3d_chk->dtype() == DataType::IQ4_NL) ||
-         (gate3d_chk->dtype() == DataType::IQ2_S &&
-          down3d_chk->dtype() == DataType::IQ2_S));
+        ((gate3d_chk->dtype() == DataType::IQ2_XS && down3d_chk->dtype() == DataType::IQ4_NL) ||
+         (gate3d_chk->dtype() == DataType::IQ2_S && down3d_chk->dtype() == DataType::IQ2_S));
 
     int moe_idx;
     if (moe_typed) {
@@ -350,20 +359,17 @@ int PhimoeGraphBuilder::build_layer(const GraphBuildContext& bctx) {
 
         int logits_idx =
             graph.add_node("moe_router_logits", OpType::MUL_MAT_TRANSB,
-                           {ref(ffn_normed_idx), graph.add_input(lw.ffn_gate_inp())}, nullptr,
-                           dev);
+                           {ref(ffn_normed_idx), graph.add_input(lw.ffn_gate_inp())}, nullptr, dev);
         int router_idx =
             graph.add_node("moe_router", OpType::MOE_ROUTER, {ref(logits_idx)}, moe_params, dev);
         int gateup_idx = graph.add_node("moe_gateup", OpType::MOE_GATEUP,
                                         {ref(ffn_normed_idx), graph.add_input(gate3d_chk),
                                          graph.add_input(up3d_chk), ref(router_idx)},
                                         gateup_params, dev);
-        int gated_idx =
-            graph.add_node("moe_silu_mul", OpType::MOE_SILU_MUL, {ref(gateup_idx)},
-                           gateup_params, dev);
+        int gated_idx = graph.add_node("moe_silu_mul", OpType::MOE_SILU_MUL, {ref(gateup_idx)},
+                                       gateup_params, dev);
         moe_idx = graph.add_node("moe_down", OpType::MOE_DOWN,
-                                 {ref(gated_idx), graph.add_input(down3d_chk),
-                                  ref(router_idx)},
+                                 {ref(gated_idx), graph.add_input(down3d_chk), ref(router_idx)},
                                  down_params, dev);
     } else {
         // The router is computed inside phimoe_moe_ffn (it needs the normalized
@@ -371,16 +377,16 @@ int PhimoeGraphBuilder::build_layer(const GraphBuildContext& bctx) {
         // directly and recomputes the router logits.
         moe_idx = graph.add_node(
             "moe_ffn", "moe_ffn", {ref(ffn_normed_idx)},
-            [lw, cfg, seq_len = bctx.seq_len, layer_idx = bctx.layer_idx](
-                const std::vector<TensorPtr>& inputs) -> TensorPtr {
+            [lw, cfg, seq_len = bctx.seq_len,
+             layer_idx = bctx.layer_idx](const std::vector<TensorPtr>& inputs) -> TensorPtr {
                 return phimoe_moe_ffn(lw, cfg, inputs[0], seq_len, layer_idx);
             },
             dev);
     }
 
     // ---- 10. Output residual ----
-    return graph.add_node("ffn_residual_add", OpType::ADD,
-                          {ref(after_attn_idx), ref(moe_idx)}, nullptr, dev);
+    return graph.add_node("ffn_residual_add", OpType::ADD, {ref(after_attn_idx), ref(moe_idx)},
+                          nullptr, dev);
 }
 
 int PhimoeGraphBuilder::build_output(ComputeGraph& graph, int hidden_idx,
@@ -395,8 +401,8 @@ int PhimoeGraphBuilder::build_output(ComputeGraph& graph, int hidden_idx,
 
     if (weights.output_norm_bias) {
         int onb_idx = graph.add_input(weights.output_norm_bias);
-        norm_idx = graph.add_node("output_norm_bias", OpType::ADD_BIAS,
-                                  {ref(norm_idx), onb_idx}, nullptr, dev);
+        norm_idx = graph.add_node("output_norm_bias", OpType::ADD_BIAS, {ref(norm_idx), onb_idx},
+                                  nullptr, dev);
     }
 
     auto output_weight = weights.output_weight;
@@ -404,13 +410,13 @@ int PhimoeGraphBuilder::build_output(ComputeGraph& graph, int hidden_idx,
         output_weight = weights.token_embedding;
     }
     int out_w_idx = graph.add_input(output_weight);
-    int proj_idx = graph.add_node("output_proj", OpType::OUTPUT_PROJ,
-                                  {ref(norm_idx), out_w_idx}, nullptr, dev);
+    int proj_idx = graph.add_node("output_proj", OpType::OUTPUT_PROJ, {ref(norm_idx), out_w_idx},
+                                  nullptr, dev);
 
     if (weights.output_bias) {
         int ob_idx = graph.add_input(weights.output_bias);
-        proj_idx = graph.add_node("output_bias", OpType::ADD_BIAS,
-                                  {ref(proj_idx), ob_idx}, nullptr, dev);
+        proj_idx =
+            graph.add_node("output_bias", OpType::ADD_BIAS, {ref(proj_idx), ob_idx}, nullptr, dev);
     }
     return proj_idx;
 }

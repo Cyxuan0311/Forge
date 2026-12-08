@@ -48,9 +48,9 @@ TensorPtr silu(const TensorPtr& x) {
 #endif
     } else {
         if (dt != DataType::FP32) {
-            throw std::runtime_error(
-                std::string("ops::silu (CPU): FP32 only; got dtype '") + dtype_name(dt) +
-                "'. Use the CUDA device for native FP16 SiLU (Phase 6-A-3).");
+            throw std::runtime_error(std::string("ops::silu (CPU): FP32 only; got dtype '") +
+                                     dtype_name(dt) +
+                                     "'. Use the CUDA device for native FP16 SiLU (Phase 6-A-3).");
         }
         PERF_SCOPE("silu/cpu");
         const float* x_data = static_cast<const float*>(x->data());
@@ -95,9 +95,9 @@ TensorPtr gelu(const TensorPtr& x) {
 #endif
     } else {
         if (dt != DataType::FP32) {
-            throw std::runtime_error(
-                std::string("ops::gelu (CPU): FP32 only; got dtype '") + dtype_name(dt) +
-                "'. Use the CUDA device for native FP16 GELU (Phase 6-A-4).");
+            throw std::runtime_error(std::string("ops::gelu (CPU): FP32 only; got dtype '") +
+                                     dtype_name(dt) +
+                                     "'. Use the CUDA device for native FP16 GELU (Phase 6-A-4).");
         }
         PERF_SCOPE("gelu/cpu");
         const float* x_data = static_cast<const float*>(x->data());
@@ -131,7 +131,7 @@ TensorPtr gelu_tanh(const TensorPtr& x) {
         } else if (dt == DataType::FP8_E4M3) {
             // 6-C-3: native FP8 GELU-tanh (FP8 storage, FP32 tanh, FP8 output).
             cuda::launch_gelu_tanh_fp8(static_cast<const uint8_t*>(x->data()),
-                                      static_cast<uint8_t*>(out->data()), n);
+                                       static_cast<uint8_t*>(out->data()), n);
         } else {
             throw std::runtime_error(
                 std::string("ops::gelu_tanh (CUDA): dtype '") + dtype_name(dt) +
@@ -168,39 +168,27 @@ static void register_activation_ops() {
     // 6-A-6.4: legacy kernels keep legacy-stream behavior; stream ignored.
     dispatch.register_kernel(OpType::SILU, DeviceType::CPU,
                              [](const std::vector<TensorPtr>& inputs, const int32_t*,
-                                cudaStream_t) -> TensorPtr {
-                                 return ops::silu(inputs[0]);
-                             });
+                                cudaStream_t) -> TensorPtr { return ops::silu(inputs[0]); });
 
     dispatch.register_kernel(OpType::SILU, DeviceType::CUDA,
                              [](const std::vector<TensorPtr>& inputs, const int32_t*,
-                                cudaStream_t) -> TensorPtr {
-                                 return ops::silu(inputs[0]);
-                             });
+                                cudaStream_t) -> TensorPtr { return ops::silu(inputs[0]); });
 
     dispatch.register_kernel(OpType::GELU, DeviceType::CPU,
                              [](const std::vector<TensorPtr>& inputs, const int32_t*,
-                                cudaStream_t) -> TensorPtr {
-                                 return ops::gelu(inputs[0]);
-                             });
+                                cudaStream_t) -> TensorPtr { return ops::gelu(inputs[0]); });
 
     dispatch.register_kernel(OpType::GELU, DeviceType::CUDA,
                              [](const std::vector<TensorPtr>& inputs, const int32_t*,
-                                cudaStream_t) -> TensorPtr {
-                                 return ops::gelu(inputs[0]);
-                             });
+                                cudaStream_t) -> TensorPtr { return ops::gelu(inputs[0]); });
 
     dispatch.register_kernel(OpType::GELU_TANH, DeviceType::CPU,
                              [](const std::vector<TensorPtr>& inputs, const int32_t*,
-                                cudaStream_t) -> TensorPtr {
-                                 return ops::gelu_tanh(inputs[0]);
-                             });
+                                cudaStream_t) -> TensorPtr { return ops::gelu_tanh(inputs[0]); });
 
     dispatch.register_kernel(OpType::GELU_TANH, DeviceType::CUDA,
                              [](const std::vector<TensorPtr>& inputs, const int32_t*,
-                                cudaStream_t) -> TensorPtr {
-                                 return ops::gelu_tanh(inputs[0]);
-                             });
+                                cudaStream_t) -> TensorPtr { return ops::gelu_tanh(inputs[0]); });
 }
 static const bool _auto_register_activation_ops = (register_activation_ops(), true);
 }  // namespace

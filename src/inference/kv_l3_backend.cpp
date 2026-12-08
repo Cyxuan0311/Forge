@@ -45,7 +45,8 @@ constexpr size_t kDefaultSegmentBytes = static_cast<size_t>(64) << 20;  // 64 Mi
 }  // namespace
 
 FileKVStorageBackend::FileKVStorageBackend(std::string dir, size_t max_bytes, size_t segment_bytes)
-    : dir_(std::move(dir)), max_bytes_(max_bytes),
+    : dir_(std::move(dir)),
+      max_bytes_(max_bytes),
       seg_cap_(segment_bytes ? segment_bytes : kDefaultSegmentBytes) {
     std::error_code ec;
     std::filesystem::create_directories(dir_, ec);
@@ -433,8 +434,8 @@ std::shared_ptr<KVStorageBackend> make_l3_backend_resolved(const std::string& ba
         const char* dir_env = std::getenv("FORGE_KV_L3_DIR");
         dir = (dir_env && *dir_env) ? std::string(dir_env) : default_l3_dir();
     }
-    const size_t cap =
-        bytes_flag >= 0 ? static_cast<size_t>(bytes_flag) : env_bytes("FORGE_KV_L3_BYTES", kDefaultMaxBytes);
+    const size_t cap = bytes_flag >= 0 ? static_cast<size_t>(bytes_flag)
+                                       : env_bytes("FORGE_KV_L3_BYTES", kDefaultMaxBytes);
     const size_t seg_cap = segment_flag >= 0
                                ? static_cast<size_t>(segment_flag)
                                : env_bytes("FORGE_KV_L3_SEGMENT_BYTES", kDefaultSegmentBytes);

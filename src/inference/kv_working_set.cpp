@@ -29,15 +29,11 @@ KVWorkingSetManager::KVWorkingSetManager(KVemConfig config, int page_size, int p
     // An empty window is a valid layout (nothing resident yet): a zero-length Tail
     // segment at slot 0, which tiles [0, 0) vacuously.
     segs_.push_back({0, 0, 0, WindowSeg::Kind::Tail});
-    kv_dim_ = (cfg_.num_kv_heads > 0 && cfg_.head_dim > 0)
-                  ? cfg_.num_kv_heads * cfg_.head_dim
-                  : 0;
-    LOG_INFO("KVMem tiered KV enabled: budget=" + std::to_string(budget_) +
-             " sink=" + std::to_string(cfg_.sink_tokens) +
-             " gen_reserve=" + std::to_string(cfg_.gen_reserve) +
+    kv_dim_ = (cfg_.num_kv_heads > 0 && cfg_.head_dim > 0) ? cfg_.num_kv_heads * cfg_.head_dim : 0;
+    LOG_INFO("KVMem tiered KV enabled: budget=" + std::to_string(budget_) + " sink=" +
+             std::to_string(cfg_.sink_tokens) + " gen_reserve=" + std::to_string(cfg_.gen_reserve) +
              " retrieval=" + cfg_.retrieval + " page_size=" + std::to_string(page_size_) +
-             (kv_dim_ > 0 ? " semantic(kv_dim=" + std::to_string(kv_dim_) + ")"
-                          : " lexical"));
+             (kv_dim_ > 0 ? " semantic(kv_dim=" + std::to_string(kv_dim_) + ")" : " lexical"));
 }
 
 int64_t KVWorkingSetManager::archived_tokens() const {
@@ -87,8 +83,7 @@ KVemTurnPlan KVWorkingSetManager::on_prompt(const std::vector<int32_t>& prompt, 
     // prompt shrank) and ends the run.
     int64_t match = 0;
     {
-        const int64_t n =
-            std::min<int64_t>(prev_slots, static_cast<int64_t>(logical_hist_.size()));
+        const int64_t n = std::min<int64_t>(prev_slots, static_cast<int64_t>(logical_hist_.size()));
         while (match < n) {
             const int64_t lp = logical_at(match);
             if (lp < 0 || lp >= prompt_len)
@@ -125,7 +120,7 @@ KVemTurnPlan KVWorkingSetManager::on_prompt(const std::vector<int32_t>& prompt, 
     // skip every prompt token in [sink_slots, tail_base) -- the model would
     // answer from a window that never saw most of the new turn.
     int64_t tail_src = (tail_keep > 0) ? next_logical(match)
-                     : (sink_forward > 0 ? sink_reuse + sink_forward : tail_base);
+                                       : (sink_forward > 0 ? sink_reuse + sink_forward : tail_base);
     if (tail_src < 0)
         tail_src = 0;
     if (tail_src > prompt_len)
@@ -151,17 +146,22 @@ KVemTurnPlan KVWorkingSetManager::on_prompt(const std::vector<int32_t>& prompt, 
     // generation budget never starves the prompt tail below one page.
     int64_t gr = (gen_reserve > 0) ? gen_reserve : cfg_.gen_reserve;
     int64_t max_reserve = room - page_size_;
-    if (max_reserve < 0) max_reserve = 0;
-    if (gr > max_reserve) gr = max_reserve;
+    if (max_reserve < 0)
+        max_reserve = 0;
+    if (gr > max_reserve)
+        gr = max_reserve;
     // The per-request reserve is the client's max_new_tokens, which can be huge
     // (opencode sends 32000). Capping it to the server-configured headroom keeps
     // the bulk of the window for the prompt instead of reserving the whole
     // window for generation. Decode hard-stops at plan.max_generate, so
     // generation is bounded by the pool regardless of the client's request.
-    if (gr > cfg_.gen_reserve) gr = cfg_.gen_reserve;
-    if (gr < 0) gr = 0;
+    if (gr > cfg_.gen_reserve)
+        gr = cfg_.gen_reserve;
+    if (gr < 0)
+        gr = 0;
     int64_t usable = room - gr;
-    if (usable < 0) usable = 0;
+    if (usable < 0)
+        usable = 0;
 
     const int64_t sink_slots_before_clip = sink_slots;
     bool clipped = false;
@@ -199,8 +199,7 @@ KVemTurnPlan KVWorkingSetManager::on_prompt(const std::vector<int32_t>& prompt, 
             // leaving room for seq_window_restore_page to re-arm recalled pages
             // without exhausting the device pool (which would otherwise deadlock
             // bring-back of still-archived pages during the next forward).
-            const int64_t recall_room =
-                recall_max_pages_ > 0 ? recall_max_pages_ * page_size_ : 0;
+            const int64_t recall_room = recall_max_pages_ > 0 ? recall_max_pages_ * page_size_ : 0;
             const int64_t tail_room = std::max<int64_t>(
                 1, static_cast<int64_t>(budget_) - reserve - sink_want - recall_room);
             const int64_t new_tail_base = std::max<int64_t>(sink_want, prompt_len - tail_room);
@@ -234,11 +233,10 @@ KVemTurnPlan KVWorkingSetManager::on_prompt(const std::vector<int32_t>& prompt, 
             clipped = true;
             plan.truncated_prompt = true;
             LOG_WARN("KVMem: prompt (" + std::to_string(prompt.size()) +
-                     " tokens) exceeds the window budget -- clipping " +
-                     std::to_string(clip) + " oldest history tokens (budget=" +
-                     std::to_string(budget_) + ", reserve=" + std::to_string(reserve) +
-                     "), pinning a " + std::to_string(plan.sink_forward) +
-                     "-token attention sink in slots [0, " +
+                     " tokens) exceeds the window budget -- clipping " + std::to_string(clip) +
+                     " oldest history tokens (budget=" + std::to_string(budget_) +
+                     ", reserve=" + std::to_string(reserve) + "), pinning a " +
+                     std::to_string(plan.sink_forward) + "-token attention sink in slots [0, " +
                      std::to_string(plan.sink_forward) + ")");
         }
         room = static_cast<int64_t>(budget_) - plan.kept_window_len;
@@ -261,8 +259,7 @@ KVemTurnPlan KVWorkingSetManager::on_prompt(const std::vector<int32_t>& prompt, 
     }
     if (clipped && storage_ && recall_max_pages_ > 0)
         recall_pages(prompt, plan.sink_forward,
-                     plan.sink_reuse + plan.sink_forward +
-                         static_cast<int64_t>(tail));
+                     plan.sink_reuse + plan.sink_forward + static_cast<int64_t>(tail));
 
     // The engine samples the first token from the last prefill row, so the tail
     // forward needs at least one token. A byte-identical consecutive prompt (a
@@ -317,8 +314,7 @@ KVemTurnPlan KVWorkingSetManager::on_prompt(const std::vector<int32_t>& prompt, 
     const int64_t tail_phys_start = sink_len;
     const int64_t tail_phys_end = tail_phys_start + tail_reused + tail_fresh_len;
     // Recalled pages begin at the first page past the resident tail (page aligned).
-    const int64_t recalled_base =
-        ((tail_phys_end + page_size_ - 1) / page_size_) * page_size_;
+    const int64_t recalled_base = ((tail_phys_end + page_size_ - 1) / page_size_) * page_size_;
     int64_t rslot = recalled_base;
     for (auto& s : next) {
         if (s.kind == WindowSeg::Kind::Recalled) {
@@ -334,9 +330,8 @@ KVemTurnPlan KVWorkingSetManager::on_prompt(const std::vector<int32_t>& prompt, 
         // The reused tail prefix starts right after the reused sink, so its logical
         // base is the logical position of slot sink_reused -- or, when the reused
         // prefix runs to the end of the old window, one past its last slot.
-        int64_t logical_start = sink_reused < prev_slots
-                                    ? logical_at(sink_reused)
-                                    : next_logical(prev_slots);
+        int64_t logical_start =
+            sink_reused < prev_slots ? logical_at(sink_reused) : next_logical(prev_slots);
         if (logical_start < 0)
             logical_start = tail_base;
         next.push_back({tail_phys_start, tail_reused, logical_start, WindowSeg::Kind::Tail});
@@ -347,8 +342,8 @@ KVemTurnPlan KVWorkingSetManager::on_prompt(const std::vector<int32_t>& prompt, 
     // not the resident tail's start.
     plan.tail_slot_start = tail_phys_start + tail_reused;
     if (tail_fresh_len > 0) {
-        next.push_back({tail_phys_start + tail_reused, tail_fresh_len, tail_src,
-                        WindowSeg::Kind::Tail});
+        next.push_back(
+            {tail_phys_start + tail_reused, tail_fresh_len, tail_src, WindowSeg::Kind::Tail});
     }
     segs_ = std::move(next);
 
@@ -378,9 +373,9 @@ KVemTurnPlan KVWorkingSetManager::on_prompt(const std::vector<int32_t>& prompt, 
         // never writes outside the pool.
         plan.window_overflow = true;
         stats_.window_overflow++;
-        LOG_ERROR("KVMem: window overflow after planning: window=" +
-                  std::to_string(plan.new_window_len) + " budget=" + std::to_string(budget_) +
-                  " sink=" + std::to_string(plan.sink_slots));
+        LOG_ERROR(
+            "KVMem: window overflow after planning: window=" + std::to_string(plan.new_window_len) +
+            " budget=" + std::to_string(budget_) + " sink=" + std::to_string(plan.sink_slots));
     }
 
     // ---- 6. Commit token history ----
@@ -404,8 +399,7 @@ KVemTurnPlan KVWorkingSetManager::on_prompt(const std::vector<int32_t>& prompt, 
         const int64_t to = std::min<int64_t>(prompt_len, from + s.slot_len);
         if (from < 0 || from >= prompt_len)
             continue;
-        logical_hist_.insert(logical_hist_.end(),
-                             prompt.begin() + static_cast<size_t>(from),
+        logical_hist_.insert(logical_hist_.end(), prompt.begin() + static_cast<size_t>(from),
                              prompt.begin() + static_cast<size_t>(to));
     }
     head_shift_ = tail_base;
@@ -415,15 +409,15 @@ KVemTurnPlan KVWorkingSetManager::on_prompt(const std::vector<int32_t>& prompt, 
     rope_off_ = 0;
     stats_.turns++;
 
-    LOG_INFO("KVMem turn " + std::to_string(stats_.turns) + ": prompt=" +
-             std::to_string(prompt.size()) + " match=" + std::to_string(match) +
+    LOG_INFO("KVMem turn " + std::to_string(stats_.turns) +
+             ": prompt=" + std::to_string(prompt.size()) + " match=" + std::to_string(match) +
              " sink=" + std::to_string(plan.sink_slots) + "(reuse " +
              std::to_string(plan.sink_reuse) + ", fwd " + std::to_string(plan.sink_forward) +
              ") recalled=" + std::to_string(stats_.recalled_pages) + " tail_base=" +
              std::to_string(plan.tail_base) + " tail_slot=" + std::to_string(plan.tail_slot_start) +
-             " keep_window=" + std::to_string(plan.kept_window_len) + " compute=" +
-             std::to_string(plan.new_to_compute.size()) + " window=" +
-             std::to_string(plan.new_window_len) + "/" + std::to_string(budget_) +
+             " keep_window=" + std::to_string(plan.kept_window_len) +
+             " compute=" + std::to_string(plan.new_to_compute.size()) +
+             " window=" + std::to_string(plan.new_window_len) + "/" + std::to_string(budget_) +
              " rope_off=" + std::to_string(plan.new_rope_off));
 
     // Explicit, actionable visibility for the steady-state loss. History before
@@ -433,28 +427,25 @@ KVemTurnPlan KVWorkingSetManager::on_prompt(const std::vector<int32_t>& prompt, 
     if (head_shift_ > 0) {
         const int64_t step = std::max<int64_t>(1, budget_ / 10);
         if (last_warned_head_shift_ == 0 || head_shift_ - last_warned_head_shift_ >= step) {
-            LOG_WARN("KVMem: context truncated -- " + std::to_string(head_shift_) +
-                     " of " + std::to_string(prompt.size()) +
-                     " prompt tokens are outside the GPU window (budget=" +
-                     std::to_string(budget_) +
-                     "). The window keeps the most recent tokens plus a " +
-                     std::to_string(plan.sink_slots) +
-                     "-token attention sink" +
-                     (storage_ && recall_max_pages_ > 0
-                          ? (kv_dim_ > 0
-                                 ? "; older pages are archived on the host and pulled back by "
-                                   "Mean-K semantic relevance (FORGE_KVMEM_RECALL)."
-                                 : "; older pages are archived on the host and pulled back by "
-                                   "lexical relevance (FORGE_KVMEM_RECALL).")
-                          : "; no host archive backs the dropped history. Raise "
-                            "--kvmem-budget if earlier context matters.") );
+            LOG_WARN(
+                "KVMem: context truncated -- " + std::to_string(head_shift_) + " of " +
+                std::to_string(prompt.size()) +
+                " prompt tokens are outside the GPU window (budget=" + std::to_string(budget_) +
+                "). The window keeps the most recent tokens plus a " +
+                std::to_string(plan.sink_slots) + "-token attention sink" +
+                (storage_ && recall_max_pages_ > 0
+                     ? (kv_dim_ > 0 ? "; older pages are archived on the host and pulled back by "
+                                      "Mean-K semantic relevance (FORGE_KVMEM_RECALL)."
+                                    : "; older pages are archived on the host and pulled back by "
+                                      "lexical relevance (FORGE_KVMEM_RECALL).")
+                     : "; no host archive backs the dropped history. Raise "
+                       "--kvmem-budget if earlier context matters."));
             last_warned_head_shift_ = head_shift_;
         }
     }
 
     return plan;
 }
-
 
 // ---------------------------------------------------------------------------
 // Host archive + keyword recall
@@ -499,16 +490,14 @@ void KVWorkingSetManager::compact_segments() {
 // carries logical RoPE positions baked in at write time, so the slot order is
 // invisible to attention (order-independent over keys); only the hole-free
 // [0, logical_len) prefix that seq_filled() reports has to stay intact.
-int64_t KVWorkingSetManager::recall_pages(const std::vector<int32_t>& prompt,
-                                          int64_t sink_slots,
+int64_t KVWorkingSetManager::recall_pages(const std::vector<int32_t>& prompt, int64_t sink_slots,
                                           int64_t new_window_slots) {
     if (std::getenv("FORGE_KVMEM_RECALL_DEBUG")) {
-        LOG_INFO("KVMem recall-enter: storage=" +
-                 std::to_string(reinterpret_cast<uintptr_t>(storage_)) +
-                 " archived=" + std::to_string(archived_chunks_.size()) +
-                 " recall_max=" + std::to_string(recall_max_pages_) +
-                 " window_slots=" + std::to_string(window_slots()) +
-                 " num_layers=" + std::to_string(num_layers_));
+        LOG_INFO(
+            "KVMem recall-enter: storage=" + std::to_string(reinterpret_cast<uintptr_t>(storage_)) +
+            " archived=" + std::to_string(archived_chunks_.size()) + " recall_max=" +
+            std::to_string(recall_max_pages_) + " window_slots=" + std::to_string(window_slots()) +
+            " num_layers=" + std::to_string(num_layers_));
     }
     if (!storage_ || archived_chunks_.empty() || recall_max_pages_ <= 0)
         return 0;
@@ -521,12 +510,10 @@ int64_t KVWorkingSetManager::recall_pages(const std::vector<int32_t>& prompt,
     const int64_t win_pages = (new_window_slots + page_size_ - 1) / page_size_;
     const int64_t room_pages = budget_ / page_size_ - sink_pages - win_pages;
     if (std::getenv("FORGE_KVMEM_RECALL_DEBUG")) {
-        LOG_INFO("KVMem recall-plan: window_slots=" + std::to_string(window_slots()) +
-                 " budget=" + std::to_string(budget_) +
-                 " sink_slots(arg)=" + std::to_string(sink_slots) +
-                 " sink_pages=" + std::to_string(sink_pages) +
-                 " win_pages=" + std::to_string(win_pages) +
-                 " room_pages=" + std::to_string(room_pages) +
+        LOG_INFO("KVMem recall-plan: window_slots=" + std::to_string(window_slots()) + " budget=" +
+                 std::to_string(budget_) + " sink_slots(arg)=" + std::to_string(sink_slots) +
+                 " sink_pages=" + std::to_string(sink_pages) + " win_pages=" +
+                 std::to_string(win_pages) + " room_pages=" + std::to_string(room_pages) +
                  " archived=" + std::to_string(archived_chunks_.size()) +
                  " recall_max=" + std::to_string(recall_max_pages_));
     }
@@ -549,8 +536,7 @@ int64_t KVWorkingSetManager::recall_pages(const std::vector<int32_t>& prompt,
     // (capture at archive, room_pages, restore, LRFU decay/reinforce) identical.
     if (force_lexical_recall_)
         semantic = false;
-    std::vector<Cand> cands =
-        semantic ? score_recall_mean_k(qmk) : score_recall_candidates(prompt);
+    std::vector<Cand> cands = semantic ? score_recall_mean_k(qmk) : score_recall_candidates(prompt);
     if (semantic)
         ++stats_.semantic_recall_turns;
     else
@@ -573,8 +559,8 @@ int64_t KVWorkingSetManager::recall_pages(const std::vector<int32_t>& prompt,
         const double hb = archived_chunks_[b.idx].lrfu_h;
         return ha != hb ? ha > hb : a.idx > b.idx;
     });
-    const int64_t take = std::min<int64_t>(
-        {static_cast<int64_t>(cands.size()), recall_max_pages_, room_pages});
+    const int64_t take =
+        std::min<int64_t>({static_cast<int64_t>(cands.size()), recall_max_pages_, room_pages});
 
     // Recalled pages are restored into the FREE region at the tail of the window
     // (slots [window_slots(), budget_)), never between the sink and the resident
@@ -587,8 +573,7 @@ int64_t KVWorkingSetManager::recall_pages(const std::vector<int32_t>& prompt,
     // (illegal memory access). Attention is order-independent over keys (RoPE is
     // baked into each page at write time), so appending after the tail is
     // equivalent and keeps segs_ and page_ids in lockstep.
-    const int64_t base_pages =
-        (new_window_slots + page_size_ - 1) / page_size_;
+    const int64_t base_pages = (new_window_slots + page_size_ - 1) / page_size_;
     // Restore most-relevant-first, recording each as its own segment. Storage's
     // archive index shifts as chunks are erased, so map each chosen chunk to its
     // position among the *remaining* ones rather than reusing the score order.
@@ -630,14 +615,12 @@ int64_t KVWorkingSetManager::recall_pages(const std::vector<int32_t>& prompt,
         if (!ok) {
             // Undo the partial restore so the page table stays consistent.
             for (int l = 0; l < num_layers_; ++l)
-                storage_->seq_window_archive_page(seq_id_, l,
-                                                  static_cast<int>(sink_pages) +
-                                                      static_cast<int>(insert_at));
+                storage_->seq_window_archive_page(
+                    seq_id_, l, static_cast<int>(sink_pages) + static_cast<int>(insert_at));
             break;
         }
         taken[pick] = true;
-        added.push_back({0, archived_chunks_[pick].slot_len,
-                         archived_chunks_[pick].logical_start,
+        added.push_back({0, archived_chunks_[pick].slot_len, archived_chunks_[pick].logical_start,
                          WindowSeg::Kind::Recalled});
         ++stats_.recalled_pages;
     }
@@ -829,15 +812,13 @@ std::vector<KVWorkingSetManager::Cand> KVWorkingSetManager::score_recall_mean_k(
     return out;
 }
 
-void KVWorkingSetManager::inject_archive_for_test(
-    const std::vector<std::vector<int32_t>>& chunks) {
+void KVWorkingSetManager::inject_archive_for_test(const std::vector<std::vector<int32_t>>& chunks) {
     std::vector<std::vector<float>> empty;
     inject_archive_for_test(chunks, empty);
 }
 
-void KVWorkingSetManager::inject_archive_for_test(
-    const std::vector<std::vector<int32_t>>& chunks,
-    const std::vector<std::vector<float>>& mean_ks) {
+void KVWorkingSetManager::inject_archive_for_test(const std::vector<std::vector<int32_t>>& chunks,
+                                                  const std::vector<std::vector<float>>& mean_ks) {
     const bool have_mk = mean_ks.size() == chunks.size();
     for (size_t i = 0; i < chunks.size(); ++i) {
         ArchivedChunk c;
@@ -899,7 +880,8 @@ void KVWorkingSetManager::attach_storage(KVStorage* storage, int num_layers, int
     if (storage_) {
         storage_->attach_working_set(seq_id, true);
         LOG_INFO("KVMem: host archive armed for seq " + std::to_string(seq_id) + " across " +
-                 std::to_string(num_layers_) + " layer(s); clipped pages offload to the host "
+                 std::to_string(num_layers_) +
+                 " layer(s); clipped pages offload to the host "
                  "pool. Recall " +
                  (recall_max_pages_ > 0
                       ? "ON (max " + std::to_string(recall_max_pages_) + " pages, min_score " +
@@ -936,8 +918,7 @@ int64_t KVWorkingSetManager::archive_pages(int64_t from_slot) {
         chunk.slot_len = page_size_;
         const size_t lo = static_cast<size_t>(idx * page_size_);
         if (chunk.logical_start >= 0 && lo < logical_hist_.size()) {
-            const size_t hi =
-                std::min(logical_hist_.size(), lo + static_cast<size_t>(page_size_));
+            const size_t hi = std::min(logical_hist_.size(), lo + static_cast<size_t>(page_size_));
             chunk.tokens.assign(logical_hist_.begin() + static_cast<long>(lo),
                                 logical_hist_.begin() + static_cast<long>(hi));
             chunk.slot_len = static_cast<int64_t>(hi - lo);
@@ -957,9 +938,8 @@ int64_t KVWorkingSetManager::archive_pages(int64_t from_slot) {
                 // Archive AND capture this layer's per-token Mean-K (dequantized),
                 // so semantic recall can score the page without touching its KV.
                 std::vector<float> layer_mk;
-                got = storage_->seq_window_archive_page_mean_k(seq_id_, l,
-                                                              static_cast<int>(idx), kv_dim_,
-                                                              &layer_mk);
+                got = storage_->seq_window_archive_page_mean_k(seq_id_, l, static_cast<int>(idx),
+                                                               kv_dim_, &layer_mk);
                 if (got > 0 && layer_mk.size() == static_cast<size_t>(kv_dim_)) {
                     if (page_mean_k.empty())
                         page_mean_k.assign(kv_dim_, 0.0f);

@@ -25,14 +25,14 @@
 //
 // CUDA-only (registered inside the CUDA test block in CMakeLists.txt).
 
+#include <cuda_runtime.h>
+
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
-
-#include <cuda_runtime.h>
 
 #include "forge/cuda_kernels.h"
 #include "forge/kv_cache.h"
@@ -44,15 +44,15 @@ using namespace forge;
 static int g_fail = 0;
 static int g_checks = 0;
 
-#define CHECK(cond, msg)                                                        \
-    do {                                                                        \
-        ++g_checks;                                                             \
-        if (!(cond)) {                                                          \
-            std::printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, (msg));         \
-            ++g_fail;                                                           \
-        } else {                                                                \
-            std::printf("ok   %s\n", (msg));                                     \
-        }                                                                       \
+#define CHECK(cond, msg)                                                \
+    do {                                                                \
+        ++g_checks;                                                     \
+        if (!(cond)) {                                                  \
+            std::printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, (msg)); \
+            ++g_fail;                                                   \
+        } else {                                                        \
+            std::printf("ok   %s\n", (msg));                            \
+        }                                                               \
     } while (0)
 
 // ---------------------------------------------------------------------------
@@ -71,7 +71,10 @@ static float fp16_bits_to_float(uint16_t h) {
         } else {
             int e = -1;
             uint32_t m = man;
-            do { m <<= 1; ++e; } while ((m & 0x400u) == 0);
+            do {
+                m <<= 1;
+                ++e;
+            } while ((m & 0x400u) == 0);
             bits = sign | static_cast<uint32_t>(127 - 14 - e) << 23 | (m & 0x3FFu) << 13;
         }
     } else if (exp == 31) {
@@ -120,11 +123,13 @@ static std::vector<float> standalone_decode_q4_k(const uint8_t* q_data, int n) {
             const int qoff = (j / 64) * 32;
             for (int l = 0; l < 32; ++l) {
                 const int idx = b * QK_K + j + l;
-                if (idx < n) out[idx] = d1 * static_cast<float>(qs[qoff + l] & 0xF) - o1;
+                if (idx < n)
+                    out[idx] = d1 * static_cast<float>(qs[qoff + l] & 0xF) - o1;
             }
             for (int l = 0; l < 32; ++l) {
                 const int idx = b * QK_K + j + 32 + l;
-                if (idx < n) out[idx] = d2 * static_cast<float>(qs[qoff + l] >> 4) - o2;
+                if (idx < n)
+                    out[idx] = d2 * static_cast<float>(qs[qoff + l] >> 4) - o2;
             }
             is += 2;
         }
@@ -212,11 +217,9 @@ static void report(const std::string& tag, const Acc& a) {
 }
 
 // Independent CPU FP32 attention (single decode query, GQA).
-static std::vector<float> reference_attend(const std::vector<float>& q,
-                                           const std::vector<float>& K,
-                                           const std::vector<float>& V,
-                                           int kv_len, int num_heads, int num_kv_heads,
-                                           int head_dim) {
+static std::vector<float> reference_attend(const std::vector<float>& q, const std::vector<float>& K,
+                                           const std::vector<float>& V, int kv_len, int num_heads,
+                                           int num_kv_heads, int head_dim) {
     const int groups = num_heads / num_kv_heads;
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
     std::vector<float> out(static_cast<size_t>(num_heads) * head_dim, 0.0f);
@@ -254,40 +257,45 @@ struct Case {
 
 static std::vector<Case> make_cases() {
     std::vector<Case> cs;
-    {   // mixed signs, several super-blocks + unaligned tail
+    {  // mixed signs, several super-blocks + unaligned tail
         Case c{"mixed_256x4_plus_tail", {}};
         Rng r(20261111u);
-        for (int i = 0; i < 1024 + 37; ++i) c.x.push_back(r.next() * 2.5f);
+        for (int i = 0; i < 1024 + 37; ++i)
+            c.x.push_back(r.next() * 2.5f);
         cs.push_back(c);
     }
-    {   // all positive (offset = 0 path)
+    {  // all positive (offset = 0 path)
         Case c{"all_positive", {}};
         Rng r(7u);
-        for (int i = 0; i < 256; ++i) c.x.push_back(0.01f + std::fabs(r.next()) * 3.0f);
+        for (int i = 0; i < 256; ++i)
+            c.x.push_back(0.01f + std::fabs(r.next()) * 3.0f);
         cs.push_back(c);
     }
-    {   // all negative (offset > 0 path)
+    {  // all negative (offset > 0 path)
         Case c{"all_negative", {}};
         Rng r(19u);
-        for (int i = 0; i < 256; ++i) c.x.push_back(-0.01f - std::fabs(r.next()) * 3.0f);
+        for (int i = 0; i < 256; ++i)
+            c.x.push_back(-0.01f - std::fabs(r.next()) * 3.0f);
         cs.push_back(c);
     }
-    {   // single outlier (stresses the 4-bit dynamic range)
+    {  // single outlier (stresses the 4-bit dynamic range)
         Case c{"spike", {}};
         Rng r(23u);
-        for (int i = 0; i < 256; ++i) c.x.push_back(r.next() * 0.05f);
+        for (int i = 0; i < 256; ++i)
+            c.x.push_back(r.next() * 0.05f);
         c.x[137] = 8.0f;
         cs.push_back(c);
     }
-    {   // all zeros (degenerate block)
+    {  // all zeros (degenerate block)
         Case c{"zeros", {}};
         c.x.assign(256, 0.0f);
         cs.push_back(c);
     }
-    {   // small magnitude (fp16 scale rounding)
+    {  // small magnitude (fp16 scale rounding)
         Case c{"tiny", {}};
         Rng r(31u);
-        for (int i = 0; i < 512; ++i) c.x.push_back(r.next() * 1e-2f);
+        for (int i = 0; i < 512; ++i)
+            c.x.push_back(r.next() * 1e-2f);
         cs.push_back(c);
     }
     return cs;
@@ -358,9 +366,12 @@ int main() {
         std::vector<float> Q(static_cast<size_t>(num_heads) * head_dim);
         std::vector<float> K(static_cast<size_t>(kv_len) * kv_dim);
         std::vector<float> V(static_cast<size_t>(kv_len) * kv_dim);
-        for (auto& v : Q) v = r.next();
-        for (auto& v : K) v = r.next();
-        for (auto& v : V) v = r.next();
+        for (auto& v : Q)
+            v = r.next();
+        for (auto& v : K)
+            v = r.next();
+        for (auto& v : V)
+            v = r.next();
 
         const auto ref = reference_attend(Q, K, V, kv_len, num_heads, num_kv_heads, head_dim);
         const auto qK = cuda_quantize_rows(K, kv_len, kv_dim);
@@ -375,12 +386,15 @@ int main() {
         cudaMemcpy(d_Q, Q.data(), Q.size() * sizeof(float), cudaMemcpyHostToDevice);
         cudaMemcpy(d_qK, qK.data(), qK.size(), cudaMemcpyHostToDevice);
         cudaMemcpy(d_qV, qV.data(), qV.size(), cudaMemcpyHostToDevice);
-        cuda::launch_fused_flash_attention_gqa_decode_q4_k(
-            d_Q, d_qK, d_qV, d_O, kv_len, num_heads, num_kv_heads, head_dim, q_row_size, nullptr,
-            0);
+        cuda::launch_fused_flash_attention_gqa_decode_q4_k(d_Q, d_qK, d_qV, d_O, kv_len, num_heads,
+                                                           num_kv_heads, head_dim, q_row_size,
+                                                           nullptr, 0);
         cudaDeviceSynchronize();
         cudaMemcpy(out.data(), d_O, out.size() * sizeof(float), cudaMemcpyDeviceToHost);
-        cudaFree(d_Q); cudaFree(d_qK); cudaFree(d_qV); cudaFree(d_O);
+        cudaFree(d_Q);
+        cudaFree(d_qK);
+        cudaFree(d_qV);
+        cudaFree(d_O);
 
         float maxdiff = 0.0f, omax = 0.0f;
         for (size_t i = 0; i < ref.size(); ++i) {
@@ -413,12 +427,13 @@ int main() {
             uint32_t b;
             std::memcpy(&b, &f, 4);
             return static_cast<uint16_t>(((b >> 16) & 0x8000u) |
-                   ((((b >> 23) & 0xFFu) - 127 + 15) << 10) | ((b >> 13) & 0x3FFu));
+                                         ((((b >> 23) & 0xFFu) - 127 + 15) << 10) |
+                                         ((b >> 13) & 0x3FFu));
         };
         const uint16_t d_bits = f2h(d);
-        std::memcpy(bad.data(), &d_bits, 2);     // dmin = 0
-        std::memset(bad.data() + 4, 0x01, 12);   // legacy scales fill
-        for (int i = 0; i < 128; ++i) {          // legacy qs interleave + +8.5 zero point
+        std::memcpy(bad.data(), &d_bits, 2);    // dmin = 0
+        std::memset(bad.data() + 4, 0x01, 12);  // legacy scales fill
+        for (int i = 0; i < 128; ++i) {         // legacy qs interleave + +8.5 zero point
             const float x0 = x[i] / d;
             const float x1 = x[i + 128] / d;
             const uint8_t q0 = static_cast<uint8_t>(std::min(15, std::max(0, (int)(x0 + 8.5f))));

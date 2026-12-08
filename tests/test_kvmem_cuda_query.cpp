@@ -29,13 +29,13 @@
 // Skips gracefully with no CUDA device, so the host-only CI whitelist is safe.
 // =============================================================================
 
+#include <cuda_runtime.h>
+
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
-
-#include <cuda_runtime.h>
 
 #include "forge/kv_cache.h"
 #include "forge/kv_storage.h"
@@ -80,9 +80,9 @@ bool cuda_available() {
 }
 
 constexpr int kLayers = 2;
-constexpr int kKvDim = 32;     // Q8_0/F16 block-friendly
-constexpr int kPageSize = 8;   // tokens per page
-constexpr int kPages = 3;      // archived pages
+constexpr int kKvDim = 32;    // Q8_0/F16 block-friendly
+constexpr int kPageSize = 8;  // tokens per page
+constexpr int kPages = 3;     // archived pages
 constexpr int kMaxSeqLen = 64;
 constexpr int kMaxSeqs = 2;
 
@@ -133,7 +133,7 @@ void test_cuda_capture_and_query() {
     cfg.type_k = KVCacheDType::F16;
     cfg.type_v = KVCacheDType::F16;
     check(storage.init(kLayers, {kKvDim, kKvDim}, kMaxSeqLen, DeviceType::CUDA, cfg, kPageSize,
-                        kMaxSeqs),
+                       kMaxSeqs),
           "PagedKVStorage init (CUDA, F16)");
     storage.attach_working_set(0, true);
 
@@ -173,8 +173,7 @@ void test_cuda_capture_and_query() {
     for (int p = kPages - 1; p >= 0; --p) {
         for (int l = 0; l < kLayers; ++l) {
             std::vector<float> mk;
-            const int64_t got =
-                storage.seq_window_archive_page_mean_k(0, l, p, kKvDim, &mk);
+            const int64_t got = storage.seq_window_archive_page_mean_k(0, l, p, kKvDim, &mk);
             if (got != kPageSize || mk.size() != static_cast<size_t>(kKvDim)) {
                 all_archived = false;
             }
@@ -244,7 +243,7 @@ void test_cuda_semantic_recall_activates() {
     cfg.type_k = KVCacheDType::F16;
     cfg.type_v = KVCacheDType::F16;
     check(storage.init(kLayers, {kKvDim, kKvDim}, kMaxSeqLen, DeviceType::CUDA, cfg, kPageSize,
-                        kMaxSeqs),
+                       kMaxSeqs),
           "PagedKVStorage init (CUDA, F16) for manager");
     // Attach BEFORE writing, matching production (attach_storage arms the
     // window at load time). FORGE_KVMEM_RECALL must be set before attach.
@@ -294,8 +293,7 @@ void test_cuda_semantic_recall_activates() {
           "CUDA paged turn used Mean-K semantic recall (semantic_recall_turns > 0)");
     printf("  stats: turns=%lld archived=%lld recalled=%lld semantic_turns=%lld\n",
            (long long)mgr.stats().turns, (long long)mgr.stats().archived_pages,
-           (long long)mgr.stats().recalled_pages,
-           (long long)mgr.stats().semantic_recall_turns);
+           (long long)mgr.stats().recalled_pages, (long long)mgr.stats().semantic_recall_turns);
     unsetenv("FORGE_KVMEM_RECALL");
 }
 
@@ -309,7 +307,7 @@ void test_cuda_query_perf() {
     cfg.type_k = KVCacheDType::F16;
     cfg.type_v = KVCacheDType::F16;
     (void)storage.init(kLayers, {kKvDim, kKvDim}, kMaxSeqLen, DeviceType::CUDA, cfg, kPageSize,
-                        kMaxSeqs);
+                       kMaxSeqs);
     storage.attach_working_set(0, true);
     std::vector<float> k(static_cast<size_t>(kPageSize) * kKvDim, 1.0f);
     std::vector<float> v(k.size(), 0.25f);
@@ -323,8 +321,8 @@ void test_cuda_query_perf() {
             std::vector<float> mk;
             (void)storage.seq_window_archive_page_mean_k(0, l, p, kKvDim, &mk);
         }
-    const double cap_us = std::chrono::duration<double, std::micro>(
-                              std::chrono::steady_clock::now() - t0).count();
+    const double cap_us =
+        std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
 
     const int reps = 200;
     t0 = std::chrono::steady_clock::now();
@@ -332,12 +330,13 @@ void test_cuda_query_perf() {
         std::vector<float> q;
         (void)storage.get_window_mean_k(0, kKvDim, &q);
     }
-    const double q_us = std::chrono::duration<double, std::micro>(
-                            std::chrono::steady_clock::now() - t0).count() /
-                        reps;
-    printf("  CUDA capture(%d pages x %d layers)=%.1f us total  query=%.1f us/call "
-           "(kv_dim=%d)\n",
-           kPages, kLayers, cap_us, q_us, kKvDim);
+    const double q_us =
+        std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() /
+        reps;
+    printf(
+        "  CUDA capture(%d pages x %d layers)=%.1f us total  query=%.1f us/call "
+        "(kv_dim=%d)\n",
+        kPages, kLayers, cap_us, q_us, kKvDim);
 }
 
 }  // namespace

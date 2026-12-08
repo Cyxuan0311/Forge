@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -8,7 +9,6 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
-#include <chrono>
 
 #include "context.h"
 #include "model.h"
@@ -178,9 +178,7 @@ public:
     // requests. Decoding requests (1 token each) are never throttled, and every
     // prefilling request still advances >= 1 token so no batch index is dropped
     // and nothing can starve. 0 (default) = unlimited / historical behaviour.
-    void set_prefill_step_budget(int tokens) {
-        prefill_step_budget_ = tokens > 0 ? tokens : 0;
-    }
+    void set_prefill_step_budget(int tokens) { prefill_step_budget_ = tokens > 0 ? tokens : 0; }
     int prefill_step_budget() const { return prefill_step_budget_; }
 
     // Per-step token accounting (last completed step).
@@ -206,9 +204,7 @@ public:
         return paged_mode_ ? prefix_cache_->hits() : prefix_cache_hits_;
     }
     // Hits served by restoring pages from the host blob pool (paged mode only).
-    int prefix_cache_host_hits() const {
-        return paged_mode_ ? prefix_cache_->host_hits() : 0;
-    }
+    int prefix_cache_host_hits() const { return paged_mode_ ? prefix_cache_->host_hits() : 0; }
     int prefix_cache_misses() const {
         return paged_mode_ ? prefix_cache_->misses() : prefix_cache_misses_;
     }

@@ -2,29 +2,28 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <numeric>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
-#include "forge/inference/tensor_device_utils.h"
-#include "forge/inference_batch.h"
-#include "forge/inference/layers/paged_decode_batch.h"
-#include "forge/kv_storage.h"
-#include "forge/logger.h"
+#include "cpu/common/thread_pool.h"
 #include "forge/inference/graph/batch_graph_hooks.h"
 #include "forge/inference/graph/graph_runtime.h"
+#include "forge/inference/layers/paged_decode_batch.h"
+#include "forge/inference/tensor_device_utils.h"
+#include "forge/inference_batch.h"
+#include "forge/kv_storage.h"
+#include "forge/logger.h"
 #include "forge/operators.h"
 #include "forge/perf_profiler.h"
 
-#include <string_view>
-
-#include "cpu/common/thread_pool.h"
-
 #ifdef USE_CUDA
 #    include <cuda_runtime.h>
+
 #    include "forge/cuda_kernels.h"
 #    include "forge/cuda_mem_pool.h"
 #endif
@@ -54,7 +53,8 @@ static TensorPtr add_bias_cuda(const TensorPtr& normed, const TensorPtr& bias);
 TensorPtr PhimoeEngine::rms_norm_with_bias(const TensorPtr& x, const TensorPtr& weight,
                                            const TensorPtr& bias, float eps) {
     auto normed = ops::rms_norm(x, weight, eps);
-    if (!bias) return normed;
+    if (!bias)
+        return normed;
 
     // Add 1D bias broadcast over rows. CPU path is direct; CUDA adds on device.
     int M = static_cast<int>(normed->shape()[0]);
@@ -137,9 +137,8 @@ TensorPtr PhimoeEngine::moe_ffn_cpu(const TensorPtr& ffn_normed, const LayerWeig
     const float* ffn_in_data = static_cast<const float*>(ffn_in_cpu->data());
 
     // Output accumulator
-    auto expert_out = std::make_shared<Tensor>(DataType::FP32,
-                                                std::vector<int64_t>{seq_len, hidden_dim},
-                                                DeviceType::CPU);
+    auto expert_out = std::make_shared<Tensor>(
+        DataType::FP32, std::vector<int64_t>{seq_len, hidden_dim}, DeviceType::CPU);
     float* expert_out_data = static_cast<float*>(expert_out->data());
     std::fill_n(expert_out_data, (size_t)seq_len * hidden_dim, 0.0f);
 
@@ -156,11 +155,14 @@ TensorPtr PhimoeEngine::moe_ffn_cpu(const TensorPtr& ffn_normed, const LayerWeig
         // materialised yet), so paging can never change results.
         if (expert_paging_enabled()) {
             auto paged = expert_weight(layer_idx, expert_idx, slot);
-            if (paged) return paged;
+            if (paged)
+                return paged;
         }
-        if (!w3d) return nullptr;
+        if (!w3d)
+            return nullptr;
         auto& shp = w3d->shape();
-        if (shp.size() < 2) return w3d;
+        if (shp.size() < 2)
+            return w3d;
         if (shp.size() == 3 && expert_idx < shp[0]) {
             // A Tensor built from slice()+view() carries metadata that pushes the
             // downstream matmul into a pathological slow path (measured ~380x
@@ -190,7 +192,8 @@ TensorPtr PhimoeEngine::moe_ffn_cpu(const TensorPtr& ffn_normed, const LayerWeig
                 return paged->device() == DeviceType::CPU ? paged : ensure_cpu(paged);
             }
         }
-        if (!w3d) return nullptr;
+        if (!w3d)
+            return nullptr;
         if (w3d->device() == DeviceType::CPU)
             return extract_expert_2d(w3d, expert_idx, slot);
         auto key = reinterpret_cast<uintptr_t>(w3d->data()) ^ static_cast<uintptr_t>(expert_idx);
@@ -208,7 +211,8 @@ TensorPtr PhimoeEngine::moe_ffn_cpu(const TensorPtr& ffn_normed, const LayerWeig
         float max_logit = -std::numeric_limits<float>::infinity();
         for (int e = 0; e < n_expert; ++e) {
             probs[e] = logits_data[s * n_expert + e];
-            if (probs[e] > max_logit) max_logit = probs[e];
+            if (probs[e] > max_logit)
+                max_logit = probs[e];
         }
         float sum_exp = 0.0f;
         for (int e = 0; e < n_expert; ++e) {
@@ -238,11 +242,9 @@ TensorPtr PhimoeEngine::moe_ffn_cpu(const TensorPtr& ffn_normed, const LayerWeig
         }
 
         // Extract token hidden as [1, hidden_dim]
-        auto token_hidden = std::make_shared<Tensor>(DataType::FP32,
-                                                       std::vector<int64_t>{1, hidden_dim},
-                                                       DeviceType::CPU);
-        std::memcpy(token_hidden->data(), ffn_in_data + s * hidden_dim,
-                    hidden_dim * sizeof(float));
+        auto token_hidden = std::make_shared<Tensor>(
+            DataType::FP32, std::vector<int64_t>{1, hidden_dim}, DeviceType::CPU);
+        std::memcpy(token_hidden->data(), ffn_in_data + s * hidden_dim, hidden_dim * sizeof(float));
 
         float* out_row = expert_out_data + s * hidden_dim;
 
@@ -255,11 +257,9 @@ TensorPtr PhimoeEngine::moe_ffn_cpu(const TensorPtr& ffn_normed, const LayerWeig
         bool all_valid = true;
         for (int k = 0; k < n_expert_used; ++k) {
             int expert_idx = indices[k];
-            gate_w_k[k] =
-                get_cpu_expert_weight(lw.ffn_gate_exps(), expert_idx, ExpertSlot::Gate);
+            gate_w_k[k] = get_cpu_expert_weight(lw.ffn_gate_exps(), expert_idx, ExpertSlot::Gate);
             up_w_k[k] = get_cpu_expert_weight(lw.ffn_up_exps(), expert_idx, ExpertSlot::Up);
-            down_w_k[k] =
-                get_cpu_expert_weight(lw.ffn_down_exps(), expert_idx, ExpertSlot::Down);
+            down_w_k[k] = get_cpu_expert_weight(lw.ffn_down_exps(), expert_idx, ExpertSlot::Down);
             route_w[k] = probs[expert_idx] / topk_sum;
             if (!gate_w_k[k] || !up_w_k[k] || !down_w_k[k]) {
                 all_valid = false;
@@ -271,7 +271,8 @@ TensorPtr PhimoeEngine::moe_ffn_cpu(const TensorPtr& ffn_normed, const LayerWeig
             // Fallback: original sequential per-expert path (preserves
             // skip-on-null behaviour when an expert weight is unavailable).
             for (int k = 0; k < n_expert_used; ++k) {
-                if (!gate_w_k[k] || !up_w_k[k] || !down_w_k[k]) continue;
+                if (!gate_w_k[k] || !up_w_k[k] || !down_w_k[k])
+                    continue;
                 int expert_idx = indices[k];
                 float weight = probs[expert_idx] / topk_sum;
                 auto gate_t = ops::matmul_transB(token_hidden, gate_w_k[k]);
@@ -294,8 +295,10 @@ TensorPtr PhimoeEngine::moe_ffn_cpu(const TensorPtr& ffn_normed, const LayerWeig
         // all weight rows in a single OpenMP region.
         std::vector<TensorPtr> gate_up_w;
         gate_up_w.reserve(2 * n_expert_used);
-        for (int k = 0; k < n_expert_used; ++k) gate_up_w.push_back(gate_w_k[k]);
-        for (int k = 0; k < n_expert_used; ++k) gate_up_w.push_back(up_w_k[k]);
+        for (int k = 0; k < n_expert_used; ++k)
+            gate_up_w.push_back(gate_w_k[k]);
+        for (int k = 0; k < n_expert_used; ++k)
+            gate_up_w.push_back(up_w_k[k]);
         auto gate_up_out = ops::matmul_transB_shared_input(token_hidden, gate_up_w);
 
         const int n_ff = static_cast<int>(gate_w_k[0]->shape()[0]);
@@ -353,8 +356,8 @@ TensorPtr PhimoeEngine::moe_ffn_cuda(const TensorPtr& ffn_normed, const LayerWei
     auto check_err = [&](const char* tag) {
         cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess)
-            throw std::runtime_error(std::string("moe_ffn_cuda[") + tag + "]: " +
-                                     cudaGetErrorString(e));
+            throw std::runtime_error(std::string("moe_ffn_cuda[") + tag +
+                                     "]: " + cudaGetErrorString(e));
     };
 
     // ---- Router logits on GPU: [seq_len, hidden] x [n_expert, hidden]^T ----
@@ -365,16 +368,16 @@ TensorPtr PhimoeEngine::moe_ffn_cuda(const TensorPtr& ffn_normed, const LayerWei
     const int n_ids = seq_len * n_expert_used;
     const int n_sm = seq_len * n_expert;
     if (!moe_router_indices_ || moe_router_indices_->numel() < n_ids) {
-        moe_router_indices_ = std::make_shared<Tensor>(
-            DataType::INT32, std::vector<int64_t>{n_ids}, DeviceType::CUDA);
-        moe_router_weights_ = std::make_shared<Tensor>(
-            DataType::FP32, std::vector<int64_t>{n_ids}, DeviceType::CUDA);
-        moe_router_softmax_ = std::make_shared<Tensor>(
-            DataType::FP32, std::vector<int64_t>{n_sm}, DeviceType::CUDA);
-        moe_indices_h_ = std::make_shared<Tensor>(
-            DataType::INT32, std::vector<int64_t>{n_ids}, DeviceType::CPU);
-        moe_weights_h_ = std::make_shared<Tensor>(
-            DataType::FP32, std::vector<int64_t>{n_ids}, DeviceType::CPU);
+        moe_router_indices_ = std::make_shared<Tensor>(DataType::INT32, std::vector<int64_t>{n_ids},
+                                                       DeviceType::CUDA);
+        moe_router_weights_ =
+            std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{n_ids}, DeviceType::CUDA);
+        moe_router_softmax_ =
+            std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{n_sm}, DeviceType::CUDA);
+        moe_indices_h_ =
+            std::make_shared<Tensor>(DataType::INT32, std::vector<int64_t>{n_ids}, DeviceType::CPU);
+        moe_weights_h_ =
+            std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{n_ids}, DeviceType::CPU);
         moe_packed_dev_ = std::make_shared<Tensor>(
             DataType::INT32, std::vector<int64_t>{(int64_t)n_ids * 2}, DeviceType::CUDA);
         moe_packed_h_ = std::make_shared<Tensor>(
@@ -405,17 +408,15 @@ TensorPtr PhimoeEngine::moe_ffn_cuda(const TensorPtr& ffn_normed, const LayerWei
     // consume paged per-expert weights. When paging is on we must take the
     // per-expert fallback path (which does) — otherwise paging would only pay
     // transfer cost while the compute still reads the whole 3D tensor.
-    const bool all_iq2s =
-        gate3d && up3d && down3d && gate3d->dtype() == DataType::IQ2_S &&
-        up3d->dtype() == DataType::IQ2_S && down3d->dtype() == DataType::IQ2_S;
+    const bool all_iq2s = gate3d && up3d && down3d && gate3d->dtype() == DataType::IQ2_S &&
+                          up3d->dtype() == DataType::IQ2_S && down3d->dtype() == DataType::IQ2_S;
     // Phi-mini-MoE layout: expert gate/up are IQ2_XS, down is IQ4_NL.
-    const bool iq2xs_iq4nl =
-        gate3d && up3d && down3d && gate3d->dtype() == DataType::IQ2_XS &&
-        up3d->dtype() == DataType::IQ2_XS && down3d->dtype() == DataType::IQ4_NL;
-    const bool grouped_ok =
-        gate3d && up3d && down3d && gate3d->device() == DeviceType::CUDA &&
-        (all_iq2s || iq2xs_iq4nl) && !expert_paging_enabled() &&
-        std::getenv("FORGE_FORCE_MOE_FALLBACK") == nullptr;
+    const bool iq2xs_iq4nl = gate3d && up3d && down3d && gate3d->dtype() == DataType::IQ2_XS &&
+                             up3d->dtype() == DataType::IQ2_XS &&
+                             down3d->dtype() == DataType::IQ4_NL;
+    const bool grouped_ok = gate3d && up3d && down3d && gate3d->device() == DeviceType::CUDA &&
+                            (all_iq2s || iq2xs_iq4nl) && !expert_paging_enabled() &&
+                            std::getenv("FORGE_FORCE_MOE_FALLBACK") == nullptr;
 
     if (grouped_ok) {
         const int n_ff = static_cast<int>(gate3d->shape()[1]);
@@ -508,11 +509,14 @@ TensorPtr PhimoeEngine::moe_ffn_cuda(const TensorPtr& ffn_normed, const LayerWei
         // (which stays fully on device) in that case.
         if (expert_paging_enabled()) {
             auto paged = expert_weight(layer_idx, expert_idx, slot);
-            if (paged && paged->device() == DeviceType::CUDA) return paged;
+            if (paged && paged->device() == DeviceType::CUDA)
+                return paged;
         }
-        if (!w3d) return nullptr;
+        if (!w3d)
+            return nullptr;
         auto& shp = w3d->shape();
-        if (shp.size() < 2) return w3d;
+        if (shp.size() < 2)
+            return w3d;
         if (shp.size() == 3 && expert_idx < shp[0]) {
             // A Tensor built from slice()+view() carries metadata that pushes the
             // downstream matmul into a pathological slow path (measured ~380x
@@ -534,8 +538,7 @@ TensorPtr PhimoeEngine::moe_ffn_cuda(const TensorPtr& ffn_normed, const LayerWei
         // Phase P0 hook: report routed (top-k) experts for this token. The host
         // mirror idx_data already holds the router decisions (no extra D2H).
         // P0: empty sync_experts_resident.
-        std::vector<int> active(idx_data + s * n_expert_used,
-                                idx_data + (s + 1) * n_expert_used);
+        std::vector<int> active(idx_data + s * n_expert_used, idx_data + (s + 1) * n_expert_used);
         sync_experts_resident(layer_idx, active);
 
         for (int k = 0; k < n_expert_used; ++k) {
@@ -545,21 +548,21 @@ TensorPtr PhimoeEngine::moe_ffn_cuda(const TensorPtr& ffn_normed, const LayerWei
             auto gate_w = extract_expert_2d(lw.ffn_gate_exps(), expert_idx, ExpertSlot::Gate);
             auto up_w = extract_expert_2d(lw.ffn_up_exps(), expert_idx, ExpertSlot::Up);
             auto down_w = extract_expert_2d(lw.ffn_down_exps(), expert_idx, ExpertSlot::Down);
-            if (!gate_w || !up_w || !down_w) continue;
+            if (!gate_w || !up_w || !down_w)
+                continue;
 
             auto gate = ops::matmul_transB(token_hidden, gate_w);  // [1, n_ff]
             check_err("gate gemv");
-            auto up = ops::matmul_transB(token_hidden, up_w);      // [1, n_ff]
+            auto up = ops::matmul_transB(token_hidden, up_w);  // [1, n_ff]
             check_err("up gemv");
             auto gated = ops::silu_multiply(gate, up);
             check_err("silu_multiply");
-            auto down = ops::matmul_transB(gated, down_w);         // [1, hidden]
+            auto down = ops::matmul_transB(gated, down_w);  // [1, hidden]
             check_err("down gemv");
 
             cuda::launch_scale_accumulate(static_cast<const float*>(down->data()),
                                           out_data + s * hidden_dim, weight, hidden_dim);
             check_err("scale_accumulate");
-
         }
     }
 
@@ -666,8 +669,7 @@ TensorPtr PhimoeEngine::forward_layer(const TensorPtr& hidden, const LayerExecut
 
     // ---- 4. KV cache update (批量 decode 跳过: KV 写由批式 attention 助手
     //          完成 —— 图模式 scatter + runner 两相记账; 非图 write_kv 逐行) ----
-    if (!batch_decode)
-    {
+    if (!batch_decode) {
         PERF_SCOPE("layer/kv_cache_update");
 
         bool paged = kv_memory_ && kv_memory_->is_paged();
@@ -686,18 +688,20 @@ TensorPtr PhimoeEngine::forward_layer(const TensorPtr& hidden, const LayerExecut
                 k_cpu = k_rope;
                 v_cpu = v;
                 if (k_cpu->device() == DeviceType::CUDA) {
-                    k_cpu = std::make_shared<Tensor>(k_cpu->dtype(), k_cpu->shape(), DeviceType::CPU);
+                    k_cpu =
+                        std::make_shared<Tensor>(k_cpu->dtype(), k_cpu->shape(), DeviceType::CPU);
                     k_cpu->copy_from(*k_rope);
                 }
                 if (v_cpu->device() == DeviceType::CUDA) {
-                    v_cpu = std::make_shared<Tensor>(v_cpu->dtype(), v_cpu->shape(), DeviceType::CPU);
+                    v_cpu =
+                        std::make_shared<Tensor>(v_cpu->dtype(), v_cpu->shape(), DeviceType::CPU);
                     v_cpu->copy_from(*v);
                 }
                 k_data = static_cast<const float*>(k_cpu->data());
                 v_data = static_cast<const float*>(v_cpu->data());
             }
-            if (!kv_memory_->storage().write_kv_seq(layer_idx, lctx.seq_id(), start_pos,
-                                                    seq_len, k_data, v_data)) {
+            if (!kv_memory_->storage().write_kv_seq(layer_idx, lctx.seq_id(), start_pos, seq_len,
+                                                    k_data, v_data)) {
                 // Paged pages are sized from free VRAM at init; an exhausted pool means
                 // the requested context no longer fits. Fail loudly instead of leaving
                 // unwritten KV pages that would corrupt every later token with garbage.
@@ -709,9 +713,8 @@ TensorPtr PhimoeEngine::forward_layer(const TensorPtr& hidden, const LayerExecut
         } else {
             if (kv_cache_.update(layer_idx, lctx.seq_id(), start_pos, k_rope, v, seq_len) < 0) {
                 throw std::runtime_error(
-                    "KV cache overflow at layer " + std::to_string(layer_idx) +
-                    ": write_pos=" + std::to_string(start_pos) +
-                    " seq_len=" + std::to_string(seq_len) +
+                    "KV cache overflow at layer " + std::to_string(layer_idx) + ": write_pos=" +
+                    std::to_string(start_pos) + " seq_len=" + std::to_string(seq_len) +
                     " exceeds max_seq_len=" + std::to_string(kv_cache_.max_seq_len()));
             }
 
@@ -737,10 +740,10 @@ TensorPtr PhimoeEngine::forward_layer(const TensorPtr& hidden, const LayerExecut
             throw std::runtime_error("batch decode requires paged KV (gated in forward_batch)");
         // 批式 paged KV 写 + 逐行 paged attention(图模式读 runner 设备数组,
         // 非图就地 staging; 写失败/页池耗尽在助手内大声抛出)。
-        attn_out = paged_kv_write_and_attend_rows(
-            kv_memory_.get(), kv_memory_->storage(), layer_idx, q_rope, k_rope, v,
-            *lctx.request.batch, lctx.request.batch_graph, seq_len, num_heads, num_kv_heads,
-            head_dim);
+        attn_out = paged_kv_write_and_attend_rows(kv_memory_.get(), kv_memory_->storage(),
+                                                  layer_idx, q_rope, k_rope, v, *lctx.request.batch,
+                                                  lctx.request.batch_graph, seq_len, num_heads,
+                                                  num_kv_heads, head_dim);
 #endif
         if (!attn_out) {
             // forward_batch 的门控(CUDA paged + dtype 白名单)已排除全部已知
@@ -749,8 +752,8 @@ TensorPtr PhimoeEngine::forward_layer(const TensorPtr& hidden, const LayerExecut
         }
     } else {
         PERF_SCOPE("layer/attention");
-        attn_out = attention_executor_.attend(q_rope, cfg, layer_idx, seq_len, dev,
-                                              nullptr, lctx.seq_id());
+        attn_out = attention_executor_.attend(q_rope, cfg, layer_idx, seq_len, dev, nullptr,
+                                              lctx.seq_id());
     }
 
     // ---- 6. Attention output projection + bias ----
@@ -818,7 +821,8 @@ TensorPtr PhimoeEngine::forward_request(const ForwardRequest& req) {
             PERF_SCOPE("forward/embedding");
             hidden = ops::embedding(token_emb, ids_on_dev, weights_.token_embedding_fp32);
         }
-        if (!hidden) return nullptr;
+        if (!hidden)
+            return nullptr;
     }
 
     // Graph path: route through graph_runtime when a device builder is available.
@@ -828,8 +832,8 @@ TensorPtr PhimoeEngine::forward_request(const ForwardRequest& req) {
     // decode-only), so routing it through the graph adds no speed but does add risk.
     if (use_graph_ && graph_runtime_.has_builder() && !req.is_prefill) {
         auto key = GraphKey::from_request(req, plan_.plan_id(), gpu_layers_, hidden->device());
-        return graph_runtime_.run(hidden, req, key, cfg, weights_, kv_cache_,
-                                 layer_devices_, model_.device());
+        return graph_runtime_.run(hidden, req, key, cfg, weights_, kv_cache_, layer_devices_,
+                                  model_.device());
     }
 
     // Layer loop (inline — cannot use base forward_layers because the base head
@@ -844,7 +848,8 @@ TensorPtr PhimoeEngine::forward_request(const ForwardRequest& req) {
                              layer_dev == DeviceType::CUDA ? "cuda" : "cpu", req.n_tokens);
             cur_hidden = forward_layer(cur_hidden, make_layer_context(layer, req, layer_dev));
         }
-        if (!cur_hidden) return nullptr;
+        if (!cur_hidden)
+            return nullptr;
     }
 
     // Custom head: RMSNorm + output_norm_bias, then matmul + output_bias
@@ -876,7 +881,8 @@ TensorPtr PhimoeEngine::forward_request(const ForwardRequest& req) {
 // ----------------------------------------------------------------------------
 
 TensorPtr PhimoeEngine::forward_batch_per_seq(const InferenceBatch& batch) {
-    if (batch.empty()) return nullptr;
+    if (batch.empty())
+        return nullptr;
 
     const auto& cfg = model_.config();
     init_kv_cache(cfg);
@@ -884,25 +890,29 @@ TensorPtr PhimoeEngine::forward_batch_per_seq(const InferenceBatch& batch) {
     int n_seq = batch.size();
     int vocab_size = -1;
 
-    struct SeqLogits { int idx; std::vector<float> data; };
+    struct SeqLogits {
+        int idx;
+        std::vector<float> data;
+    };
     std::vector<SeqLogits> all_logits;
 
     for (int i = 0; i < n_seq; i++) {
         const auto& item = batch.items[i];
         int seq_len = static_cast<int>(item.tokens.size());
-        auto input_ids = std::make_shared<Tensor>(DataType::INT32,
-                                                   std::vector<int64_t>{seq_len}, DeviceType::CPU);
+        auto input_ids = std::make_shared<Tensor>(DataType::INT32, std::vector<int64_t>{seq_len},
+                                                  DeviceType::CPU);
         std::memcpy(input_ids->data(), item.tokens.data(), seq_len * sizeof(int32_t));
 
-        auto logits = forward_request(
-            ForwardRequest::from_ids(input_ids, item.start_pos, item.seq_id));
-        if (!logits) continue;
+        auto logits =
+            forward_request(ForwardRequest::from_ids(input_ids, item.start_pos, item.seq_id));
+        if (!logits)
+            continue;
 
         TensorPtr logits_cpu = ensure_cpu(logits);
         vocab_size = static_cast<int>(logits_cpu->shape().back());
         int seq_len_out = static_cast<int>(logits_cpu->shape()[0]);
-        const float* src = static_cast<const float*>(logits_cpu->data()) +
-                           (seq_len_out - 1) * vocab_size;
+        const float* src =
+            static_cast<const float*>(logits_cpu->data()) + (seq_len_out - 1) * vocab_size;
 
         SeqLogits sl;
         sl.idx = i;
@@ -910,11 +920,11 @@ TensorPtr PhimoeEngine::forward_batch_per_seq(const InferenceBatch& batch) {
         all_logits.push_back(std::move(sl));
     }
 
-    if (all_logits.empty() || vocab_size <= 0) return nullptr;
+    if (all_logits.empty() || vocab_size <= 0)
+        return nullptr;
 
-    auto result = std::make_shared<Tensor>(DataType::FP32,
-                                            std::vector<int64_t>{n_seq, vocab_size},
-                                            DeviceType::CPU);
+    auto result = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{n_seq, vocab_size},
+                                           DeviceType::CPU);
     float* dst = static_cast<float*>(result->data());
     std::memset(dst, 0, (size_t)n_seq * vocab_size * sizeof(float));
 
@@ -975,12 +985,10 @@ bool PhimoeEngine::batch_graph_extra_gates(const InferenceBatch& batch) const {
         auto d3 = lw.ffn_down_exps();
         if (!g3 || !u3 || !d3 || g3->device() != DeviceType::CUDA)
             return false;
-        const bool all_iq2s = g3->dtype() == DataType::IQ2_S &&
-                              u3->dtype() == DataType::IQ2_S &&
+        const bool all_iq2s = g3->dtype() == DataType::IQ2_S && u3->dtype() == DataType::IQ2_S &&
                               d3->dtype() == DataType::IQ2_S;
         const bool iq2xs_iq4nl = g3->dtype() == DataType::IQ2_XS &&
-                                 u3->dtype() == DataType::IQ2_XS &&
-                                 d3->dtype() == DataType::IQ4_NL;
+                                 u3->dtype() == DataType::IQ2_XS && d3->dtype() == DataType::IQ4_NL;
         if (!all_iq2s && !iq2xs_iq4nl)
             return false;
     }
@@ -991,8 +999,7 @@ bool PhimoeEngine::batch_graph_extra_gates(const InferenceBatch& batch) const {
 // forward_request 的自定义 head 逐位一致; 不回填 last_hidden_。
 TensorPtr PhimoeEngine::batch_graph_head(TensorPtr h, const ModelConfig& cfg,
                                          bool /*set_last_hidden*/) {
-    h = rms_norm_with_bias(h, weights_.output_norm, weights_.output_norm_bias,
-                           cfg.rms_norm_eps);
+    h = rms_norm_with_bias(h, weights_.output_norm, weights_.output_norm_bias, cfg.rms_norm_eps);
     TensorPtr output_weight = weights_.output_weight;
     if (!output_weight && cfg.tie_embeddings)
         output_weight = weights_.token_embedding;

@@ -1,5 +1,3 @@
-#include "forge/speculative.h"
-
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -9,6 +7,7 @@
 #include "forge/arch_registry.h"
 #include "forge/context.h"
 #include "forge/engine.h"
+#include "forge/engines/transformer_engine.h"
 #include "forge/gguf_model.h"
 #include "forge/inference/forward_request.h"
 #include "forge/kv_cache.h"
@@ -16,8 +15,8 @@
 #include "forge/model.h"
 #include "forge/model_loader.h"
 #include "forge/ninf_model.h"
-#include "forge/engines/transformer_engine.h"
 #include "forge/sampler.h"
+#include "forge/speculative.h"
 
 namespace forge {
 
@@ -33,14 +32,15 @@ void register_runtime() {
 }
 
 std::unique_ptr<InferenceContext> make_context(Model& model, const ContextParams& target,
-                                                int gpu_layers) {
+                                               int gpu_layers) {
     ContextParams params = target;
     params.gpu_layers = gpu_layers;
     params.speculative_config = SpeculativeConfig{};
 
     auto ctx = std::make_unique<InferenceContext>(model, params);
     auto engine = EngineRegistry::instance().create(model.config().arch_type, model, *ctx);
-    if (!engine) return nullptr;
+    if (!engine)
+        return nullptr;
 
     if (auto* transformer = dynamic_cast<TransformerEngine*>(engine.get())) {
         transformer->set_gpu_layers(gpu_layers);
@@ -52,7 +52,8 @@ std::unique_ptr<InferenceContext> make_context(Model& model, const ContextParams
 
 float top_probability(const float* logits, int vocab_size) {
     float max_logit = logits[0];
-    for (int i = 1; i < vocab_size; ++i) max_logit = std::max(max_logit, logits[i]);
+    for (int i = 1; i < vocab_size; ++i)
+        max_logit = std::max(max_logit, logits[i]);
 
     double sum = 0.0;
     for (int i = 0; i < vocab_size; ++i) {
@@ -119,7 +120,8 @@ struct ModelDraftProvider::Impl {
     }
 
     void reset() {
-        if (ctx) ctx->reset_kv_cache();
+        if (ctx)
+            ctx->reset_kv_cache();
         sampler.clear_history();
         committed_len = 0;
         draft_active = false;
@@ -129,15 +131,17 @@ struct ModelDraftProvider::Impl {
     // Feed tokens and cache the last row's logits (prediction after the
     // final token of the confirmed prefix).
     bool feed(const std::vector<int32_t>& tokens, int64_t start_pos) {
-        if (tokens.empty()) return true;
-        auto ids = std::make_shared<Tensor>(DataType::INT32,
-                                            std::vector<int64_t>{static_cast<int64_t>(tokens.size())},
-                                            DeviceType::CPU);
+        if (tokens.empty())
+            return true;
+        auto ids = std::make_shared<Tensor>(
+            DataType::INT32, std::vector<int64_t>{static_cast<int64_t>(tokens.size())},
+            DeviceType::CPU);
         std::memcpy(ids->data(), tokens.data(), tokens.size() * sizeof(int32_t));
-        auto logits = ctx->engine()->forward_request(
-            ForwardRequest::from_ids(ids, start_pos));
-        if (!logits || logits->ndim() < 2) return false;
-        if (logits->device() != DeviceType::CPU) logits->to_device(DeviceType::CPU);
+        auto logits = ctx->engine()->forward_request(ForwardRequest::from_ids(ids, start_pos));
+        if (!logits || logits->ndim() < 2)
+            return false;
+        if (logits->device() != DeviceType::CPU)
+            logits->to_device(DeviceType::CPU);
         const int64_t vocab = logits->shape()[1];
         const float* last_row =
             static_cast<const float*>(logits->data()) + (logits->shape()[0] - 1) * vocab;
@@ -146,12 +150,14 @@ struct ModelDraftProvider::Impl {
     }
 
     TensorPtr feed_one(int32_t token, int64_t pos) {
-        auto ids = std::make_shared<Tensor>(DataType::INT32,
-                                            std::vector<int64_t>{1}, DeviceType::CPU);
+        auto ids =
+            std::make_shared<Tensor>(DataType::INT32, std::vector<int64_t>{1}, DeviceType::CPU);
         *static_cast<int32_t*>(ids->data()) = token;
         auto logits = ctx->engine()->forward_request(ForwardRequest::from_ids(ids, pos));
-        if (!logits || logits->ndim() < 2) return nullptr;
-        if (logits->device() != DeviceType::CPU) logits->to_device(DeviceType::CPU);
+        if (!logits || logits->ndim() < 2)
+            return nullptr;
+        if (logits->device() != DeviceType::CPU)
+            logits->to_device(DeviceType::CPU);
         return logits;
     }
 
@@ -163,16 +169,19 @@ struct ModelDraftProvider::Impl {
     }
 };
 
-ModelDraftProvider::ModelDraftProvider(const SpeculativeConfig& spec,
-                                       const ContextParams& target, int target_vocab)
+ModelDraftProvider::ModelDraftProvider(const SpeculativeConfig& spec, const ContextParams& target,
+                                       int target_vocab)
     : impl_(std::make_unique<Impl>(spec, target, target_vocab)) {}
 
 ModelDraftProvider::~ModelDraftProvider() = default;
 
-bool ModelDraftProvider::valid() const { return impl_ && impl_->valid; }
+bool ModelDraftProvider::valid() const {
+    return impl_ && impl_->valid;
+}
 
 void ModelDraftProvider::begin(const std::vector<int32_t>& prompt) {
-    if (!valid()) return;
+    if (!valid())
+        return;
     impl_->reset();
     if (!impl_->feed(prompt, 0)) {
         impl_->valid = false;
@@ -184,7 +193,8 @@ void ModelDraftProvider::begin(const std::vector<int32_t>& prompt) {
 std::vector<int32_t> ModelDraftProvider::draft(int32_t last_token, int n_draft) {
     (void)last_token;  // seed logits are cached from the previous confirmed feed
     std::vector<int32_t> result;
-    if (!valid() || n_draft <= 0) return result;
+    if (!valid() || n_draft <= 0)
+        return result;
 
     impl_->abort_draft();
     impl_->draft_active = true;
@@ -200,13 +210,11 @@ std::vector<int32_t> ModelDraftProvider::draft(int32_t last_token, int n_draft) 
             impl_->abort_draft();
             return {};
         }
-        if (impl_->p_min > 0.0f &&
-            top_probability(row, impl_->vocab_size) < impl_->p_min) {
+        if (impl_->p_min > 0.0f && top_probability(row, impl_->vocab_size) < impl_->p_min) {
             break;
         }
 
-        int32_t next =
-            static_cast<int32_t>(impl_->sampler.sample_ptr(row, impl_->vocab_size));
+        int32_t next = static_cast<int32_t>(impl_->sampler.sample_ptr(row, impl_->vocab_size));
         result.push_back(next);
 
         // Feed the candidate to get logits for the following position.
@@ -218,12 +226,14 @@ std::vector<int32_t> ModelDraftProvider::draft(int32_t last_token, int n_draft) 
         row = static_cast<const float*>(logits->data());
     }
 
-    if (result.empty()) impl_->abort_draft();
+    if (result.empty())
+        impl_->abort_draft();
     return result;
 }
 
 void ModelDraftProvider::accept(const std::vector<int32_t>& tokens) {
-    if (!valid() || tokens.empty()) return;
+    if (!valid() || tokens.empty())
+        return;
 
     // Discard every speculative row so the draft KV returns to the confirmed
     // prefix before replaying target-confirmed tokens.
@@ -237,7 +247,8 @@ void ModelDraftProvider::accept(const std::vector<int32_t>& tokens) {
 }
 
 void ModelDraftProvider::reset() {
-    if (impl_) impl_->reset();
+    if (impl_)
+        impl_->reset();
 }
 
 }  // namespace forge

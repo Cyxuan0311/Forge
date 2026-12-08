@@ -216,8 +216,9 @@ bool PagedKVStorage::init(int num_layers, const std::vector<int>& kv_dims, int m
     // target needs no reallocation at all.
     const bool reinit_same_geometry =
         !layer_pages_.empty() && layer_pages_[0].size() > 0 && num_layers_ == num_layers &&
-        max_seq_len_ == max_seq_len && device_ == device && page_size_ == (page_size > 0 ? page_size : 16) &&
-        kv_config_.type_k == kv_config.type_k && kv_config_.type_v == kv_config.type_v;
+        max_seq_len_ == max_seq_len && device_ == device &&
+        page_size_ == (page_size > 0 ? page_size : 16) && kv_config_.type_k == kv_config.type_k &&
+        kv_config_.type_v == kv_config.type_v;
     const int old_max_seqs = max_num_seqs_;
 
     num_layers_ = num_layers;
@@ -309,8 +310,8 @@ bool PagedKVStorage::init(int num_layers, const std::vector<int>& kv_dims, int m
         // CPU (query_free_device_bytes is CUDA-only). Size the pool to hold
         // each admitted sequence at a practical 8K-token length instead of the
         // model's full (possibly 256K) native context — no artificial floor.
-        const int cpu_floor = (max_num_seqs_ * std::min(max_seq_len_, 8192) + page_size_ - 1) /
-                              page_size_;
+        const int cpu_floor =
+            (max_num_seqs_ * std::min(max_seq_len_, 8192) + page_size_ - 1) / page_size_;
         page_cap = std::max(auto_max_pages, cpu_floor);
     } else {
         page_cap = std::max(auto_max_pages, kMinPagedPages);
@@ -350,8 +351,8 @@ bool PagedKVStorage::init(int num_layers, const std::vector<int>& kv_dims, int m
             // max_num_seqs_ concurrent sequences across the window, clamped by
             // the device-memory page_cap. The old min(swa_pages+1, page_cap)
             // covered only ONE sequence's window and exhausted under batching.
-            pool.max_pages = swa_pool_pages(pool.window_size, max_seq_len_, page_size_,
-                                            max_num_seqs_, page_cap);
+            pool.max_pages =
+                swa_pool_pages(pool.window_size, max_seq_len_, page_size_, max_num_seqs_, page_cap);
             // SWA ring (FORGE_SWA_RING, CUDA only): the page table becomes a
             // fixed-size ring of ring_pages = ceil(window/page_size) entries.
             // ring_pages does NOT change max_pages (the pool is already sized
@@ -386,9 +387,8 @@ bool PagedKVStorage::init(int num_layers, const std::vector<int>& kv_dims, int m
         }
         LOG_INFO("PagedKVStorage SWA: window=" + std::to_string(window_value) +
                  ", swa_layers=" + std::to_string(swa_layers) +
-                 ", ring=" + (ring_layers > 0 ? "enabled" : "disabled") +
-                 ", ring_pages=" + std::to_string(ring_pages_value) +
-                 ", ring_layers=" + std::to_string(ring_layers));
+                 ", ring=" + (ring_layers > 0 ? "enabled" : "disabled") + ", ring_pages=" +
+                 std::to_string(ring_pages_value) + ", ring_layers=" + std::to_string(ring_layers));
     }
     if (unchanged) {
         // Same geometry and same per-layer pool sizes: the pages are still
@@ -415,8 +415,10 @@ bool PagedKVStorage::init(int num_layers, const std::vector<int>& kv_dims, int m
 
 void PagedKVStorage::free_layer_slabs_() {
 #ifdef USE_CUDA
-    for (void* p : layer_slab_key_) cudaFree(p);
-    for (void* p : layer_slab_value_) cudaFree(p);
+    for (void* p : layer_slab_key_)
+        cudaFree(p);
+    for (void* p : layer_slab_value_)
+        cudaFree(p);
 #endif
     layer_slab_key_.clear();
     layer_slab_value_.clear();
@@ -462,10 +464,14 @@ bool PagedKVStorage::allocate_page_pools_locked() {
 #ifdef USE_CUDA
             k_slab_bytes = static_cast<size_t>(lmax) * page_size_ * k_row_bytes;
             v_slab_bytes = static_cast<size_t>(lmax) * page_size_ * v_row_bytes;
-            if (cudaMalloc(&k_slab, k_slab_bytes) != cudaSuccess) k_slab = nullptr;
-            if (cudaMalloc(&v_slab, v_slab_bytes) != cudaSuccess) v_slab = nullptr;
-            if (k_slab) cudaMemset(k_slab, 0, k_slab_bytes);
-            if (v_slab) cudaMemset(v_slab, 0, v_slab_bytes);
+            if (cudaMalloc(&k_slab, k_slab_bytes) != cudaSuccess)
+                k_slab = nullptr;
+            if (cudaMalloc(&v_slab, v_slab_bytes) != cudaSuccess)
+                v_slab = nullptr;
+            if (k_slab)
+                cudaMemset(k_slab, 0, k_slab_bytes);
+            if (v_slab)
+                cudaMemset(v_slab, 0, v_slab_bytes);
 #endif
         }
 
@@ -474,14 +480,14 @@ bool PagedKVStorage::allocate_page_pools_locked() {
             const size_t slice_k = static_cast<size_t>(page_size_) * k_row_bytes;
             const size_t slice_v = static_cast<size_t>(page_size_) * v_row_bytes;
             if (k_slab && v_slab) {
-                page.key.adopt_device_buffer(kv_config_.type_k,
-                                             static_cast<uint8_t*>(k_slab) +
-                                                 static_cast<size_t>(p) * slice_k,
-                                             slice_k, k_row_bytes);
-                page.value.adopt_device_buffer(kv_config_.type_v,
-                                               static_cast<uint8_t*>(v_slab) +
-                                                   static_cast<size_t>(p) * slice_v,
-                                               slice_v, v_row_bytes);
+                page.key.adopt_device_buffer(
+                    kv_config_.type_k,
+                    static_cast<uint8_t*>(k_slab) + static_cast<size_t>(p) * slice_k, slice_k,
+                    k_row_bytes);
+                page.value.adopt_device_buffer(
+                    kv_config_.type_v,
+                    static_cast<uint8_t*>(v_slab) + static_cast<size_t>(p) * slice_v, slice_v,
+                    v_row_bytes);
             } else {
                 // CPU pools, or a CUDA slab that failed to allocate: fall back to
                 // per-page storage so behaviour degrades rather than breaks.
@@ -625,8 +631,8 @@ bool PagedKVStorage::resize_to_budget() {
         if (pool.policy == KVLayerPolicy::SlidingWindow && pool.window_size > 0) {
             // Must match init(): the page table is addressed by absolute
             // position and shared across sequences, so scale by concurrency.
-            pool.max_pages = swa_pool_pages(pool.window_size, max_seq_len_, page_size_,
-                                            max_num_seqs_, new_cap);
+            pool.max_pages =
+                swa_pool_pages(pool.window_size, max_seq_len_, page_size_, max_num_seqs_, new_cap);
         } else {
             pool.max_pages = new_cap;
         }
@@ -737,9 +743,8 @@ bool PagedKVStorage::ensure_seq_capacity(int seq_id, int layer, int needed_slots
     // beyond `ring`. Only the first `ring` absolute pages ever need physical
     // pages (later absolute pages reuse those slots), so a long sequence does
     // not exhaust the pool and the d_mirror metadata stays ring-sized.
-    const int ring = (layer >= 0 && layer < (int)layer_pools_.size())
-                         ? layer_pools_[layer].ring_pages
-                         : 0;
+    const int ring =
+        (layer >= 0 && layer < (int)layer_pools_.size()) ? layer_pools_[layer].ring_pages : 0;
     if (ring > 0) {
         if ((int)table.page_ids.size() != ring)
             table.page_ids.assign(ring, -1);
@@ -935,9 +940,8 @@ bool PagedKVStorage::prepare_decode_write_unlocked(int layer, int seq_id, int64_
     // same tokens yields identical KV bytes. A slot whose page was evicted by
     // the tiered manager keeps the bring_back path (data must be resident to
     // be overwritten through the same allocation).
-    const int ring = (layer >= 0 && layer < (int)layer_pools_.size())
-                         ? layer_pools_[layer].ring_pages
-                         : 0;
+    const int ring =
+        (layer >= 0 && layer < (int)layer_pools_.size()) ? layer_pools_[layer].ring_pages : 0;
     const int64_t first_page = pos / page_size_;
     const int64_t last_page = (pos + n_tokens - 1) / page_size_;
 
@@ -953,11 +957,9 @@ bool PagedKVStorage::prepare_decode_write_unlocked(int layer, int seq_id, int64_
     // slot in the window up front; these are resident tail slots that this
     // turn will rewrite, so the (stale) slice contents are irrelevant -- causal
     // masking hides them until the tail forward overwrites them.
-    const int64_t window_pages =
-        (table.logical_len + page_size_ - 1) / page_size_;
+    const int64_t window_pages = (table.logical_len + page_size_ - 1) / page_size_;
     const int64_t bind_last =
-        (table.window_active && ring == 0) ? std::max(last_page, window_pages - 1)
-                                           : last_page;
+        (table.window_active && ring == 0) ? std::max(last_page, window_pages - 1) : last_page;
     for (int64_t p = first_page; p <= bind_last; ++p) {
         // SWA ring: positions map to slot = p % ring, so consult the slot, not
         // the absolute index. For a long sequence this revisits the same slots,
@@ -971,11 +973,12 @@ bool PagedKVStorage::prepare_decode_write_unlocked(int layer, int seq_id, int64_
             // Archived or dropped slot: bind a fresh physical page.
             page_id = alloc_page(layer);
             if (page_id < 0) {
-                LOG_ERROR("PagedKVStorage::prepare_decode_write: page pool exhausted "
-                          "for seq=" + std::to_string(seq_id) + " layer=" +
-                          std::to_string(layer) + " (binding window slot " +
-                          std::to_string(slot) + ", window_pages=" +
-                          std::to_string(window_pages) + ")");
+                LOG_ERROR(
+                    "PagedKVStorage::prepare_decode_write: page pool exhausted "
+                    "for seq=" +
+                    std::to_string(seq_id) + " layer=" + std::to_string(layer) +
+                    " (binding window slot " + std::to_string(slot) +
+                    ", window_pages=" + std::to_string(window_pages) + ")");
                 return false;
             }
             table.page_ids[slot] = page_id;
@@ -985,10 +988,11 @@ bool PagedKVStorage::prepare_decode_write_unlocked(int layer, int seq_id, int64_
         }
         if (p <= last_page && layer_pages_[layer][page_id].evicted &&
             !bring_back_unlocked(layer, page_id)) {
-            LOG_ERROR("PagedKVStorage::prepare_decode_write: failed to bring back "
-                      "evicted page " + std::to_string(page_id) +
-                      " for seq=" + std::to_string(seq_id) +
-                      " layer=" + std::to_string(layer));
+            LOG_ERROR(
+                "PagedKVStorage::prepare_decode_write: failed to bring back "
+                "evicted page " +
+                std::to_string(page_id) + " for seq=" + std::to_string(seq_id) +
+                " layer=" + std::to_string(layer));
             return false;
         }
     }
@@ -1077,8 +1081,7 @@ TensorPtr PagedKVStorage::read_key(int layer) const {
                 continue;
             }
             const auto& page = layer_pages_[layer][page_id];
-            const int rows_in_page =
-                static_cast<int>(std::min<int64_t>(page_size_, remaining));
+            const int rows_in_page = static_cast<int>(std::min<int64_t>(page_size_, remaining));
             remaining -= rows_in_page;
             for (int r = 0; r < rows_in_page; ++r) {
                 if (kv_config_.type_k == KVCacheDType::FP32) {
@@ -1141,8 +1144,7 @@ TensorPtr PagedKVStorage::read_value(int layer) const {
                 continue;
             }
             const auto& page = layer_pages_[layer][page_id];
-            const int rows_in_page =
-                static_cast<int>(std::min<int64_t>(page_size_, remaining));
+            const int rows_in_page = static_cast<int>(std::min<int64_t>(page_size_, remaining));
             remaining -= rows_in_page;
             for (int r = 0; r < rows_in_page; ++r) {
                 if (kv_config_.type_v == KVCacheDType::FP32) {
@@ -1201,7 +1203,8 @@ TensorPtr PagedKVStorage::read_key_seq(int layer, int seq_id) const {
     // (read_key*/read_value* return null by design) -- this returns null so that
     // contract is actually honoured, and the caller picks a paged kernel or
     // reports that the combination is unsupported, instead of crashing.
-    if (device_ == DeviceType::CUDA) return nullptr;
+    if (device_ == DeviceType::CUDA)
+        return nullptr;
 
     int kv_dim = (layer < (int)kv_dims_.size()) ? kv_dims_[layer] : kv_dims_[0];
     auto out = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{logical_len, kv_dim},
@@ -1217,8 +1220,7 @@ TensorPtr PagedKVStorage::read_key_seq(int layer, int seq_id) const {
     for (int p = 0; p < (int)table.page_ids.size() && remaining > 0; ++p) {
         int page_id = table.page_ids[p];
         const auto& page = layer_pages_[layer][page_id];
-        const int rows_in_page =
-            static_cast<int>(std::min<int64_t>(page_size_, remaining));
+        const int rows_in_page = static_cast<int>(std::min<int64_t>(page_size_, remaining));
         remaining -= rows_in_page;
         for (int r = 0; r < rows_in_page; ++r) {
             if (kv_config_.type_k == KVCacheDType::FP32) {
@@ -1258,7 +1260,8 @@ TensorPtr PagedKVStorage::read_value_seq(int layer, int seq_id) const {
     // (read_key*/read_value* return null by design) -- this returns null so that
     // contract is actually honoured, and the caller picks a paged kernel or
     // reports that the combination is unsupported, instead of crashing.
-    if (device_ == DeviceType::CUDA) return nullptr;
+    if (device_ == DeviceType::CUDA)
+        return nullptr;
 
     int kv_dim = (layer < (int)kv_dims_.size()) ? kv_dims_[layer] : kv_dims_[0];
     auto out = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{logical_len, kv_dim},
@@ -1277,8 +1280,7 @@ TensorPtr PagedKVStorage::read_value_seq(int layer, int seq_id) const {
             continue;  // archived/dropped slot: no device rows to materialise
         }
         const auto& page = layer_pages_[layer][page_id];
-        const int rows_in_page =
-            static_cast<int>(std::min<int64_t>(page_size_, remaining));
+        const int rows_in_page = static_cast<int>(std::min<int64_t>(page_size_, remaining));
         remaining -= rows_in_page;
         for (int r = 0; r < rows_in_page; ++r) {
             if (kv_config_.type_v == KVCacheDType::FP32) {
@@ -1469,12 +1471,10 @@ void PagedKVStorage::release(int seq_id) {
 
     // Defensive: drop any deferred row writes for this sequence (the queue is
     // normally empty between forwards; this guards an aborted forward).
-    pending_row_writes_.erase(std::remove_if(pending_row_writes_.begin(),
-                                             pending_row_writes_.end(),
-                                             [seq_id](const PendingRowWrite& r) {
-                                                 return r.seq_id == seq_id;
-                                             }),
-                              pending_row_writes_.end());
+    pending_row_writes_.erase(
+        std::remove_if(pending_row_writes_.begin(), pending_row_writes_.end(),
+                       [seq_id](const PendingRowWrite& r) { return r.seq_id == seq_id; }),
+        pending_row_writes_.end());
 
     auto it = seq_tables_.find(seq_id);
     if (it == seq_tables_.end())
@@ -1889,9 +1889,9 @@ bool PagedKVStorage::offload_to_host_unlocked(int layer, int page_id) {
 
     // Device or FP32 storage's bytes live in device memory; std::memcpy cannot
     // read them, so the swapper must be told which side is which.
-    const KVBlockSwapper::CopyKind kind =
-        (device_ == DeviceType::CUDA) ? KVBlockSwapper::CopyKind::Device
-                                       : KVBlockSwapper::CopyKind::Host;
+    const KVBlockSwapper::CopyKind kind = (device_ == DeviceType::CUDA)
+                                              ? KVBlockSwapper::CopyKind::Device
+                                              : KVBlockSwapper::CopyKind::Host;
     if (!swapper_.offload(layer, page_id, k_src, k_bytes, v_src, v_bytes, kind))
         return false;
 
@@ -1919,8 +1919,8 @@ bool PagedKVStorage::bring_back_unlocked(int layer, int page_id) {
     size_t k_bytes = 0, v_bytes = 0;
     if (!swapper_.size(layer, page_id, &k_bytes, &v_bytes)) {
         if (kDbg)
-            LOG_ERROR("bring_back: NO HOST COPY for page " + std::to_string(page_id) +
-                      " layer " + std::to_string(layer));
+            LOG_ERROR("bring_back: NO HOST COPY for page " + std::to_string(page_id) + " layer " +
+                      std::to_string(layer));
         return false;
     }
 
@@ -1973,9 +1973,9 @@ bool PagedKVStorage::archive_page_to_host_unlocked(int layer, int page_id, int32
         const size_t v_bytes = page.value.capacity_bytes();
         if (!k_bytes && !v_bytes)
             return false;
-        const KVBlockSwapper::CopyKind kind =
-            (device_ == DeviceType::CUDA) ? KVBlockSwapper::CopyKind::Device
-                                           : KVBlockSwapper::CopyKind::Host;
+        const KVBlockSwapper::CopyKind kind = (device_ == DeviceType::CUDA)
+                                                  ? KVBlockSwapper::CopyKind::Device
+                                                  : KVBlockSwapper::CopyKind::Host;
         if (!swapper_.offload(layer, swap_key, k_src, k_bytes, v_src, v_bytes, kind))
             return false;
     }
@@ -1989,8 +1989,7 @@ bool PagedKVStorage::archive_page_to_host_unlocked(int layer, int page_id, int32
     return true;
 }
 
-bool PagedKVStorage::restore_archived_page_unlocked(int layer, int32_t swap_key,
-                                                    int* out_page_id) {
+bool PagedKVStorage::restore_archived_page_unlocked(int layer, int32_t swap_key, int* out_page_id) {
     if (layer < 0 || layer >= (int)layer_pools_.size() || out_page_id == nullptr)
         return false;
     int new_id = alloc_page(layer);
@@ -2020,9 +2019,10 @@ bool PagedKVStorage::restore_archived_page_unlocked(int layer, int32_t swap_key,
         ok = false;
     if (!ok) {
         free_page(layer, new_id);
-        LOG_ERROR("PagedKVStorage: archived recall failed to restore in place "
-                  "(swap_key " + std::to_string(swap_key) + ", layer " +
-                  std::to_string(layer) + ")");
+        LOG_ERROR(
+            "PagedKVStorage: archived recall failed to restore in place "
+            "(swap_key " +
+            std::to_string(swap_key) + ", layer " + std::to_string(layer) + ")");
         return false;
     }
     swapper_.drop(layer, swap_key);
@@ -2067,9 +2067,8 @@ bool PagedKVStorage::backup_prefix_pages_unlocked(int seq_id, int64_t p0, int64_
     for (int l = 0; l < num_layers_; ++l) {
         auto& keys = (*blob_keys)[l];
         if ((int64_t)keys.size() != n) {
-            LOG_ERROR("backup_prefix_pages: blob_keys[layer=" + std::to_string(l) +
-                      "] has " + std::to_string(keys.size()) + " entries, expected " +
-                      std::to_string(n));
+            LOG_ERROR("backup_prefix_pages: blob_keys[layer=" + std::to_string(l) + "] has " +
+                      std::to_string(keys.size()) + " entries, expected " + std::to_string(n));
             return false;
         }
         const auto& table = it->second[l];
@@ -2217,7 +2216,6 @@ bool PagedKVStorage::restore_prefix_pages_unlocked(
                 return false;
             }
             page.filled = (uint32_t)page_size_;
-
         }
 
         table.logical_len = std::max<int64_t>(table.logical_len, first_row + n * page_size_);
@@ -2265,7 +2263,7 @@ bool PagedKVStorage::spill_prefix_pool_unlocked(size_t need) {
 }
 
 bool PagedKVStorage::ensure_prefix_blob_unlocked(int layer, int32_t blob_id, size_t k_bytes,
-                                                  size_t v_bytes) {
+                                                 size_t v_bytes) {
     if (prefix_swapper_.has(layer, blob_id))
         return true;
     if (!l3_)
@@ -2389,14 +2387,13 @@ const int32_t* PagedKVStorage::upload_seq_page_table_unlocked(int layer, int seq
             if (table.d_mirror)
                 cudaFree(table.d_mirror);
             table.d_cap = std::max(16, n * 2);  // grow-only amortized O(1)
-            if (cudaMalloc(&table.d_mirror, (size_t)table.d_cap * sizeof(int32_t)) !=
-                cudaSuccess) {
+            if (cudaMalloc(&table.d_mirror, (size_t)table.d_cap * sizeof(int32_t)) != cudaSuccess) {
                 table.d_mirror = nullptr;
                 table.d_cap = 0;
-                LOG_ERROR("upload_seq_page_table: cudaMalloc failed for seq=" +
-                          std::to_string(seq_id) + " layer=" + std::to_string(layer) +
-                          " n=" + std::to_string(n) + ": " +
-                          cudaGetErrorString(cudaGetLastError()));
+                LOG_ERROR(
+                    "upload_seq_page_table: cudaMalloc failed for seq=" + std::to_string(seq_id) +
+                    " layer=" + std::to_string(layer) + " n=" + std::to_string(n) + ": " +
+                    cudaGetErrorString(cudaGetLastError()));
                 return nullptr;
             }
         }
@@ -2434,8 +2431,7 @@ const int32_t* PagedKVStorage::upload_seq_page_table_unlocked(int layer, int seq
 // every other mutation either preserves rows [0, p) or erases the table
 // (release/reset free the mirrors with it).
 // =========================================================================
-bool PagedKVStorage::read_window_cuda(int layer, int seq_id, TensorPtr* k_out,
-                                      TensorPtr* v_out) {
+bool PagedKVStorage::read_window_cuda(int layer, int seq_id, TensorPtr* k_out, TensorPtr* v_out) {
 #ifdef USE_CUDA
     // Mirror serves CPU-backed pools only: a CUDA-backed pool already answers
     // from its device pages. The mirror itself always stores FP32 rows -- the
@@ -2460,10 +2456,9 @@ bool PagedKVStorage::read_window_cuda(int layer, int seq_id, TensorPtr* k_out,
     // decode's one-row appends amortize to O(1) H2D traffic; a realloc
     // re-uploads everything once.
     if (!table.cuda_key_mirror || table.cuda_mirror_rows < n) {
-        const int64_t new_rows =
-            table.cuda_mirror_rows > 0
-                ? std::max<int64_t>(table.cuda_mirror_rows * 2, n)
-                : std::max<int64_t>(n, 256);
+        const int64_t new_rows = table.cuda_mirror_rows > 0
+                                     ? std::max<int64_t>(table.cuda_mirror_rows * 2, n)
+                                     : std::max<int64_t>(n, 256);
         table.cuda_key_mirror = std::make_shared<Tensor>(
             DataType::FP32, std::vector<int64_t>{new_rows, kv_dim}, DeviceType::CUDA);
         table.cuda_value_mirror = std::make_shared<Tensor>(
@@ -2500,12 +2495,10 @@ bool PagedKVStorage::read_window_cuda(int layer, int seq_id, TensorPtr* k_out,
             const int cnt = static_cast<int>(span_hi - span_lo);
             const size_t span_bytes = static_cast<size_t>(cnt) * row_bytes;
             const size_t span_rows = static_cast<size_t>(cnt) * kv_dim;
-            float* k_dst =
-                static_cast<float*>(table.cuda_key_mirror->data()) +
-                static_cast<size_t>(span_lo) * kv_dim;
-            float* v_dst =
-                static_cast<float*>(table.cuda_value_mirror->data()) +
-                static_cast<size_t>(span_lo) * kv_dim;
+            float* k_dst = static_cast<float*>(table.cuda_key_mirror->data()) +
+                           static_cast<size_t>(span_lo) * kv_dim;
+            float* v_dst = static_cast<float*>(table.cuda_value_mirror->data()) +
+                           static_cast<size_t>(span_lo) * kv_dim;
             const bool k_fp32 = kv_config_.type_k == KVCacheDType::FP32;
             const bool v_fp32 = kv_config_.type_v == KVCacheDType::FP32;
             // Host staging for dequantized spans (K first half, V second half so
@@ -2522,8 +2515,7 @@ bool PagedKVStorage::read_window_cuda(int layer, int seq_id, TensorPtr* k_out,
             // pipeline drains (observed as ~3x slower decode).
             if (k_fp32) {
                 // Fast path: FP32 pages are contiguous -- copy the span as-is.
-                cudaMemcpyAsync(k_dst, page.key.fp32_row(r0), span_bytes,
-                                cudaMemcpyHostToDevice);
+                cudaMemcpyAsync(k_dst, page.key.fp32_row(r0), span_bytes, cudaMemcpyHostToDevice);
             } else {
                 // Quantized pages: dequantize the span into host staging, then
                 // upload it as one block. Decode appends a single row per step,
@@ -2535,8 +2527,7 @@ bool PagedKVStorage::read_window_cuda(int layer, int seq_id, TensorPtr* k_out,
                 cudaMemcpyAsync(k_dst, stage, span_bytes, cudaMemcpyHostToDevice);
             }
             if (v_fp32) {
-                cudaMemcpyAsync(v_dst, page.value.fp32_row(r0), span_bytes,
-                                cudaMemcpyHostToDevice);
+                cudaMemcpyAsync(v_dst, page.value.fp32_row(r0), span_bytes, cudaMemcpyHostToDevice);
             } else {
                 float* v_stage = k_fp32 ? stage : stage + span_rows;
                 for (int r = 0; r < cnt; ++r) {
@@ -2555,14 +2546,12 @@ bool PagedKVStorage::read_window_cuda(int layer, int seq_id, TensorPtr* k_out,
     if (table.pending_pos >= 0 && table.pending_pos >= table.cuda_mirror_synced &&
         table.pending_pos < n && table.pending_pos < table.cuda_mirror_rows &&
         table.pending_k_dev && table.pending_v_dev) {
-        float* k_dst = static_cast<float*>(table.cuda_key_mirror->data()) +
-                       (size_t)table.pending_pos * kv_dim;
+        float* k_dst =
+            static_cast<float*>(table.cuda_key_mirror->data()) + (size_t)table.pending_pos * kv_dim;
         float* v_dst = static_cast<float*>(table.cuda_value_mirror->data()) +
                        (size_t)table.pending_pos * kv_dim;
-        cudaMemcpyAsync(k_dst, table.pending_k_dev->data(), row_bytes,
-                        cudaMemcpyDeviceToDevice);
-        cudaMemcpyAsync(v_dst, table.pending_v_dev->data(), row_bytes,
-                        cudaMemcpyDeviceToDevice);
+        cudaMemcpyAsync(k_dst, table.pending_k_dev->data(), row_bytes, cudaMemcpyDeviceToDevice);
+        cudaMemcpyAsync(v_dst, table.pending_v_dev->data(), row_bytes, cudaMemcpyDeviceToDevice);
     }
     table.cuda_mirror_synced = n;
 
@@ -2590,15 +2579,13 @@ bool PagedKVStorage::read_window_cuda(int layer, int seq_id, TensorPtr* k_out,
 // matches the paged Q4_K write encoding, so prefill materialization is exact).
 // A whole-window host round-trip is avoided — only device dequant happens here.
 // =========================================================================
-bool PagedKVStorage::read_window_device(int layer, int seq_id, TensorPtr* k_out,
-                                        TensorPtr* v_out) {
+bool PagedKVStorage::read_window_device(int layer, int seq_id, TensorPtr* k_out, TensorPtr* v_out) {
 #ifdef USE_CUDA
     static const bool dbg = getenv("FORGE_DEBUG_RWD");
     const auto miss = [&](const char* why) {
         if (dbg)
             std::fprintf(stderr, "[RWD-miss] layer=%d seq=%d %s (dev=%d tk=%d tv=%d)\n", layer,
-                         seq_id, why, (int)device_, (int)kv_config_.type_k,
-                         (int)kv_config_.type_v);
+                         seq_id, why, (int)device_, (int)kv_config_.type_k, (int)kv_config_.type_v);
         return false;
     };
     if (device_ != DeviceType::CUDA)
@@ -2626,10 +2613,10 @@ bool PagedKVStorage::read_window_device(int layer, int seq_id, TensorPtr* k_out,
     const int kv_dim = (layer < (int)kv_dims_.size()) ? kv_dims_[layer] : kv_dims_[0];
     const size_t row_bytes = (size_t)kv_dim * sizeof(float);
 
-    auto k = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{n, kv_dim},
-                                      DeviceType::CUDA);
-    auto v = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{n, kv_dim},
-                                      DeviceType::CUDA);
+    auto k =
+        std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{n, kv_dim}, DeviceType::CUDA);
+    auto v =
+        std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{n, kv_dim}, DeviceType::CUDA);
 
     // Device base of a page's storage. Slab-adopted pages (the common CUDA
     // pool layout) hold only d_data; per-page allocs hold a Tensor.
@@ -2725,8 +2712,7 @@ bool PagedKVStorage::read_window_device(int layer, int seq_id, TensorPtr* k_out,
 // entirely by the same write-side hooks as the CUDA mirror (write_kv_seq,
 // seq_remove, seq_share); release/reset drop the tables that own the tensors.
 // =========================================================================
-bool PagedKVStorage::read_window_host(int layer, int seq_id, TensorPtr* k_out,
-                                      TensorPtr* v_out) {
+bool PagedKVStorage::read_window_host(int layer, int seq_id, TensorPtr* k_out, TensorPtr* v_out) {
     // Only a CPU-backed pool can be materialized on the host: page buffers are
     // host pointers, and dequantize_row() below is a host function. A CUDA
     // pool must use its paged kernels instead (read_key* return null there).
@@ -2755,10 +2741,9 @@ bool PagedKVStorage::read_window_host(int layer, int seq_id, TensorPtr* k_out,
     // (Re)allocate when missing or too small; capacity doubles so decode's
     // one-row appends amortize to O(1) host work. A realloc re-uploads once.
     if (!table.host_key_mirror || table.host_mirror_rows < n) {
-        const int64_t new_rows =
-            table.host_mirror_rows > 0
-                ? std::max<int64_t>(table.host_mirror_rows * 2, n)
-                : std::max<int64_t>(n, 256);
+        const int64_t new_rows = table.host_mirror_rows > 0
+                                     ? std::max<int64_t>(table.host_mirror_rows * 2, n)
+                                     : std::max<int64_t>(n, 256);
         table.host_key_mirror = std::make_shared<Tensor>(
             DataType::FP32, std::vector<int64_t>{new_rows, kv_dim}, DeviceType::CPU);
         table.host_value_mirror = std::make_shared<Tensor>(
@@ -2795,8 +2780,8 @@ bool PagedKVStorage::read_window_host(int layer, int seq_id, TensorPtr* k_out,
             float* v_dst = v_base + static_cast<size_t>(span_lo) * kv_dim;
             for (int r = 0; r < cnt; ++r) {
                 if (k_fp32) {
-                    std::memcpy(k_dst + static_cast<size_t>(r) * kv_dim,
-                                page.key.fp32_row(r0 + r), row_bytes);
+                    std::memcpy(k_dst + static_cast<size_t>(r) * kv_dim, page.key.fp32_row(r0 + r),
+                                row_bytes);
                 } else {
                     KVCache::dequantize_row(kv_config_.type_k, page.key.q_row(r0 + r),
                                             k_dst + static_cast<size_t>(r) * kv_dim, kv_dim);
@@ -2913,10 +2898,9 @@ void PagedKVStorage::flush_pending_writes() {
     for (const auto& r : rows) {
         if (!write_kv_seq(r.layer, r.seq_id, r.pos, 1, r.k_host, r.v_host)) {
             pinned_off_ = 0;
-            throw std::runtime_error(
-                "Paged KV deferred write failed at layer " + std::to_string(r.layer) +
-                ": pos=" + std::to_string(r.pos) +
-                " (page pool exhausted — reduce --ctx-size or free VRAM)");
+            throw std::runtime_error("Paged KV deferred write failed at layer " +
+                                     std::to_string(r.layer) + ": pos=" + std::to_string(r.pos) +
+                                     " (page pool exhausted — reduce --ctx-size or free VRAM)");
         }
     }
     pinned_off_ = 0;  // reuse the pinned pool from the start next step
@@ -2952,8 +2936,7 @@ float* PagedKVStorage::pinned_alloc_unlocked(size_t bytes) {
         pinned_block_cap_ = block;
         pinned_off_ = 0;
     }
-    float* out =
-        reinterpret_cast<float*>(static_cast<char*>(pinned_blocks_.back()) + pinned_off_);
+    float* out = reinterpret_cast<float*>(static_cast<char*>(pinned_blocks_.back()) + pinned_off_);
     pinned_off_ += bytes;
     return out;
 #else
@@ -3039,8 +3022,7 @@ int PagedKVStorage::seq_archived_count(int seq_id, int layer) const {
     return (int)it->second[layer].archived_pages.size();
 }
 
-bool PagedKVStorage::seq_archived_page_ids(int seq_id, int layer,
-                                           std::vector<int32_t>* out) const {
+bool PagedKVStorage::seq_archived_page_ids(int seq_id, int layer, std::vector<int32_t>* out) const {
     if (!out)
         return false;
     std::lock_guard<std::mutex> lock(mutex_);
@@ -3129,8 +3111,7 @@ int64_t PagedKVStorage::seq_window_restore_page(int seq_id, int layer, int archi
     if (it == seq_tables_.end() || layer < 0 || layer >= (int)it->second.size())
         return -1;
     auto& table = it->second[layer];
-    if (!table.window_active || archive_idx < 0 ||
-        archive_idx >= (int)table.archived_pages.size())
+    if (!table.window_active || archive_idx < 0 || archive_idx >= (int)table.archived_pages.size())
         return -1;
     if (insert_idx < 0)
         return -1;
@@ -3159,24 +3140,22 @@ int64_t PagedKVStorage::seq_window_restore_page(int seq_id, int layer, int archi
     table.d_dirty = true;
     refresh_cuda_ptr_tables_unlocked(layer);
     if (std::getenv("FORGE_KVMEM_RESTORE_DEBUG")) {
-        LOG_INFO("KVMem restore: layer=" + std::to_string(layer) +
-                 " archive_idx=" + std::to_string(archive_idx) +
-                 " insert_idx=" + std::to_string(insert_idx) +
+        LOG_INFO("KVMem restore: layer=" + std::to_string(layer) + " archive_idx=" +
+                 std::to_string(archive_idx) + " insert_idx=" + std::to_string(insert_idx) +
                  " swap_key=" + std::to_string(ap.swap_key) +
-                 " old_page=" + std::to_string(ap.page_id) +
-                 " new_page=" + std::to_string(new_id) +
+                 " old_page=" + std::to_string(ap.page_id) + " new_page=" + std::to_string(new_id) +
                  " page_ids_size=" + std::to_string(table.page_ids.size()) +
                  " logical_len=" + std::to_string(table.logical_len));
     }
     // The page keeps its own slot, so the window length is unchanged; only the
     // data came back. (An archived page was always a full window page.)
-    table.logical_len = std::max<int64_t>(table.logical_len,
-                                          static_cast<int64_t>(placed + 1) * page_size_);
+    table.logical_len =
+        std::max<int64_t>(table.logical_len, static_cast<int64_t>(placed + 1) * page_size_);
     return ap.tokens;
 }
 
 int64_t PagedKVStorage::seq_window_archive_page_mean_k(int seq_id, int layer, int idx, int kv_dim,
-                                                      std::vector<float>* mean_k) {
+                                                       std::vector<float>* mean_k) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = seq_tables_.find(seq_id);
     if (it == seq_tables_.end() || layer < 0 || layer >= (int)it->second.size())

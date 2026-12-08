@@ -229,9 +229,10 @@ void bench_unary(const char* name, const std::function<void(const __half*, __hal
     const double b16 = static_cast<double>(n) * 2.0 * 2.0;  // read+write, 2B
     const double b32 = static_cast<double>(n) * 2.0 * 4.0;  // read+write, 4B
     const char* reg = (n <= 8192) ? "launch-bound" : "bandwidth-bound";
-    std::printf("bench %s n=%d iters=%d [%s]: FP16 %.4f ms/iter %.1f GB/s | FP32 %.4f ms/iter %.1f GB/s\n",
-                name, n, iters, reg, ms16 / iters, b16 / (ms16 / 1000.0 / iters) / 1e9, ms32 / iters,
-                b32 / (ms32 / 1000.0 / iters) / 1e9);
+    std::printf(
+        "bench %s n=%d iters=%d [%s]: FP16 %.4f ms/iter %.1f GB/s | FP32 %.4f ms/iter %.1f GB/s\n",
+        name, n, iters, reg, ms16 / iters, b16 / (ms16 / 1000.0 / iters) / 1e9, ms32 / iters,
+        b32 / (ms32 / 1000.0 / iters) / 1e9);
 }
 
 // micro-bench: one gated op (reads gate+up, writes 1), FP16 vs FP32, two regimes.
@@ -287,9 +288,10 @@ void bench_gated(const char* name,
     const double b16 = static_cast<double>(n) * 3.0 * 2.0;  // gate+up+out, 2B
     const double b32 = static_cast<double>(n) * 3.0 * 4.0;  // gate+up+out, 4B
     const char* reg = (n <= 8192) ? "launch-bound" : "bandwidth-bound";
-    std::printf("bench %s n=%d iters=%d [%s]: FP16 %.4f ms/iter %.1f GB/s | FP32 %.4f ms/iter %.1f GB/s\n",
-                name, n, iters, reg, ms16 / iters, b16 / (ms16 / 1000.0 / iters) / 1e9, ms32 / iters,
-                b32 / (ms32 / 1000.0 / iters) / 1e9);
+    std::printf(
+        "bench %s n=%d iters=%d [%s]: FP16 %.4f ms/iter %.1f GB/s | FP32 %.4f ms/iter %.1f GB/s\n",
+        name, n, iters, reg, ms16 / iters, b16 / (ms16 / 1000.0 / iters) / 1e9, ms32 / iters,
+        b32 / (ms32 / 1000.0 / iters) / 1e9);
 }
 
 }  // namespace
@@ -305,41 +307,47 @@ int main() {
     std::mt19937 rng(0x6A4F);
 
     check_unary("gelu", [](const TensorPtr& x) { return forge::ops::gelu(x); }, gelu_ref, rng);
-    check_unary("gelu_tanh", [](const TensorPtr& x) { return forge::ops::gelu_tanh(x); }, gelu_tanh_ref,
-                rng);
-    check_binary("silu_multiply",
-                 [](const TensorPtr& g, const TensorPtr& u) { return forge::ops::silu_multiply(g, u); },
-                 [](float g, float u) { return silu_ref(g) * u; }, rng);
-    check_binary("gelu_multiply",
-                 [](const TensorPtr& g, const TensorPtr& u) { return forge::ops::gelu_multiply(g, u); },
-                 [](float g, float u) { return gelu_ref(g) * u; }, rng);
+    check_unary(
+        "gelu_tanh", [](const TensorPtr& x) { return forge::ops::gelu_tanh(x); }, gelu_tanh_ref,
+        rng);
+    check_binary(
+        "silu_multiply",
+        [](const TensorPtr& g, const TensorPtr& u) { return forge::ops::silu_multiply(g, u); },
+        [](float g, float u) { return silu_ref(g) * u; }, rng);
+    check_binary(
+        "gelu_multiply",
+        [](const TensorPtr& g, const TensorPtr& u) { return forge::ops::gelu_multiply(g, u); },
+        [](float g, float u) { return gelu_ref(g) * u; }, rng);
 
     if (failures == 0) {
         std::printf("[6-A-4] micro-bench (FP16 vs FP32, two regimes)\n");
-        bench_unary("gelu",
-                    [](const __half* x, __half* o, int n) { forge::cuda::launch_gelu_fp16(x, o, n); },
-                    [](const float* x, float* o, int n) { forge::cuda::launch_gelu(x, o, n); }, 4096,
-                    2000);
-        bench_unary("gelu",
-                    [](const __half* x, __half* o, int n) { forge::cuda::launch_gelu_fp16(x, o, n); },
-                    [](const float* x, float* o, int n) { forge::cuda::launch_gelu(x, o, n); },
-                    512 * 8192, 50);
-        bench_gated("silu_multiply",
-                    [](const __half* g, const __half* u, __half* o, int n) {
-                        forge::cuda::launch_silu_multiply_fp16(g, u, o, n);
-                    },
-                    [](const float* g, const float* u, float* o, int n) {
-                        forge::cuda::launch_silu_multiply(g, u, o, n);
-                    },
-                    4096, 2000);
-        bench_gated("silu_multiply",
-                    [](const __half* g, const __half* u, __half* o, int n) {
-                        forge::cuda::launch_silu_multiply_fp16(g, u, o, n);
-                    },
-                    [](const float* g, const float* u, float* o, int n) {
-                        forge::cuda::launch_silu_multiply(g, u, o, n);
-                    },
-                    512 * 8192, 50);
+        bench_unary(
+            "gelu",
+            [](const __half* x, __half* o, int n) { forge::cuda::launch_gelu_fp16(x, o, n); },
+            [](const float* x, float* o, int n) { forge::cuda::launch_gelu(x, o, n); }, 4096, 2000);
+        bench_unary(
+            "gelu",
+            [](const __half* x, __half* o, int n) { forge::cuda::launch_gelu_fp16(x, o, n); },
+            [](const float* x, float* o, int n) { forge::cuda::launch_gelu(x, o, n); }, 512 * 8192,
+            50);
+        bench_gated(
+            "silu_multiply",
+            [](const __half* g, const __half* u, __half* o, int n) {
+                forge::cuda::launch_silu_multiply_fp16(g, u, o, n);
+            },
+            [](const float* g, const float* u, float* o, int n) {
+                forge::cuda::launch_silu_multiply(g, u, o, n);
+            },
+            4096, 2000);
+        bench_gated(
+            "silu_multiply",
+            [](const __half* g, const __half* u, __half* o, int n) {
+                forge::cuda::launch_silu_multiply_fp16(g, u, o, n);
+            },
+            [](const float* g, const float* u, float* o, int n) {
+                forge::cuda::launch_silu_multiply(g, u, o, n);
+            },
+            512 * 8192, 50);
         std::printf("PASS activation-fp16 (Phase 6-A-4)\n");
         return 0;
     }

@@ -1,11 +1,10 @@
 #pragma once
-#include "cpu/common/thread_pool.h"
-
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 
+#include "cpu/common/thread_pool.h"
 #include "vec.h"
 #ifdef USE_AVX2
 #    include <immintrin.h>
@@ -41,7 +40,7 @@ static void gemm_fp32_avx2(const float* a, const float* b, float* out, int M, in
                 o_row[n] += a_val * b[k * N + n];
             }
         }
-        });
+    });
 }
 #endif  // USE_AVX2
 
@@ -129,7 +128,7 @@ static void gemm_q4_0_avx2(const float* a, const uint8_t* w, float* out, int M, 
                 }
             }
         }
-        });
+    });
 }
 #endif  // USE_AVX2
 

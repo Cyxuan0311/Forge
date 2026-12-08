@@ -35,12 +35,15 @@ inline void per_head_rms_norm_cpu(float* data, const float* weight, int seq_len,
     cpu::parallel_for2(seq_len, num_heads, [&](int s, int h) {
         float* head = data + (static_cast<size_t>(s) * num_heads + h) * head_dim;
         float ss = 0.0f;
-        for (int d = 0; d < head_dim; ++d) ss += head[d] * head[d];
+        for (int d = 0; d < head_dim; ++d)
+            ss += head[d] * head[d];
         const float inv_rms = 1.0f / std::sqrt(ss / head_dim + eps);
         if (weight) {
-            for (int d = 0; d < head_dim; ++d) head[d] = head[d] * inv_rms * weight[d];
+            for (int d = 0; d < head_dim; ++d)
+                head[d] = head[d] * inv_rms * weight[d];
         } else {
-            for (int d = 0; d < head_dim; ++d) head[d] *= inv_rms;
+            for (int d = 0; d < head_dim; ++d)
+                head[d] *= inv_rms;
         }
     });
 }

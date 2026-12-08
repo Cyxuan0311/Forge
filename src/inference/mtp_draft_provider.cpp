@@ -17,7 +17,7 @@
 #include <cstring>
 
 #ifdef USE_CUDA
-#include <cuda_runtime.h>
+#    include <cuda_runtime.h>
 #endif
 
 #include "forge/engines/qwen35_engine.h"
@@ -52,7 +52,8 @@ bool MtpDraftProvider::valid() const {
 }
 
 void MtpDraftProvider::begin(const std::vector<int32_t>& prompt) {
-    if (!valid() || prompt.empty()) return;
+    if (!valid() || prompt.empty())
+        return;
     committed_len_ = static_cast<int64_t>(prompt.size());
     draft_active_ = false;
     drafted_tail_ = 0;
@@ -66,20 +67,21 @@ void MtpDraftProvider::begin(const std::vector<int32_t>& prompt) {
     }
     const int64_t vocab_rows = full->shape()[0];
     const int64_t H = full->shape()[1];
-    pending_h_ = std::make_shared<Tensor>(
-        full->slice(0, vocab_rows - 1, vocab_rows));
+    pending_h_ = std::make_shared<Tensor>(full->slice(0, vocab_rows - 1, vocab_rows));
     last_committed_tok_ = prompt.back();
 }
 
 std::vector<int32_t> MtpDraftProvider::draft(int32_t /*last_token*/, int n_draft) {
     std::vector<int32_t> out;
-    if (!valid() || n_draft <= 0) return out;
+    if (!valid() || n_draft <= 0)
+        return out;
 
     sampler_.clear_history();
 
     // Discard any speculative tail from a previous round before extending.
     if (draft_active_) {
-        if (auto* kv = ctx_.engine()->kv_cache()) kv->rollback(committed_len_);
+        if (auto* kv = ctx_.engine()->kv_cache())
+            kv->rollback(committed_len_);
         draft_active_ = false;
     }
 
@@ -89,9 +91,9 @@ std::vector<int32_t> MtpDraftProvider::draft(int32_t /*last_token*/, int n_draft
     chain_h_.reserve(static_cast<size_t>(n_draft));
     for (int i = 0; i < n_draft; ++i) {
         TensorPtr logits;
-        auto h_next = eng_->mtp_step(tok_in, h, committed_len_ + i, /*seq_id=*/0,
-                                     &logits);
-        if (!h_next || !logits) break;
+        auto h_next = eng_->mtp_step(tok_in, h, committed_len_ + i, /*seq_id=*/0, &logits);
+        if (!h_next || !logits)
+            break;
 
         chain_h_.push_back(h_next);
 
@@ -116,7 +118,8 @@ std::vector<int32_t> MtpDraftProvider::draft(int32_t /*last_token*/, int n_draft
 }
 
 void MtpDraftProvider::accept(const std::vector<int32_t>& tokens) {
-    if (!valid() || tokens.empty()) return;
+    if (!valid() || tokens.empty())
+        return;
 
     const int64_t base = committed_len_;
     const int64_t new_len = base + static_cast<int64_t>(tokens.size());
@@ -124,7 +127,8 @@ void MtpDraftProvider::accept(const std::vector<int32_t>& tokens) {
     // Realign BOTH trunk and the MTP slot to the confirmed length. The
     // executor already trimmed the trunk on partial acceptance, so for it this
     // is a no-op; on full acceptance it drops the un-confirmed draft rows.
-    if (auto* kv = ctx_.engine()->kv_cache()) kv->rollback(new_len);
+    if (auto* kv = ctx_.engine()->kv_cache())
+        kv->rollback(new_len);
 
     // ---- 链复用 (替代整段重放) ----
     // 重放步骤 i 的输入是 (tokens[i-1], h_{i-1}, pos=base+i)。对已接受的

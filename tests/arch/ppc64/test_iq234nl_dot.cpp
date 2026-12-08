@@ -12,25 +12,24 @@
  *   qemu-ppc64le ./test_iq234nl_dot_vsx
  */
 
-#include "gemv.h"
 #include "gemm.h"
-#include "quants.h"
-#include "quant_tables.h"
-
+#include "gemv.h"
 #include "iq234nl_common.inc"
+#include "quant_tables.h"
+#include "quants.h"
 
 static int errors = 0;
 
 template <typename Fn>
 static void run_dot(const char* name, Fn fn, const uint8_t* row,
-                    const std::vector<forge::cpu::block_q8_K>& q8, int nb,
-                    float want, int kcase, uint32_t seed) {
+                    const std::vector<forge::cpu::block_q8_K>& q8, int nb, float want, int kcase,
+                    uint32_t seed) {
     float got = fn(row, q8.data(), nb);
     float abs_err = std::fabs(got - want);
     float rel = std::fabs(want) > 1e-30f ? abs_err / std::fabs(want) : abs_err;
     if (rel > 1e-3f) {
-        printf("FAIL %s nb=%d seed=%u got=%.6f want=%.6f abs=%.3e\n",
-               name, nb, seed, got, want, abs_err);
+        printf("FAIL %s nb=%d seed=%u got=%.6f want=%.6f abs=%.3e\n", name, nb, seed, got, want,
+               abs_err);
         ++errors;
     } else {
         printf("ok   %s nb=%d seed=%u got=%.6f want=%.6f\n", name, nb, seed, got, want);
@@ -88,7 +87,10 @@ int main() {
         run_iq2_xs(nb, 0xabcdef01u + nb);
         run_iq4_nl(nb, 0x0badcafeu + nb);
     }
-    if (errors) { printf("FAILED (%d)\n", errors); return 1; }
+    if (errors) {
+        printf("FAILED (%d)\n", errors);
+        return 1;
+    }
     printf("ALL PASSED\n");
     return 0;
 }

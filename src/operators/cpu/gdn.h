@@ -47,18 +47,17 @@ void apply_rope_interleaved(float* vec, int dim, int64_t pos, float theta);
 // : 1). See ggml/src/ggml-cpu/ops.cpp rope_yarn().
 struct MlaRopeYarn {
     bool enabled = false;
-    float freq_scale = 1.0f;     // 1 / rope.scaling.factor
-    float ext_factor = 0.0f;     // 0 disables the extrapolation ramp
-    float attn_factor = 1.0f;    // cparams.yarn_attn_factor (pre-adjustment)
+    float freq_scale = 1.0f;   // 1 / rope.scaling.factor
+    float ext_factor = 0.0f;   // 0 disables the extrapolation ramp
+    float attn_factor = 1.0f;  // cparams.yarn_attn_factor (pre-adjustment)
     float beta_fast = 32.0f;
     float beta_slow = 1.0f;
-    int n_ctx_orig = 0;          // rope.scaling.original_context_length
+    int n_ctx_orig = 0;  // rope.scaling.original_context_length
 };
 
 // In-place YaRN-interleaved RoPE. Falls back to apply_rope_interleaved when
 // `y.enabled == false`. `theta` is the rope frequency base.
-void apply_rope_yarn(float* vec, int dim, int64_t pos, float theta,
-                     const MlaRopeYarn& y);
+void apply_rope_yarn(float* vec, int dim, int64_t pos, float theta, const MlaRopeYarn& y);
 
 // In-place elementwise sigmoid. `forge::ops::sigmoid` is declared in
 // operator_activation.h but has no CPU implementation, so keep this local.
@@ -69,9 +68,8 @@ void sigmoid_inplace(const TensorPtr& x);
 //   decay = gate_lower_bound * sigmoid(ssm_a[h] * f)      per (head, dim)
 // `logits` is the [seq_len, d_inner] matmul result and is overwritten by `decay`.
 // ssm_dt is a [d_inner] bias, ssm_a a [num_heads] per-head scalar.
-void build_decay_gate(const TensorPtr& logits, const TensorPtr& ssm_dt_bias,
-                      const TensorPtr& ssm_a, int seq_len, int num_heads, int head_dim,
-                      float gate_lower_bound);
+void build_decay_gate(const TensorPtr& logits, const TensorPtr& ssm_dt_bias, const TensorPtr& ssm_a,
+                      int seq_len, int num_heads, int head_dim, float gate_lower_bound);
 
 // Per-head KDA recurrence == llama.cpp's fused gated delta net.
 //
@@ -90,15 +88,15 @@ void build_decay_gate(const TensorPtr& logits, const TensorPtr& ssm_dt_bias,
 //   out[j]   = (sum_i S[i][j]*q[i]) / sqrt(head_dim)
 // Returns [seq_len, d_inner].
 TensorPtr gdn_recurrence(const TensorPtr& q, const TensorPtr& k, const TensorPtr& v,
-                         const TensorPtr& decay, const TensorPtr& beta, float* state,
-                         int seq_len, int num_heads, int head_dim, float eps);
+                         const TensorPtr& decay, const TensorPtr& beta, float* state, int seq_len,
+                         int num_heads, int head_dim, float eps);
 
 // Per-head RMSNorm followed by the sigmoid output gate:
 //   out = rms_norm(core_out, ssm_norm, eps) * sigmoid(out_gate_logits)
 // Both tensors are [seq_len, d_inner]; ssm_norm is [head_dim] (shared per head).
 TensorPtr gdn_output_gate(const TensorPtr& core_out, const TensorPtr& out_gate_logits,
-                          const TensorPtr& ssm_norm, int seq_len, int num_heads,
-                          int head_dim, float eps);
+                          const TensorPtr& ssm_norm, int seq_len, int num_heads, int head_dim,
+                          float eps);
 
 // Absorbed MLA attention (bailingmoe3). The caller precomputes the two history
 // quantities that are fixed once a position is stored, so this op does no RoPE
@@ -115,15 +113,12 @@ TensorPtr gdn_output_gate(const TensorPtr& core_out, const TensorPtr& out_gate_l
 // `kb` is the (dequantized) FP32 attn_k_b [n_head*kv_lora, qk_nope_dim];
 // `v_all` [total, n_head*v_dim] (precomputed); `gate` is [seq, n_head] with the
 // sigmoid already applied. Returns [seq, n_head*v_dim].
-TensorPtr bailingmoe3_mla_attention(const TensorPtr& q_flat,
-                                    const TensorPtr& c_nope_norm,
-                                    const TensorPtr& k_pe_rot,
-                                    const TensorPtr& kb, const TensorPtr& v_all,
-                                    const TensorPtr& gate, int start_pos,
-                                    int seq_len, int total, int n_head,
-                                    int kv_lora, int qk_nope_dim, int rope_dim,
-                                    int v_dim, float theta, float scale,
-                                    const MlaRopeYarn* yarn = nullptr);
+TensorPtr bailingmoe3_mla_attention(const TensorPtr& q_flat, const TensorPtr& c_nope_norm,
+                                    const TensorPtr& k_pe_rot, const TensorPtr& kb,
+                                    const TensorPtr& v_all, const TensorPtr& gate, int start_pos,
+                                    int seq_len, int total, int n_head, int kv_lora,
+                                    int qk_nope_dim, int rope_dim, int v_dim, float theta,
+                                    float scale, const MlaRopeYarn* yarn = nullptr);
 
 }  // namespace ops
 }  // namespace forge

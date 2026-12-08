@@ -17,16 +17,14 @@ namespace cuda {
 //                             + base[8+src+4*dst], -30, 30)  -> sinkhorn
 // and fold the stream mixture x_in[t,d] = sum_i x4[t,ih*H+d] * pre[t,ih].
 // One block per token.
-void xing4_hc_pre_launch(const TensorPtr& mixes, const TensorPtr& x4,
-                         const TensorPtr& scale, const TensorPtr& base,
-                         TensorPtr& x_in, TensorPtr& post, TensorPtr& comb,
+void xing4_hc_pre_launch(const TensorPtr& mixes, const TensorPtr& x4, const TensorPtr& scale,
+                         const TensorPtr& base, TensorPtr& x_in, TensorPtr& post, TensorPtr& comb,
                          int nt, int hidden, float eps, int iters);
 
 // hc_post: out4[t, dst*H+d] = x[t,d] * post[t,dst]
 //          + sum_src res4[t, src*H+d] * comb[t, src*4+dst]
-void xing4_hc_post_launch(const TensorPtr& x, const TensorPtr& res4,
-                          const TensorPtr& post, const TensorPtr& comb,
-                          TensorPtr& out4, int nt, int hidden);
+void xing4_hc_post_launch(const TensorPtr& x, const TensorPtr& res4, const TensorPtr& post,
+                          const TensorPtr& comb, TensorPtr& out4, int nt, int hidden);
 
 // Average the 4 residual streams: out[t,d] = mean_ih x4[t, ih*H+d].
 void xing4_hc_mean_launch(const TensorPtr& x4, TensorPtr& out, int nt, int hidden);

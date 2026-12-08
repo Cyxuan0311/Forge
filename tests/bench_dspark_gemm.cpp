@@ -56,8 +56,8 @@
 #include "forge/types.h"
 
 #ifdef USE_CUDA
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#    include <cuda_fp16.h>
+#    include <cuda_runtime.h>
 
 using forge::DataType;
 using forge::DeviceType;
@@ -73,8 +73,8 @@ constexpr int kKvHeads = 2;
 constexpr int kHeadDim = 128;
 constexpr int kLayers = 5;
 constexpr int kVocab = 130560;
-constexpr int kQDim = kHeads * kHeadDim;        // 2048
-constexpr int kKvDim = kKvHeads * kHeadDim;     // 256
+constexpr int kQDim = kHeads * kHeadDim;     // 2048
+constexpr int kKvDim = kKvHeads * kHeadDim;  // 256
 
 struct Shape {
     const char* name;
@@ -86,10 +86,10 @@ struct Shape {
 // Exactly the matmuls a DFlashEngine::forward_layer + the borrowed target
 // lm_head issue for one drafter forward.
 const Shape kShapes[] = {
-    {"qkv.wq  ", kHidden, kQDim, 1},   {"qkv.wk  ", kHidden, kKvDim, 1},
-    {"qkv.wv  ", kHidden, kKvDim, 1},   {"attn.wo ", kHidden, kQDim, 1},
-    {"ffn.w1  ", kHidden, kInter, 1},   {"ffn.w3  ", kHidden, kInter, 1},
-    {"ffn.w2  ", kInter, kQDim, 1},     {"lm_head ", kHidden, kVocab, 0},
+    {"qkv.wq  ", kHidden, kQDim, 1},  {"qkv.wk  ", kHidden, kKvDim, 1},
+    {"qkv.wv  ", kHidden, kKvDim, 1}, {"attn.wo ", kHidden, kQDim, 1},
+    {"ffn.w1  ", kHidden, kInter, 1}, {"ffn.w3  ", kHidden, kInter, 1},
+    {"ffn.w2  ", kInter, kQDim, 1},   {"lm_head ", kHidden, kVocab, 0},
 };
 
 const int kMs[] = {1, 2, 5, 8};
@@ -225,8 +225,8 @@ int main(int argc, char** argv) {
             TensorPtr out32;
             Timing t32 = time_it(iters, [&] { out32 = forge::ops::matmul_transB(t_a2d, w32_2d); });
 
-            TensorPtr out16 = std::make_shared<Tensor>(
-                DataType::FP32, std::vector<int64_t>{M, N}, DeviceType::CUDA);
+            TensorPtr out16 = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{M, N},
+                                                       DeviceType::CUDA);
             Timing t16 = time_it(iters, [&] {
                 forge::cuda::launch_cublas_gemm_fp16_fp32(
                     static_cast<const float*>(t_a2d->data()), w16_2d->data(),
@@ -245,11 +245,13 @@ int main(int argc, char** argv) {
 
             const double gb = (double)wn * sizeof(float) / 1e9;
             const double gb16 = (double)wn * sizeof(__half) / 1e9;
-            printf("%-9s %5d %5d | %6.3f %6.3f %6.3f      | %6.3f %6.3f %6.3f      | %6.2fx  %7.1f  %7.1f"
-                   "  rms_rel=%.2e%s\n",
-                   sh.name, K, N, t32.best_ms, t32.med_ms, t32.max_ms, t16.best_ms, t16.med_ms,
-                   t16.max_ms, t32.best_ms / std::max(1e-9, t16.best_ms), gb / (t32.best_ms / 1e3),
-                   gb16 / (t16.best_ms / 1e3), rel, rel > 0.05 ? "  <-- DISAGREE" : "  ok");
+            printf(
+                "%-9s %5d %5d | %6.3f %6.3f %6.3f      | %6.3f %6.3f %6.3f      | %6.2fx  %7.1f  "
+                "%7.1f"
+                "  rms_rel=%.2e%s\n",
+                sh.name, K, N, t32.best_ms, t32.med_ms, t32.max_ms, t16.best_ms, t16.med_ms,
+                t16.max_ms, t32.best_ms / std::max(1e-9, t16.best_ms), gb / (t32.best_ms / 1e3),
+                gb16 / (t16.best_ms / 1e3), rel, rel > 0.05 ? "  <-- DISAGREE" : "  ok");
 
             // Rollup uses M = 5 (the configured n_spec) only, and only the
             // first per-layer shape set plus the once-per-forward lm_head.
@@ -267,9 +269,10 @@ int main(int argc, char** argv) {
     printf("  fp32 (today)          : %8.2f ms\n", rollup_fp32);
     printf("  fp16/bf16 (2-byte +TC): %8.2f ms\n", rollup_fp16);
     printf("  ratio                 : %8.2fx\n", rollup_fp32 / std::max(1e-9, rollup_fp16));
-    printf("\nCompare against the ~170 ms an in-situ sync attributed to one drafter\n"
-           "forward. If the fp32 rollup is far below that, the GEMMs are not the\n"
-           "bottleneck and the in-situ number was measuring queue drain.\n");
+    printf(
+        "\nCompare against the ~170 ms an in-situ sync attributed to one drafter\n"
+        "forward. If the fp32 rollup is far below that, the GEMMs are not the\n"
+        "bottleneck and the in-situ number was measuring queue drain.\n");
     return 0;
 }
 

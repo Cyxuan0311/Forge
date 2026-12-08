@@ -14,7 +14,7 @@
 #include "forge/perf_profiler.h"
 
 #ifdef USE_CUDA
-#include <cuda_runtime.h>
+#    include <cuda_runtime.h>
 #endif
 
 namespace forge {
@@ -49,8 +49,7 @@ void Qwen35Engine::reset() {
     // memory_->reset() 会在 context 层调用, 这里不需要重复。
 }
 
-TensorPtr Qwen35Engine::forward_layer(const TensorPtr& hidden,
-                                      const LayerExecutionContext& lctx) {
+TensorPtr Qwen35Engine::forward_layer(const TensorPtr& hidden, const LayerExecutionContext& lctx) {
     const auto& cfg = lctx.config;
     const auto& lw = lctx.weights;
 
@@ -110,8 +109,8 @@ TensorPtr Qwen35Engine::forward_layer(const TensorPtr& hidden,
             double sum = 0.0;
             for (size_t i = 0; i < n; ++i)
                 sum += p[i];
-            fprintf(stderr, "[layer] %d n=%zu sum=%.6f first=%.6f %.6f %.6f %.6f\n",
-                    lctx.layer_idx, n, sum, p[0], p[1], p[2], p[3]);
+            fprintf(stderr, "[layer] %d n=%zu sum=%.6f first=%.6f %.6f %.6f %.6f\n", lctx.layer_idx,
+                    n, sum, p[0], p[1], p[2], p[3]);
         }
     }
     return out;
@@ -138,8 +137,8 @@ TensorPtr Qwen35Engine::apply_ffn(const TensorPtr& hidden_after_attn,
     TensorPtr ffn_out;
     {
         PERF_SCOPE("layer/ffn");
-        ffn_out = FfnExecutor::apply(ffn_input, hidden_after_attn, cfg, lw, seq_len,
-                                     lctx.device.type);
+        ffn_out =
+            FfnExecutor::apply(ffn_input, hidden_after_attn, cfg, lw, seq_len, lctx.device.type);
     }
     if (FfnExecutor::residual_fused(cfg, lw, seq_len, lctx.device.type)) {
         return ffn_out;
@@ -164,8 +163,9 @@ bool Qwen35Engine::init_mtp() {
     mtp_enorm_ = ws("mtp.enorm");
     mtp_hnorm_ = ws("mtp.hnorm");
     if (!mtp_eh_proj_ || !mtp_enorm_ || !mtp_hnorm_) {
-        LOG_WARN("qwen35: nextn_predict_layers>0 but MTP glue tensors missing; "
-                 "MTP drafting disabled");
+        LOG_WARN(
+            "qwen35: nextn_predict_layers>0 but MTP glue tensors missing; "
+            "MTP drafting disabled");
         return false;
     }
     // Optional explicit copies fall back to the shared trunk weights at use.
@@ -176,8 +176,7 @@ bool Qwen35Engine::init_mtp() {
     // "layers.{trunk}.*" written by Model::load.
     const int layer_idx = cfg.num_layers;  // first trailing block
     if (!ws("layers." + std::to_string(layer_idx) + ".attn_q")) {
-        LOG_WARN("qwen35: MTP decoder layer weights missing for blk." +
-                 std::to_string(layer_idx));
+        LOG_WARN("qwen35: MTP decoder layer weights missing for blk." + std::to_string(layer_idx));
         return false;
     }
     LayerWeightInitContext wctx{model_.weights(), cfg, layer_idx, mtp_lw_};
@@ -189,8 +188,8 @@ bool Qwen35Engine::init_mtp() {
     return true;
 }
 
-TensorPtr Qwen35Engine::mtp_step(int32_t token, const TensorPtr& h_prev, int64_t pos,
-                                 int seq_id, TensorPtr* logits_out) {
+TensorPtr Qwen35Engine::mtp_step(int32_t token, const TensorPtr& h_prev, int64_t pos, int seq_id,
+                                 TensorPtr* logits_out) {
     if (!mtp_valid_) {
         return nullptr;
     }
@@ -198,8 +197,7 @@ TensorPtr Qwen35Engine::mtp_step(int32_t token, const TensorPtr& h_prev, int64_t
     const DeviceType dev = h_prev->device();
 
     // token -> embedding ([1, H])
-    auto ids = std::make_shared<Tensor>(DataType::INT32, std::vector<int64_t>{1},
-                                        DeviceType::CPU);
+    auto ids = std::make_shared<Tensor>(DataType::INT32, std::vector<int64_t>{1}, DeviceType::CPU);
     *static_cast<int32_t*>(ids->data()) = token;
     auto emb_w = model_.weights().get("token_embedding");
     // ops::embedding 的 CPU/CUDA 分支都假定 weight 与 indices 同设备:
@@ -210,7 +208,8 @@ TensorPtr Qwen35Engine::mtp_step(int32_t token, const TensorPtr& h_prev, int64_t
         ids->to_device(emb_w->device());
     }
     auto h = ops::embedding(emb_w, ids);
-    if (!h) return nullptr;
+    if (!h)
+        return nullptr;
     if (h->device() != dev) {
         h->to_device(dev);
     }
@@ -218,7 +217,8 @@ TensorPtr Qwen35Engine::mtp_step(int32_t token, const TensorPtr& h_prev, int64_t
     // x = eh_proj([enorm(embed), hnorm(h_prev)])   [1, 2H] -> [1, H]
     auto e = ops::rms_norm(h, mtp_enorm_, cfg.rms_norm_eps);
     auto hn_in = h_prev;
-    if (hn_in->device() != dev) hn_in->to_device(dev);
+    if (hn_in->device() != dev)
+        hn_in->to_device(dev);
     auto hn = ops::rms_norm(hn_in, mtp_hnorm_, cfg.rms_norm_eps);
 
     const int64_t H = h->shape()[1];
@@ -238,32 +238,38 @@ TensorPtr Qwen35Engine::mtp_step(int32_t token, const TensorPtr& h_prev, int64_t
 #endif
 
     auto x = ops::matmul_transB(cat, mtp_eh_proj_);
-    if (!x) return nullptr;
-    if (x->device() != dev) x->to_device(dev);
+    if (!x)
+        return nullptr;
+    if (x->device() != dev)
+        x->to_device(dev);
 
     // Decoder layer with its own KV slot.
     ForwardRequest req = ForwardRequest::from_hidden(/*n_tokens=*/1, pos, seq_id);
     LayerExecutionContext lctx{cfg, mtp_lw_, req, mtp_kv_layer_, DeviceTarget(dev)};
     auto cur = forward_layer(x, lctx);
-    if (!cur) return nullptr;
+    if (!cur)
+        return nullptr;
 
     // Head norm + LM head.
-    auto norm_w = mtp_shared_head_norm_ ? mtp_shared_head_norm_
-                                        : model_.weights().get("output_norm");
+    auto norm_w =
+        mtp_shared_head_norm_ ? mtp_shared_head_norm_ : model_.weights().get("output_norm");
     auto h_next = ops::rms_norm(cur, norm_w, cfg.rms_norm_eps);
 
-    auto lm_head = mtp_shared_head_head_ ? mtp_shared_head_head_
-                                         : model_.weights().get("output_weight");
+    auto lm_head =
+        mtp_shared_head_head_ ? mtp_shared_head_head_ : model_.weights().get("output_weight");
     if (lm_head && lm_head->device() != h_next->device()) {
         h_next->to_device(lm_head->device());
     }
     auto logits = ops::matmul_transB(h_next, lm_head);
 
     // Keep h_next on the caller's device for chaining.
-    if (logits && logits->device() != dev) logits->to_device(dev);
-    if (h_next->device() != dev) h_next->to_device(dev);
+    if (logits && logits->device() != dev)
+        logits->to_device(dev);
+    if (h_next->device() != dev)
+        h_next->to_device(dev);
 
-    if (logits_out) *logits_out = logits;
+    if (logits_out)
+        *logits_out = logits;
     return h_next;
 }
 

@@ -130,8 +130,8 @@ static void run_config_parse_test() {
     const bool want_legacy = (cfg.num_layers == 6);
     const int want_swa = want_legacy ? 4096 : 2048;
     CHECK(cfg.n_swa == want_swa, "config parse: n_swa matches the drafter fixture");
-    std::vector<int> want = want_legacy ? std::vector<int>{1, 1, 1, 1, 1, 0}
-                                        : std::vector<int>{1, 1, 1, 1, 1};
+    std::vector<int> want =
+        want_legacy ? std::vector<int>{1, 1, 1, 1, 1, 0} : std::vector<int>{1, 1, 1, 1, 1};
     CHECK(cfg.swa_layers == want, "config parse: swa_layers matches the drafter fixture");
     CHECK(static_cast<int>(cfg.swa_layers.size()) == cfg.num_layers,
           "config parse: swa_layers covers every draft layer");
@@ -233,8 +233,7 @@ static void run_kvcache_swa_test() {
             return t;
         };
         auto block = [&](float base, int rows) {
-            auto t = std::make_shared<Tensor>(DataType::FP32,
-                                              std::vector<int64_t>{rows, kKVdim},
+            auto t = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{rows, kKVdim},
                                               DeviceType::CPU);
             float* d = static_cast<float*>(t->data());
             for (int r = 0; r < rows; ++r)
@@ -371,9 +370,8 @@ static void run_p0_handoff_equivalence_test(Model& target, Model& draft,
         if (rmem)
             rmem->reset_seq(0);
         tfe->set_capture_layer_hiddens(true);
-        auto ids = std::make_shared<Tensor>(DataType::INT32,
-                                            std::vector<int64_t>{1, (int64_t)delta.size()},
-                                            DeviceType::CPU);
+        auto ids = std::make_shared<Tensor>(
+            DataType::INT32, std::vector<int64_t>{1, (int64_t)delta.size()}, DeviceType::CPU);
         std::memcpy(ids->data(), delta.data(), delta.size() * sizeof(int32_t));
         tfe->forward_request(ForwardRequest::from_ids(ids, delta_start));
     }
@@ -503,8 +501,10 @@ static void run_p0_handoff_equivalence_test(Model& target, Model& draft,
             for (int64_t r = 0; r < la->shape()[0]; ++r) {
                 int32_t ba = 0, bb = 0;
                 for (int64_t v = 1; v < vocab; ++v) {
-                    if (pa[r * vocab + v] > pa[r * vocab + ba]) ba = (int32_t)v;
-                    if (pb[r * vocab + v] > pb[r * vocab + bb]) bb = (int32_t)v;
+                    if (pa[r * vocab + v] > pa[r * vocab + ba])
+                        ba = (int32_t)v;
+                    if (pb[r * vocab + v] > pb[r * vocab + bb])
+                        bb = (int32_t)v;
                 }
                 if (ba == bb)
                     ++same;
@@ -531,7 +531,7 @@ static void run_dspark_sample_test() {
 
     // No markov head -> independent greedy argmax per row.
     auto greedy = dspark_sequential_sample(rows, vocab, {}, 0, nullptr, 0, nullptr, nullptr, 2, 3,
-                                          0, nullptr, nullptr, 0.0f);
+                                           0, nullptr, nullptr, 0.0f);
     CHECK((greedy == std::vector<int32_t>{0, 0, 0}), "dspark: no markov -> greedy per row");
 
     // Markov: embed[prev]=prev, bias[v]=v  =>  bias[v]=v*prev added to scores.
@@ -543,7 +543,7 @@ static void run_dspark_sample_test() {
     for (int v = 0; v < vocab; ++v)
         bias[v] = float(v);
     auto dsp = dspark_sequential_sample(rows, vocab, {}, 0, embed.data(), d, bias.data(), nullptr,
-                                       2, 3, 0, nullptr, nullptr, 0.0f);
+                                        2, 3, 0, nullptr, nullptr, 0.0f);
     CHECK((dsp == std::vector<int32_t>{5, 5, 5}), "dspark: markov shifts greedy argmax");
 
     // Reduced draft vocab (draft_vocab=3) + mapping back to target vocab.
@@ -561,9 +561,9 @@ static void run_dspark_sample_test() {
     // anchor=2 (target): j0 prev=2 -> bias [0,2,4] -> scores [1,4,5] argmax draft2 -> map 0
     //                     j1 prev=0 -> bias [0,0,0] -> scores [1,2,1] argmax draft1 -> map 5
     //                     j2 prev=5 -> bias [0,5,10] -> scores [1,7,11] argmax draft2 -> map 0
-    auto reduced = dspark_sequential_sample(drows, draft_vocab, {}, 0, embed.data(), d,
-                                            dbias.data(), idmap.data(), 2, 3, 0, nullptr,
-                                            nullptr, 0.0f);
+    auto reduced =
+        dspark_sequential_sample(drows, draft_vocab, {}, 0, embed.data(), d, dbias.data(),
+                                 idmap.data(), 2, 3, 0, nullptr, nullptr, 0.0f);
     CHECK((reduced == std::vector<int32_t>{0, 5, 0}), "dspark: reduced vocab + sequential markov");
 
     // Reduced vocab WITHOUT markov -> independent greedy -> draft 1 -> map 5.
@@ -616,8 +616,8 @@ static void run_dspark_conf_test() {
     // h=1 hidden dim so the confidence head is just conf_weight[0] * h + bias.
     const int h = 1;
     std::vector<float> hrow(n * h);
-    std::vector<float> cw(h);   // conf_weight[0] = 1
-    std::vector<float> cb(1);   // conf_bias[0] = 0
+    std::vector<float> cw(h);  // conf_weight[0] = 1
+    std::vector<float> cb(1);  // conf_bias[0] = 0
     cw[0] = 1.0f;
     cb[0] = 0.0f;
     std::vector<const float*> hrows(n);
@@ -633,11 +633,11 @@ static void run_dspark_conf_test() {
 
     // Every position at exactly 0.5 confidence: threshold 0.5 keeps all (>= is the
     // comparison), threshold 0.6 keeps none.
-    auto keep_all = dspark_sequential_sample(rows, vocab, hrows, h, nullptr, 0, nullptr, nullptr,
-                                             2, n, 0, cw.data(), cb.data(), 0.5f);
+    auto keep_all = dspark_sequential_sample(rows, vocab, hrows, h, nullptr, 0, nullptr, nullptr, 2,
+                                             n, 0, cw.data(), cb.data(), 0.5f);
     CHECK((static_cast<int>(keep_all.size()) == n), "dspark conf: threshold == conf keeps all");
-    auto keep_none = dspark_sequential_sample(rows, vocab, hrows, h, nullptr, 0, nullptr,
-                                              nullptr, 2, n, 0, cw.data(), cb.data(), 0.6f);
+    auto keep_none = dspark_sequential_sample(rows, vocab, hrows, h, nullptr, 0, nullptr, nullptr,
+                                              2, n, 0, cw.data(), cb.data(), 0.6f);
     CHECK(keep_none.empty(), "dspark conf: drop at position 0 yields no tokens");
 
     // Descending confidence: +4, +2, -2, -4 -> sigmoid ~0.982/0.881/0.119/0.018.
@@ -942,8 +942,8 @@ static void run_dflash2_unit_test() {
         const auto* p = static_cast<const uint16_t*>(out16->data());
         for (int r = 0; r < 3 && fp16_ok; ++r)
             for (int c = 0; c < 4 && fp16_ok; ++c)
-                if (std::fabs(fp16_detail::float_from_bits(fp16_detail::half_to_float_bits(
-                        p[r * 4 + c])) -
+                if (std::fabs(fp16_detail::float_from_bits(
+                                  fp16_detail::half_to_float_bits(p[r * 4 + c])) -
                               want[r][c]) > 1e-2f)
                     fp16_ok = false;
     }
@@ -963,8 +963,7 @@ static void run_dflash2_unit_test() {
     // pos1: pred=anchor 0 -> cond = prev[0]*{0,1} = {0,0} -> scores = unary {9,8}.
     // pos2: cands {3,4}; preds {2,1} -> cond = {0,1} for both ->
     //   score[p][s] = <next[cand_s], {0,1}> + unary[s] = {6,3} per pred.
-    auto lattice =
-        build_dflash2_selector(logits, t_embd, cfg2, sel_prev, sel_next, sel_hidden, 0);
+    auto lattice = build_dflash2_selector(logits, t_embd, cfg2, sel_prev, sel_next, sel_hidden, 0);
     CHECK(lattice && lattice->shape()[0] == 3 && lattice->shape()[1] == 6,
           "dflash2 selector: lattice shape [n_tokens, top_k + top_k^2]");
     CHECK(rows_match(lattice, {{0, 0, 0, 0, 0, 0}, {2, 1, 9, 8, 0, 0}, {3, 4, 6, 3, 6, 3}}),

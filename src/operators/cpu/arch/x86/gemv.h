@@ -1,6 +1,4 @@
 #pragma once
-#include "cpu/common/thread_pool.h"
-
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -8,9 +6,10 @@
 #include <vector>
 
 #include "../../common/quant_helpers.h"
+#include "cpu/common/thread_pool.h"
+#include "forge/host_mem_pool.h"
 #include "scales.h"
 #include "vec.h"
-#include "forge/host_mem_pool.h"
 #ifdef USE_AVX2
 #    include <immintrin.h>
 #endif
@@ -54,20 +53,20 @@ static void gemv_q4_0_transB_avx2(const float* a, const uint8_t* w, float* out, 
     const __m128i lo_mask = _mm_set1_epi8(0x0F);
     const __m128i eight = _mm_set1_epi8(8);
 
-#    define Q4_0_PROCESS_BLOCK(a_row, w_row, bi, acc)                                       \
-        do {                                                                                \
-            const uint8_t* _blk = (w_row) + (size_t)(bi)*18;                                \
-            uint16_t _sb;                                                                   \
-            memcpy(&_sb, _blk, 2);                                                          \
-            __m256 _sc = fp16_to_fp32_broadcast_avx2(_sb);                                  \
-            __m256 _pa = q4_0_block_partial_avx2(a_row, (bi)*32, _blk + 2, lo_mask, eight); \
-            acc = _mm256_fmadd_ps(_sc, _pa, acc);                                           \
+#    define Q4_0_PROCESS_BLOCK(a_row, w_row, bi, acc)                                         \
+        do {                                                                                  \
+            const uint8_t* _blk = (w_row) + (size_t)(bi) * 18;                                \
+            uint16_t _sb;                                                                     \
+            memcpy(&_sb, _blk, 2);                                                            \
+            __m256 _sc = fp16_to_fp32_broadcast_avx2(_sb);                                    \
+            __m256 _pa = q4_0_block_partial_avx2(a_row, (bi) * 32, _blk + 2, lo_mask, eight); \
+            acc = _mm256_fmadd_ps(_sc, _pa, acc);                                             \
         } while (0)
 
-#    define Q4_0_PREFETCH_BLOCK(w_row, bi)                    \
-        do {                                                  \
-            const uint8_t* _pblk = (w_row) + (size_t)(bi)*18; \
-            _mm_prefetch((const char*)_pblk, _MM_HINT_T0);    \
+#    define Q4_0_PREFETCH_BLOCK(w_row, bi)                      \
+        do {                                                    \
+            const uint8_t* _pblk = (w_row) + (size_t)(bi) * 18; \
+            _mm_prefetch((const char*)_pblk, _MM_HINT_T0);      \
         } while (0)
 
     if (M > 1) {
@@ -129,121 +128,121 @@ static void gemv_q4_0_transB_avx2(const float* a, const uint8_t* w, float* out, 
             for (int m = 0; m < M; ++m) {
                 out[m * N + n] = dot_product_avx2(a + m * K, dq, K);
             }
-            });
+        });
     } else if (M == 1) {
         constexpr int NR = 4;
         const float* a_row = a;
 
         cpu::parallel_for_chunks(N, NR, [&](int n0, int n1) {
             for (int n = n0; n < n1; n += NR) {
-            int rows = (n + NR <= N) ? NR : (N - n);
+                int rows = (n + NR <= N) ? NR : (N - n);
 
-            __m256 acc0_a = _mm256_setzero_ps(), acc0_b = _mm256_setzero_ps();
-            __m256 acc1_a = _mm256_setzero_ps(), acc1_b = _mm256_setzero_ps();
-            __m256 acc2_a = _mm256_setzero_ps(), acc2_b = _mm256_setzero_ps();
-            __m256 acc3_a = _mm256_setzero_ps(), acc3_b = _mm256_setzero_ps();
+                __m256 acc0_a = _mm256_setzero_ps(), acc0_b = _mm256_setzero_ps();
+                __m256 acc1_a = _mm256_setzero_ps(), acc1_b = _mm256_setzero_ps();
+                __m256 acc2_a = _mm256_setzero_ps(), acc2_b = _mm256_setzero_ps();
+                __m256 acc3_a = _mm256_setzero_ps(), acc3_b = _mm256_setzero_ps();
 
-            const uint8_t* w_row0 = w + (size_t)(n + 0) * blocks_per_row * BLOCK_BYTES;
-            const uint8_t* w_row1 =
-                (rows > 1) ? w + (size_t)(n + 1) * blocks_per_row * BLOCK_BYTES : nullptr;
-            const uint8_t* w_row2 =
-                (rows > 2) ? w + (size_t)(n + 2) * blocks_per_row * BLOCK_BYTES : nullptr;
-            const uint8_t* w_row3 =
-                (rows > 3) ? w + (size_t)(n + 3) * blocks_per_row * BLOCK_BYTES : nullptr;
+                const uint8_t* w_row0 = w + (size_t)(n + 0) * blocks_per_row * BLOCK_BYTES;
+                const uint8_t* w_row1 =
+                    (rows > 1) ? w + (size_t)(n + 1) * blocks_per_row * BLOCK_BYTES : nullptr;
+                const uint8_t* w_row2 =
+                    (rows > 2) ? w + (size_t)(n + 2) * blocks_per_row * BLOCK_BYTES : nullptr;
+                const uint8_t* w_row3 =
+                    (rows > 3) ? w + (size_t)(n + 3) * blocks_per_row * BLOCK_BYTES : nullptr;
 
-            Q4_0_PREFETCH_BLOCK(w_row0, 0);
-            if (rows > 1)
-                Q4_0_PREFETCH_BLOCK(w_row1, 0);
-            if (rows > 2)
-                Q4_0_PREFETCH_BLOCK(w_row2, 0);
-            if (rows > 3)
-                Q4_0_PREFETCH_BLOCK(w_row3, 0);
-
-            int bi = 0;
-            for (; bi + 1 < full_blocks; bi += 2) {
-                Q4_0_PROCESS_BLOCK(a_row, w_row0, bi, acc0_a);
+                Q4_0_PREFETCH_BLOCK(w_row0, 0);
                 if (rows > 1)
-                    Q4_0_PROCESS_BLOCK(a_row, w_row1, bi, acc1_a);
+                    Q4_0_PREFETCH_BLOCK(w_row1, 0);
                 if (rows > 2)
-                    Q4_0_PROCESS_BLOCK(a_row, w_row2, bi, acc2_a);
+                    Q4_0_PREFETCH_BLOCK(w_row2, 0);
                 if (rows > 3)
-                    Q4_0_PROCESS_BLOCK(a_row, w_row3, bi, acc3_a);
+                    Q4_0_PREFETCH_BLOCK(w_row3, 0);
 
-                if (bi + 2 < full_blocks) {
-                    Q4_0_PREFETCH_BLOCK(w_row0, bi + 2);
+                int bi = 0;
+                for (; bi + 1 < full_blocks; bi += 2) {
+                    Q4_0_PROCESS_BLOCK(a_row, w_row0, bi, acc0_a);
                     if (rows > 1)
-                        Q4_0_PREFETCH_BLOCK(w_row1, bi + 2);
+                        Q4_0_PROCESS_BLOCK(a_row, w_row1, bi, acc1_a);
                     if (rows > 2)
-                        Q4_0_PREFETCH_BLOCK(w_row2, bi + 2);
+                        Q4_0_PROCESS_BLOCK(a_row, w_row2, bi, acc2_a);
                     if (rows > 3)
-                        Q4_0_PREFETCH_BLOCK(w_row3, bi + 2);
+                        Q4_0_PROCESS_BLOCK(a_row, w_row3, bi, acc3_a);
+
+                    if (bi + 2 < full_blocks) {
+                        Q4_0_PREFETCH_BLOCK(w_row0, bi + 2);
+                        if (rows > 1)
+                            Q4_0_PREFETCH_BLOCK(w_row1, bi + 2);
+                        if (rows > 2)
+                            Q4_0_PREFETCH_BLOCK(w_row2, bi + 2);
+                        if (rows > 3)
+                            Q4_0_PREFETCH_BLOCK(w_row3, bi + 2);
+                    }
+
+                    Q4_0_PROCESS_BLOCK(a_row, w_row0, bi + 1, acc0_b);
+                    if (rows > 1)
+                        Q4_0_PROCESS_BLOCK(a_row, w_row1, bi + 1, acc1_b);
+                    if (rows > 2)
+                        Q4_0_PROCESS_BLOCK(a_row, w_row2, bi + 1, acc2_b);
+                    if (rows > 3)
+                        Q4_0_PROCESS_BLOCK(a_row, w_row3, bi + 1, acc3_b);
                 }
 
-                Q4_0_PROCESS_BLOCK(a_row, w_row0, bi + 1, acc0_b);
-                if (rows > 1)
-                    Q4_0_PROCESS_BLOCK(a_row, w_row1, bi + 1, acc1_b);
-                if (rows > 2)
-                    Q4_0_PROCESS_BLOCK(a_row, w_row2, bi + 1, acc2_b);
-                if (rows > 3)
-                    Q4_0_PROCESS_BLOCK(a_row, w_row3, bi + 1, acc3_b);
-            }
-
-            if (bi < full_blocks) {
-                Q4_0_PROCESS_BLOCK(a_row, w_row0, bi, acc0_a);
-                if (rows > 1)
-                    Q4_0_PROCESS_BLOCK(a_row, w_row1, bi, acc1_a);
-                if (rows > 2)
-                    Q4_0_PROCESS_BLOCK(a_row, w_row2, bi, acc2_a);
-                if (rows > 3)
-                    Q4_0_PROCESS_BLOCK(a_row, w_row3, bi, acc3_a);
-                ++bi;
-            }
-
-            __m256 acc0 = _mm256_add_ps(acc0_a, acc0_b);
-            __m256 acc1 = _mm256_add_ps(acc1_a, acc1_b);
-            __m256 acc2 = _mm256_add_ps(acc2_a, acc2_b);
-            __m256 acc3 = _mm256_add_ps(acc3_a, acc3_b);
-
-            if (full_blocks < blocks_per_row) {
-                int base = full_blocks * BLOCK_SIZE;
-                int remaining = K - base;
-                if (remaining > 0) {
-                    auto process_partial = [&](const uint8_t* w_row, __m256& acc_ref) {
-                        const uint8_t* block = w_row + (size_t)full_blocks * BLOCK_BYTES;
-                        uint16_t sb;
-                        memcpy(&sb, block, 2);
-                        const float scale_f = fp16_to_float_scalar(sb);
-                        const uint8_t* qs = block + 2;
-                        for (int j = 0; j < 16 && base + j < K; ++j) {
-                            float qv = static_cast<float>((qs[j] & 0x0F) - 8) * scale_f;
-                            acc_ref = _mm256_fmadd_ps(_mm256_set1_ps(a_row[base + j]),
-                                                      _mm256_set1_ps(qv), acc_ref);
-                        }
-                        for (int j = 0; j < 16 && base + 16 + j < K; ++j) {
-                            float qv = static_cast<float>(((qs[j] >> 4) & 0x0F) - 8) * scale_f;
-                            acc_ref = _mm256_fmadd_ps(_mm256_set1_ps(a_row[base + 16 + j]),
-                                                      _mm256_set1_ps(qv), acc_ref);
-                        }
-                    };
-                    process_partial(w_row0, acc0);
-                    if (rows > 1 && w_row1)
-                        process_partial(w_row1, acc1);
-                    if (rows > 2 && w_row2)
-                        process_partial(w_row2, acc2);
-                    if (rows > 3 && w_row3)
-                        process_partial(w_row3, acc3);
+                if (bi < full_blocks) {
+                    Q4_0_PROCESS_BLOCK(a_row, w_row0, bi, acc0_a);
+                    if (rows > 1)
+                        Q4_0_PROCESS_BLOCK(a_row, w_row1, bi, acc1_a);
+                    if (rows > 2)
+                        Q4_0_PROCESS_BLOCK(a_row, w_row2, bi, acc2_a);
+                    if (rows > 3)
+                        Q4_0_PROCESS_BLOCK(a_row, w_row3, bi, acc3_a);
+                    ++bi;
                 }
-            }
 
-            out[n + 0] = hsum_avx2(acc0);
-            if (rows > 1)
-                out[n + 1] = hsum_avx2(acc1);
-            if (rows > 2)
-                out[n + 2] = hsum_avx2(acc2);
-            if (rows > 3)
-                out[n + 3] = hsum_avx2(acc3);
-        }
-            });
+                __m256 acc0 = _mm256_add_ps(acc0_a, acc0_b);
+                __m256 acc1 = _mm256_add_ps(acc1_a, acc1_b);
+                __m256 acc2 = _mm256_add_ps(acc2_a, acc2_b);
+                __m256 acc3 = _mm256_add_ps(acc3_a, acc3_b);
+
+                if (full_blocks < blocks_per_row) {
+                    int base = full_blocks * BLOCK_SIZE;
+                    int remaining = K - base;
+                    if (remaining > 0) {
+                        auto process_partial = [&](const uint8_t* w_row, __m256& acc_ref) {
+                            const uint8_t* block = w_row + (size_t)full_blocks * BLOCK_BYTES;
+                            uint16_t sb;
+                            memcpy(&sb, block, 2);
+                            const float scale_f = fp16_to_float_scalar(sb);
+                            const uint8_t* qs = block + 2;
+                            for (int j = 0; j < 16 && base + j < K; ++j) {
+                                float qv = static_cast<float>((qs[j] & 0x0F) - 8) * scale_f;
+                                acc_ref = _mm256_fmadd_ps(_mm256_set1_ps(a_row[base + j]),
+                                                          _mm256_set1_ps(qv), acc_ref);
+                            }
+                            for (int j = 0; j < 16 && base + 16 + j < K; ++j) {
+                                float qv = static_cast<float>(((qs[j] >> 4) & 0x0F) - 8) * scale_f;
+                                acc_ref = _mm256_fmadd_ps(_mm256_set1_ps(a_row[base + 16 + j]),
+                                                          _mm256_set1_ps(qv), acc_ref);
+                            }
+                        };
+                        process_partial(w_row0, acc0);
+                        if (rows > 1 && w_row1)
+                            process_partial(w_row1, acc1);
+                        if (rows > 2 && w_row2)
+                            process_partial(w_row2, acc2);
+                        if (rows > 3 && w_row3)
+                            process_partial(w_row3, acc3);
+                    }
+                }
+
+                out[n + 0] = hsum_avx2(acc0);
+                if (rows > 1)
+                    out[n + 1] = hsum_avx2(acc1);
+                if (rows > 2)
+                    out[n + 2] = hsum_avx2(acc2);
+                if (rows > 3)
+                    out[n + 3] = hsum_avx2(acc3);
+            }
+        });
     }
 
 #    undef Q4_0_PROCESS_BLOCK
@@ -280,7 +279,7 @@ static void gemv_q4_0_transB_avx2(const float* a, const uint8_t* w, float* out, 
 // weights themselves -- which is the same difference the model already had.
 // ---------------------------------------------------------------------------
 
-#ifdef USE_AVX2
+#    ifdef USE_AVX2
 
 // A 2-byte weight format, viewed as: how to widen 8 of them, and how to widen one
 // (the K tail, where a vector load would overrun). Both members are needed
@@ -311,7 +310,7 @@ struct WgtBF16 {
     }
 };
 
-#endif  // USE_AVX2
+#    endif  // USE_AVX2
 
 // Generic native-16-bit-weight GEMV (transB). W supplies the widening.
 template <typename W>
@@ -339,9 +338,12 @@ static inline void gemv_f16like_transB_avx2_impl(const float* a, const uint16_t*
                 for (int k = 0; k + 8 <= K; k += 8) {
                     const __m256 av = _mm256_loadu_ps(a_row + k);
                     acc0 = _mm256_fmadd_ps(av, W::load8(b_row0 + k), acc0);
-                    if (rows > 1) acc1 = _mm256_fmadd_ps(av, W::load8(b_row1 + k), acc1);
-                    if (rows > 2) acc2 = _mm256_fmadd_ps(av, W::load8(b_row2 + k), acc2);
-                    if (rows > 3) acc3 = _mm256_fmadd_ps(av, W::load8(b_row3 + k), acc3);
+                    if (rows > 1)
+                        acc1 = _mm256_fmadd_ps(av, W::load8(b_row1 + k), acc1);
+                    if (rows > 2)
+                        acc2 = _mm256_fmadd_ps(av, W::load8(b_row2 + k), acc2);
+                    if (rows > 3)
+                        acc3 = _mm256_fmadd_ps(av, W::load8(b_row3 + k), acc3);
                 }
 
                 const int ktail = (K / 8) * 8;
@@ -352,9 +354,12 @@ static inline void gemv_f16like_transB_avx2_impl(const float* a, const uint16_t*
                     return sum;
                 };
                 out[n + 0] = finalize(b_row0, acc0);
-                if (rows > 1) out[n + 1] = finalize(b_row1, acc1);
-                if (rows > 2) out[n + 2] = finalize(b_row2, acc2);
-                if (rows > 3) out[n + 3] = finalize(b_row3, acc3);
+                if (rows > 1)
+                    out[n + 1] = finalize(b_row1, acc1);
+                if (rows > 2)
+                    out[n + 2] = finalize(b_row2, acc2);
+                if (rows > 3)
+                    out[n + 3] = finalize(b_row3, acc3);
             }
         });
     } else {
@@ -377,7 +382,7 @@ static inline void gemv_f16like_transB_avx2_impl(const float* a, const uint16_t*
 }
 
 static inline void gemv_fp16_transB_avx2(const float* a, const uint16_t* b, float* out, int M,
-                                        int K, int N) {
+                                         int K, int N) {
     gemv_f16like_transB_avx2_impl<WgtF16>(a, b, out, M, K, N);
 }
 
@@ -392,52 +397,52 @@ static void gemv_fp32_transB_avx2(const float* a, const float* b, float* out, in
         const float* a_row = a;
         cpu::parallel_for_chunks(N, NR, [&](int n0, int n1) {
             for (int n = n0; n < n1; n += NR) {
-            int rows = (n + NR <= N) ? NR : (N - n);
-            __m256 acc0 = _mm256_setzero_ps();
-            __m256 acc1 = _mm256_setzero_ps();
-            __m256 acc2 = _mm256_setzero_ps();
-            __m256 acc3 = _mm256_setzero_ps();
+                int rows = (n + NR <= N) ? NR : (N - n);
+                __m256 acc0 = _mm256_setzero_ps();
+                __m256 acc1 = _mm256_setzero_ps();
+                __m256 acc2 = _mm256_setzero_ps();
+                __m256 acc3 = _mm256_setzero_ps();
 
-            const float* b_row0 = b + (n + 0) * K;
-            const float* b_row1 = (rows > 1) ? b + (n + 1) * K : nullptr;
-            const float* b_row2 = (rows > 2) ? b + (n + 2) * K : nullptr;
-            const float* b_row3 = (rows > 3) ? b + (n + 3) * K : nullptr;
+                const float* b_row0 = b + (n + 0) * K;
+                const float* b_row1 = (rows > 1) ? b + (n + 1) * K : nullptr;
+                const float* b_row2 = (rows > 2) ? b + (n + 2) * K : nullptr;
+                const float* b_row3 = (rows > 3) ? b + (n + 3) * K : nullptr;
 
-            for (int k = 0; k + 8 <= K; k += 8) {
-                __m256 av = _mm256_loadu_ps(a_row + k);
+                for (int k = 0; k + 8 <= K; k += 8) {
+                    __m256 av = _mm256_loadu_ps(a_row + k);
 
-                __m256 bv0 = _mm256_loadu_ps(b_row0 + k);
-                acc0 = _mm256_fmadd_ps(av, bv0, acc0);
+                    __m256 bv0 = _mm256_loadu_ps(b_row0 + k);
+                    acc0 = _mm256_fmadd_ps(av, bv0, acc0);
 
-                if (rows > 1) {
-                    __m256 bv1 = _mm256_loadu_ps(b_row1 + k);
-                    acc1 = _mm256_fmadd_ps(av, bv1, acc1);
+                    if (rows > 1) {
+                        __m256 bv1 = _mm256_loadu_ps(b_row1 + k);
+                        acc1 = _mm256_fmadd_ps(av, bv1, acc1);
+                    }
+                    if (rows > 2) {
+                        __m256 bv2 = _mm256_loadu_ps(b_row2 + k);
+                        acc2 = _mm256_fmadd_ps(av, bv2, acc2);
+                    }
+                    if (rows > 3) {
+                        __m256 bv3 = _mm256_loadu_ps(b_row3 + k);
+                        acc3 = _mm256_fmadd_ps(av, bv3, acc3);
+                    }
                 }
-                if (rows > 2) {
-                    __m256 bv2 = _mm256_loadu_ps(b_row2 + k);
-                    acc2 = _mm256_fmadd_ps(av, bv2, acc2);
-                }
-                if (rows > 3) {
-                    __m256 bv3 = _mm256_loadu_ps(b_row3 + k);
-                    acc3 = _mm256_fmadd_ps(av, bv3, acc3);
-                }
+
+                auto finalize = [&](const float* a_r, const float* b_r, __m256 acc_val) -> float {
+                    float sum = hsum_avx2(acc_val);
+                    for (int k = (K / 8) * 8; k < K; ++k)
+                        sum += a_r[k] * b_r[k];
+                    return sum;
+                };
+                out[n + 0] = finalize(a_row, b_row0, acc0);
+                if (rows > 1)
+                    out[n + 1] = finalize(a_row, b_row1, acc1);
+                if (rows > 2)
+                    out[n + 2] = finalize(a_row, b_row2, acc2);
+                if (rows > 3)
+                    out[n + 3] = finalize(a_row, b_row3, acc3);
             }
-
-            auto finalize = [&](const float* a_r, const float* b_r, __m256 acc_val) -> float {
-                float sum = hsum_avx2(acc_val);
-                for (int k = (K / 8) * 8; k < K; ++k)
-                    sum += a_r[k] * b_r[k];
-                return sum;
-            };
-            out[n + 0] = finalize(a_row, b_row0, acc0);
-            if (rows > 1)
-                out[n + 1] = finalize(a_row, b_row1, acc1);
-            if (rows > 2)
-                out[n + 2] = finalize(a_row, b_row2, acc2);
-            if (rows > 3)
-                out[n + 3] = finalize(a_row, b_row3, acc3);
-        }
-            });
+        });
     } else {
         cpu::parallel_for(M, [&](int m) {
             const float* a_row = a + m * K;
@@ -461,7 +466,7 @@ static void gemv_fp32_transB_avx2(const float* a, const float* b, float* out, in
                     sum += a_row[k] * b_row[k];
                 o_row[n] = sum;
             }
-            });
+        });
     }
 }
 #endif  // USE_AVX2
@@ -552,77 +557,77 @@ static void gemv_q8_0_transB_avx2(const float* a, const uint8_t* w, float* out, 
             for (int m = 0; m < M; ++m) {
                 out[m * N + n] = dot_product_avx2(a + m * K, dq, K);
             }
-            });
+        });
     } else {
         constexpr int NR = 4;
         const float* a_row = a;
 
         cpu::parallel_for_chunks(N, NR, [&](int n0, int n1) {
             for (int n = n0; n < n1; n += NR) {
-            int rows = (n + NR <= N) ? NR : (N - n);
-            __m256 acc0 = _mm256_setzero_ps();
-            __m256 acc1 = _mm256_setzero_ps();
-            __m256 acc2 = _mm256_setzero_ps();
-            __m256 acc3 = _mm256_setzero_ps();
+                int rows = (n + NR <= N) ? NR : (N - n);
+                __m256 acc0 = _mm256_setzero_ps();
+                __m256 acc1 = _mm256_setzero_ps();
+                __m256 acc2 = _mm256_setzero_ps();
+                __m256 acc3 = _mm256_setzero_ps();
 
-            const uint8_t* w_row0 = w + (size_t)(n + 0) * blocks_per_row * BLOCK_BYTES;
-            const uint8_t* w_row1 =
-                (rows > 1) ? w + (size_t)(n + 1) * blocks_per_row * BLOCK_BYTES : nullptr;
-            const uint8_t* w_row2 =
-                (rows > 2) ? w + (size_t)(n + 2) * blocks_per_row * BLOCK_BYTES : nullptr;
-            const uint8_t* w_row3 =
-                (rows > 3) ? w + (size_t)(n + 3) * blocks_per_row * BLOCK_BYTES : nullptr;
+                const uint8_t* w_row0 = w + (size_t)(n + 0) * blocks_per_row * BLOCK_BYTES;
+                const uint8_t* w_row1 =
+                    (rows > 1) ? w + (size_t)(n + 1) * blocks_per_row * BLOCK_BYTES : nullptr;
+                const uint8_t* w_row2 =
+                    (rows > 2) ? w + (size_t)(n + 2) * blocks_per_row * BLOCK_BYTES : nullptr;
+                const uint8_t* w_row3 =
+                    (rows > 3) ? w + (size_t)(n + 3) * blocks_per_row * BLOCK_BYTES : nullptr;
 
-            for (int bi = 0; bi < blocks_per_row; ++bi) {
-                int base = bi * BLOCK_SIZE;
-                if (K - base < BLOCK_SIZE)
-                    break;
+                for (int bi = 0; bi < blocks_per_row; ++bi) {
+                    int base = bi * BLOCK_SIZE;
+                    if (K - base < BLOCK_SIZE)
+                        break;
 
-                process_block(a_row, w_row0, bi, acc0);
-                if (rows > 1)
-                    process_block(a_row, w_row1, bi, acc1);
-                if (rows > 2)
-                    process_block(a_row, w_row2, bi, acc2);
-                if (rows > 3)
-                    process_block(a_row, w_row3, bi, acc3);
-            }
-
-            {
-                int bi = blocks_per_row - 1;
-                int base = bi * BLOCK_SIZE;
-                int remaining = K - base;
-                if (remaining > 0 && remaining < BLOCK_SIZE) {
-                    auto process_partial = [&](const uint8_t* w_row, __m256& acc_ref) {
-                        const uint8_t* block = w_row + bi * BLOCK_BYTES;
-                        uint16_t sb;
-                        memcpy(&sb, block, 2);
-                        const float scale_f = fp16_to_float_scalar(sb);
-                        const int8_t* qs = reinterpret_cast<const int8_t*>(block + 2);
-                        for (int j = 0; j < remaining; ++j) {
-                            acc_ref = _mm256_fmadd_ps(
-                                _mm256_set1_ps(a_row[base + j]),
-                                _mm256_set1_ps(static_cast<float>(qs[j]) * scale_f), acc_ref);
-                        }
-                    };
-                    process_partial(w_row0, acc0);
-                    if (rows > 1 && w_row1)
-                        process_partial(w_row1, acc1);
-                    if (rows > 2 && w_row2)
-                        process_partial(w_row2, acc2);
-                    if (rows > 3 && w_row3)
-                        process_partial(w_row3, acc3);
+                    process_block(a_row, w_row0, bi, acc0);
+                    if (rows > 1)
+                        process_block(a_row, w_row1, bi, acc1);
+                    if (rows > 2)
+                        process_block(a_row, w_row2, bi, acc2);
+                    if (rows > 3)
+                        process_block(a_row, w_row3, bi, acc3);
                 }
-            }
 
-            out[n + 0] = hsum_avx2(acc0);
-            if (rows > 1)
-                out[n + 1] = hsum_avx2(acc1);
-            if (rows > 2)
-                out[n + 2] = hsum_avx2(acc2);
-            if (rows > 3)
-                out[n + 3] = hsum_avx2(acc3);
-        }
-            });
+                {
+                    int bi = blocks_per_row - 1;
+                    int base = bi * BLOCK_SIZE;
+                    int remaining = K - base;
+                    if (remaining > 0 && remaining < BLOCK_SIZE) {
+                        auto process_partial = [&](const uint8_t* w_row, __m256& acc_ref) {
+                            const uint8_t* block = w_row + bi * BLOCK_BYTES;
+                            uint16_t sb;
+                            memcpy(&sb, block, 2);
+                            const float scale_f = fp16_to_float_scalar(sb);
+                            const int8_t* qs = reinterpret_cast<const int8_t*>(block + 2);
+                            for (int j = 0; j < remaining; ++j) {
+                                acc_ref = _mm256_fmadd_ps(
+                                    _mm256_set1_ps(a_row[base + j]),
+                                    _mm256_set1_ps(static_cast<float>(qs[j]) * scale_f), acc_ref);
+                            }
+                        };
+                        process_partial(w_row0, acc0);
+                        if (rows > 1 && w_row1)
+                            process_partial(w_row1, acc1);
+                        if (rows > 2 && w_row2)
+                            process_partial(w_row2, acc2);
+                        if (rows > 3 && w_row3)
+                            process_partial(w_row3, acc3);
+                    }
+                }
+
+                out[n + 0] = hsum_avx2(acc0);
+                if (rows > 1)
+                    out[n + 1] = hsum_avx2(acc1);
+                if (rows > 2)
+                    out[n + 2] = hsum_avx2(acc2);
+                if (rows > 3)
+                    out[n + 3] = hsum_avx2(acc3);
+            }
+        });
     }
 }
 #endif  // USE_AVX2
@@ -668,25 +673,25 @@ static void gemv_q4_1_transB_avx2(const float* a, const uint8_t* w, float* out, 
     const int blocks_per_row = (K + BLOCK_SIZE - 1) / BLOCK_SIZE;
     const int full_blocks = K / BLOCK_SIZE;
 
-#    define Q4_1_PROCESS_BLOCK(a_row, w_row, bi, acc_a, acc_b)                   \
-        do {                                                                     \
-            const uint8_t* _blk = (w_row) + (size_t)(bi)*20;                     \
-            uint16_t _db, _mb;                                                   \
-            memcpy(&_db, _blk, 2);                                               \
-            memcpy(&_mb, _blk + 2, 2);                                           \
-            __m256 _d = fp16_to_fp32_broadcast_avx2(_db);                        \
-            __m256 _m = fp16_to_fp32_broadcast_avx2(_mb);                        \
-            __m256 _partial, _sum_a;                                             \
-            q4_1_block_partial_avx2(a_row, (bi)*32, _blk + 4, _partial, _sum_a); \
-            __m256 _ms = _mm256_mul_ps(_m, _sum_a);                              \
-            acc_a = _mm256_fmadd_ps(_d, _partial, acc_a);                        \
-            acc_b = _mm256_add_ps(acc_b, _ms);                                   \
+#    define Q4_1_PROCESS_BLOCK(a_row, w_row, bi, acc_a, acc_b)                     \
+        do {                                                                       \
+            const uint8_t* _blk = (w_row) + (size_t)(bi) * 20;                     \
+            uint16_t _db, _mb;                                                     \
+            memcpy(&_db, _blk, 2);                                                 \
+            memcpy(&_mb, _blk + 2, 2);                                             \
+            __m256 _d = fp16_to_fp32_broadcast_avx2(_db);                          \
+            __m256 _m = fp16_to_fp32_broadcast_avx2(_mb);                          \
+            __m256 _partial, _sum_a;                                               \
+            q4_1_block_partial_avx2(a_row, (bi) * 32, _blk + 4, _partial, _sum_a); \
+            __m256 _ms = _mm256_mul_ps(_m, _sum_a);                                \
+            acc_a = _mm256_fmadd_ps(_d, _partial, acc_a);                          \
+            acc_b = _mm256_add_ps(acc_b, _ms);                                     \
         } while (0)
 
-#    define Q4_1_PREFETCH_BLOCK(w_row, bi)                    \
-        do {                                                  \
-            const uint8_t* _pblk = (w_row) + (size_t)(bi)*20; \
-            _mm_prefetch((const char*)_pblk, _MM_HINT_T0);    \
+#    define Q4_1_PREFETCH_BLOCK(w_row, bi)                      \
+        do {                                                    \
+            const uint8_t* _pblk = (w_row) + (size_t)(bi) * 20; \
+            _mm_prefetch((const char*)_pblk, _MM_HINT_T0);      \
         } while (0)
 
     if (M > 1) {
@@ -730,121 +735,121 @@ static void gemv_q4_1_transB_avx2(const float* a, const uint8_t* w, float* out, 
             for (int m = 0; m < M; ++m) {
                 out[m * N + n] = dot_product_avx2(a + m * K, dq, K);
             }
-            });
+        });
     } else {
         constexpr int NR = 4;
         const float* a_row = a;
 
         cpu::parallel_for_chunks(N, NR, [&](int n0, int n1) {
             for (int n = n0; n < n1; n += NR) {
-            int rows = (n + NR <= N) ? NR : (N - n);
+                int rows = (n + NR <= N) ? NR : (N - n);
 
-            __m256 acc0_p = _mm256_setzero_ps(), acc0_m = _mm256_setzero_ps();
-            __m256 acc1_p = _mm256_setzero_ps(), acc1_m = _mm256_setzero_ps();
-            __m256 acc2_p = _mm256_setzero_ps(), acc2_m = _mm256_setzero_ps();
-            __m256 acc3_p = _mm256_setzero_ps(), acc3_m = _mm256_setzero_ps();
+                __m256 acc0_p = _mm256_setzero_ps(), acc0_m = _mm256_setzero_ps();
+                __m256 acc1_p = _mm256_setzero_ps(), acc1_m = _mm256_setzero_ps();
+                __m256 acc2_p = _mm256_setzero_ps(), acc2_m = _mm256_setzero_ps();
+                __m256 acc3_p = _mm256_setzero_ps(), acc3_m = _mm256_setzero_ps();
 
-            const uint8_t* w_row0 = w + (size_t)(n + 0) * blocks_per_row * BLOCK_BYTES;
-            const uint8_t* w_row1 =
-                (rows > 1) ? w + (size_t)(n + 1) * blocks_per_row * BLOCK_BYTES : nullptr;
-            const uint8_t* w_row2 =
-                (rows > 2) ? w + (size_t)(n + 2) * blocks_per_row * BLOCK_BYTES : nullptr;
-            const uint8_t* w_row3 =
-                (rows > 3) ? w + (size_t)(n + 3) * blocks_per_row * BLOCK_BYTES : nullptr;
+                const uint8_t* w_row0 = w + (size_t)(n + 0) * blocks_per_row * BLOCK_BYTES;
+                const uint8_t* w_row1 =
+                    (rows > 1) ? w + (size_t)(n + 1) * blocks_per_row * BLOCK_BYTES : nullptr;
+                const uint8_t* w_row2 =
+                    (rows > 2) ? w + (size_t)(n + 2) * blocks_per_row * BLOCK_BYTES : nullptr;
+                const uint8_t* w_row3 =
+                    (rows > 3) ? w + (size_t)(n + 3) * blocks_per_row * BLOCK_BYTES : nullptr;
 
-            Q4_1_PREFETCH_BLOCK(w_row0, 0);
-            if (rows > 1)
-                Q4_1_PREFETCH_BLOCK(w_row1, 0);
-            if (rows > 2)
-                Q4_1_PREFETCH_BLOCK(w_row2, 0);
-            if (rows > 3)
-                Q4_1_PREFETCH_BLOCK(w_row3, 0);
-
-            int bi = 0;
-            for (; bi + 1 < full_blocks; bi += 2) {
-                Q4_1_PROCESS_BLOCK(a_row, w_row0, bi, acc0_p, acc0_m);
+                Q4_1_PREFETCH_BLOCK(w_row0, 0);
                 if (rows > 1)
-                    Q4_1_PROCESS_BLOCK(a_row, w_row1, bi, acc1_p, acc1_m);
+                    Q4_1_PREFETCH_BLOCK(w_row1, 0);
                 if (rows > 2)
-                    Q4_1_PROCESS_BLOCK(a_row, w_row2, bi, acc2_p, acc2_m);
+                    Q4_1_PREFETCH_BLOCK(w_row2, 0);
                 if (rows > 3)
-                    Q4_1_PROCESS_BLOCK(a_row, w_row3, bi, acc3_p, acc3_m);
+                    Q4_1_PREFETCH_BLOCK(w_row3, 0);
 
-                if (bi + 2 < full_blocks) {
-                    Q4_1_PREFETCH_BLOCK(w_row0, bi + 2);
+                int bi = 0;
+                for (; bi + 1 < full_blocks; bi += 2) {
+                    Q4_1_PROCESS_BLOCK(a_row, w_row0, bi, acc0_p, acc0_m);
                     if (rows > 1)
-                        Q4_1_PREFETCH_BLOCK(w_row1, bi + 2);
+                        Q4_1_PROCESS_BLOCK(a_row, w_row1, bi, acc1_p, acc1_m);
                     if (rows > 2)
-                        Q4_1_PREFETCH_BLOCK(w_row2, bi + 2);
+                        Q4_1_PROCESS_BLOCK(a_row, w_row2, bi, acc2_p, acc2_m);
                     if (rows > 3)
-                        Q4_1_PREFETCH_BLOCK(w_row3, bi + 2);
+                        Q4_1_PROCESS_BLOCK(a_row, w_row3, bi, acc3_p, acc3_m);
+
+                    if (bi + 2 < full_blocks) {
+                        Q4_1_PREFETCH_BLOCK(w_row0, bi + 2);
+                        if (rows > 1)
+                            Q4_1_PREFETCH_BLOCK(w_row1, bi + 2);
+                        if (rows > 2)
+                            Q4_1_PREFETCH_BLOCK(w_row2, bi + 2);
+                        if (rows > 3)
+                            Q4_1_PREFETCH_BLOCK(w_row3, bi + 2);
+                    }
+
+                    Q4_1_PROCESS_BLOCK(a_row, w_row0, bi + 1, acc0_p, acc0_m);
+                    if (rows > 1)
+                        Q4_1_PROCESS_BLOCK(a_row, w_row1, bi + 1, acc1_p, acc1_m);
+                    if (rows > 2)
+                        Q4_1_PROCESS_BLOCK(a_row, w_row2, bi + 1, acc2_p, acc2_m);
+                    if (rows > 3)
+                        Q4_1_PROCESS_BLOCK(a_row, w_row3, bi + 1, acc3_p, acc3_m);
                 }
 
-                Q4_1_PROCESS_BLOCK(a_row, w_row0, bi + 1, acc0_p, acc0_m);
-                if (rows > 1)
-                    Q4_1_PROCESS_BLOCK(a_row, w_row1, bi + 1, acc1_p, acc1_m);
-                if (rows > 2)
-                    Q4_1_PROCESS_BLOCK(a_row, w_row2, bi + 1, acc2_p, acc2_m);
-                if (rows > 3)
-                    Q4_1_PROCESS_BLOCK(a_row, w_row3, bi + 1, acc3_p, acc3_m);
-            }
-
-            if (bi < full_blocks) {
-                Q4_1_PROCESS_BLOCK(a_row, w_row0, bi, acc0_p, acc0_m);
-                if (rows > 1)
-                    Q4_1_PROCESS_BLOCK(a_row, w_row1, bi, acc1_p, acc1_m);
-                if (rows > 2)
-                    Q4_1_PROCESS_BLOCK(a_row, w_row2, bi, acc2_p, acc2_m);
-                if (rows > 3)
-                    Q4_1_PROCESS_BLOCK(a_row, w_row3, bi, acc3_p, acc3_m);
-            }
-
-            __m256 acc0 = _mm256_add_ps(acc0_p, acc0_m);
-            __m256 acc1 = _mm256_add_ps(acc1_p, acc1_m);
-            __m256 acc2 = _mm256_add_ps(acc2_p, acc2_m);
-            __m256 acc3 = _mm256_add_ps(acc3_p, acc3_m);
-
-            if (full_blocks < blocks_per_row) {
-                int base = full_blocks * BLOCK_SIZE;
-                int remaining = K - base;
-                if (remaining > 0) {
-                    auto process_partial = [&](const uint8_t* w_row, __m256& acc_ref) {
-                        const uint8_t* block = w_row + (size_t)full_blocks * BLOCK_BYTES;
-                        float d_val =
-                            fp16_to_float_scalar(*reinterpret_cast<const uint16_t*>(block));
-                        float m_val =
-                            fp16_to_float_scalar(*reinterpret_cast<const uint16_t*>(block + 2));
-                        const uint8_t* qs = block + 4;
-                        for (int j = 0; j < 16 && base + j < K; ++j) {
-                            float qv = static_cast<float>(qs[j] & 0xF) * d_val + m_val;
-                            acc_ref = _mm256_fmadd_ps(_mm256_set1_ps(a_row[base + j]),
-                                                      _mm256_set1_ps(qv), acc_ref);
-                        }
-                        for (int j = 0; j < 16 && base + 16 + j < K; ++j) {
-                            float qv = static_cast<float>((qs[j] >> 4) & 0xF) * d_val + m_val;
-                            acc_ref = _mm256_fmadd_ps(_mm256_set1_ps(a_row[base + 16 + j]),
-                                                      _mm256_set1_ps(qv), acc_ref);
-                        }
-                    };
-                    process_partial(w_row0, acc0);
-                    if (rows > 1 && w_row1)
-                        process_partial(w_row1, acc1);
-                    if (rows > 2 && w_row2)
-                        process_partial(w_row2, acc2);
-                    if (rows > 3 && w_row3)
-                        process_partial(w_row3, acc3);
+                if (bi < full_blocks) {
+                    Q4_1_PROCESS_BLOCK(a_row, w_row0, bi, acc0_p, acc0_m);
+                    if (rows > 1)
+                        Q4_1_PROCESS_BLOCK(a_row, w_row1, bi, acc1_p, acc1_m);
+                    if (rows > 2)
+                        Q4_1_PROCESS_BLOCK(a_row, w_row2, bi, acc2_p, acc2_m);
+                    if (rows > 3)
+                        Q4_1_PROCESS_BLOCK(a_row, w_row3, bi, acc3_p, acc3_m);
                 }
-            }
 
-            out[n + 0] = hsum_avx2(acc0);
-            if (rows > 1)
-                out[n + 1] = hsum_avx2(acc1);
-            if (rows > 2)
-                out[n + 2] = hsum_avx2(acc2);
-            if (rows > 3)
-                out[n + 3] = hsum_avx2(acc3);
-        }
-            });
+                __m256 acc0 = _mm256_add_ps(acc0_p, acc0_m);
+                __m256 acc1 = _mm256_add_ps(acc1_p, acc1_m);
+                __m256 acc2 = _mm256_add_ps(acc2_p, acc2_m);
+                __m256 acc3 = _mm256_add_ps(acc3_p, acc3_m);
+
+                if (full_blocks < blocks_per_row) {
+                    int base = full_blocks * BLOCK_SIZE;
+                    int remaining = K - base;
+                    if (remaining > 0) {
+                        auto process_partial = [&](const uint8_t* w_row, __m256& acc_ref) {
+                            const uint8_t* block = w_row + (size_t)full_blocks * BLOCK_BYTES;
+                            float d_val =
+                                fp16_to_float_scalar(*reinterpret_cast<const uint16_t*>(block));
+                            float m_val =
+                                fp16_to_float_scalar(*reinterpret_cast<const uint16_t*>(block + 2));
+                            const uint8_t* qs = block + 4;
+                            for (int j = 0; j < 16 && base + j < K; ++j) {
+                                float qv = static_cast<float>(qs[j] & 0xF) * d_val + m_val;
+                                acc_ref = _mm256_fmadd_ps(_mm256_set1_ps(a_row[base + j]),
+                                                          _mm256_set1_ps(qv), acc_ref);
+                            }
+                            for (int j = 0; j < 16 && base + 16 + j < K; ++j) {
+                                float qv = static_cast<float>((qs[j] >> 4) & 0xF) * d_val + m_val;
+                                acc_ref = _mm256_fmadd_ps(_mm256_set1_ps(a_row[base + 16 + j]),
+                                                          _mm256_set1_ps(qv), acc_ref);
+                            }
+                        };
+                        process_partial(w_row0, acc0);
+                        if (rows > 1 && w_row1)
+                            process_partial(w_row1, acc1);
+                        if (rows > 2 && w_row2)
+                            process_partial(w_row2, acc2);
+                        if (rows > 3 && w_row3)
+                            process_partial(w_row3, acc3);
+                    }
+                }
+
+                out[n + 0] = hsum_avx2(acc0);
+                if (rows > 1)
+                    out[n + 1] = hsum_avx2(acc1);
+                if (rows > 2)
+                    out[n + 2] = hsum_avx2(acc2);
+                if (rows > 3)
+                    out[n + 3] = hsum_avx2(acc3);
+            }
+        });
     }
 
 #    undef Q4_1_PROCESS_BLOCK
@@ -954,7 +959,7 @@ static void gemv_q4_K_transB_avx2(const float* a, const uint8_t* w, float* out, 
         cpu::parallel_for(N, [&](int n) {
             const uint8_t* q4_row = w + (size_t)n * nb * Q4_K_BLOCK_BYTES;
             out[n] = dot_q4_K_q8_K_avx2(q4_row, q8_buf.data(), nb);
-            });
+        });
     } else {
         scratch_vec<block_q8_K> q8_all(M * nb);
         for (int m = 0; m < M; ++m) {
@@ -966,7 +971,7 @@ static void gemv_q4_K_transB_avx2(const float* a, const uint8_t* w, float* out, 
             for (int m = 0; m < M; ++m) {
                 out[m * N + n] = dot_q4_K_q8_K_avx2(q4_row, q8_all.data() + m * nb, nb);
             }
-            });
+        });
     }
 }
 
@@ -974,8 +979,8 @@ static void gemv_q4_K_transB_avx2(const float* a, const uint8_t* w, float* out, 
 // Key optimization: Q4_K weight decoding (scales, qs bit extraction) is done once
 // per weight row, then reused for all M input vectors. This avoids re-reading and
 // re-decoding the same Q4_K blocks M times, saving (M-1)/M of the Q4_K bandwidth.
-static void gemv_q4_K_transB_batch_avx2(const float* a, const uint8_t* w, float* out,
-                                         int M, int K, int N) {
+static void gemv_q4_K_transB_batch_avx2(const float* a, const uint8_t* w, float* out, int M, int K,
+                                        int N) {
     constexpr int QK_K = 256;
     constexpr int Q4_K_BLOCK_BYTES = 144;
     const int nb = (K + QK_K - 1) / QK_K;
@@ -991,109 +996,113 @@ static void gemv_q4_K_transB_batch_avx2(const float* a, const uint8_t* w, float*
         quantize_row_q8_K(a + m * K, q8_all.data() + m * nb, K);
     }
 
-// Accumulators per OpenMP thread, allocated once per call (was per-iteration
+    // Accumulators per OpenMP thread, allocated once per call (was per-iteration
     // _mm_malloc inside the parallel loop: N heap alloc/frees per GEMV).
     const int max_threads = cpu::get_num_threads();
-    __m256* acc_storage = static_cast<__m256*>(forge::host_mem::allocate(
-        static_cast<size_t>(max_threads) * M * sizeof(__m256)));
-    __m128* acc_m_storage = static_cast<__m128*>(forge::host_mem::allocate(
-        static_cast<size_t>(max_threads) * M * sizeof(__m128)));
+    __m256* acc_storage = static_cast<__m256*>(
+        forge::host_mem::allocate(static_cast<size_t>(max_threads) * M * sizeof(__m256)));
+    __m128* acc_m_storage = static_cast<__m128*>(
+        forge::host_mem::allocate(static_cast<size_t>(max_threads) * M * sizeof(__m128)));
 
     cpu::parallel_for_chunks_ex(N, 1, [&](int ith, int nth, int n0, int n1) {
         for (int n = n0; n < n1; ++n) {
-        const uint8_t* q4_row = w + (size_t)n * nb * Q4_K_BLOCK_BYTES;
+            const uint8_t* q4_row = w + (size_t)n * nb * Q4_K_BLOCK_BYTES;
 
-        // Per-M accumulators (FP32 for the dot, __m128 for min contribution)
-        __m256* acc_vec = acc_storage + (size_t)ith * M;
-        __m128* acc_m_vec = acc_m_storage + (size_t)ith * M;
-        for (int m = 0; m < M; ++m) {
-            acc_vec[m] = _mm256_setzero_ps();
-            acc_m_vec[m] = _mm_setzero_ps();
-        }
-
-        for (int i = 0; i < nb; ++i) {
-            const block_q4_K* x = reinterpret_cast<const block_q4_K*>(q4_row) + i;
-
-            _mm_prefetch((const char*)((const block_q4_K*)q4_row + i + 1), _MM_HINT_T0);
-
-            // === Q4_K shared decoding (done once for all M) ===
-            const float d_half = fp16_to_float_scalar(x->d);
-            const float dmin_half = fp16_to_float_scalar(x->dmin);
-
-            // Decode 12-byte scales -> 8 scales + 8 mins
-            uint32_t utmp[4];
-            memcpy(utmp, x->scales, 12);
-            utmp[3] = ((utmp[2] >> 4) & kmask2) | (((utmp[1] >> 6) & kmask3) << 4);
-            const uint32_t uaux = utmp[1] & kmask1;
-            utmp[1] = (utmp[2] & kmask2) | (((utmp[0] >> 6) & kmask3) << 4);
-            utmp[2] = uaux;
-            utmp[0] &= kmask1;
-
-            const __m256i mins_and_scales = _mm256_cvtepu8_epi16(
-                _mm_set_epi32((int)utmp[3], (int)utmp[2], (int)utmp[1], (int)utmp[0]));
-
-            // Duplicate scales across both 128-bit lanes
-            const __m128i sc128 = _mm256_extracti128_si256(mins_and_scales, 0);
-            const __m256i scales = _mm256_set_m128i(sc128, sc128);
-            const __m128i mins128 = _mm256_extracti128_si256(mins_and_scales, 1);
-
-            // Pre-load Q4_K qs bits (shared across all M)
-            const uint8_t* q4_base = x->qs;
-
-            // === Per-M: load Q8_K and compute dot product ===
+            // Per-M accumulators (FP32 for the dot, __m128 for min contribution)
+            __m256* acc_vec = acc_storage + (size_t)ith * M;
+            __m128* acc_m_vec = acc_m_storage + (size_t)ith * M;
             for (int m = 0; m < M; ++m) {
-                const block_q8_K* y = q8_all.data() + m * nb + i;
+                acc_vec[m] = _mm256_setzero_ps();
+                acc_m_vec[m] = _mm_setzero_ps();
+            }
 
-                const float d = y->d * d_half;
-                const float dmin = -y->d * dmin_half;
+            for (int i = 0; i < nb; ++i) {
+                const block_q4_K* x = reinterpret_cast<const block_q4_K*>(q4_row) + i;
 
-                // Min contribution: mins * bsums
-                const __m256i q8sums = _mm256_loadu_si256((const __m256i*)y->bsums);
-                const __m128i q8s = _mm_hadd_epi16(_mm256_extracti128_si256(q8sums, 0),
-                                                     _mm256_extracti128_si256(q8sums, 1));
-                const __m128i prod = _mm_madd_epi16(mins128, q8s);
-                acc_m_vec[m] = _mm_fmadd_ps(_mm_set1_ps(dmin), _mm_cvtepi32_ps(prod), acc_m_vec[m]);
+                _mm_prefetch((const char*)((const block_q4_K*)q4_row + i + 1), _MM_HINT_T0);
 
-                // Dot product: Q4_K qs (shared) x Q8_K qs (per-m)
-                const int8_t* q8d = y->qs;
-                __m256i sumi = _mm256_setzero_si256();
-                const uint8_t* q4 = q4_base;
+                // === Q4_K shared decoding (done once for all M) ===
+                const float d_half = fp16_to_float_scalar(x->d);
+                const float dmin_half = fp16_to_float_scalar(x->dmin);
 
-                for (int j = 0; j < QK_K / 64; ++j) {
-                    const __m256i scale_l = _mm256_shuffle_epi8(scales, get_scale_shuffle_k4(2 * j + 0));
-                    const __m256i scale_h = _mm256_shuffle_epi8(scales, get_scale_shuffle_k4(2 * j + 1));
+                // Decode 12-byte scales -> 8 scales + 8 mins
+                uint32_t utmp[4];
+                memcpy(utmp, x->scales, 12);
+                utmp[3] = ((utmp[2] >> 4) & kmask2) | (((utmp[1] >> 6) & kmask3) << 4);
+                const uint32_t uaux = utmp[1] & kmask1;
+                utmp[1] = (utmp[2] & kmask2) | (((utmp[0] >> 6) & kmask3) << 4);
+                utmp[2] = uaux;
+                utmp[0] &= kmask1;
 
-                    const __m256i q4bits = _mm256_loadu_si256((const __m256i*)q4);
-                    q4 += 32;
-                    const __m256i q4l = _mm256_and_si256(q4bits, m4);
-                    const __m256i q4h = _mm256_and_si256(_mm256_srli_epi16(q4bits, 4), m4);
+                const __m256i mins_and_scales = _mm256_cvtepu8_epi16(
+                    _mm_set_epi32((int)utmp[3], (int)utmp[2], (int)utmp[1], (int)utmp[0]));
 
-                    const __m256i q8l = _mm256_loadu_si256((const __m256i*)q8d);
-                    q8d += 32;
-                    __m256i p16l = _mm256_maddubs_epi16(q4l, q8l);
-                    p16l = _mm256_madd_epi16(scale_l, p16l);
+                // Duplicate scales across both 128-bit lanes
+                const __m128i sc128 = _mm256_extracti128_si256(mins_and_scales, 0);
+                const __m256i scales = _mm256_set_m128i(sc128, sc128);
+                const __m128i mins128 = _mm256_extracti128_si256(mins_and_scales, 1);
 
-                    const __m256i q8h = _mm256_loadu_si256((const __m256i*)q8d);
-                    q8d += 32;
-                    __m256i p16h = _mm256_maddubs_epi16(q4h, q8h);
-                    p16h = _mm256_madd_epi16(scale_h, p16h);
+                // Pre-load Q4_K qs bits (shared across all M)
+                const uint8_t* q4_base = x->qs;
 
-                    sumi = _mm256_add_epi32(sumi, _mm256_add_epi32(p16l, p16h));
+                // === Per-M: load Q8_K and compute dot product ===
+                for (int m = 0; m < M; ++m) {
+                    const block_q8_K* y = q8_all.data() + m * nb + i;
+
+                    const float d = y->d * d_half;
+                    const float dmin = -y->d * dmin_half;
+
+                    // Min contribution: mins * bsums
+                    const __m256i q8sums = _mm256_loadu_si256((const __m256i*)y->bsums);
+                    const __m128i q8s = _mm_hadd_epi16(_mm256_extracti128_si256(q8sums, 0),
+                                                       _mm256_extracti128_si256(q8sums, 1));
+                    const __m128i prod = _mm_madd_epi16(mins128, q8s);
+                    acc_m_vec[m] =
+                        _mm_fmadd_ps(_mm_set1_ps(dmin), _mm_cvtepi32_ps(prod), acc_m_vec[m]);
+
+                    // Dot product: Q4_K qs (shared) x Q8_K qs (per-m)
+                    const int8_t* q8d = y->qs;
+                    __m256i sumi = _mm256_setzero_si256();
+                    const uint8_t* q4 = q4_base;
+
+                    for (int j = 0; j < QK_K / 64; ++j) {
+                        const __m256i scale_l =
+                            _mm256_shuffle_epi8(scales, get_scale_shuffle_k4(2 * j + 0));
+                        const __m256i scale_h =
+                            _mm256_shuffle_epi8(scales, get_scale_shuffle_k4(2 * j + 1));
+
+                        const __m256i q4bits = _mm256_loadu_si256((const __m256i*)q4);
+                        q4 += 32;
+                        const __m256i q4l = _mm256_and_si256(q4bits, m4);
+                        const __m256i q4h = _mm256_and_si256(_mm256_srli_epi16(q4bits, 4), m4);
+
+                        const __m256i q8l = _mm256_loadu_si256((const __m256i*)q8d);
+                        q8d += 32;
+                        __m256i p16l = _mm256_maddubs_epi16(q4l, q8l);
+                        p16l = _mm256_madd_epi16(scale_l, p16l);
+
+                        const __m256i q8h = _mm256_loadu_si256((const __m256i*)q8d);
+                        q8d += 32;
+                        __m256i p16h = _mm256_maddubs_epi16(q4h, q8h);
+                        p16h = _mm256_madd_epi16(scale_h, p16h);
+
+                        sumi = _mm256_add_epi32(sumi, _mm256_add_epi32(p16l, p16h));
+                    }
+
+                    acc_vec[m] =
+                        _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi), acc_vec[m]);
                 }
+            }
 
-                acc_vec[m] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi), acc_vec[m]);
+            // Horizontal sum for each m
+            for (int m = 0; m < M; ++m) {
+                __m128 acc_m = acc_m_vec[m];
+                acc_m = _mm_add_ps(acc_m, _mm_movehl_ps(acc_m, acc_m));
+                acc_m = _mm_add_ss(acc_m, _mm_movehdup_ps(acc_m));
+                out[m * N + n] = hsum_avx2(acc_vec[m]) + _mm_cvtss_f32(acc_m);
             }
         }
-
-        // Horizontal sum for each m
-        for (int m = 0; m < M; ++m) {
-            __m128 acc_m = acc_m_vec[m];
-            acc_m = _mm_add_ps(acc_m, _mm_movehl_ps(acc_m, acc_m));
-            acc_m = _mm_add_ss(acc_m, _mm_movehdup_ps(acc_m));
-            out[m * N + n] = hsum_avx2(acc_vec[m]) + _mm_cvtss_f32(acc_m);
-        }
-    }
-        });
+    });
 
     forge::host_mem::deallocate(acc_storage);
     forge::host_mem::deallocate(acc_m_storage);
@@ -1120,10 +1129,8 @@ static inline __m256i tq1_0_decode16_avx2(const uint8_t* qs, int pow3) {
 }
 
 static inline __m256 tq1_0_dot16_avx2(const __m256i trits, const float* x) {
-    const __m256 lo =
-        _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_castsi256_si128(trits)));
-    const __m256 hi =
-        _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_extracti128_si256(trits, 1)));
+    const __m256 lo = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_castsi256_si128(trits)));
+    const __m256 hi = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_extracti128_si256(trits, 1)));
     __m256 acc = _mm256_mul_ps(lo, _mm256_loadu_ps(x));
     return _mm256_fmadd_ps(hi, _mm256_loadu_ps(x + 8), acc);
 }
@@ -1236,13 +1243,11 @@ static inline __m256i tq1_0_dot32_i8_avx2(__m256i trits, const int8_t* qx) {
 // element order, dotted against qx. Returns 8 int32 partials.
 static inline __m256i tq1_0_2bit_sum_block_avx2(const uint8_t* blk, const int8_t* qx) {
     const __m256i c3 = _mm256_set1_epi8(3);
-    const __m256i lut = _mm256_setr_epi8(
-        -1, 0, 1, 2, -1, 0, 1, 2, -1, 0, 1, 2, -1, 0, 1, 2,
-        -1, 0, 1, 2, -1, 0, 1, 2, -1, 0, 1, 2, -1, 0, 1, 2);
+    const __m256i lut = _mm256_setr_epi8(-1, 0, 1, 2, -1, 0, 1, 2, -1, 0, 1, 2, -1, 0, 1, 2, -1, 0,
+                                         1, 2, -1, 0, 1, 2, -1, 0, 1, 2, -1, 0, 1, 2);
     __m256i acc = _mm256_setzero_si256();
     for (int half = 0; half < 2; ++half) {
-        const __m256i v =
-            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(blk + half * 32));
+        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(blk + half * 32));
         const __m256i a = _mm256_shuffle_epi8(lut, _mm256_and_si256(v, c3));
         const __m256i b = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(v, 2), c3));
         const __m256i c = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(v, 4), c3));
@@ -1273,20 +1278,23 @@ static inline __m256i tq1_0_2bit_sum_block_avx2(const uint8_t* blk, const int8_t
 // sign_epi8 never negates into the int8 overflow corner.
 static inline void tq1_0_quant_block_q8(const float* x, int n, int8_t* q, float* scale) {
     float amax = 0.0f;
-    for (int i = 0; i < n; ++i) amax = std::max(amax, std::fabs(x[i]));
+    for (int i = 0; i < n; ++i)
+        amax = std::max(amax, std::fabs(x[i]));
     const float s = amax > 0.0f ? amax / 127.0f : 0.0f;
     const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
     for (int i = 0; i < n; ++i) {
         int v = static_cast<int>(std::lrintf(x[i] * inv));
-        if (v > 127) v = 127;
-        if (v < -127) v = -127;
+        if (v > 127)
+            v = 127;
+        if (v < -127)
+            v = -127;
         q[i] = static_cast<int8_t>(v);
     }
     *scale = s;
 }
 
-static void gemv_tq1_0_2bit_transB_avx2(const float* a, const uint8_t* w, float* out, int M,
-                                        int K, int N) {
+static void gemv_tq1_0_2bit_transB_avx2(const float* a, const uint8_t* w, float* out, int M, int K,
+                                        int N) {
     constexpr int BE = 256, RB = 66;
     const int bpr = K / BE;  // get_repacked_tq1_0 only builds for K % 256 == 0
     // Quantize every activation row once on the calling thread; the N-row loop
@@ -1295,8 +1303,10 @@ static void gemv_tq1_0_2bit_transB_avx2(const float* a, const uint8_t* w, float*
     thread_local static std::vector<float> xs_all;
     const size_t qx_need = static_cast<size_t>(M) * K;
     const size_t xs_need = static_cast<size_t>(M) * bpr;
-    if (qx_all.size() < qx_need) qx_all.resize(qx_need);
-    if (xs_all.size() < xs_need) xs_all.resize(xs_need);
+    if (qx_all.size() < qx_need)
+        qx_all.resize(qx_need);
+    if (xs_all.size() < xs_need)
+        xs_all.resize(xs_need);
     for (int m = 0; m < M; ++m) {
         const float* x = a + static_cast<size_t>(m) * K;
         for (int bi = 0; bi < bpr; ++bi)

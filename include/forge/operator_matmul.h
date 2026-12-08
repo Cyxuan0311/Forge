@@ -62,14 +62,12 @@ struct FusedQkvZAlphaBeta {
     TensorPtr alpha;
     TensorPtr beta;
 };
-FusedQkvZAlphaBeta matmul_transB_fused_qkv_z_ab_fp32(const TensorPtr& input,
-                                                       const TensorPtr& wqkv, const TensorPtr& wz,
-                                                       const TensorPtr& walpha, const TensorPtr& wbeta);
+FusedQkvZAlphaBeta matmul_transB_fused_qkv_z_ab_fp32(const TensorPtr& input, const TensorPtr& wqkv,
+                                                     const TensorPtr& wz, const TensorPtr& walpha,
+                                                     const TensorPtr& wbeta);
 
-FusedQkvZAlphaBeta matmul_transB_fused_qkv_z_ab(const TensorPtr& input,
-                                                const TensorPtr& wqkv,
-                                                const TensorPtr& wz,
-                                                const TensorPtr& walpha,
+FusedQkvZAlphaBeta matmul_transB_fused_qkv_z_ab(const TensorPtr& input, const TensorPtr& wqkv,
+                                                const TensorPtr& wz, const TensorPtr& walpha,
                                                 const TensorPtr& wbeta);
 
 // Fused FFN gate+up: computes SiLU(gate) * up from a single input read.
@@ -90,49 +88,51 @@ TensorPtr matmul_transB_fused_ffn_down_residual_q4_1(const TensorPtr& input,
 // Fuses the attention output projection with the pre-attention residual add.
 // Weight must be Q4_0.
 TensorPtr matmul_transB_fused_attn_proj_residual_q4_0(const TensorPtr& input,
-                                                       const TensorPtr& weight,
-                                                       const TensorPtr& residual);
+                                                      const TensorPtr& weight,
+                                                      const TensorPtr& residual);
 
 // Q4_K fused attention output projection + residual.
 // Weight must be Q4_K.
 TensorPtr matmul_transB_fused_attn_proj_residual_q4_k(const TensorPtr& input,
-                                                       const TensorPtr& weight,
-                                                       const TensorPtr& residual);
+                                                      const TensorPtr& weight,
+                                                      const TensorPtr& residual);
 
 // Q5_K fused attention output projection + residual.
 // Weight must be Q5_K.
 TensorPtr matmul_transB_fused_attn_proj_residual_q5_k(const TensorPtr& input,
-                                                       const TensorPtr& weight,
-                                                       const TensorPtr& residual);
+                                                      const TensorPtr& weight,
+                                                      const TensorPtr& residual);
 
 // Q6_K fused attention output projection + residual.
 // Weight must be Q6_K.
 TensorPtr matmul_transB_fused_attn_proj_residual_q6_k(const TensorPtr& input,
-                                                       const TensorPtr& weight,
-                                                       const TensorPtr& residual);
+                                                      const TensorPtr& weight,
+                                                      const TensorPtr& residual);
 
 // Q2_K fused attention output projection + residual.
 // Weight must be Q2_K.
 TensorPtr matmul_transB_fused_attn_proj_residual_q2_k(const TensorPtr& input,
-                                                       const TensorPtr& weight,
-                                                       const TensorPtr& residual);
+                                                      const TensorPtr& weight,
+                                                      const TensorPtr& residual);
 
 // Q3_K fused attention output projection + residual.
 // Weight must be Q3_K.
 TensorPtr matmul_transB_fused_attn_proj_residual_q3_k(const TensorPtr& input,
-                                                       const TensorPtr& weight,
-                                                       const TensorPtr& residual);
+                                                      const TensorPtr& weight,
+                                                      const TensorPtr& residual);
 
 // IQ3_S sandwich-norm attention output projection: RMSNorm(raw proj) is applied
 // BEFORE the residual add (Gemma2/Muse-Glimmer ordering).
-TensorPtr matmul_transB_fused_attn_proj_postnorm_residual_iq3_s(
-    const TensorPtr& input, const TensorPtr& weight, const TensorPtr& residual,
-    const TensorPtr& norm_weight, float eps);
+TensorPtr matmul_transB_fused_attn_proj_postnorm_residual_iq3_s(const TensorPtr& input,
+                                                                const TensorPtr& weight,
+                                                                const TensorPtr& residual,
+                                                                const TensorPtr& norm_weight,
+                                                                float eps);
 
 // Q4_K fused FFN gate+up: reads input once, produces SiLU(gate)*up directly.
 // Both weight tensors must be Q4_K with the same K and N.
-TensorPtr matmul_transB_fused_ffn_up_q4_k_repacked(const TensorPtr& input,
-                                                    const TensorPtr& w_gate, const TensorPtr& w_up);
+TensorPtr matmul_transB_fused_ffn_up_q4_k_repacked(const TensorPtr& input, const TensorPtr& w_gate,
+                                                   const TensorPtr& w_up);
 
 // pre-repacked expert variants: pointers come from ops::get_repacked_q4_K/q6_K
 // and must stay alive for the lifetime of the model. Avoids per-token cache
@@ -186,7 +186,7 @@ TensorPtr matmul_transB_fused_ffn_up_q3_k(const TensorPtr& input, const TensorPt
 // across Q and K projections. Returns concatenated [1, N_q+N_k].
 // V projection is kept separate (often different quantization in practice).
 TensorPtr matmul_transB_fused_qk_q3_k(const TensorPtr& input, const TensorPtr& wq,
-                                       const TensorPtr& wk);
+                                      const TensorPtr& wk);
 
 // Q3_K fused QKV projection (all-three Q3_K): reads input once, shares Q8_K
 // quantization across Q, K, V projections. Returns concatenated [1, N_q+N_k+N_v].
@@ -195,7 +195,7 @@ TensorPtr matmul_transB_fused_qkv_q3_k(const TensorPtr& input, const TensorPtr& 
 // Mixed-precision fused QKV: Q3_K (Q,K) + Q4_K (V). Shares Q8_K quantization
 // across all three. Returns concatenated [1, N_q+N_k+N_v].
 TensorPtr matmul_transB_fused_qkv_q3_k_q4_k(const TensorPtr& input, const TensorPtr& wq,
-                                              const TensorPtr& wk, const TensorPtr& wv);
+                                            const TensorPtr& wk, const TensorPtr& wv);
 
 // Q5_K fused QKV projection: reads input once, shares Q8_K quantization
 // across Q, K, V projections. Returns concatenated [1, N_q+N_k+N_v].
@@ -253,9 +253,11 @@ TensorPtr matmul_transB_fused_ffn_down_residual_iq3_xxs(const TensorPtr& input,
 
 // Sandwich-norm variant: RMSNorm(weight) is applied to the raw down projection
 // BEFORE the residual add, matching Gemma2/Muse-Glimmer ordering.
-TensorPtr matmul_transB_fused_ffn_down_postnorm_residual_iq3_xxs(
-    const TensorPtr& input, const TensorPtr& weight, const TensorPtr& residual,
-    const TensorPtr& norm_weight, float eps);
+TensorPtr matmul_transB_fused_ffn_down_postnorm_residual_iq3_xxs(const TensorPtr& input,
+                                                                 const TensorPtr& weight,
+                                                                 const TensorPtr& residual,
+                                                                 const TensorPtr& norm_weight,
+                                                                 float eps);
 
 TensorPtr dequantize_q4_0_weight(const TensorPtr& q_weight);
 TensorPtr dequantize_q4_1_weight(const TensorPtr& q_weight);
@@ -274,15 +276,14 @@ TensorPtr requantize_q8_0_to_q4_0(const TensorPtr& q8_weight);
 // Quantizes input to Q8_K once, then GEMVs all weights in a single OpenMP region.
 // All weights must have the same dtype, K, and N. Returns [n_weights, N].
 // Supports IQ2_XS, IQ3_S, IQ4_NL, IQ2_S. Falls back to sequential for other dtypes.
-TensorPtr matmul_transB_shared_input(const TensorPtr& input,
-                                     const std::vector<TensorPtr>& weights);
+TensorPtr matmul_transB_shared_input(const TensorPtr& input, const std::vector<TensorPtr>& weights);
 
 // Batched MoE down matmul: multiple (input, weight) pairs in one OpenMP region.
 // inputs: [n_pairs, K], weights: [n_pairs] of [N, K]. Returns [n_pairs, N].
 // Each input row pairs with the corresponding weight. Supports IQ2_XS, IQ3_S,
 // IQ4_NL, IQ2_S. Falls back to sequential for other dtypes.
 TensorPtr matmul_transB_batched_pairs(const TensorPtr& inputs,
-                                       const std::vector<TensorPtr>& weights);
+                                      const std::vector<TensorPtr>& weights);
 
 // Load-time prewarm for the CPU TQ1_0 fused GEMV: builds the 2-bit repack for
 // a [N, K] weight or for every expert slice of a [E, N, K] MoE tensor. Without

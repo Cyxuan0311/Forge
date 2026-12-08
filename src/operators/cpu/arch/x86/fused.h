@@ -4,12 +4,12 @@
 #include <cstdint>
 #include <cstring>
 
-#include "gemv.h"
-#include "cpu_gemv.h"
-#include "cpu/common/thread_pool.h"
-#include "vec.h"
 #include "../../common/quant_helpers.h"
+#include "cpu/common/thread_pool.h"
+#include "cpu_gemv.h"
 #include "forge/types.h"
+#include "gemv.h"
+#include "vec.h"
 #ifdef USE_AVX2
 #    include <immintrin.h>
 #endif
@@ -31,60 +31,56 @@ static void gemv_q4_0_fused_qkv_avx2(const float* a, const uint8_t* wq, const ui
     const __m128i eight = _mm_set1_epi8(8);
 
     auto process_row = [&](const float* a_row, const uint8_t* w_row, float* out, int n) {
-            const uint8_t* row = w_row + (size_t)n * blocks_per_row * BLOCK_BYTES;
-            __m256 acc = _mm256_setzero_ps();
+        const uint8_t* row = w_row + (size_t)n * blocks_per_row * BLOCK_BYTES;
+        __m256 acc = _mm256_setzero_ps();
 
-            for (int bi = 0; bi < blocks_per_row; ++bi) {
-                int base = bi * BLOCK_SIZE;
-                if (K - base < BLOCK_SIZE) {
-                    const uint8_t* block = row + bi * BLOCK_BYTES;
-                    uint16_t sb;
-                    memcpy(&sb, block, 2);
-                    const float scale_f = fp16_to_float_scalar(sb);
-                    const uint8_t* qs = block + 2;
-                    for (int j = 0; j < 16 && base + j < K; ++j) {
-                        float qv = static_cast<float>((qs[j] & 0x0F) - 8) * scale_f;
-                        acc = _mm256_fmadd_ps(_mm256_set1_ps(a_row[base + j]), _mm256_set1_ps(qv),
-                                              acc);
-                    }
-                    for (int j = 0; j < 16 && base + 16 + j < K; ++j) {
-                        float qv = static_cast<float>(((qs[j] >> 4) & 0x0F) - 8) * scale_f;
-                        acc = _mm256_fmadd_ps(_mm256_set1_ps(a_row[base + 16 + j]),
-                                              _mm256_set1_ps(qv), acc);
-                    }
-                    continue;
-                }
-
+        for (int bi = 0; bi < blocks_per_row; ++bi) {
+            int base = bi * BLOCK_SIZE;
+            if (K - base < BLOCK_SIZE) {
                 const uint8_t* block = row + bi * BLOCK_BYTES;
-                uint16_t scale_bits;
-                memcpy(&scale_bits, block, 2);
-                __m256 scale = fp16_to_fp32_broadcast_avx2(scale_bits);
+                uint16_t sb;
+                memcpy(&sb, block, 2);
+                const float scale_f = fp16_to_float_scalar(sb);
                 const uint8_t* qs = block + 2;
-
-                __m128i q8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qs));
-                __m128i q_lo = _mm_and_si128(q8, lo_mask);
-                __m128i q_lo_signed = _mm_sub_epi8(q_lo, eight);
-                __m128i q_hi = _mm_and_si128(_mm_srli_epi16(q8, 4), lo_mask);
-                __m128i q_hi_signed = _mm_sub_epi8(q_hi, eight);
-
-                __m256 partial =
-                    _mm256_mul_ps(_mm256_loadu_ps(a_row + base),
-                                  _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q_lo_signed)));
-                partial = _mm256_fmadd_ps(
-                    _mm256_loadu_ps(a_row + base + 8),
-                    _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q_lo_signed, 8))),
-                    partial);
-                partial =
-                    _mm256_fmadd_ps(_mm256_loadu_ps(a_row + base + 16),
-                                    _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q_hi_signed)), partial);
-                partial = _mm256_fmadd_ps(
-                    _mm256_loadu_ps(a_row + base + 24),
-                    _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q_hi_signed, 8))),
-                    partial);
-
-                acc = _mm256_fmadd_ps(scale, partial, acc);
+                for (int j = 0; j < 16 && base + j < K; ++j) {
+                    float qv = static_cast<float>((qs[j] & 0x0F) - 8) * scale_f;
+                    acc = _mm256_fmadd_ps(_mm256_set1_ps(a_row[base + j]), _mm256_set1_ps(qv), acc);
+                }
+                for (int j = 0; j < 16 && base + 16 + j < K; ++j) {
+                    float qv = static_cast<float>(((qs[j] >> 4) & 0x0F) - 8) * scale_f;
+                    acc = _mm256_fmadd_ps(_mm256_set1_ps(a_row[base + 16 + j]), _mm256_set1_ps(qv),
+                                          acc);
+                }
+                continue;
             }
-            out[n] = hsum_avx2(acc);
+
+            const uint8_t* block = row + bi * BLOCK_BYTES;
+            uint16_t scale_bits;
+            memcpy(&scale_bits, block, 2);
+            __m256 scale = fp16_to_fp32_broadcast_avx2(scale_bits);
+            const uint8_t* qs = block + 2;
+
+            __m128i q8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qs));
+            __m128i q_lo = _mm_and_si128(q8, lo_mask);
+            __m128i q_lo_signed = _mm_sub_epi8(q_lo, eight);
+            __m128i q_hi = _mm_and_si128(_mm_srli_epi16(q8, 4), lo_mask);
+            __m128i q_hi_signed = _mm_sub_epi8(q_hi, eight);
+
+            __m256 partial = _mm256_mul_ps(_mm256_loadu_ps(a_row + base),
+                                           _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q_lo_signed)));
+            partial = _mm256_fmadd_ps(
+                _mm256_loadu_ps(a_row + base + 8),
+                _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q_lo_signed, 8))), partial);
+            partial =
+                _mm256_fmadd_ps(_mm256_loadu_ps(a_row + base + 16),
+                                _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q_hi_signed)), partial);
+            partial = _mm256_fmadd_ps(
+                _mm256_loadu_ps(a_row + base + 24),
+                _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q_hi_signed, 8))), partial);
+
+            acc = _mm256_fmadd_ps(scale, partial, acc);
+        }
+        out[n] = hsum_avx2(acc);
     };
 
     // Single work-stealing pass over all q/k/v rows (one pool barrier).
@@ -108,9 +104,10 @@ static void gemv_q4_0_fused_qkv_avx2(const float* a, const uint8_t* wq, const ui
 // three matrices; q/k/v groups run in ONE work-stealing pass over the
 // persistent pool so per-matrix N differences cost no extra fork/join.
 static void gemv_q4_0_fused_qkv_repacked_avx2(const float* a, const uint8_t* wq_repacked,
-                                              const uint8_t* wk_repacked, const uint8_t* wv_repacked,
-                                              float* out_q, float* out_k, float* out_v,
-                                              int K, int N_q, int N_k, int N_v) {
+                                              const uint8_t* wk_repacked,
+                                              const uint8_t* wv_repacked, float* out_q,
+                                              float* out_k, float* out_v, int K, int N_q, int N_k,
+                                              int N_v) {
     constexpr int RM = 4;
     constexpr int BLOCK_SIZE = 32;
     constexpr int BLOCK_BYTES = 18;
@@ -138,9 +135,15 @@ static void gemv_q4_0_fused_qkv_repacked_avx2(const float* a, const uint8_t* wq_
             const uint8_t* block_base = group_base + l * RM * BLOCK_BYTES;
 
             __m256i wvec0 = BlockLoader<block_q4_0_tag>::load(block_base + 0 * BLOCK_BYTES);
-            __m256i wvec1 = (rows > 1) ? BlockLoader<block_q4_0_tag>::load(block_base + 1 * BLOCK_BYTES) : _mm256_setzero_si256();
-            __m256i wvec2 = (rows > 2) ? BlockLoader<block_q4_0_tag>::load(block_base + 2 * BLOCK_BYTES) : _mm256_setzero_si256();
-            __m256i wvec3 = (rows > 3) ? BlockLoader<block_q4_0_tag>::load(block_base + 3 * BLOCK_BYTES) : _mm256_setzero_si256();
+            __m256i wvec1 = (rows > 1)
+                                ? BlockLoader<block_q4_0_tag>::load(block_base + 1 * BLOCK_BYTES)
+                                : _mm256_setzero_si256();
+            __m256i wvec2 = (rows > 2)
+                                ? BlockLoader<block_q4_0_tag>::load(block_base + 2 * BLOCK_BYTES)
+                                : _mm256_setzero_si256();
+            __m256i wvec3 = (rows > 3)
+                                ? BlockLoader<block_q4_0_tag>::load(block_base + 3 * BLOCK_BYTES)
+                                : _mm256_setzero_si256();
 
             __m256i avec = BlockLoader<block_q8_0_act>::load(&q8_act[l]);
 
@@ -150,7 +153,8 @@ static void gemv_q4_0_fused_qkv_repacked_avx2(const float* a, const uint8_t* wq_
             memcpy(&d1, block_base + 1 * BLOCK_BYTES, 2);
             memcpy(&d2, block_base + 2 * BLOCK_BYTES, 2);
             memcpy(&d3, block_base + 3 * BLOCK_BYTES, 2);
-            packed_scales = (uint64_t)d0 | ((uint64_t)d1 << 16) | ((uint64_t)d2 << 32) | ((uint64_t)d3 << 48);
+            packed_scales =
+                (uint64_t)d0 | ((uint64_t)d1 << 16) | ((uint64_t)d2 << 32) | ((uint64_t)d3 << 48);
 
             __m128 sw_f16 = _mm_cvtph_ps(_mm_set_epi64x(0, packed_scales));
             float act_scale = q8_act[l].d;
@@ -182,9 +186,12 @@ static void gemv_q4_0_fused_qkv_repacked_avx2(const float* a, const uint8_t* wq_
         }
 
         out[n0 + 0] = vdot::hsum_ps256(acc0);
-        if (rows > 1) out[n0 + 1] = vdot::hsum_ps256(acc1);
-        if (rows > 2) out[n0 + 2] = vdot::hsum_ps256(acc2);
-        if (rows > 3) out[n0 + 3] = vdot::hsum_ps256(acc3);
+        if (rows > 1)
+            out[n0 + 1] = vdot::hsum_ps256(acc1);
+        if (rows > 2)
+            out[n0 + 2] = vdot::hsum_ps256(acc2);
+        if (rows > 3)
+            out[n0 + 3] = vdot::hsum_ps256(acc3);
     };
 
     // Single work-stealing pass across q/k/v (one pool barrier; stragglers on
@@ -209,9 +216,9 @@ static void gemv_q4_0_fused_qkv_repacked_avx2(const float* a, const uint8_t* wq_
 // block_q4_0x8 layout (repack_q4_0_weights_8x8). Requires N_q, N_k, N_v all
 // divisible by 8 (checked at dispatch time via get_repacked_q4_0_8x8).
 static void gemv_q4_0_fused_qkv_8x8_avx2(const float* a, const uint8_t* wq_8x8,
-                                         const uint8_t* wk_8x8, const uint8_t* wv_8x8,
-                                         float* out_q, float* out_k, float* out_v,
-                                         int64_t K, int64_t N_q, int64_t N_k, int64_t N_v) {
+                                         const uint8_t* wk_8x8, const uint8_t* wv_8x8, float* out_q,
+                                         float* out_k, float* out_v, int64_t K, int64_t N_q,
+                                         int64_t N_k, int64_t N_v) {
     constexpr int RM = 8;
     constexpr int BLOCK_SIZE = 32;
     const int64_t nb = K / BLOCK_SIZE;
@@ -219,10 +226,9 @@ static void gemv_q4_0_fused_qkv_8x8_avx2(const float* a, const uint8_t* wq_8x8,
     scratch_vec<block_q8_0_act> q8_act(nb);
     quantize_row_q8_0_act(a, q8_act.data(), (int)K);
 
-    const __m128i lut128 = _mm_set_epi8(-1, -2, -3, -4, -5, -6, -7, -8,
-                                        7, 6, 5, 4, 3, 2, 1, 0);
-    const __m256i lut = _mm256_permute2f128_si256(
-        _mm256_castsi128_si256(lut128), _mm256_castsi128_si256(lut128), 0);
+    const __m128i lut128 = _mm_set_epi8(-1, -2, -3, -4, -5, -6, -7, -8, 7, 6, 5, 4, 3, 2, 1, 0);
+    const __m256i lut = _mm256_permute2f128_si256(_mm256_castsi128_si256(lut128),
+                                                  _mm256_castsi128_si256(lut128), 0);
     const __m256i m4b = _mm256_set1_epi8(0x0F);
     const __m256i finalperm = _mm256_set_epi32(7, 5, 3, 1, 6, 4, 2, 0);
 
@@ -248,16 +254,21 @@ static void gemv_q4_0_fused_qkv_8x8_avx2(const float* a, const uint8_t* wq_8x8,
             float* out;
             int64_t local;
             if (g < gq) {
-                w = wq_8x8; out = out_q; local = g;
+                w = wq_8x8;
+                out = out_q;
+                local = g;
             } else if (g < gq + gk) {
-                w = wk_8x8; out = out_k; local = g - gq;
+                w = wk_8x8;
+                out = out_k;
+                local = g - gq;
             } else {
-                w = wv_8x8; out = out_v; local = g - gq - gk;
+                w = wv_8x8;
+                out = out_v;
+                local = g - gq - gk;
             }
             __m256 acc_row = forge::cpu::gemv_q4_0_8x8_dot_group(
                 w + local * nb * sizeof(block_q4_0x8), q8_act.data(), nb, lut, m4b);
-            _mm256_storeu_ps(out + local * RM,
-                             _mm256_permutevar8x32_ps(acc_row, finalperm));
+            _mm256_storeu_ps(out + local * RM, _mm256_permutevar8x32_ps(acc_row, finalperm));
         }
     });
 }
@@ -309,7 +320,8 @@ static void gemv_q4_0_fused_ffn_up_avx2(const float* a, const uint8_t* w_gate, c
     // One TILE_NR tile per chunk (schedule(static) equivalent), stolen across
     // threads so the DRAM streams stay parallel.
     cpu::parallel_for_chunks(N, TILE_NR, [&](int t0, int t1) {
-        for (int n = t0; n < t1; n += TILE_NR) do_tile(n);
+        for (int n = t0; n < t1; n += TILE_NR)
+            do_tile(n);
     });
 }
 
@@ -320,9 +332,8 @@ static void gemv_q4_0_fused_ffn_up_avx2(const float* a, const uint8_t* w_gate, c
 // decode loops sharing the quantized activation, keeping register pressure
 // identical to the proven gemm_q4_0_decode_repacked_f16c_avx2 kernel.
 
-static void gemv_q4_0_fused_ffn_up_repacked_avx2(
-    const float* a, const uint8_t* w_gate, const uint8_t* w_up,
-    float* out, int K, int N) {
+static void gemv_q4_0_fused_ffn_up_repacked_avx2(const float* a, const uint8_t* w_gate,
+                                                 const uint8_t* w_up, float* out, int K, int N) {
     constexpr int RM = 4;
     constexpr int BLOCK_SIZE = 32;
     constexpr int BLOCK_BYTES = 18;
@@ -353,9 +364,12 @@ static void gemv_q4_0_fused_ffn_up_repacked_avx2(
 
             const uint8_t* gb = gbase + l * RM * BLOCK_BYTES;
             __m256i wg0 = BlockLoader<block_q4_0_tag>::load(gb + 0 * BLOCK_BYTES);
-            __m256i wg1 = (rows > 1) ? BlockLoader<block_q4_0_tag>::load(gb + 1 * BLOCK_BYTES) : _mm256_setzero_si256();
-            __m256i wg2 = (rows > 2) ? BlockLoader<block_q4_0_tag>::load(gb + 2 * BLOCK_BYTES) : _mm256_setzero_si256();
-            __m256i wg3 = (rows > 3) ? BlockLoader<block_q4_0_tag>::load(gb + 3 * BLOCK_BYTES) : _mm256_setzero_si256();
+            __m256i wg1 = (rows > 1) ? BlockLoader<block_q4_0_tag>::load(gb + 1 * BLOCK_BYTES)
+                                     : _mm256_setzero_si256();
+            __m256i wg2 = (rows > 2) ? BlockLoader<block_q4_0_tag>::load(gb + 2 * BLOCK_BYTES)
+                                     : _mm256_setzero_si256();
+            __m256i wg3 = (rows > 3) ? BlockLoader<block_q4_0_tag>::load(gb + 3 * BLOCK_BYTES)
+                                     : _mm256_setzero_si256();
 
             __m256i avec = BlockLoader<block_q8_0_act>::load(&q8_act[l]);
 
@@ -365,7 +379,8 @@ static void gemv_q4_0_fused_ffn_up_repacked_avx2(
             memcpy(&d1, gb + 1 * BLOCK_BYTES, 2);
             memcpy(&d2, gb + 2 * BLOCK_BYTES, 2);
             memcpy(&d3, gb + 3 * BLOCK_BYTES, 2);
-            packed_scales = (uint64_t)d0 | ((uint64_t)d1 << 16) | ((uint64_t)d2 << 32) | ((uint64_t)d3 << 48);
+            packed_scales =
+                (uint64_t)d0 | ((uint64_t)d1 << 16) | ((uint64_t)d2 << 32) | ((uint64_t)d3 << 48);
             __m128 sw_f16 = _mm_cvtph_ps(_mm_set_epi64x(0, packed_scales));
             float act_scale = q8_act[l].d;
             __m128 sw_all = _mm_mul_ps(sw_f16, _mm_set1_ps(act_scale));
@@ -406,9 +421,12 @@ static void gemv_q4_0_fused_ffn_up_repacked_avx2(
 
             const uint8_t* ub = ubase + l * RM * BLOCK_BYTES;
             __m256i wu0 = BlockLoader<block_q4_0_tag>::load(ub + 0 * BLOCK_BYTES);
-            __m256i wu1 = (rows > 1) ? BlockLoader<block_q4_0_tag>::load(ub + 1 * BLOCK_BYTES) : _mm256_setzero_si256();
-            __m256i wu2 = (rows > 2) ? BlockLoader<block_q4_0_tag>::load(ub + 2 * BLOCK_BYTES) : _mm256_setzero_si256();
-            __m256i wu3 = (rows > 3) ? BlockLoader<block_q4_0_tag>::load(ub + 3 * BLOCK_BYTES) : _mm256_setzero_si256();
+            __m256i wu1 = (rows > 1) ? BlockLoader<block_q4_0_tag>::load(ub + 1 * BLOCK_BYTES)
+                                     : _mm256_setzero_si256();
+            __m256i wu2 = (rows > 2) ? BlockLoader<block_q4_0_tag>::load(ub + 2 * BLOCK_BYTES)
+                                     : _mm256_setzero_si256();
+            __m256i wu3 = (rows > 3) ? BlockLoader<block_q4_0_tag>::load(ub + 3 * BLOCK_BYTES)
+                                     : _mm256_setzero_si256();
 
             __m256i avec = BlockLoader<block_q8_0_act>::load(&q8_act[l]);
 
@@ -418,7 +436,8 @@ static void gemv_q4_0_fused_ffn_up_repacked_avx2(
             memcpy(&d1, ub + 1 * BLOCK_BYTES, 2);
             memcpy(&d2, ub + 2 * BLOCK_BYTES, 2);
             memcpy(&d3, ub + 3 * BLOCK_BYTES, 2);
-            packed_scales = (uint64_t)d0 | ((uint64_t)d1 << 16) | ((uint64_t)d2 << 32) | ((uint64_t)d3 << 48);
+            packed_scales =
+                (uint64_t)d0 | ((uint64_t)d1 << 16) | ((uint64_t)d2 << 32) | ((uint64_t)d3 << 48);
             __m128 sw_f16 = _mm_cvtph_ps(_mm_set_epi64x(0, packed_scales));
             float act_scale = q8_act[l].d;
             __m128 sw_all = _mm_mul_ps(sw_f16, _mm_set1_ps(act_scale));
@@ -542,28 +561,37 @@ static void gemv_q4_K_fused_qkv_avx2(const float* a, const uint8_t* wq, const ui
 #ifdef USE_AVX2
 static inline size_t kquant_block_bytes(DataType dt) {
     switch (dt) {
-    case DataType::Q4_K: return 144;
-    case DataType::Q5_K: return 176;
-    case DataType::Q6_K: return 210;
-    default: return 0;
+    case DataType::Q4_K:
+        return 144;
+    case DataType::Q5_K:
+        return 176;
+    case DataType::Q6_K:
+        return 210;
+    default:
+        return 0;
     }
 }
 
-static inline float dot_kquant_row_q8_K_avx2(DataType dt, const uint8_t* row,
-                                             const block_q8_K* q8, int nb) {
+static inline float dot_kquant_row_q8_K_avx2(DataType dt, const uint8_t* row, const block_q8_K* q8,
+                                             int nb) {
     switch (dt) {
-    case DataType::Q4_K: return dot_q4_K_q8_K_avx2(row, q8, nb);
-    case DataType::Q5_K: return dot_q5_K_q8_K_avx2(row, q8, nb);
-    case DataType::Q6_K: return dot_q6_K_q8_K_avx2(row, q8, nb);
-    default: return 0.0f;
+    case DataType::Q4_K:
+        return dot_q4_K_q8_K_avx2(row, q8, nb);
+    case DataType::Q5_K:
+        return dot_q5_K_q8_K_avx2(row, q8, nb);
+    case DataType::Q6_K:
+        return dot_q6_K_q8_K_avx2(row, q8, nb);
+    default:
+        return 0.0f;
     }
 }
 
-static void gemv_fused_qkv_z_ab_avx2(
-    const float* a, const uint8_t* w_qkv, DataType qkv_dt, const uint8_t* w_z, DataType z_dt,
-    const uint8_t* w_alpha, DataType alpha_dt, const uint8_t* w_beta, DataType beta_dt,
-    float* out_qkv, float* out_z, float* out_alpha, float* out_beta, int K, int N_qkv, int N_z,
-    int N_alpha, int N_beta) {
+static void gemv_fused_qkv_z_ab_avx2(const float* a, const uint8_t* w_qkv, DataType qkv_dt,
+                                     const uint8_t* w_z, DataType z_dt, const uint8_t* w_alpha,
+                                     DataType alpha_dt, const uint8_t* w_beta, DataType beta_dt,
+                                     float* out_qkv, float* out_z, float* out_alpha,
+                                     float* out_beta, int K, int N_qkv, int N_z, int N_alpha,
+                                     int N_beta) {
     constexpr int QK_K = 256;
     const int nb = (K + QK_K - 1) / QK_K;
     const size_t qkv_stride = (size_t)nb * kquant_block_bytes(qkv_dt);
@@ -590,26 +618,27 @@ static void gemv_fused_qkv_z_ab_avx2(
 
     parallel_for_chunks(total, 64, [&](int n0, int n1) {
         for (int n = n0; n < n1; ++n) {
-        float v;
-        if (n < N_qkv) {
-            const uint8_t* row = w_qkv + (size_t)n * qkv_stride;
-            out_qkv[n] = dot_kquant_row_q8_K_avx2(qkv_dt, row, q8_buf.data(), nb);
-        } else if (n < n_qkv_z) {
-            const uint8_t* row = w_z + (size_t)(n - N_qkv) * z_stride;
-            out_z[n - N_qkv] = dot_kquant_row_q8_K_avx2(z_dt, row, q8_buf.data(), nb);
-        } else if (n < n_qkv_z_ab) {
-            const int r = n - n_qkv_z;
-            const uint8_t* row = w_alpha + (size_t)r * (alpha_q8_0 ? q8_0_stride : alpha_stride);
-            v = alpha_q8_0 ? vec_dot_q8_0_q8_0_avx2(row, q8_act_buf.data(), nb32)
-                           : dot_kquant_row_q8_K_avx2(alpha_dt, row, q8_buf.data(), nb);
-            out_alpha[r] = v;
-        } else {
-            const int r = n - n_qkv_z_ab;
-            const uint8_t* row = w_beta + (size_t)r * (beta_q8_0 ? q8_0_stride : beta_stride);
-            v = beta_q8_0 ? vec_dot_q8_0_q8_0_avx2(row, q8_act_buf.data(), nb32)
-                          : dot_kquant_row_q8_K_avx2(beta_dt, row, q8_buf.data(), nb);
-            out_beta[r] = v;
-        }
+            float v;
+            if (n < N_qkv) {
+                const uint8_t* row = w_qkv + (size_t)n * qkv_stride;
+                out_qkv[n] = dot_kquant_row_q8_K_avx2(qkv_dt, row, q8_buf.data(), nb);
+            } else if (n < n_qkv_z) {
+                const uint8_t* row = w_z + (size_t)(n - N_qkv) * z_stride;
+                out_z[n - N_qkv] = dot_kquant_row_q8_K_avx2(z_dt, row, q8_buf.data(), nb);
+            } else if (n < n_qkv_z_ab) {
+                const int r = n - n_qkv_z;
+                const uint8_t* row =
+                    w_alpha + (size_t)r * (alpha_q8_0 ? q8_0_stride : alpha_stride);
+                v = alpha_q8_0 ? vec_dot_q8_0_q8_0_avx2(row, q8_act_buf.data(), nb32)
+                               : dot_kquant_row_q8_K_avx2(alpha_dt, row, q8_buf.data(), nb);
+                out_alpha[r] = v;
+            } else {
+                const int r = n - n_qkv_z_ab;
+                const uint8_t* row = w_beta + (size_t)r * (beta_q8_0 ? q8_0_stride : beta_stride);
+                v = beta_q8_0 ? vec_dot_q8_0_q8_0_avx2(row, q8_act_buf.data(), nb32)
+                              : dot_kquant_row_q8_K_avx2(beta_dt, row, q8_buf.data(), nb);
+                out_beta[r] = v;
+            }
         }
     });
 }

@@ -4,7 +4,7 @@
 // attention (both decode and prefill paths).
 
 #ifdef USE_NEON
-#include <arm_neon.h>
+#    include <arm_neon.h>
 #endif
 
 namespace forge {
@@ -67,9 +67,9 @@ static inline void scale_f32(float* data, int n, float scale) {
         float32x4_t d1 = vld1q_f32(data + i + 4);
         float32x4_t d2 = vld1q_f32(data + i + 8);
         float32x4_t d3 = vld1q_f32(data + i + 12);
-        vst1q_f32(data + i,      vmulq_f32(d0, s));
-        vst1q_f32(data + i + 4,  vmulq_f32(d1, s));
-        vst1q_f32(data + i + 8,  vmulq_f32(d2, s));
+        vst1q_f32(data + i, vmulq_f32(d0, s));
+        vst1q_f32(data + i + 4, vmulq_f32(d1, s));
+        vst1q_f32(data + i + 8, vmulq_f32(d2, s));
         vst1q_f32(data + i + 12, vmulq_f32(d3, s));
     }
     for (; i + 3 < n; i += 4) {
@@ -94,9 +94,9 @@ static inline void fmadd_f32(float* acc, const float* src, int n, float weight) 
         float32x4_t a1 = vld1q_f32(acc + i + 4);
         float32x4_t a2 = vld1q_f32(acc + i + 8);
         float32x4_t a3 = vld1q_f32(acc + i + 12);
-        vst1q_f32(acc + i,      vmlaq_f32(a0, s0, w));
-        vst1q_f32(acc + i + 4,  vmlaq_f32(a1, s1, w));
-        vst1q_f32(acc + i + 8,  vmlaq_f32(a2, s2, w));
+        vst1q_f32(acc + i, vmlaq_f32(a0, s0, w));
+        vst1q_f32(acc + i + 4, vmlaq_f32(a1, s1, w));
+        vst1q_f32(acc + i + 8, vmlaq_f32(a2, s2, w));
         vst1q_f32(acc + i + 12, vmlaq_f32(a3, s3, w));
     }
     for (; i + 3 < n; i += 4) {
@@ -131,12 +131,13 @@ static inline void simd_gemm(float* C, const float* A, const float* B, int M, in
         for (int kk = 0; kk < K; ++kk) {
             float av = a_row[kk];
             const float* b_row = B + (size_t)kk * N;
-            for (int n = 0; n < N; ++n) c_row[n] += av * b_row[n];
+            for (int n = 0; n < N; ++n)
+                c_row[n] += av * b_row[n];
         }
     }
 }
 
-#endif // USE_NEON
+#endif  // USE_NEON
 
 }  // namespace cpu
 }  // namespace forge

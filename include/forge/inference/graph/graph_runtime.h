@@ -70,7 +70,8 @@ public:
         start_pos_slots_.clear();
         decode_start_pos_slots_.clear();
 #ifdef USE_CUDA
-        if (cuda_graph_runner_) cuda_graph_runner_->invalidate();
+        if (cuda_graph_runner_)
+            cuda_graph_runner_->invalidate();
 #endif
     }
 
@@ -78,7 +79,8 @@ public:
     // decode 图(seq_len==1)独立缓存, 跨 reset_kv_cache 复用, 消除每轮首 token 重建图的开销。
     void invalidate_cuda_graph() {
 #ifdef USE_CUDA
-        if (cuda_graph_runner_) cuda_graph_runner_->invalidate();
+        if (cuda_graph_runner_)
+            cuda_graph_runner_->invalidate();
 #endif
     }
 
@@ -88,7 +90,8 @@ public:
                   const std::vector<DeviceTarget>& layer_devices, DeviceType default_device);
 
     int num_nodes() const {
-        if (decode_graph_) return decode_graph_->num_nodes();
+        if (decode_graph_)
+            return decode_graph_->num_nodes();
         return graph_ ? graph_->num_nodes() : 0;
     }
 
@@ -168,9 +171,8 @@ private:
     // 重建的 pageable host 指针会在捕获中烤死, 重放读悬垂内存 → 发散）。
     TensorPtr ple_host_cache_;
     TensorPtr ple_dev_buf_;
-    TensorPtr ple_host_staging_;   // 恒定 pinned host 暂存, 内容每步刷新
-    size_t ple_staging_bytes_ = 0; // 本步实际要上传的字节数（staging 容量可能更大）
-
+    TensorPtr ple_host_staging_;    // 恒定 pinned host 暂存, 内容每步刷新
+    size_t ple_staging_bytes_ = 0;  // 本步实际要上传的字节数（staging 容量可能更大）
 
     // Phase 10: CUDA Graph runner (lazy-created when enabled)
 #ifdef USE_CUDA

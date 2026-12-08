@@ -13,13 +13,13 @@
 // head_dim is fixed at 256 (one Q4_K block per kv-head) — the only layout that
 // aligns with the contiguous KV store. This is the real scenario (e.g. spark2_5).
 
+#include <cuda_runtime.h>
+
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
-
-#include <cuda_runtime.h>
 
 #include "forge/cuda_kernels.h"
 #include "forge/kv_cache_dtype.h"
@@ -30,22 +30,22 @@ using namespace forge;
 static int g_fail = 0;
 static int g_checks = 0;
 
-#define CHECK(cond, msg)                                                        \
-    do {                                                                        \
-        ++g_checks;                                                             \
-        if (!(cond)) {                                                          \
-            std::printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, msg);          \
-            ++g_fail;                                                           \
-        } else {                                                                \
-            std::printf("ok   %s\n", msg);                                      \
-        }                                                                       \
+#define CHECK(cond, msg)                                              \
+    do {                                                              \
+        ++g_checks;                                                   \
+        if (!(cond)) {                                                \
+            std::printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, msg); \
+            ++g_fail;                                                 \
+        } else {                                                      \
+            std::printf("ok   %s\n", msg);                            \
+        }                                                             \
     } while (0)
 
 // ---- CPU FP32 reference attention (single query token, GQA) ----
 static std::vector<float> reference_attend(const std::vector<float>& q,
-                                          const std::vector<std::vector<float>>& k_rows,
-                                          const std::vector<std::vector<float>>& v_rows,
-                                          int num_kv_heads, int head_dim) {
+                                           const std::vector<std::vector<float>>& k_rows,
+                                           const std::vector<std::vector<float>>& v_rows,
+                                           int num_kv_heads, int head_dim) {
     const int kv_len = static_cast<int>(k_rows.size());
     const int num_heads = static_cast<int>(q.size()) / head_dim;
     const int groups = num_heads / num_kv_heads;
@@ -58,7 +58,8 @@ static std::vector<float> reference_attend(const std::vector<float>& q,
         for (int j = 0; j < kv_len; ++j) {
             const float* krow = k_rows[j].data() + static_cast<size_t>(kvh) * head_dim;
             float d = 0.0f;
-            for (int i = 0; i < head_dim; ++i) d += q[h * head_dim + i] * krow[i];
+            for (int i = 0; i < head_dim; ++i)
+                d += q[h * head_dim + i] * krow[i];
             logits[j] = d * scale;
             mx = std::max(mx, logits[j]);
         }
@@ -70,7 +71,8 @@ static std::vector<float> reference_attend(const std::vector<float>& q,
         for (int j = 0; j < kv_len; ++j) {
             const float* vrow = v_rows[j].data() + static_cast<size_t>(kvh) * head_dim;
             float p = logits[j] / sum;
-            for (int i = 0; i < head_dim; ++i) out[h * head_dim + i] += p * vrow[i];
+            for (int i = 0; i < head_dim; ++i)
+                out[h * head_dim + i] += p * vrow[i];
         }
     }
     return out;
@@ -96,7 +98,8 @@ static float* dev_alloc_f(size_t n) {
 }
 
 static void dev_free(void* p) {
-    if (p) cudaFree(p);
+    if (p)
+        cudaFree(p);
 }
 
 int main() {
@@ -106,8 +109,7 @@ int main() {
         int num_heads, num_kv_heads, kv_len;
     };
     std::vector<Cfg> cfgs = {
-        {16, 4, 32},  {16, 4, 256},  {16, 4, 1024},
-        {32, 8, 256}, {32, 8, 1024}, {40, 8, 512},
+        {16, 4, 32}, {16, 4, 256}, {16, 4, 1024}, {32, 8, 256}, {32, 8, 1024}, {40, 8, 512},
     };
 
     for (size_t ci = 0; ci < cfgs.size(); ++ci) {
@@ -121,9 +123,12 @@ int main() {
         std::vector<float> K(static_cast<size_t>(total_kv_rows) * head_dim);
         std::vector<float> V(static_cast<size_t>(total_kv_rows) * head_dim);
         Rng rng(1234u + static_cast<uint32_t>(ci) * 7919u);
-        for (auto& x : Q) x = rng.next();
-        for (auto& x : K) x = rng.next();
-        for (auto& x : V) x = rng.next();
+        for (auto& x : Q)
+            x = rng.next();
+        for (auto& x : K)
+            x = rng.next();
+        for (auto& x : V)
+            x = rng.next();
 
         float* d_Q = dev_alloc_f(Q.size());
         float* d_K = dev_alloc_f(K.size());
@@ -159,9 +164,9 @@ int main() {
 
         // ---- Path B: direct online-dequant Q4_K fused decode ----
         float* d_O = dev_alloc_f(static_cast<size_t>(num_heads) * head_dim);
-        cuda::launch_fused_flash_attention_gqa_decode_q4_k(d_Q, d_qK, d_qV, d_O, kv_len,
-                                                          num_heads, num_kv_heads, head_dim,
-                                                          q_row_size, nullptr, 0);
+        cuda::launch_fused_flash_attention_gqa_decode_q4_k(d_Q, d_qK, d_qV, d_O, kv_len, num_heads,
+                                                           num_kv_heads, head_dim, q_row_size,
+                                                           nullptr, 0);
         std::vector<float> poc_out(static_cast<size_t>(num_heads) * head_dim);
         cudaMemcpy(poc_out.data(), d_O, poc_out.size() * sizeof(float), cudaMemcpyDeviceToHost);
 
@@ -171,7 +176,7 @@ int main() {
 
         char msg[128];
         std::snprintf(msg, sizeof(msg), "cfg[%zu] nh=%d nkv=%d kvlen=%d maxdiff", ci, num_heads,
-                     num_kv_heads, kv_len);
+                      num_kv_heads, kv_len);
         CHECK(maxdiff < 2e-2f, msg);
 
         const size_t fp32_row = static_cast<size_t>(kv_dim) * 4;
@@ -182,9 +187,14 @@ int main() {
             maxdiff, q_row_size, fp32_row, (double)q_row_size / fp32_row, q8_row,
             (double)q_row_size / q8_row);
 
-        dev_free(d_Q); dev_free(d_K); dev_free(d_V);
-        dev_free(d_qK); dev_free(d_qV);
-        dev_free(d_Kfp32); dev_free(d_Vfp32); dev_free(d_O);
+        dev_free(d_Q);
+        dev_free(d_K);
+        dev_free(d_V);
+        dev_free(d_qK);
+        dev_free(d_qV);
+        dev_free(d_Kfp32);
+        dev_free(d_Vfp32);
+        dev_free(d_O);
     }
 
     std::printf("\n%s (%d checks, %d failures)\n", g_fail == 0 ? "PASSED" : "FAILED", g_checks,

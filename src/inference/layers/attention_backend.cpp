@@ -17,23 +17,40 @@ namespace forge {
 
 const char* attn_backend_name(CudaAttnBackend b) {
     switch (b) {
-    case CudaAttnBackend::Fp32Materialize: return "fp32_materialize";
-    case CudaAttnBackend::FusedFp16: return "fused_fp16";
-    case CudaAttnBackend::FusedQ4_0: return "fused_q4_0";
-    case CudaAttnBackend::FusedQ8_0: return "fused_q8_0";
-    case CudaAttnBackend::FusedQ4_K: return "fused_q4_k";
-    case CudaAttnBackend::FusedFp8E4M3: return "fused_fp8_e4m3";
-    case CudaAttnBackend::FusedFp8E5M2: return "fused_fp8_e5m2";
-    case CudaAttnBackend::FusedMixed: return "fused_mixed";
-    case CudaAttnBackend::PagedFp32: return "paged_fp32";
-    case CudaAttnBackend::PagedFp16: return "paged_fp16";
-    case CudaAttnBackend::PagedQ4_0: return "paged_q4_0";
-    case CudaAttnBackend::PagedQ8_0: return "paged_q8_0";
-    case CudaAttnBackend::PagedFp8E4M3: return "paged_fp8_e4m3";
-    case CudaAttnBackend::PagedFp8E5M2: return "paged_fp8_e5m2";
-    case CudaAttnBackend::PagedQ4_K: return "paged_q4_k";
-    case CudaAttnBackend::PagedMixed: return "paged_mixed";
-    case CudaAttnBackend::Unsupported: return "unsupported";
+    case CudaAttnBackend::Fp32Materialize:
+        return "fp32_materialize";
+    case CudaAttnBackend::FusedFp16:
+        return "fused_fp16";
+    case CudaAttnBackend::FusedQ4_0:
+        return "fused_q4_0";
+    case CudaAttnBackend::FusedQ8_0:
+        return "fused_q8_0";
+    case CudaAttnBackend::FusedQ4_K:
+        return "fused_q4_k";
+    case CudaAttnBackend::FusedFp8E4M3:
+        return "fused_fp8_e4m3";
+    case CudaAttnBackend::FusedFp8E5M2:
+        return "fused_fp8_e5m2";
+    case CudaAttnBackend::FusedMixed:
+        return "fused_mixed";
+    case CudaAttnBackend::PagedFp32:
+        return "paged_fp32";
+    case CudaAttnBackend::PagedFp16:
+        return "paged_fp16";
+    case CudaAttnBackend::PagedQ4_0:
+        return "paged_q4_0";
+    case CudaAttnBackend::PagedQ8_0:
+        return "paged_q8_0";
+    case CudaAttnBackend::PagedFp8E4M3:
+        return "paged_fp8_e4m3";
+    case CudaAttnBackend::PagedFp8E5M2:
+        return "paged_fp8_e5m2";
+    case CudaAttnBackend::PagedQ4_K:
+        return "paged_q4_k";
+    case CudaAttnBackend::PagedMixed:
+        return "paged_mixed";
+    case CudaAttnBackend::Unsupported:
+        return "unsupported";
     }
     return "unknown";
 }
@@ -46,12 +63,13 @@ namespace {
 // tighten per-backend once the rewire lands (e.g. the fp16 fused decode kernel
 // does not cover head_dim 16/32, but the FP32 decode kernel does).
 bool hd_decode_ok(int hd) {
-    return hd == 16 || hd == 32 || hd == 64 || hd == 96 || hd == 128 || hd == 256 ||
-           hd == 512;
+    return hd == 16 || hd == 32 || hd == 64 || hd == 96 || hd == 128 || hd == 256 || hd == 512;
 }
 // Mixed-dtype fused/paged kernels further restrict to {64,96,128}
 // (see choose_attention_path).
-bool hd_mixed_ok(int hd) { return hd == 64 || hd == 96 || hd == 128; }
+bool hd_mixed_ok(int hd) {
+    return hd == 64 || hd == 96 || hd == 128;
+}
 // Mixed kernels only cover these KV formats (see choose_attention_path).
 bool mixed_format_ok(KVCacheDType d) {
     return d == KVCacheDType::Q8_0 || d == KVCacheDType::Q4_0 || d == KVCacheDType::F16;
@@ -60,7 +78,8 @@ bool mixed_format_ok(KVCacheDType d) {
 }  // namespace
 
 bool backend_capable(CudaAttnBackend b, const AttnProblem& p) {
-    if (p.device != DeviceType::CUDA) return false;  // CUDA backend set
+    if (p.device != DeviceType::CUDA)
+        return false;  // CUDA backend set
     switch (b) {
     case CudaAttnBackend::Fp32Materialize:
         // FP32 kernel over dequantized KV: the catch-all. Admitted for any KV
@@ -68,22 +87,22 @@ bool backend_capable(CudaAttnBackend b, const AttnProblem& p) {
         // on contiguous storage (paged FP32 materialize is PagedFp32).
         return hd_decode_ok(p.head_dim) && !p.paged;
     case CudaAttnBackend::FusedFp16:
-        return !p.paged && p.kv_type_k == KVCacheDType::F16 &&
-               p.kv_type_v == KVCacheDType::F16 && hd_decode_ok(p.head_dim);
+        return !p.paged && p.kv_type_k == KVCacheDType::F16 && p.kv_type_v == KVCacheDType::F16 &&
+               hd_decode_ok(p.head_dim);
     case CudaAttnBackend::FusedQ4_0:
-        return !p.paged && p.kv_type_k == KVCacheDType::Q4_0 &&
-               p.kv_type_v == KVCacheDType::Q4_0 && hd_decode_ok(p.head_dim);
+        return !p.paged && p.kv_type_k == KVCacheDType::Q4_0 && p.kv_type_v == KVCacheDType::Q4_0 &&
+               hd_decode_ok(p.head_dim);
     case CudaAttnBackend::FusedQ8_0:
-        return !p.paged && p.kv_type_k == KVCacheDType::Q8_0 &&
-               p.kv_type_v == KVCacheDType::Q8_0 && hd_decode_ok(p.head_dim);
+        return !p.paged && p.kv_type_k == KVCacheDType::Q8_0 && p.kv_type_v == KVCacheDType::Q8_0 &&
+               hd_decode_ok(p.head_dim);
     case CudaAttnBackend::FusedQ4_K:
         // Fused Q4_K decode reads the contiguous Q4_K store directly. The 256-element
         // Q4_K super-block aligns with per-kv-head boundaries only when HEAD_DIM is a
         // multiple of 256; the fused decode kernel is implemented for HEAD_DIM==256.
         // For HEAD_DIM < 256 the store packs two kv-heads per super-block, so the
         // fused kernel would mis-stride and we fall through to Fp32Materialize.
-        return !p.paged && p.kv_type_k == KVCacheDType::Q4_K &&
-               p.kv_type_v == KVCacheDType::Q4_K && p.head_dim == 256;
+        return !p.paged && p.kv_type_k == KVCacheDType::Q4_K && p.kv_type_v == KVCacheDType::Q4_K &&
+               p.head_dim == 256;
     case CudaAttnBackend::FusedFp8E4M3:
         return !p.paged && p.kv_type_k == KVCacheDType::FP8_E4M3 &&
                p.kv_type_v == KVCacheDType::FP8_E4M3 && hd_decode_ok(p.head_dim);
@@ -98,17 +117,17 @@ bool backend_capable(CudaAttnBackend b, const AttnProblem& p) {
         // paged type without a dedicated paged policy falls back to Fp32Materialize
         // (which maps to CUDA_FP32_* and reads paged storage via get_kv_on_device),
         // mirroring the legacy selector's switch fall-through.
-        return p.paged && p.kv_type_k == KVCacheDType::FP32 &&
-               p.kv_type_v == KVCacheDType::FP32 && hd_decode_ok(p.head_dim);
+        return p.paged && p.kv_type_k == KVCacheDType::FP32 && p.kv_type_v == KVCacheDType::FP32 &&
+               hd_decode_ok(p.head_dim);
     case CudaAttnBackend::PagedFp16:
-        return p.paged && p.kv_type_k == KVCacheDType::F16 &&
-               p.kv_type_v == KVCacheDType::F16 && hd_decode_ok(p.head_dim);
+        return p.paged && p.kv_type_k == KVCacheDType::F16 && p.kv_type_v == KVCacheDType::F16 &&
+               hd_decode_ok(p.head_dim);
     case CudaAttnBackend::PagedQ4_0:
-        return p.paged && p.kv_type_k == KVCacheDType::Q4_0 &&
-               p.kv_type_v == KVCacheDType::Q4_0 && hd_decode_ok(p.head_dim);
+        return p.paged && p.kv_type_k == KVCacheDType::Q4_0 && p.kv_type_v == KVCacheDType::Q4_0 &&
+               hd_decode_ok(p.head_dim);
     case CudaAttnBackend::PagedQ8_0:
-        return p.paged && p.kv_type_k == KVCacheDType::Q8_0 &&
-               p.kv_type_v == KVCacheDType::Q8_0 && hd_decode_ok(p.head_dim);
+        return p.paged && p.kv_type_k == KVCacheDType::Q8_0 && p.kv_type_v == KVCacheDType::Q8_0 &&
+               hd_decode_ok(p.head_dim);
     case CudaAttnBackend::PagedFp8E4M3:
         return p.paged && p.kv_type_k == KVCacheDType::FP8_E4M3 &&
                p.kv_type_v == KVCacheDType::FP8_E4M3 && hd_decode_ok(p.head_dim);
@@ -119,8 +138,8 @@ bool backend_capable(CudaAttnBackend b, const AttnProblem& p) {
         // Paged Q4_K decode reads the paged Q4_K store directly (no materialize).
         // Same HEAD_DIM==256 super-block alignment constraint as the contiguous
         // FusedQ4_K backend (see backend_capable / choose_attention_backend).
-        return p.paged && p.kv_type_k == KVCacheDType::Q4_K &&
-               p.kv_type_v == KVCacheDType::Q4_K && p.head_dim == 256;
+        return p.paged && p.kv_type_k == KVCacheDType::Q4_K && p.kv_type_v == KVCacheDType::Q4_K &&
+               p.head_dim == 256;
     case CudaAttnBackend::PagedMixed:
         return p.paged && p.kv_type_k != p.kv_type_v && hd_mixed_ok(p.head_dim) &&
                mixed_format_ok(p.kv_type_k) && mixed_format_ok(p.kv_type_v);
@@ -143,9 +162,12 @@ bool graph_attention_capture_capable(const AttnProblem& p) {
     // ring layer with FP32/FP16 KV stays capture-capable, while a ring layer with
     // any other KV dtype falls through to the legacy closure exactly as a non-ring
     // layer would. No separate ring branch is needed.
-    if (p.device != DeviceType::CUDA) return false;
-    if (p.is_prefill) return false;                  // capture is decode-only
-    if (p.kv_type_k != p.kv_type_v) return false;     // asymmetric not capture-safe
+    if (p.device != DeviceType::CUDA)
+        return false;
+    if (p.is_prefill)
+        return false;  // capture is decode-only
+    if (p.kv_type_k != p.kv_type_v)
+        return false;  // asymmetric not capture-safe
     return p.kv_type_k == KVCacheDType::FP32 || p.kv_type_k == KVCacheDType::F16;
 }
 
@@ -157,9 +179,8 @@ CudaAttnBackend choose_attention_backend(const AttnProblem& p) {
             return forced;
     }
     const bool mixed = (p.kv_type_k != p.kv_type_v);
-    const bool mixed_ok =
-        mixed && hd_mixed_ok(p.head_dim) && mixed_format_ok(p.kv_type_k) &&
-        mixed_format_ok(p.kv_type_v);
+    const bool mixed_ok = mixed && hd_mixed_ok(p.head_dim) && mixed_format_ok(p.kv_type_k) &&
+                          mixed_format_ok(p.kv_type_v);
     if (p.paged) {
         // Priority mirrors choose_attention_path(): asymmetric K/V first, then
         // symmetric format-specific paged, then FP32 materialize. Asymmetric K/V
@@ -171,24 +192,34 @@ CudaAttnBackend choose_attention_backend(const AttnProblem& p) {
         if (mixed) {
             return mixed_ok ? CudaAttnBackend::PagedMixed : CudaAttnBackend::Unsupported;
         }
-        if (backend_capable(CudaAttnBackend::PagedFp16, p)) return CudaAttnBackend::PagedFp16;
-        if (backend_capable(CudaAttnBackend::PagedQ4_0, p)) return CudaAttnBackend::PagedQ4_0;
-        if (backend_capable(CudaAttnBackend::PagedQ8_0, p)) return CudaAttnBackend::PagedQ8_0;
+        if (backend_capable(CudaAttnBackend::PagedFp16, p))
+            return CudaAttnBackend::PagedFp16;
+        if (backend_capable(CudaAttnBackend::PagedQ4_0, p))
+            return CudaAttnBackend::PagedQ4_0;
+        if (backend_capable(CudaAttnBackend::PagedQ8_0, p))
+            return CudaAttnBackend::PagedQ8_0;
         if (backend_capable(CudaAttnBackend::PagedFp8E4M3, p))
             return CudaAttnBackend::PagedFp8E4M3;
         if (backend_capable(CudaAttnBackend::PagedFp8E5M2, p))
             return CudaAttnBackend::PagedFp8E5M2;
-        if (backend_capable(CudaAttnBackend::PagedQ4_K, p)) return CudaAttnBackend::PagedQ4_K;
-        if (backend_capable(CudaAttnBackend::PagedFp32, p)) return CudaAttnBackend::PagedFp32;
+        if (backend_capable(CudaAttnBackend::PagedQ4_K, p))
+            return CudaAttnBackend::PagedQ4_K;
+        if (backend_capable(CudaAttnBackend::PagedFp32, p))
+            return CudaAttnBackend::PagedFp32;
         return CudaAttnBackend::Fp32Materialize;
     }
     // Contiguous: asymmetric K/V first, then symmetric fused, then FP32
     // materialize (FP32 / Q4_K / unsupported-symmetric / mixed-not-materializable).
-    if (mixed_ok) return CudaAttnBackend::FusedMixed;
-    if (backend_capable(CudaAttnBackend::FusedFp16, p)) return CudaAttnBackend::FusedFp16;
-    if (backend_capable(CudaAttnBackend::FusedQ4_0, p)) return CudaAttnBackend::FusedQ4_0;
-    if (backend_capable(CudaAttnBackend::FusedQ8_0, p)) return CudaAttnBackend::FusedQ8_0;
-    if (backend_capable(CudaAttnBackend::FusedQ4_K, p)) return CudaAttnBackend::FusedQ4_K;
+    if (mixed_ok)
+        return CudaAttnBackend::FusedMixed;
+    if (backend_capable(CudaAttnBackend::FusedFp16, p))
+        return CudaAttnBackend::FusedFp16;
+    if (backend_capable(CudaAttnBackend::FusedQ4_0, p))
+        return CudaAttnBackend::FusedQ4_0;
+    if (backend_capable(CudaAttnBackend::FusedQ8_0, p))
+        return CudaAttnBackend::FusedQ8_0;
+    if (backend_capable(CudaAttnBackend::FusedQ4_K, p))
+        return CudaAttnBackend::FusedQ4_K;
     if (backend_capable(CudaAttnBackend::FusedFp8E4M3, p))
         return CudaAttnBackend::FusedFp8E4M3;
     if (backend_capable(CudaAttnBackend::FusedFp8E5M2, p))
@@ -199,7 +230,8 @@ CudaAttnBackend choose_attention_backend(const AttnProblem& p) {
 }
 
 CudaAttnBackend parse_attn_backend_override(const char* value) {
-    if (!value) return CudaAttnBackend::Unsupported;
+    if (!value)
+        return CudaAttnBackend::Unsupported;
     struct {
         const char* name;
         CudaAttnBackend b;
@@ -222,7 +254,8 @@ CudaAttnBackend parse_attn_backend_override(const char* value) {
         {"paged_mixed", CudaAttnBackend::PagedMixed},
     };
     for (auto& e : table)
-        if (std::strcmp(e.name, value) == 0) return e.b;
+        if (std::strcmp(e.name, value) == 0)
+            return e.b;
     return CudaAttnBackend::Unsupported;
 }
 
@@ -235,8 +268,7 @@ AttentionPath backend_to_path(CudaAttnBackend b, bool is_prefill, bool paged) {
         // get_kv_on_device; an FP32 paged cache reaches CUDA_PAGED_FP32_* through
         // the PagedFp32 backend instead. So Fp32Materialize always maps to
         // CUDA_FP32_*.
-        return is_prefill ? AttentionPath::CUDA_FP32_PREFILL
-                          : AttentionPath::CUDA_FP32_DECODE;
+        return is_prefill ? AttentionPath::CUDA_FP32_PREFILL : AttentionPath::CUDA_FP32_DECODE;
     case CudaAttnBackend::FusedFp16:
         return is_prefill ? AttentionPath::CUDA_FUSED_F16_PREFILL
                           : AttentionPath::CUDA_FUSED_F16_DECODE;

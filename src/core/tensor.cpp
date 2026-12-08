@@ -137,7 +137,8 @@ const float* Tensor::fp8_scale_device(cudaStream_t stream) {
 // inside graph capture, so this is for inspection/tests outside a captured region.
 bool Tensor::sync_fp8_scale_from_device(cudaStream_t stream) {
 #ifdef USE_CUDA
-    if (!has_fp8_scale_ || !fp8_scale_device_) return false;
+    if (!has_fp8_scale_ || !fp8_scale_device_)
+        return false;
     cudaStreamSynchronize(stream);
     float v = 0.f;
     if (cudaMemcpy(&v, fp8_scale_device_, sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess)

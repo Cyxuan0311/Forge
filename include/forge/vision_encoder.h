@@ -16,27 +16,27 @@ class WeightStore;
 // Position embedding type (inferred from projector_type / arch)
 // ============================================================================
 enum class PosEmbedType : int {
-    None = 0,        // no position embedding
-    Learned2D = 1,   // learned 2D positional embedding (SigLIP-style, bucket indexing)
-    Learned1D = 2,   // learned 1D positional embedding (CLIP-style)
+    None = 0,       // no position embedding
+    Learned2D = 1,  // learned 2D positional embedding (SigLIP-style, bucket indexing)
+    Learned1D = 2,  // learned 1D positional embedding (CLIP-style)
 };
 
 // Configuration for vision encoder (driven by mmproj GGUF metadata)
 struct VisionConfig {
-    int image_size = 0;            // input image size (parsed from metadata)
-    int patch_size = 0;            // patch size
-    int embedding_length = 0;      // hidden dim of vision encoder
-    int feed_forward_length = 0;   // FFN intermediate dim
-    int block_count = 0;           // number of ViT blocks
-    int head_count = 0;            // number of attention heads
+    int image_size = 0;           // input image size (parsed from metadata)
+    int patch_size = 0;           // patch size
+    int embedding_length = 0;     // hidden dim of vision encoder
+    int feed_forward_length = 0;  // FFN intermediate dim
+    int block_count = 0;          // number of ViT blocks
+    int head_count = 0;           // number of attention heads
     float layer_norm_epsilon = 1e-6f;
     std::vector<float> image_mean = {0.5f, 0.5f, 0.5f};
     std::vector<float> image_std = {0.5f, 0.5f, 0.5f};
-    int projection_dim = 0;        // output projection dim (LLM hidden dim)
-    int scale_factor = 4;          // vit merger scale factor
-    bool use_gelu = true;          // use GELU activation
+    int projection_dim = 0;  // output projection dim (LLM hidden dim)
+    int scale_factor = 4;    // vit merger scale factor
+    bool use_gelu = true;    // use GELU activation
     std::string projector_type = "none";
-    int insert_layer_id = -1;      // ViT merger insertion layer (-1 = after all layers)
+    int insert_layer_id = -1;  // ViT merger insertion layer (-1 = after all layers)
     PosEmbedType pos_embed_type = PosEmbedType::None;
     // SigLIP 2D bucket position encoding parameter (n_embd_buckets per axis)
     int n_embd_buckets = 70;
@@ -171,8 +171,7 @@ public:
     SiglipViTEncoder() = default;
 
     bool init(const WeightStore& store, const VisionConfig& config) override;
-    std::vector<float> encode(const float* rgb_data, int width, int height,
-                              int channels) override;
+    std::vector<float> encode(const float* rgb_data, int width, int height, int channels) override;
     const VisionConfig& config() const override { return config_; }
     std::string name() const override { return "siglip"; }
 
@@ -235,8 +234,7 @@ public:
     Qwen3VLViTEncoder() = default;
 
     bool init(const WeightStore& store, const VisionConfig& config) override;
-    std::vector<float> encode(const float* rgb_data, int width, int height,
-                              int channels) override;
+    std::vector<float> encode(const float* rgb_data, int width, int height, int channels) override;
     const VisionConfig& config() const override { return config_; }
     std::string name() const override { return "qwen3vl"; }
 
@@ -258,8 +256,8 @@ private:
     // Single ViT block with fused QKV + M-RoPE.
     // `positions` is the host [num_patches, 4] array (CPU path only);
     // `positions_dev` is the same data resident on the device (CUDA path).
-    TensorPtr forward_vit_block(const TensorPtr& hidden, const ViTLayerWeights& lw,
-                                int num_heads, int head_dim, const int32_t* positions,
+    TensorPtr forward_vit_block(const TensorPtr& hidden, const ViTLayerWeights& lw, int num_heads,
+                                int head_dim, const int32_t* positions,
                                 const int32_t* positions_dev);
 
     // Apply M-RoPE to Q or K tensor (CPU fallback; 4-section rotary embedding)

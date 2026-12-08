@@ -66,8 +66,7 @@ public:
 
     // Rotate q and k so their dot product is preserved. Both are
     // [rows, n_heads, head_dim] with the head dim last. No-op when disabled.
-    void apply_qk(const TensorPtr& q, const TensorPtr& k, TensorPtr* q_out,
-                  TensorPtr* k_out) const;
+    void apply_qk(const TensorPtr& q, const TensorPtr& k, TensorPtr* q_out, TensorPtr* k_out) const;
 
     // Rotate v before it enters the cache (in v_block-wide sub-blocks).
     TensorPtr apply_v(const TensorPtr& v) const;
@@ -87,7 +86,7 @@ private:
     void transform_last_dim_(const TensorPtr& x, int order, bool inverse) const;
 
     bool enabled_ = false;
-    int order_ = 0;    // K/Q rotation size == the head dim
+    int order_ = 0;     // K/Q rotation size == the head dim
     int v_block_ = 64;  // V rotation sub-block
     DeviceType device_ = DeviceType::CPU;
     mutable TensorPtr rot_k_;  // [order, order] on device

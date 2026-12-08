@@ -13,12 +13,12 @@ using namespace forge;
 
 namespace {
 int failures = 0;
-#define CHECK(cond)                                                                    \
-    do {                                                                            \
-        if (!(cond)) {                                                              \
-            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);       \
-            ++failures;                                                               \
-        }                                                                           \
+#define CHECK(cond)                                                              \
+    do {                                                                         \
+        if (!(cond)) {                                                           \
+            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+            ++failures;                                                          \
+        }                                                                        \
     } while (0)
 }  // namespace
 
@@ -46,17 +46,17 @@ int main() {
     int prev = 0;
     for (int bs = 2; bs <= 256; ++bs) {
         const int t = batch_graph_tier_for(bs);
-        CHECK(t >= bs);      // never truncates real rows
-        CHECK(t >= prev);    // monotone, so cached tiers stay ordered
+        CHECK(t >= bs);              // never truncates real rows
+        CHECK(t >= prev);            // monotone, so cached tiers stay ordered
         CHECK(t - bs <= t / 4 + 1);  // padding ratio stays near 25%
         prev = t;
     }
 
     // ---- reserve priority: explicit env > scheduler ceiling > KV pool ----
     CHECK(batch_graph_rows_reserve(4, 32, nullptr) == 4);
-    CHECK(batch_graph_rows_reserve(4, 32, "8") == 8);   // explicit override wins
+    CHECK(batch_graph_rows_reserve(4, 32, "8") == 8);  // explicit override wins
     CHECK(batch_graph_rows_reserve(0, 32, "") == batch_graph_tier_for(32));
-    CHECK(batch_graph_rows_reserve(0, 0, "0") == 0);    // 0 = legacy behaviour
+    CHECK(batch_graph_rows_reserve(0, 0, "0") == 0);  // 0 = legacy behaviour
     CHECK(batch_graph_rows_reserve(0, 0, "bad") == 0);
     CHECK(batch_graph_rows_reserve(-1, -1, nullptr) == 0);
     // bs > 16 rounds up to a ladder tier; the reserve must cover that too.

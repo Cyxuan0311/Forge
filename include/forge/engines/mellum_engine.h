@@ -7,8 +7,8 @@
 //       → rms_norm(ffn_norm) → 路由-only SiLU MoE → 残差。
 // KV cache / SWA ring buffer 用 TransformerEngine 基类的 per-layer 实现。
 
-#include "forge/inference/layers/attention_executor.h"
 #include "forge/engines/transformer_engine.h"
+#include "forge/inference/layers/attention_executor.h"
 
 namespace forge {
 

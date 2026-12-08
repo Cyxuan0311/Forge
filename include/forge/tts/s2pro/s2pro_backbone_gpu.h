@@ -25,11 +25,10 @@ public:
     bool supported() const { return supported_; }
     void reset();
 
-    bool prefill(const int32_t* flat_tokens, int n_tokens,
-                 std::vector<float>& hidden, std::vector<float>& logits,
-                 std::string* err = nullptr);
-    bool step(const int32_t* flat_tokens, std::vector<float>& hidden,
-              std::vector<float>& logits, std::string* err = nullptr);
+    bool prefill(const int32_t* flat_tokens, int n_tokens, std::vector<float>& hidden,
+                 std::vector<float>& logits, std::string* err = nullptr);
+    bool step(const int32_t* flat_tokens, std::vector<float>& hidden, std::vector<float>& logits,
+              std::string* err = nullptr);
     bool fast_decode(const std::vector<float>& hidden, const int32_t* prefix, int n_prefix,
                      std::vector<float>& logits, std::string* err = nullptr);
 
@@ -41,9 +40,9 @@ public:
 
 private:
     struct LayerW {
-        TensorPtr wqkv, wo, w1, w2, w3;         // quantized, GPU
+        TensorPtr wqkv, wo, w1, w2, w3;                 // quantized, GPU
         TensorPtr attn_norm, ffn_norm, q_norm, k_norm;  // FP32, GPU
-        int ff_dim = 0;                         // w1/w3 output dim (SwiGLU intermediate)
+        int ff_dim = 0;                                 // w1/w3 output dim (SwiGLU intermediate)
     };
     struct FastLayerW {
         TensorPtr wqkv, wo, w1, w2, w3;
@@ -55,11 +54,11 @@ private:
     TensorPtr slowForward(const int32_t* flat, int n_tokens, TensorPtr& hidden_out);
     TensorPtr fastForward(const TensorPtr& hidden, const int32_t* prefix, int n_prefix);
 
-    TensorPtr emb_, cb_emb_;                     // quantized, GPU
-    TensorPtr final_norm_;                       // FP32, GPU
+    TensorPtr emb_, cb_emb_;  // quantized, GPU
+    TensorPtr final_norm_;    // FP32, GPU
     std::vector<LayerW> layers_;
-    TensorPtr fast_emb_, fast_out_;              // quantized, GPU
-    TensorPtr fast_norm_, fast_project_in_;      // FP32, GPU
+    TensorPtr fast_emb_, fast_out_;          // quantized, GPU
+    TensorPtr fast_norm_, fast_project_in_;  // FP32, GPU
     std::vector<FastLayerW> fast_layers_;
 
     // KV cache: [layers] x [max_seq, n_kv*head_dim] FP32 GPU

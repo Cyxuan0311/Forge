@@ -211,8 +211,9 @@ void InferenceContext::warmup() {
     // before warmup and under-report by gigabytes (observed 330 MB vs 2742 MB).
     // Grows the paged page pools once; no-op for contiguous KV.
     if (!engine_->resize_paged_kv_pool()) {
-        LOG_WARN("InferenceContext::warmup: paged KV pool re-sizing failed; "
-                 "long prompts may exhaust the pool");
+        LOG_WARN(
+            "InferenceContext::warmup: paged KV pool re-sizing failed; "
+            "long prompts may exhaust the pool");
     }
 
     // Restore profiler

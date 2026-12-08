@@ -8,8 +8,7 @@
 
 namespace forge {
 
-TensorPtr Qwen3vlFullAttention::attend(const TensorPtr& normed,
-                                      const LayerExecutionContext& lctx) {
+TensorPtr Qwen3vlFullAttention::attend(const TensorPtr& normed, const LayerExecutionContext& lctx) {
     const auto& lw = lctx.weights;
     if (!lw.wq() || !lw.wk() || !lw.wv() || !lw.wo()) {
         LOG_ERROR("Qwen3vlFullAttention: layer " + std::to_string(lctx.layer_idx) +
@@ -40,11 +39,11 @@ TensorPtr Qwen3vlFullAttention::attend(const TensorPtr& normed,
     if (cfg.use_qk_norm) {
         if (lw.attn_q_norm()) {
             q = NormExecutor::apply_qk_norm(q, lw.attn_q_norm(), num_heads, head_dim,
-                                           cfg.rms_norm_eps, dev);
+                                            cfg.rms_norm_eps, dev);
         }
         if (lw.attn_k_norm()) {
             k = NormExecutor::apply_qk_norm(k, lw.attn_k_norm(), num_kv_heads, head_dim,
-                                           cfg.rms_norm_eps, dev);
+                                            cfg.rms_norm_eps, dev);
         }
     }
 
@@ -59,13 +58,12 @@ TensorPtr Qwen3vlFullAttention::attend(const TensorPtr& normed,
 
     // KV cache update (contiguous backend). k_rope may be on CPU after MRoPE;
     // KVCache::update handles the device, exactly like GenericEngine.
-    if (kv_cache_.update(lctx.layer_idx, lctx.seq_id(), lctx.start_pos(), k_rope, v,
-                         seq_len) < 0) {
-        throw std::runtime_error(
-            "qwen3vl: KV cache overflow at layer " + std::to_string(lctx.layer_idx) +
-            ": write_pos=" + std::to_string(lctx.start_pos()) +
-            " seq_len=" + std::to_string(seq_len) +
-            " exceeds max_seq_len=" + std::to_string(kv_cache_.max_seq_len()));
+    if (kv_cache_.update(lctx.layer_idx, lctx.seq_id(), lctx.start_pos(), k_rope, v, seq_len) < 0) {
+        throw std::runtime_error("qwen3vl: KV cache overflow at layer " +
+                                 std::to_string(lctx.layer_idx) +
+                                 ": write_pos=" + std::to_string(lctx.start_pos()) +
+                                 " seq_len=" + std::to_string(seq_len) +
+                                 " exceeds max_seq_len=" + std::to_string(kv_cache_.max_seq_len()));
     }
 
     // Attention. AttentionExecutor takes the layer device and uploads q_rope

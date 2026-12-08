@@ -58,7 +58,7 @@ private:
 
     State state_ = State::Passthrough;
     bool implicit_open_ = true;  // only until the first definitive byte
-    std::string hold_;  // bytes that may belong to a tag; resolved ASAP
+    std::string hold_;           // bytes that may belong to a tag; resolved ASAP
 };
 
 }  // namespace forge

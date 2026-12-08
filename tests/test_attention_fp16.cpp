@@ -70,20 +70,20 @@ float f16_to_f32(uint16_t h) {
 }
 
 TensorPtr make_dev_fp16(const std::vector<uint16_t>& h, int64_t r, int64_t c) {
-    auto host = std::make_shared<Tensor>(DataType::FP16, std::vector<int64_t>{r, c},
-                                         DeviceType::CPU);
+    auto host =
+        std::make_shared<Tensor>(DataType::FP16, std::vector<int64_t>{r, c}, DeviceType::CPU);
     std::memcpy(host->data(), h.data(), h.size() * 2);
-    auto dev = std::make_shared<Tensor>(DataType::FP16, std::vector<int64_t>{r, c},
-                                        DeviceType::CUDA);
+    auto dev =
+        std::make_shared<Tensor>(DataType::FP16, std::vector<int64_t>{r, c}, DeviceType::CUDA);
     dev->copy_from(*host);
     return dev;
 }
 TensorPtr make_dev_fp32(const std::vector<float>& h, int64_t r, int64_t c) {
-    auto host = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{r, c},
-                                         DeviceType::CPU);
+    auto host =
+        std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{r, c}, DeviceType::CPU);
     std::memcpy(host->data(), h.data(), h.size() * 4);
-    auto dev = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{r, c},
-                                        DeviceType::CUDA);
+    auto dev =
+        std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{r, c}, DeviceType::CUDA);
     dev->copy_from(*host);
     return dev;
 }
@@ -101,7 +101,8 @@ std::vector<float> to_host_f32(const TensorPtr& t) {
     if (t->dtype() == DataType::FP16) {
         std::vector<uint16_t> c(v.size());
         std::memcpy(c.data(), host->data(), c.size() * 2);
-        for (size_t i = 0; i < v.size(); ++i) v[i] = f16_to_f32(c[i]);
+        for (size_t i = 0; i < v.size(); ++i)
+            v[i] = f16_to_f32(c[i]);
     } else {
         std::memcpy(v.data(), host->data(), v.size() * 4);
     }
@@ -120,7 +121,8 @@ int failures = 0;
 void rand_fp16(int64_t n, float lo, float hi, std::mt19937& g, std::vector<uint16_t>& codes) {
     std::uniform_real_distribution<float> d(lo, hi);
     codes.resize(static_cast<size_t>(n));
-    for (int64_t i = 0; i < n; ++i) codes[i] = f32_to_f16(d(g));
+    for (int64_t i = 0; i < n; ++i)
+        codes[i] = f32_to_f16(d(g));
 }
 
 // CPU FP32 GQA reference (2-pass softmax). score = dot(q,k) * rsqrt(head_dim)
@@ -138,7 +140,8 @@ void ref_gqa_decode_fp32(const float* Q, const float* K, const float* V, float* 
             for (int d = 0; d < hd; ++d)
                 dot += Q[h * hd + d] * K[(size_t)j * nkv * hd + kvh * hd + d];
             scores[j] = dot * scale;
-            if (scores[j] > mx) mx = scores[j];
+            if (scores[j] > mx)
+                mx = scores[j];
         }
         float sum = 0.0f;
         for (int j = 0; j < kv_len; ++j) {
@@ -191,9 +194,12 @@ void check_decode(int kv_len, int nh, int nkv, int hd, std::mt19937& g) {
 
     // Reference: upcast inputs, CPU FP32 GQA, compare in FP32.
     std::vector<float> qf(qc.size()), kf(kc.size()), vf(vc.size());
-    for (size_t i = 0; i < qc.size(); ++i) qf[i] = f16_to_f32(qc[i]);
-    for (size_t i = 0; i < kc.size(); ++i) kf[i] = f16_to_f32(kc[i]);
-    for (size_t i = 0; i < vc.size(); ++i) vf[i] = f16_to_f32(vc[i]);
+    for (size_t i = 0; i < qc.size(); ++i)
+        qf[i] = f16_to_f32(qc[i]);
+    for (size_t i = 0; i < kc.size(); ++i)
+        kf[i] = f16_to_f32(kc[i]);
+    for (size_t i = 0; i < vc.size(); ++i)
+        vf[i] = f16_to_f32(vc[i]);
     std::vector<float> ref(static_cast<size_t>(nh * hd));
     ref_gqa_decode_fp32(qf.data(), kf.data(), vf.data(), ref.data(), kv_len, nh, nkv, hd);
 
@@ -215,9 +221,12 @@ void check_fp32_consistency(int kv_len, int nh, int nkv, int hd, std::mt19937& g
     rand_fp16((int64_t)kv_len * nkv * hd, -1.0f, 1.0f, g, kc);
     rand_fp16((int64_t)kv_len * nkv * hd, -1.0f, 1.0f, g, vc);
     std::vector<float> qf(qc.size()), kf(kc.size()), vf(vc.size());
-    for (size_t i = 0; i < qc.size(); ++i) qf[i] = f16_to_f32(qc[i]);
-    for (size_t i = 0; i < kc.size(); ++i) kf[i] = f16_to_f32(kc[i]);
-    for (size_t i = 0; i < vc.size(); ++i) vf[i] = f16_to_f32(vc[i]);
+    for (size_t i = 0; i < qc.size(); ++i)
+        qf[i] = f16_to_f32(qc[i]);
+    for (size_t i = 0; i < kc.size(); ++i)
+        kf[i] = f16_to_f32(kc[i]);
+    for (size_t i = 0; i < vc.size(); ++i)
+        vf[i] = f16_to_f32(vc[i]);
     auto q32 = make_dev_fp32(qf, 1, nh * hd);
     auto k32 = make_dev_fp32(kf, kv_len, nkv * hd);
     auto v32 = make_dev_fp32(vf, kv_len, nkv * hd);
@@ -245,8 +254,8 @@ void check_fp32_consistency(int kv_len, int nh, int nkv, int hd, std::mt19937& g
     float max_abs = 0.0f;
     for (size_t i = 0; i < got32.size(); ++i)
         max_abs = std::max(max_abs, std::fabs(got16[i] - got32[i]));
-    std::printf("  fp32-consistency kv=%d nh=%d nkv=%d hd=%d : max_abs=%.3e\n", kv_len, nh, nkv,
-                hd, max_abs);
+    std::printf("  fp32-consistency kv=%d nh=%d nkv=%d hd=%d : max_abs=%.3e\n", kv_len, nh, nkv, hd,
+                max_abs);
     CHECK(max_abs < 1e-2f);
 }
 
@@ -273,11 +282,11 @@ void check_decode_h2_candidate(int kv_len, int nh, int nkv, int hd, std::mt19937
         const __half* vh = reinterpret_cast<const __half*>(v->data());
         __half* oh = reinterpret_cast<__half*>(o->data());
         if (candidate)
-            forge::cuda::launch_flash_attention_gqa_decode_fp16_h2(qh, kh, vh, oh, kv_len, nh,
-                                                                   nkv, hd, nullptr, st);
+            forge::cuda::launch_flash_attention_gqa_decode_fp16_h2(qh, kh, vh, oh, kv_len, nh, nkv,
+                                                                   hd, nullptr, st);
         else
-            forge::cuda::launch_flash_attention_gqa_decode_fp16(qh, kh, vh, oh, kv_len, nh, nkv,
-                                                                hd, nullptr, st);
+            forge::cuda::launch_flash_attention_gqa_decode_fp16(qh, kh, vh, oh, kv_len, nh, nkv, hd,
+                                                                nullptr, st);
     };
     auto oA = std::make_shared<Tensor>(DataType::FP16, std::vector<int64_t>{1, nh * hd},
                                        DeviceType::CUDA);
@@ -307,17 +316,21 @@ void check_decode_h2_candidate(int kv_len, int nh, int nkv, int hd, std::mt19937
 
     // Parity vs CPU FP32 reference (same inputs, same bound as baseline).
     std::vector<float> qf(qc.size()), kf(kc.size()), vf(vc.size());
-    for (size_t i = 0; i < qc.size(); ++i) qf[i] = f16_to_f32(qc[i]);
-    for (size_t i = 0; i < kc.size(); ++i) kf[i] = f16_to_f32(kc[i]);
-    for (size_t i = 0; i < vc.size(); ++i) vf[i] = f16_to_f32(vc[i]);
+    for (size_t i = 0; i < qc.size(); ++i)
+        qf[i] = f16_to_f32(qc[i]);
+    for (size_t i = 0; i < kc.size(); ++i)
+        kf[i] = f16_to_f32(kc[i]);
+    for (size_t i = 0; i < vc.size(); ++i)
+        vf[i] = f16_to_f32(vc[i]);
     std::vector<float> ref(static_cast<size_t>(nh * hd));
     ref_gqa_decode_fp32(qf.data(), kf.data(), vf.data(), ref.data(), kv_len, nh, nkv, hd);
     float max_abs = 0.0f;
     for (size_t i = 0; i < ref.size(); ++i)
         max_abs = std::max(max_abs, std::fabs(got[i] - ref[i]));
-    std::printf("  decode-h2 kv=%d nh=%d nkv=%d hd=%d : max_abs=%.3e (vs baseline %.3e, "
-                "streamA==B: %d)\n",
-                kv_len, nh, nkv, hd, max_abs, max_vs_base, codesC2 == codesC ? 1 : 0);
+    std::printf(
+        "  decode-h2 kv=%d nh=%d nkv=%d hd=%d : max_abs=%.3e (vs baseline %.3e, "
+        "streamA==B: %d)\n",
+        kv_len, nh, nkv, hd, max_abs, max_vs_base, codesC2 == codesC ? 1 : 0);
     CHECK(max_vs_base < 1e-3f);  // <= ~1 FP16 output ULP
     CHECK(max_abs < 1e-2f);
 }
@@ -369,8 +382,7 @@ void check_graph_node(int kv_len, int nh, int nkv, int hd, std::mt19937& g) {
     params[2] = hd;
     params[3] = 1;  // causal
     params[4] = 1;  // CUDA
-    graph->add_node("attn", forge::OpType::FLASH_ATTN_GQA, {qi, ki, vi}, params,
-                    DeviceType::CUDA);
+    graph->add_node("attn", forge::OpType::FLASH_ATTN_GQA, {qi, ki, vi}, params, DeviceType::CUDA);
 
     CHECK(forge::CudaGraphRunner::is_compatible(*graph).ok);
 
@@ -427,7 +439,8 @@ void ref_gqa_prefill_fp32(const float* Q, const float* K, const float* V, float*
                 for (int d = 0; d < hd; ++d)
                     dot += qr[d] * K[(size_t)j * nkv * hd + kvh * hd + d];
                 scores[j] = dot * scale;
-                if (scores[j] > mx) mx = scores[j];
+                if (scores[j] > mx)
+                    mx = scores[j];
             }
             float sum = 0.0f;
             for (int j = 0; j < kv_len; ++j) {
@@ -478,9 +491,12 @@ void check_prefill(int q_len, int kv_len, int nh, int nkv, int hd, std::mt19937&
     cudaStreamDestroy(cs);
 
     std::vector<float> qf(qc.size()), kf(kc.size()), vf(vc.size());
-    for (size_t i = 0; i < qc.size(); ++i) qf[i] = f16_to_f32(qc[i]);
-    for (size_t i = 0; i < kc.size(); ++i) kf[i] = f16_to_f32(kc[i]);
-    for (size_t i = 0; i < vc.size(); ++i) vf[i] = f16_to_f32(vc[i]);
+    for (size_t i = 0; i < qc.size(); ++i)
+        qf[i] = f16_to_f32(qc[i]);
+    for (size_t i = 0; i < kc.size(); ++i)
+        kf[i] = f16_to_f32(kc[i]);
+    for (size_t i = 0; i < vc.size(); ++i)
+        vf[i] = f16_to_f32(vc[i]);
     std::vector<float> ref((size_t)q_len * nh * hd);
     ref_gqa_prefill_fp32(qf.data(), kf.data(), vf.data(), ref.data(), q_len, kv_len, nh, nkv, hd,
                          true);
@@ -488,8 +504,8 @@ void check_prefill(int q_len, int kv_len, int nh, int nkv, int hd, std::mt19937&
     float max_abs = 0.0f;
     for (size_t i = 0; i < ref.size(); ++i)
         max_abs = std::max(max_abs, std::fabs(got[i] - ref[i]));
-    std::printf("  prefill q=%d kv=%d nh=%d nkv=%d hd=%d : max_abs=%.3e\n", q_len, kv_len, nh,
-                nkv, hd, max_abs);
+    std::printf("  prefill q=%d kv=%d nh=%d nkv=%d hd=%d : max_abs=%.3e\n", q_len, kv_len, nh, nkv,
+                hd, max_abs);
     CHECK(max_abs < 1e-2f);
 }
 
@@ -543,9 +559,12 @@ void check_prefill_mma_candidate(int q_len, int kv_len, int nh, int nkv, std::mt
 
     // vs CPU FP32 reference
     std::vector<float> qf(qc.size()), kf(kc.size()), vf(vc.size());
-    for (size_t i = 0; i < qc.size(); ++i) qf[i] = f16_to_f32(qc[i]);
-    for (size_t i = 0; i < kc.size(); ++i) kf[i] = f16_to_f32(kc[i]);
-    for (size_t i = 0; i < vc.size(); ++i) vf[i] = f16_to_f32(vc[i]);
+    for (size_t i = 0; i < qc.size(); ++i)
+        qf[i] = f16_to_f32(qc[i]);
+    for (size_t i = 0; i < kc.size(); ++i)
+        kf[i] = f16_to_f32(kc[i]);
+    for (size_t i = 0; i < vc.size(); ++i)
+        vf[i] = f16_to_f32(vc[i]);
     std::vector<float> ref((size_t)q_len * nh * hd);
     ref_gqa_prefill_fp32(qf.data(), kf.data(), vf.data(), ref.data(), q_len, kv_len, nh, nkv, hd,
                          true);
@@ -557,9 +576,10 @@ void check_prefill_mma_candidate(int q_len, int kv_len, int nh, int nkv, std::mt
         max_abs = std::max(max_abs, std::fabs(got[i] - ref[i]));
         max_vs_base = std::max(max_vs_base, std::fabs(got[i] - gotA[i]));
     }
-    std::printf("  prefill-mma q=%d kv=%d nh=%d nkv=%d hd=%d : max_abs=%.3e (vs baseline %.3e, "
-                "streamA==B: %d)\n",
-                q_len, kv_len, nh, nkv, hd, max_abs, max_vs_base, codesC2 == codesC ? 1 : 0);
+    std::printf(
+        "  prefill-mma q=%d kv=%d nh=%d nkv=%d hd=%d : max_abs=%.3e (vs baseline %.3e, "
+        "streamA==B: %d)\n",
+        q_len, kv_len, nh, nkv, hd, max_abs, max_vs_base, codesC2 == codesC ? 1 : 0);
     CHECK(max_vs_base < 5e-3f);
     CHECK(max_abs < 1e-2f);
 }
@@ -594,36 +614,35 @@ void check_prefill_mma_cfg_scan(std::mt19937& g) {
                 const __half* vh = reinterpret_cast<const __half*>(v->data());
                 __half* oh = reinterpret_cast<__half*>(o->data());
                 if (candidate)
-                    forge::cuda::launch_flash_attention_gqa_prefill_mma_cfg(qh, kh, vh, oh, q_len,
-                                                                            kv_len, nh, nkv, hd,
-                                                                            true, c.br, c.bc,
-                                                                            c.warps, st);
+                    forge::cuda::launch_flash_attention_gqa_prefill_mma_cfg(
+                        qh, kh, vh, oh, q_len, kv_len, nh, nkv, hd, true, c.br, c.bc, c.warps, st);
                 else  // frozen 6-A-7.2 baseline arm -- explicit vectorized entry
                     forge::cuda::launch_flash_attention_gqa_prefill_fp16_vectorized(
                         qh, kh, vh, oh, q_len, kv_len, nh, nkv, hd, nullptr, true, st);
             };
-            auto oA = std::make_shared<Tensor>(DataType::FP16,
-                                               std::vector<int64_t>{q_len, nh * hd},
+            auto oA = std::make_shared<Tensor>(DataType::FP16, std::vector<int64_t>{q_len, nh * hd},
                                                DeviceType::CUDA);
             launch(oA, 0, false);
-            auto oC = std::make_shared<Tensor>(DataType::FP16,
-                                               std::vector<int64_t>{q_len, nh * hd},
+            auto oC = std::make_shared<Tensor>(DataType::FP16, std::vector<int64_t>{q_len, nh * hd},
                                                DeviceType::CUDA);
             launch(oC, 0, true);
             cudaStream_t cs = nullptr;
             CHECK(cudaStreamCreate(&cs) == cudaSuccess);
-            auto oC2 = std::make_shared<Tensor>(DataType::FP16,
-                                                std::vector<int64_t>{q_len, nh * hd},
-                                                DeviceType::CUDA);
+            auto oC2 = std::make_shared<Tensor>(
+                DataType::FP16, std::vector<int64_t>{q_len, nh * hd}, DeviceType::CUDA);
             launch(oC2, cs, true);
             cudaStreamSynchronize(cs);
             cudaStreamDestroy(cs);
-            if (!(to_host_u16(oC2) == to_host_u16(oC))) ab_ok = 0;
+            if (!(to_host_u16(oC2) == to_host_u16(oC)))
+                ab_ok = 0;
 
             std::vector<float> qf(qc.size()), kf(kc.size()), vf(vc.size());
-            for (size_t i = 0; i < qc.size(); ++i) qf[i] = f16_to_f32(qc[i]);
-            for (size_t i = 0; i < kc.size(); ++i) kf[i] = f16_to_f32(kc[i]);
-            for (size_t i = 0; i < vc.size(); ++i) vf[i] = f16_to_f32(vc[i]);
+            for (size_t i = 0; i < qc.size(); ++i)
+                qf[i] = f16_to_f32(qc[i]);
+            for (size_t i = 0; i < kc.size(); ++i)
+                kf[i] = f16_to_f32(kc[i]);
+            for (size_t i = 0; i < vc.size(); ++i)
+                vf[i] = f16_to_f32(vc[i]);
             std::vector<float> ref((size_t)q_len * nh * hd);
             ref_gqa_prefill_fp32(qf.data(), kf.data(), vf.data(), ref.data(), q_len, kv_len, nh,
                                  nkv, hd, true);
@@ -634,9 +653,10 @@ void check_prefill_mma_cfg_scan(std::mt19937& g) {
                 worst_base = std::max(worst_base, std::fabs(got[i] - gotA[i]));
             }
         }
-        std::printf("  mma-cfg Br=%d Bc=%d w=%d : worst vs ref %.3e, worst vs baseline %.3e, "
-                    "streamA==B: %d\n",
-                    c.br, c.bc, c.warps, worst_ref, worst_base, ab_ok);
+        std::printf(
+            "  mma-cfg Br=%d Bc=%d w=%d : worst vs ref %.3e, worst vs baseline %.3e, "
+            "streamA==B: %d\n",
+            c.br, c.bc, c.warps, worst_ref, worst_base, ab_ok);
         CHECK(ab_ok == 1);
         CHECK(worst_base < 5e-3f);
         CHECK(worst_ref < 1e-2f);
@@ -662,11 +682,9 @@ void check_prefill_production_routing(std::mt19937& g) {
         auto q = make_dev_fp16(qc, q_len, nh * 64);
         auto k = make_dev_fp16(kc, kv_len, nkv * 64);
         auto v = make_dev_fp16(vc, kv_len, nkv * 64);
-        auto o_prod = std::make_shared<Tensor>(DataType::FP16,
-                                               std::vector<int64_t>{q_len, nh * 64},
+        auto o_prod = std::make_shared<Tensor>(DataType::FP16, std::vector<int64_t>{q_len, nh * 64},
                                                DeviceType::CUDA);
-        auto o_ref = std::make_shared<Tensor>(DataType::FP16,
-                                              std::vector<int64_t>{q_len, nh * 64},
+        auto o_ref = std::make_shared<Tensor>(DataType::FP16, std::vector<int64_t>{q_len, nh * 64},
                                               DeviceType::CUDA);
         const __half* qh = reinterpret_cast<const __half*>(q->data());
         const __half* kh = reinterpret_cast<const __half*>(k->data());
@@ -699,11 +717,9 @@ void check_prefill_production_routing(std::mt19937& g) {
         auto q = make_dev_fp16(qc, q_len, nh * hd);
         auto k = make_dev_fp16(kc, kv_len, nkv * hd);
         auto v = make_dev_fp16(vc, kv_len, nkv * hd);
-        auto o_prod = std::make_shared<Tensor>(DataType::FP16,
-                                               std::vector<int64_t>{q_len, nh * hd},
+        auto o_prod = std::make_shared<Tensor>(DataType::FP16, std::vector<int64_t>{q_len, nh * hd},
                                                DeviceType::CUDA);
-        auto o_ref = std::make_shared<Tensor>(DataType::FP16,
-                                              std::vector<int64_t>{q_len, nh * hd},
+        auto o_ref = std::make_shared<Tensor>(DataType::FP16, std::vector<int64_t>{q_len, nh * hd},
                                               DeviceType::CUDA);
         const __half* qh = reinterpret_cast<const __half*>(q->data());
         const __half* kh = reinterpret_cast<const __half*>(k->data());
@@ -742,8 +758,7 @@ void check_graph_node_prefill(int q_len, int kv_len, int nh, int nkv, int hd, st
     params[2] = hd;
     params[3] = 1;
     params[4] = 1;
-    graph->add_node("attn", forge::OpType::FLASH_ATTN_GQA, {qi, ki, vi}, params,
-                    DeviceType::CUDA);
+    graph->add_node("attn", forge::OpType::FLASH_ATTN_GQA, {qi, ki, vi}, params, DeviceType::CUDA);
     CHECK(forge::CudaGraphRunner::is_compatible(*graph).ok);
 
     auto outA = graph->execute();
@@ -785,8 +800,7 @@ void check_unsupported_hd() {
     params[2] = 256;
     params[3] = 1;
     params[4] = 1;
-    graph->add_node("attn", forge::OpType::FLASH_ATTN_GQA, {qi, ki, vi}, params,
-                    DeviceType::CUDA);
+    graph->add_node("attn", forge::OpType::FLASH_ATTN_GQA, {qi, ki, vi}, params, DeviceType::CUDA);
     bool threw = false;
     try {
         graph->execute();

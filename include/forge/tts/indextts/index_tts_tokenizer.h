@@ -38,8 +38,8 @@ public:
     bool loaded() const { return loaded_; }
 
     // Encodes "<|lang|> " + text (official lang_prefix + segment text).
-    bool encode(const std::string& text, const std::string& lang,
-                std::vector<int64_t>& out, std::string* err = nullptr) const;
+    bool encode(const std::string& text, const std::string& lang, std::vector<int64_t>& out,
+                std::string* err = nullptr) const;
 
     // Raw encode without the language prefix / special parsing (test aid).
     void encode_plain(const std::string& text, std::vector<int64_t>& out) const;

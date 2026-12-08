@@ -7,8 +7,7 @@ namespace tts {
 
 // torch.nn.utils.weight_norm folded into a plain FP32 weight, evaluated once
 // at load time. `g` has one scale per output channel and `v` is [out, rest].
-std::vector<float> fold_weight_norm(const std::vector<float>& g,
-                                    const std::vector<float>& v);
+std::vector<float> fold_weight_norm(const std::vector<float>& g, const std::vector<float>& v);
 void fold_weight_norm(const std::vector<float>& g, const std::vector<float>& v,
                       std::vector<float>& out);
 

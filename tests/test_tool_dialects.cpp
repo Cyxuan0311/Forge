@@ -25,10 +25,9 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <nlohmann/json.hpp>
 #include <string>
 #include <vector>
-
-#include <nlohmann/json.hpp>
 
 #include "forge/agent/agent_pipeline.h"
 #include "forge/agent/reasoning_filter.h"
@@ -47,13 +46,12 @@ using forge::ToolSpec;
 int failures = 0;
 
 // Variadic so expressions containing commas (json{{"a", 1}}) stay one arg.
-#define CHECK(...)                                                        \
-    do {                                                                  \
-        if (!(__VA_ARGS__)) {                                             \
-            std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__,           \
-                        #__VA_ARGS__);                                    \
-            ++failures;                                                   \
-        }                                                                 \
+#define CHECK(...)                                                             \
+    do {                                                                       \
+        if (!(__VA_ARGS__)) {                                                  \
+            std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #__VA_ARGS__); \
+            ++failures;                                                        \
+        }                                                                      \
     } while (0)
 
 // ---------------------------------------------------------------------------
@@ -122,9 +120,10 @@ void test_forge_text() {
     }
 
     // Multiple calls.
-    calls = d->parse("###TOOL###{\"name\":\"a\",\"arguments\":{}}###END###mid"
-                     "###TOOL###{\"name\":\"b\",\"arguments\":{}}###END###",
-                     nullptr);
+    calls = d->parse(
+        "###TOOL###{\"name\":\"a\",\"arguments\":{}}###END###mid"
+        "###TOOL###{\"name\":\"b\",\"arguments\":{}}###END###",
+        nullptr);
     CHECK(calls.size() == 2);
     if (calls.size() == 2) {
         CHECK(calls[0].name == "a");
@@ -133,9 +132,9 @@ void test_forge_text() {
 
     // Fuzzy name resolution against the registered catalogue.
     const std::vector<std::string> allowed = {"get_weather", "bash"};
-    calls = d->parse(
-        "###TOOL###{\"name\":\"getweather\",\"arguments\":{\"city\":\"Paris\"}}###END###",
-        &allowed);
+    calls =
+        d->parse("###TOOL###{\"name\":\"getweather\",\"arguments\":{\"city\":\"Paris\"}}###END###",
+                 &allowed);
     CHECK(calls.size() == 1);
     if (calls.size() == 1)
         CHECK(calls[0].name == "get_weather");
@@ -170,8 +169,7 @@ void test_xml_function() {
     CHECK(calls.size() == 1);
     if (calls.size() == 1) {
         CHECK(calls[0].name == "bash");
-        CHECK(json::parse(calls[0].arguments) ==
-              json{{"command", "ls -la && git status --short"}});
+        CHECK(json::parse(calls[0].arguments) == json{{"command", "ls -la && git status --short"}});
     }
 
     // Single-quoted attributes and no CDATA wrapper.
@@ -182,9 +180,10 @@ void test_xml_function() {
         CHECK(json::parse(calls[0].arguments) == json{{"text", "hello world"}});
 
     // JSON-typed parameter values keep their type.
-    calls = d->parse("<function name=\"f\"><param name=\"n\">42</param>"
-                     "<param name=\"arr\">[1,2]</param></function>",
-                     nullptr);
+    calls = d->parse(
+        "<function name=\"f\"><param name=\"n\">42</param>"
+        "<param name=\"arr\">[1,2]</param></function>",
+        nullptr);
     CHECK(calls.size() == 1);
     if (calls.size() == 1) {
         json args = json::parse(calls[0].arguments);
@@ -288,8 +287,8 @@ void test_auto_detect() {
     CHECK(calls.size() == 1);
     CHECK(used != nullptr && std::string(used->name()) == "qwen_json");
 
-    calls = forge::parse_tool_calls_auto(
-        "###TOOL###{\"name\":\"bash\",\"arguments\":{}}###END###", &allowed, &used);
+    calls = forge::parse_tool_calls_auto("###TOOL###{\"name\":\"bash\",\"arguments\":{}}###END###",
+                                         &allowed, &used);
     CHECK(calls.size() == 1);
     CHECK(used != nullptr && std::string(used->name()) == "forge_text");
 

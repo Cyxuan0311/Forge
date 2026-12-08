@@ -22,8 +22,7 @@ public:
     explicit Qwen35FullAttention(KVCache& kv_cache, KVMemory* kv_memory = nullptr)
         : kv_cache_(kv_cache),
           kv_memory_(kv_memory),
-          attn_(kv_cache,
-                (kv_memory && kv_memory->is_paged()) ? &kv_memory->storage() : nullptr) {}
+          attn_(kv_cache, (kv_memory && kv_memory->is_paged()) ? &kv_memory->storage() : nullptr) {}
 
     // 权重缺失时返回 nullptr, 由 engine 决定如何降级。
     TensorPtr attend(const TensorPtr& normed, const LayerExecutionContext& lctx);

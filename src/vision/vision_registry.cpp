@@ -66,8 +66,7 @@ VisionConfigParserRegistry& VisionConfigParserRegistry::instance() {
     return registry;
 }
 
-void VisionConfigParserRegistry::register_parser(const std::string& arch,
-                                                 VisionConfigParseFn fn) {
+void VisionConfigParserRegistry::register_parser(const std::string& arch, VisionConfigParseFn fn) {
     parsers_[arch] = std::move(fn);
 }
 
@@ -75,8 +74,7 @@ bool VisionConfigParserRegistry::has(const std::string& arch) const {
     return parsers_.find(arch) != parsers_.end();
 }
 
-VisionConfig VisionConfigParserRegistry::parse(ModelLoader& loader,
-                                               const std::string& arch) const {
+VisionConfig VisionConfigParserRegistry::parse(ModelLoader& loader, const std::string& arch) const {
     auto it = parsers_.find(arch);
     if (it == parsers_.end()) {
         LOG_WARN("VisionConfigParserRegistry: no parser for '" + arch +
@@ -147,8 +145,8 @@ std::vector<std::string> VisionWeightMapper::registered_archs() {
     return names;
 }
 
-VisionWeightMappingAutoRegister::VisionWeightMappingAutoRegister(const std::string& arch,
-                                                                 const VisionWeightMapping& mapping) {
+VisionWeightMappingAutoRegister::VisionWeightMappingAutoRegister(
+    const std::string& arch, const VisionWeightMapping& mapping) {
     VisionWeightMapper::register_mapping(arch, mapping);
 }
 
@@ -159,9 +157,8 @@ std::string detect_vision_arch(ModelLoader& loader) {
     std::string proj_type = loader.get_metadata_str("clip.vision.projector_type", "");
     if (!proj_type.empty()) {
         // SigLIP-family projector types -> siglip encoder
-        if (proj_type == "minicpmv4_6" || proj_type == "minicpmv" ||
-            proj_type == "siglip" || proj_type == "gemma3" ||
-            proj_type == "idefics3" || proj_type == "lfm2" ||
+        if (proj_type == "minicpmv4_6" || proj_type == "minicpmv" || proj_type == "siglip" ||
+            proj_type == "gemma3" || proj_type == "idefics3" || proj_type == "lfm2" ||
             proj_type == "janus_pro" || proj_type == "phi4") {
             return "siglip";
         }
@@ -174,12 +171,15 @@ std::string detect_vision_arch(ModelLoader& loader) {
     }
 
     // Heuristic: detect Qwen3-VL by unique metadata keys that SigLIP doesn't have
-    int spatial_merge = static_cast<int>(
-        loader.get_metadata_int("clip.vision.spatial_merge_size", 0));
+    int spatial_merge =
+        static_cast<int>(loader.get_metadata_int("clip.vision.spatial_merge_size", 0));
     auto ds_flags = loader.get_metadata_int_array("clip.vision.is_deepstack_layers", {});
     bool has_deepstack = false;
     for (auto v : ds_flags) {
-        if (v) { has_deepstack = true; break; }
+        if (v) {
+            has_deepstack = true;
+            break;
+        }
     }
     if (spatial_merge >= 2 || has_deepstack) {
         return "qwen3vl";
@@ -206,18 +206,13 @@ static VisionConfig parse_siglip_vision_config(ModelLoader& loader) {
     VisionConfig cfg;
 
     // SigLIP-L / MiniCPM-V 4.6 默认值（与旧代码一致），metadata 缺失时兜底
-    cfg.image_size =
-        static_cast<int>(loader.get_metadata_int("clip.vision.image_size", 448));
-    cfg.patch_size =
-        static_cast<int>(loader.get_metadata_int("clip.vision.patch_size", 14));
-    cfg.embedding_length =
-        static_cast<int>(loader.get_metadata_int("v.embedding_length", 1152));
+    cfg.image_size = static_cast<int>(loader.get_metadata_int("clip.vision.image_size", 448));
+    cfg.patch_size = static_cast<int>(loader.get_metadata_int("clip.vision.patch_size", 14));
+    cfg.embedding_length = static_cast<int>(loader.get_metadata_int("v.embedding_length", 1152));
     cfg.feed_forward_length =
         static_cast<int>(loader.get_metadata_int("v.feed_forward_length", 4304));
-    cfg.block_count =
-        static_cast<int>(loader.get_metadata_int("v.block_count", 27));
-    cfg.head_count =
-        static_cast<int>(loader.get_metadata_int("v.attention.head_count", 16));
+    cfg.block_count = static_cast<int>(loader.get_metadata_int("v.block_count", 27));
+    cfg.head_count = static_cast<int>(loader.get_metadata_int("v.attention.head_count", 16));
     cfg.scale_factor =
         static_cast<int>(loader.get_metadata_int("clip.vision.projector.scale_factor", 4));
 
@@ -268,16 +263,13 @@ FORGE_REGISTER_VISION_WEIGHT_MAPPING("siglip", VisionWeightMapping{});
 static VisionConfig parse_qwen3vl_vision_config(ModelLoader& loader) {
     VisionConfig cfg;
 
-    cfg.image_size =
-        static_cast<int>(loader.get_metadata_int("clip.vision.image_size", 768));
-    cfg.patch_size =
-        static_cast<int>(loader.get_metadata_int("clip.vision.patch_size", 16));
+    cfg.image_size = static_cast<int>(loader.get_metadata_int("clip.vision.image_size", 768));
+    cfg.patch_size = static_cast<int>(loader.get_metadata_int("clip.vision.patch_size", 16));
     cfg.embedding_length =
         static_cast<int>(loader.get_metadata_int("clip.vision.embedding_length", 1024));
     cfg.feed_forward_length =
         static_cast<int>(loader.get_metadata_int("clip.vision.feed_forward_length", 4096));
-    cfg.block_count =
-        static_cast<int>(loader.get_metadata_int("clip.vision.block_count", 24));
+    cfg.block_count = static_cast<int>(loader.get_metadata_int("clip.vision.block_count", 24));
     cfg.head_count =
         static_cast<int>(loader.get_metadata_int("clip.vision.attention.head_count", 16));
     cfg.spatial_merge_size =
@@ -298,7 +290,7 @@ static VisionConfig parse_qwen3vl_vision_config(ModelLoader& loader) {
     cfg.use_gelu = true;
     cfg.projector_type = loader.get_metadata_str("clip.vision.projector_type", "qwen3vl_merger");
     cfg.pos_embed_type = PosEmbedType::Learned1D;  // learned additive position embedding
-    cfg.insert_layer_id = -1;  // no merger insertion
+    cfg.insert_layer_id = -1;                      // no merger insertion
 
     // Qwen3-VL uses ImageNet normalization
     cfg.image_mean = {0.48145466f, 0.4578125f, 0.40821073f};

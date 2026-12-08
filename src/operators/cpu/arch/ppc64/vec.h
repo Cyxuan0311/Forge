@@ -4,11 +4,11 @@
 // VSX registers are 128-bit, matching ARM NEON register width.
 
 #ifdef USE_VSX
-#include <altivec.h>
+#    include <altivec.h>
 #endif
+#include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <cmath>
 
 namespace forge {
 namespace cpu {
@@ -19,14 +19,17 @@ namespace cpu {
 // VSX does not have a single-instruction horizontal sum like ARM vaddvq_f32.
 // Use union-based element extraction.
 static inline float hsum_f32x4(__vector float v) {
-    union { __vector float vf; float f[4]; } u;
+    union {
+        __vector float vf;
+        float f[4];
+    } u;
     u.vf = v;
     return u.f[0] + u.f[1] + u.f[2] + u.f[3];
 }
 
 // ---- fp16 to fp32 scalar (software, identical to arm64/x86) ----
 static inline float fp16_to_fp32_scalar(uint16_t bits) {
-    uint32_t sign     = (bits >> 15) & 1;
+    uint32_t sign = (bits >> 15) & 1;
     uint32_t exponent = (bits >> 10) & 0x1F;
     uint32_t mantissa = bits & 0x3FF;
     float value;
@@ -46,7 +49,7 @@ static inline __vector float fp16_to_fp32_broadcast_vsx(uint16_t fp16_val) {
     return vec_splats(f);
 }
 
-#endif // USE_VSX
+#endif  // USE_VSX
 
 }  // namespace cpu
 }  // namespace forge

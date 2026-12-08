@@ -13,8 +13,7 @@ public:
     InklingEngine(Model& model, InferenceContext& ctx);
 
     TensorPtr forward_request(const ForwardRequest& req) override;
-    TensorPtr forward_layer(const TensorPtr& hidden,
-                            const LayerExecutionContext& lctx) override;
+    TensorPtr forward_layer(const TensorPtr& hidden, const LayerExecutionContext& lctx) override;
     std::string name() const override { return "inkling2"; }
     void reset() override;
     void set_gpu_layers(int layers) override;
@@ -44,11 +43,11 @@ private:
     // Device-resident forward state: all hidden/state live on GPU across the
     // 48 visits; only the final logits are copied to host.
     struct DevLayerState {
-        TensorPtr k_cache;       // [max_seq, n_kv*hd] FP32 CUDA
+        TensorPtr k_cache;  // [max_seq, n_kv*hd] FP32 CUDA
         TensorPtr v_cache;
         TensorPtr k_conv_state;  // [(lcache-1)*n_kv*hd]
         TensorPtr v_conv_state;
-        TensorPtr post_conv_state;   // [(lcache-1)*n_embd]
+        TensorPtr post_conv_state;  // [(lcache-1)*n_embd]
         TensorPtr ffn_conv_state;
         int n_tokens = 0;
     };

@@ -3,7 +3,7 @@
 #include "forge/logger.h"
 
 #ifdef USE_CUDA
-#include <cuda_runtime.h>
+#    include <cuda_runtime.h>
 #endif
 
 namespace forge {
@@ -11,7 +11,8 @@ namespace forge {
 Bailingmoe3RecurrentMemory::~Bailingmoe3RecurrentMemory() {
     for (auto& [seq_id, st] : seqs_) {
         (void)seq_id;
-        for (auto& s : st.dev) free_device(s);
+        for (auto& s : st.dev)
+            free_device(s);
     }
 }
 
@@ -25,9 +26,11 @@ void Bailingmoe3RecurrentMemory::alloc_state(CpuState& s) {
 void Bailingmoe3RecurrentMemory::alloc_device(DevState& s) {
 #ifdef USE_CUDA
     auto malloc_zero = [](size_t n) -> float* {
-        if (n == 0) return nullptr;
+        if (n == 0)
+            return nullptr;
         float* p = nullptr;
-        if (cudaMalloc(&p, n * sizeof(float)) != cudaSuccess) return nullptr;
+        if (cudaMalloc(&p, n * sizeof(float)) != cudaSuccess)
+            return nullptr;
         cudaMemset(p, 0, n * sizeof(float));
         return p;
     };
@@ -47,7 +50,8 @@ void Bailingmoe3RecurrentMemory::alloc_device(DevState& s) {
 void Bailingmoe3RecurrentMemory::free_device(DevState& s) {
 #ifdef USE_CUDA
     auto free = [](float*& p) {
-        if (p) cudaFree(p);
+        if (p)
+            cudaFree(p);
         p = nullptr;
     };
     free(s.conv_q);
@@ -83,12 +87,10 @@ void Bailingmoe3RecurrentMemory::init(const ModelConfig& cfg, const ModelWeights
     seqs_.clear();
     initialized_ = true;
     LOG_DEBUG("Bailingmoe3RecurrentMemory: heads=" + std::to_string(dims_.num_v_heads) +
-              " head_dim=" + std::to_string(dims_.kd) +
-              " d_inner=" + std::to_string(dims_.d_inner()) +
-              " d_conv=" + std::to_string(dims_.d_conv) +
-              " conv_state=" + std::to_string(dims_.conv_state_size_q()) +
-              " state=" + std::to_string(dims_.state_size()) +
-              " layers=" + std::to_string(num_layers_));
+              " head_dim=" + std::to_string(dims_.kd) + " d_inner=" +
+              std::to_string(dims_.d_inner()) + " d_conv=" + std::to_string(dims_.d_conv) +
+              " conv_state=" + std::to_string(dims_.conv_state_size_q()) + " state=" +
+              std::to_string(dims_.state_size()) + " layers=" + std::to_string(num_layers_));
 }
 
 void Bailingmoe3RecurrentMemory::reset() {
@@ -98,7 +100,8 @@ void Bailingmoe3RecurrentMemory::reset() {
             for (auto& s : st.dev) {
                 auto zero = [](float* p, size_t n) {
 #ifdef USE_CUDA
-                    if (p && n) cudaMemset(p, 0, n * sizeof(float));
+                    if (p && n)
+                        cudaMemset(p, 0, n * sizeof(float));
 #else
                     (void)p;
                     (void)n;
@@ -110,8 +113,10 @@ void Bailingmoe3RecurrentMemory::reset() {
                 zero(s.ssm_state, static_cast<size_t>(dims_.state_size()));
             }
         } else {
-            for (auto& s : st.cur) alloc_state(s);
-            for (auto& s : st.snap) alloc_state(s);
+            for (auto& s : st.cur)
+                alloc_state(s);
+            for (auto& s : st.snap)
+                alloc_state(s);
         }
         st.snap_valid = false;
     }
@@ -124,22 +129,26 @@ Bailingmoe3RecurrentMemory::PerSeq& Bailingmoe3RecurrentMemory::ensure_seq(int s
     PerSeq st;
     if (cuda_mode_) {
         st.dev.resize(num_layers_);
-        for (auto& s : st.dev) alloc_device(s);
+        for (auto& s : st.dev)
+            alloc_device(s);
     } else {
         st.cur.resize(num_layers_);
         st.snap.resize(num_layers_);
-        for (auto& s : st.cur) alloc_state(s);
-        for (auto& s : st.snap) alloc_state(s);
+        for (auto& s : st.cur)
+            alloc_state(s);
+        for (auto& s : st.snap)
+            alloc_state(s);
     }
     auto res = seqs_.emplace(seq_id, std::move(st));
     return res.first->second;
 }
 
-#define BM3_STATE_ACCESSOR(field, getter)                                             \
-    float* Bailingmoe3RecurrentMemory::getter(int seq_id, int layer_idx) {             \
-        if (layer_idx < 0 || layer_idx >= num_layers_) return nullptr;                 \
-        auto& st = ensure_seq(seq_id);                                                 \
-        return st.cur[layer_idx].field.data();                                         \
+#define BM3_STATE_ACCESSOR(field, getter)                                  \
+    float* Bailingmoe3RecurrentMemory::getter(int seq_id, int layer_idx) { \
+        if (layer_idx < 0 || layer_idx >= num_layers_)                     \
+            return nullptr;                                                \
+        auto& st = ensure_seq(seq_id);                                     \
+        return st.cur[layer_idx].field.data();                             \
     }
 
 BM3_STATE_ACCESSOR(conv_q, conv_state_q_cpu)
@@ -149,11 +158,12 @@ BM3_STATE_ACCESSOR(ssm_state, ssm_state_cpu)
 
 #undef BM3_STATE_ACCESSOR
 
-#define BM3_DEV_ACCESSOR(field, getter)                                               \
-    float* Bailingmoe3RecurrentMemory::getter(int seq_id, int layer_idx) {             \
-        if (layer_idx < 0 || layer_idx >= num_layers_) return nullptr;                 \
-        auto& st = ensure_seq(seq_id);                                                 \
-        return st.dev[layer_idx].field;                                                \
+#define BM3_DEV_ACCESSOR(field, getter)                                    \
+    float* Bailingmoe3RecurrentMemory::getter(int seq_id, int layer_idx) { \
+        if (layer_idx < 0 || layer_idx >= num_layers_)                     \
+            return nullptr;                                                \
+        auto& st = ensure_seq(seq_id);                                     \
+        return st.dev[layer_idx].field;                                    \
     }
 
 BM3_DEV_ACCESSOR(conv_q, conv_state_q_dev)
@@ -173,13 +183,13 @@ void Bailingmoe3RecurrentMemory::snapshot(int seq_id) {
         };
         for (int i = 0; i < num_layers_; ++i) {
             copy(st.dev[i].snap_conv_q, st.dev[i].conv_q,
-                  static_cast<size_t>(dims_.conv_state_size_q()));
+                 static_cast<size_t>(dims_.conv_state_size_q()));
             copy(st.dev[i].snap_conv_k, st.dev[i].conv_k,
-                  static_cast<size_t>(dims_.conv_state_size_k()));
+                 static_cast<size_t>(dims_.conv_state_size_k()));
             copy(st.dev[i].snap_conv_v, st.dev[i].conv_v,
-                  static_cast<size_t>(dims_.conv_state_size_v()));
+                 static_cast<size_t>(dims_.conv_state_size_v()));
             copy(st.dev[i].snap_ssm_state, st.dev[i].ssm_state,
-                  static_cast<size_t>(dims_.state_size()));
+                 static_cast<size_t>(dims_.state_size()));
         }
         st.snap_valid = true;
         return;
@@ -209,13 +219,13 @@ void Bailingmoe3RecurrentMemory::rollback(int seq_id) {
         };
         for (int i = 0; i < num_layers_; ++i) {
             copy(st.dev[i].conv_q, st.dev[i].snap_conv_q,
-                  static_cast<size_t>(dims_.conv_state_size_q()));
+                 static_cast<size_t>(dims_.conv_state_size_q()));
             copy(st.dev[i].conv_k, st.dev[i].snap_conv_k,
-                  static_cast<size_t>(dims_.conv_state_size_k()));
+                 static_cast<size_t>(dims_.conv_state_size_k()));
             copy(st.dev[i].conv_v, st.dev[i].snap_conv_v,
-                  static_cast<size_t>(dims_.conv_state_size_v()));
+                 static_cast<size_t>(dims_.conv_state_size_v()));
             copy(st.dev[i].ssm_state, st.dev[i].snap_ssm_state,
-                  static_cast<size_t>(dims_.state_size()));
+                 static_cast<size_t>(dims_.state_size()));
         }
         return;
     }
@@ -235,7 +245,8 @@ void Bailingmoe3RecurrentMemory::reset_seq(int seq_id) {
 #ifdef USE_CUDA
     if (cuda_mode_) {
         auto zero = [](float* p, size_t n) {
-            if (p && n) cudaMemset(p, 0, n * sizeof(float));
+            if (p && n)
+                cudaMemset(p, 0, n * sizeof(float));
         };
         for (auto& s : it->second.dev) {
             zero(s.conv_q, static_cast<size_t>(dims_.conv_state_size_q()));
@@ -247,7 +258,8 @@ void Bailingmoe3RecurrentMemory::reset_seq(int seq_id) {
         return;
     }
 #endif
-    for (auto& s : it->second.cur) alloc_state(s);
+    for (auto& s : it->second.cur)
+        alloc_state(s);
     it->second.snap_valid = false;
 }
 

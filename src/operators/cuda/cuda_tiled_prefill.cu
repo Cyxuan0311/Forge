@@ -41,11 +41,11 @@
 // the analysis. The KV-tiled kernel is retained for fallback / paged paths.
 // =========================================================================
 
+#include <cuda_fp16.h>
+
 #include <cstdio>
 #include <cstdlib>
 #include <type_traits>
-
-#include <cuda_fp16.h>
 
 #include "cuda_attn_common.cuh"
 #include "forge/cuda_kernels.h"
@@ -92,7 +92,10 @@ struct DqFp32 : StageFull {
     template <int HEAD_DIM>
     __device__ __forceinline__ static float deq(const uint8_t* row, int d, int j, int kv_h,
                                                 int num_kv_heads, const float* scales) {
-        (void)j; (void)kv_h; (void)num_kv_heads; (void)scales;
+        (void)j;
+        (void)kv_h;
+        (void)num_kv_heads;
+        (void)scales;
         return reinterpret_cast<const float*>(row)[d];
     }
 };
@@ -106,7 +109,10 @@ struct DqF16 : StageHalf {
     template <int HEAD_DIM>
     __device__ __forceinline__ static float deq(const uint8_t* row, int d, int j, int kv_h,
                                                 int num_kv_heads, const float* scales) {
-        (void)j; (void)kv_h; (void)num_kv_heads; (void)scales;
+        (void)j;
+        (void)kv_h;
+        (void)num_kv_heads;
+        (void)scales;
         return __half2float(reinterpret_cast<const __half*>(row)[d]);
     }
 };
@@ -122,7 +128,10 @@ struct DqQ8_0 : StageHalf {
     template <int HEAD_DIM>
     __device__ __forceinline__ static float deq(const uint8_t* row, int d, int j, int kv_h,
                                                 int num_kv_heads, const float* scales) {
-        (void)j; (void)kv_h; (void)num_kv_heads; (void)scales;
+        (void)j;
+        (void)kv_h;
+        (void)num_kv_heads;
+        (void)scales;
         const int blk = d >> 5;
         const int i = d - (blk << 5);
         const uint8_t* bp = row + blk * 34;
@@ -145,7 +154,10 @@ struct DqQ4_0 : StageHalf {
     template <int HEAD_DIM>
     __device__ __forceinline__ static float deq(const uint8_t* row, int d, int j, int kv_h,
                                                 int num_kv_heads, const float* scales) {
-        (void)j; (void)kv_h; (void)num_kv_heads; (void)scales;
+        (void)j;
+        (void)kv_h;
+        (void)num_kv_heads;
+        (void)scales;
         const int blk = d >> 5;
         const int i = d - (blk << 5);  // 0..31
         const uint8_t* bp = row + blk * 18;
@@ -200,9 +212,9 @@ struct KvView {
     // had no path here. DequantV defaults to Dequant so every existing
     // instantiation -- the tuned f16 / q8_0 prefill -- compiles to exactly what it
     // did before.
-    size_t row_bytes;   // K's row stride
+    size_t row_bytes;  // K's row stride
     size_t v_row_bytes;
-    size_t head_off;    // K's per-head offset
+    size_t head_off;  // K's per-head offset
     size_t v_head_off;
     int kv_h;
     int num_kv_heads;
@@ -266,13 +278,14 @@ struct KvView {
 template <typename Dequant, bool PAGED, int HEAD_DIM, int BLOCK_SIZE, typename DequantV = Dequant>
 __global__ void fused_attn_tiled_prefill_kernel(
     const float* __restrict__ Q, const uint8_t* __restrict__ K, const uint8_t* __restrict__ V,
-    float* __restrict__ O, int q_len, int kv_len, int num_heads, int num_kv_heads,
-    size_t row_bytes, const float* __restrict__ mask, bool causal, void* const* k_pages,
-    void* const* v_pages, const int32_t* page_ids, int page_size, const float* k_scales,
-    const float* v_scales, size_t v_row_bytes = 0, int ring_pages = 0) {
+    float* __restrict__ O, int q_len, int kv_len, int num_heads, int num_kv_heads, size_t row_bytes,
+    const float* __restrict__ mask, bool causal, void* const* k_pages, void* const* v_pages,
+    const int32_t* page_ids, int page_size, const float* k_scales, const float* v_scales,
+    size_t v_row_bytes = 0, int ring_pages = 0) {
     const int h = blockIdx.y;
     const int qi = blockIdx.x;
-    if (h >= num_heads || qi >= q_len) return;
+    if (h >= num_heads || qi >= q_len)
+        return;
 
     const int q_pos = kv_len - q_len + qi;
     const int kv_groups = num_heads / num_kv_heads;
@@ -293,12 +306,25 @@ __global__ void fused_attn_tiled_prefill_kernel(
     // as "same as K" so every existing instantiation is unchanged.
     const size_t v_row_stride = v_row_bytes ? v_row_bytes : row_bytes;
     const KvView<Dequant, PAGED, HEAD_DIM, DequantV> kv{
-        K, V, k_pages, v_pages, page_ids, page_size, ring_pages, row_bytes, v_row_stride,
+        K,
+        V,
+        k_pages,
+        v_pages,
+        page_ids,
+        page_size,
+        ring_pages,
+        row_bytes,
+        v_row_stride,
         Dequant::template head_offset<HEAD_DIM>(kv_h),
-        DequantV::template head_offset<HEAD_DIM>(kv_h), kv_h, num_kv_heads, k_scales, v_scales};
+        DequantV::template head_offset<HEAD_DIM>(kv_h),
+        kv_h,
+        num_kv_heads,
+        k_scales,
+        v_scales};
 
     __shared__ float s_q[HEAD_DIM];
-    for (int d = tid; d < HEAD_DIM; d += BLOCK_SIZE) s_q[d] = q_row[d];
+    for (int d = tid; d < HEAD_DIM; d += BLOCK_SIZE)
+        s_q[d] = q_row[d];
     __syncthreads();
 
     __shared__ float s_w[TILE];  // tile softmax weights w_j
@@ -312,7 +338,8 @@ __global__ void fused_attn_tiled_prefill_kernel(
     float l_g = 0.0f;
     float acc[DPT];
 #pragma unroll
-    for (int i = 0; i < DPT; ++i) acc[i] = 0.0f;
+    for (int i = 0; i < DPT; ++i)
+        acc[i] = 0.0f;
 
     for (int tile_start = 0; tile_start < kv_len; tile_start += TILE) {
         const int j = tile_start + tid;
@@ -326,7 +353,8 @@ __global__ void fused_attn_tiled_prefill_kernel(
                 const uint8_t* krow = kv.krow(j);
                 float dot = 0.0f;
 #pragma unroll
-                for (int d = 0; d < HEAD_DIM; ++d) dot += s_q[d] * kv.kd(krow, d, j);
+                for (int d = 0; d < HEAD_DIM; ++d)
+                    dot += s_q[d] * kv.kd(krow, d, j);
                 dot *= attn_scale;
                 s = dot + m_val;
             }
@@ -334,11 +362,13 @@ __global__ void fused_attn_tiled_prefill_kernel(
 
         // ---- Tile max (block reduce) ----
         const float wmax = warp_reduce_max(s);
-        if (lane == 0) s_wmax[warp_id] = wmax;
+        if (lane == 0)
+            s_wmax[warp_id] = wmax;
         __syncthreads();
         float m_tile = -1e30f;
 #pragma unroll
-        for (int w = 0; w < NUM_WARPS; ++w) m_tile = fmaxf(m_tile, s_wmax[w]);
+        for (int w = 0; w < NUM_WARPS; ++w)
+            m_tile = fmaxf(m_tile, s_wmax[w]);
         if (m_tile <= -1e29f) {  // whole tile masked -> contribute nothing
             __syncthreads();
             continue;
@@ -349,11 +379,13 @@ __global__ void fused_attn_tiled_prefill_kernel(
 
         // ---- Tile sum (block reduce) ----
         const float wsum = warp_reduce_sum(w);
-        if (lane == 0) s_wsum[warp_id] = wsum;
+        if (lane == 0)
+            s_wsum[warp_id] = wsum;
         __syncthreads();
         float l_tile = 0.0f;
 #pragma unroll
-        for (int w = 0; w < NUM_WARPS; ++w) l_tile += s_wsum[w];
+        for (int w = 0; w < NUM_WARPS; ++w)
+            l_tile += s_wsum[w];
 
         // ---- Merge into the running softmax state ----
         const float m_new = fmaxf(m_g, m_tile);
@@ -362,19 +394,22 @@ __global__ void fused_attn_tiled_prefill_kernel(
         l_g = l_g * rg + l_tile * rt;
         m_g = m_new;
 #pragma unroll
-        for (int i = 0; i < DPT; ++i) acc[i] *= rg;
+        for (int i = 0; i < DPT; ++i)
+            acc[i] *= rg;
 
         // ---- Phase B: P·V over the tile (accumulator distributed over d) ----
         const int tile_end = (tile_start + TILE < kv_len) ? TILE : (kv_len - tile_start);
 #pragma unroll 1
         for (int t = 0; t < tile_end; ++t) {
             const float wt = s_w[t] * rt;
-            if (wt == 0.0f) continue;
+            if (wt == 0.0f)
+                continue;
             const uint8_t* vrow = kv.vrow(tile_start + t);
 #pragma unroll
             for (int i = 0; i < DPT; ++i) {
                 const int d = tid + i * BLOCK_SIZE;
-                if (d < HEAD_DIM) acc[i] += wt * kv.vd(vrow, d, tile_start + t);
+                if (d < HEAD_DIM)
+                    acc[i] += wt * kv.vd(vrow, d, tile_start + t);
             }
         }
         __syncthreads();
@@ -384,7 +419,8 @@ __global__ void fused_attn_tiled_prefill_kernel(
 #pragma unroll
     for (int i = 0; i < DPT; ++i) {
         const int d = tid + i * BLOCK_SIZE;
-        if (d < HEAD_DIM) o_row[d] = acc[i] * inv;
+        if (d < HEAD_DIM)
+            o_row[d] = acc[i] * inv;
     }
 }
 
@@ -406,13 +442,13 @@ template <typename Dequant, bool PAGED, int HEAD_DIM, int BLOCK_M, int BLOCK_N,
           typename DequantV = Dequant>
 __global__ void fused_attn_qtiled_v2_kernel(
     const float* __restrict__ Q, const uint8_t* __restrict__ K, const uint8_t* __restrict__ V,
-    float* __restrict__ O, int q_len, int kv_len, int num_heads, int num_kv_heads,
-    size_t row_bytes, const float* __restrict__ mask, bool causal,
-    void* const* k_pages, void* const* v_pages, const int32_t* page_ids, int page_size,
-    const float* k_scales, const float* v_scales, size_t v_row_bytes = 0,
-    int ring_pages = 0) {
+    float* __restrict__ O, int q_len, int kv_len, int num_heads, int num_kv_heads, size_t row_bytes,
+    const float* __restrict__ mask, bool causal, void* const* k_pages, void* const* v_pages,
+    const int32_t* page_ids, int page_size, const float* k_scales, const float* v_scales,
+    size_t v_row_bytes = 0, int ring_pages = 0) {
     const int h = blockIdx.y;
-    if (h >= num_heads) return;
+    if (h >= num_heads)
+        return;
     const int kv_groups = num_heads / num_kv_heads;
     const int kv_h = h / kv_groups;
 
@@ -426,7 +462,7 @@ __global__ void fused_attn_qtiled_v2_kernel(
     const int q_pos = kv_len - q_len + qi;
     const float attn_scale = 1.0f / sqrtf((float)HEAD_DIM);
 
-    constexpr int DPT = HEAD_DIM / 32;   // dims per lane (HEAD_DIM multiple of 32)
+    constexpr int DPT = HEAD_DIM / 32;  // dims per lane (HEAD_DIM multiple of 32)
     const int base_d = lane * DPT;
 
     // Row stride padded by one element. The QK dot below reads
@@ -447,14 +483,16 @@ __global__ void fused_attn_qtiled_v2_kernel(
         const int qrow = i / HEAD_DIM;
         const int d = i % HEAD_DIM;
         float val = 0.0f;
-        if (m0 + qrow < q_len) val = Q[(m0 + qrow) * num_heads * HEAD_DIM + h * HEAD_DIM + d];
+        if (m0 + qrow < q_len)
+            val = Q[(m0 + qrow) * num_heads * HEAD_DIM + h * HEAD_DIM + d];
         s_q[i] = val;
     }
     __syncthreads();
 
     float acc[DPT];
 #pragma unroll
-    for (int i = 0; i < DPT; ++i) acc[i] = 0.0f;
+    for (int i = 0; i < DPT; ++i)
+        acc[i] = 0.0f;
 
     float m_g = -1e30f;
     float l_g = 0.0f;
@@ -463,9 +501,21 @@ __global__ void fused_attn_qtiled_v2_kernel(
     // support need no change.
     const size_t v_row_stride = v_row_bytes ? v_row_bytes : row_bytes;
     const KvView<Dequant, PAGED, HEAD_DIM, DequantV> kv{
-        K, V, k_pages, v_pages, page_ids, page_size, ring_pages, row_bytes, v_row_stride,
+        K,
+        V,
+        k_pages,
+        v_pages,
+        page_ids,
+        page_size,
+        ring_pages,
+        row_bytes,
+        v_row_stride,
         Dequant::template head_offset<HEAD_DIM>(kv_h),
-        DequantV::template head_offset<HEAD_DIM>(kv_h), kv_h, num_kv_heads, k_scales, v_scales};
+        DequantV::template head_offset<HEAD_DIM>(kv_h),
+        kv_h,
+        num_kv_heads,
+        k_scales,
+        v_scales};
 
     for (int t0 = 0; t0 < kv_len; t0 += BLOCK_N) {
         const int tile_end = (t0 + BLOCK_N <= kv_len) ? BLOCK_N : (kv_len - t0);
@@ -494,7 +544,8 @@ __global__ void fused_attn_qtiled_v2_kernel(
             float mval = 0.0f;
             if (mask) {
                 mval = mask[qi * kv_len + j];
-                if (mval < -1e20f) skip = true;
+                if (mval < -1e20f)
+                    skip = true;
             } else if (causal && j > q_pos) {
                 skip = true;
             }
@@ -503,10 +554,11 @@ __global__ void fused_attn_qtiled_v2_kernel(
                 // both resident in shared). Each lane owns one KV position jj=lane.
                 float dot = 0.0f;
                 for (int d = 0; d < HEAD_DIM; ++d)
-                    dot += s_q[warp_id * HEAD_DIM + d] *
-                           Dequant::load(s_k[lane * STAGE_STRIDE + d]);
+                    dot +=
+                        s_q[warp_id * HEAD_DIM + d] * Dequant::load(s_k[lane * STAGE_STRIDE + d]);
                 dot *= attn_scale;
-                if (mask) dot += mval;
+                if (mask)
+                    dot += mval;
                 s_self = dot;
             }
         }
@@ -523,7 +575,8 @@ __global__ void fused_attn_qtiled_v2_kernel(
         l_g = l_g * rg + l_tile * rt;
         m_g = m_new;
 #pragma unroll
-        for (int i = 0; i < DPT; ++i) acc[i] *= rg;
+        for (int i = 0; i < DPT; ++i)
+            acc[i] *= rg;
 
         // P·V: gather every weight via warp shuffle (no shared-weight collision).
         // Scale by rt = exp(m_tile - m_new) to fold this tile into the running
@@ -533,7 +586,8 @@ __global__ void fused_attn_qtiled_v2_kernel(
             if (wj > 0.0f) {
                 const typename DequantV::StageT* vrow = &s_v[j * STAGE_STRIDE];
 #pragma unroll
-                for (int i = 0; i < DPT; ++i) acc[i] += wj * DequantV::load(vrow[base_d + i]);
+                for (int i = 0; i < DPT; ++i)
+                    acc[i] += wj * DequantV::load(vrow[base_d + i]);
             }
         }
 
@@ -544,7 +598,8 @@ __global__ void fused_attn_qtiled_v2_kernel(
         const float inv = (l_g > 0.0f) ? (1.0f / l_g) : 0.0f;
         float* o_row = O + qi * num_heads * HEAD_DIM + h * HEAD_DIM;
 #pragma unroll
-        for (int i = 0; i < DPT; ++i) o_row[base_d + i] = acc[i] * inv;
+        for (int i = 0; i < DPT; ++i)
+            o_row[base_d + i] = acc[i] * inv;
     }
 }
 
@@ -558,10 +613,9 @@ static inline void qtiled_v2_case(const float* Q, const uint8_t* K, const uint8_
                                   int q_len, int kv_len, int num_heads, int num_kv_heads,
                                   size_t row_bytes, const float* mask, bool causal,
                                   void* const* k_pages, void* const* v_pages,
-                                  const int32_t* page_ids, int page_size,
-                                  const float* k_scales, const float* v_scales, dim3 grid,
-                                  dim3 block, cudaStream_t stream, size_t v_row_bytes = 0,
-                                  int ring_pages = 0) {
+                                  const int32_t* page_ids, int page_size, const float* k_scales,
+                                  const float* v_scales, dim3 grid, dim3 block, cudaStream_t stream,
+                                  size_t v_row_bytes = 0, int ring_pages = 0) {
     fused_attn_qtiled_v2_kernel<DEQ, PAGED, HD, BM, BN, DEQV><<<grid, block, 0, stream>>>(
         Q, K, V, O, q_len, kv_len, num_heads, num_kv_heads, row_bytes, mask, causal, k_pages,
         v_pages, page_ids, page_size, k_scales, v_scales, v_row_bytes, ring_pages);
@@ -570,18 +624,18 @@ static inline void qtiled_v2_case(const float* Q, const uint8_t* K, const uint8_
 template <typename DEQ, bool PAGED, int HD, int BM, int BN,
           typename std::enable_if<(HD > DEQ::kMaxQtiledHD), int>::type = 0>
 static inline void qtiled_v2_case(const float*, const uint8_t*, const uint8_t*, float*, int, int,
-                                  int, int, size_t, const float*, bool, void* const*,
-                                  void* const*, const int32_t*, int, const float*, const float*,
-                                  dim3, dim3, cudaStream_t, size_t, int) {
+                                  int, int, size_t, const float*, bool, void* const*, void* const*,
+                                  const int32_t*, int, const float*, const float*, dim3, dim3,
+                                  cudaStream_t, size_t, int) {
     fprintf(stderr, "[ERROR] qtiled_v2: hd=%d exceeds staged shared budget (max %d)\n", HD,
             DEQ::kMaxQtiledHD);
 }
 
 // `ring_pages` must be in scope at each expansion site; contiguous launchers
 // define it as 0, paged launchers pass the storage's ring size through.
-#define QTILED_V2_CASE(DEQ, PAGED, HD, BM, BN)                                                 \
-    qtiled_v2_case<DEQ, PAGED, HD, BM, BN>(                                                    \
-        Q, K, V, O, q_len, kv_len, num_heads, num_kv_heads, row_bytes, mask, causal, k_pages,  \
+#define QTILED_V2_CASE(DEQ, PAGED, HD, BM, BN)                                                \
+    qtiled_v2_case<DEQ, PAGED, HD, BM, BN>(                                                   \
+        Q, K, V, O, q_len, kv_len, num_heads, num_kv_heads, row_bytes, mask, causal, k_pages, \
         v_pages, page_ids, page_size, k_scales, v_scales, grid, block, stream, 0, ring_pages)
 
 // Forward declaration so launch_qtiled can fall back to the original kernel.
@@ -628,13 +682,28 @@ static inline void launch_qtiled(const float* Q, const void* q_K, const void* q_
     dim3 block(bm * 32);
 
     switch (head_dim) {
-    case 32:  QTILED_V2_CASE(DEQ, false, 32, 16, 32); break;
-    case 64:  QTILED_V2_CASE(DEQ, false, 64, 16, 32); break;
-    case 96:  QTILED_V2_CASE(DEQ, false, 96, 16, 32); break;
-    case 128: QTILED_V2_CASE(DEQ, false, 128, 16, 32); break;
-    case 256: QTILED_V2_CASE(DEQ, false, 256, 4, 32); break;
-    case 512: QTILED_V2_CASE(DEQ, false, 512, 2, 16); break;
-    default:  launch_quant<DEQ>(Q, q_K, q_V, O, q_len, kv_len, num_heads, num_kv_heads, head_dim, row_bytes, mask, causal, k_scales, v_scales, stream, tag); break;
+    case 32:
+        QTILED_V2_CASE(DEQ, false, 32, 16, 32);
+        break;
+    case 64:
+        QTILED_V2_CASE(DEQ, false, 64, 16, 32);
+        break;
+    case 96:
+        QTILED_V2_CASE(DEQ, false, 96, 16, 32);
+        break;
+    case 128:
+        QTILED_V2_CASE(DEQ, false, 128, 16, 32);
+        break;
+    case 256:
+        QTILED_V2_CASE(DEQ, false, 256, 4, 32);
+        break;
+    case 512:
+        QTILED_V2_CASE(DEQ, false, 512, 2, 16);
+        break;
+    default:
+        launch_quant<DEQ>(Q, q_K, q_V, O, q_len, kv_len, num_heads, num_kv_heads, head_dim,
+                          row_bytes, mask, causal, k_scales, v_scales, stream, tag);
+        break;
     }
 
     // Optional numeric self-check against the original (per-(qi,h)) kernel.
@@ -648,19 +717,18 @@ static inline void launch_qtiled(const float* Q, const void* q_K, const void* q_
         float* h_new = (float*)malloc((size_t)q_len * num_heads * head_dim * sizeof(float));
         float* h_ref = (float*)malloc((size_t)q_len * num_heads * head_dim * sizeof(float));
         cudaMemcpy(h_new, O, (size_t)q_len * num_heads * head_dim * sizeof(float),
-                  cudaMemcpyDeviceToHost);
+                   cudaMemcpyDeviceToHost);
         cudaMemcpy(h_ref, Oref, (size_t)q_len * num_heads * head_dim * sizeof(float),
-                  cudaMemcpyDeviceToHost);
+                   cudaMemcpyDeviceToHost);
         float maxerr = 0.0f, maxref = 0.0f;
         const size_t n = (size_t)q_len * num_heads * head_dim;
         for (size_t i = 0; i < n; ++i) {
             maxerr = fmaxf(maxerr, fabsf(h_new[i] - h_ref[i]));
             maxref = fmaxf(maxref, fabsf(h_ref[i]));
         }
-        fprintf(stderr,
-                "[qtiled-check] %s hd=%d q=%d kv=%d max|new-ref|=%.3e max|ref|=%.3e rel=%.3e\n",
-                tag, head_dim, q_len, kv_len, maxerr, maxref,
-                maxref > 0.0f ? maxerr / maxref : 0.0f);
+        fprintf(
+            stderr, "[qtiled-check] %s hd=%d q=%d kv=%d max|new-ref|=%.3e max|ref|=%.3e rel=%.3e\n",
+            tag, head_dim, q_len, kv_len, maxerr, maxref, maxref > 0.0f ? maxerr / maxref : 0.0f);
         free(h_new);
         free(h_ref);
         cudaFree(Oref);
@@ -673,8 +741,8 @@ static inline void launch_paged(const float* Q, void* const* k_pages, void* cons
                                 const int32_t* page_ids, float* O, int q_len, int kv_len,
                                 int num_heads, int num_kv_heads, int head_dim, int page_size,
                                 size_t row_bytes, const float* mask, bool causal,
-                                const float* k_scales, const float* v_scales,
-                                cudaStream_t stream, const char* tag, int ring_pages);
+                                const float* k_scales, const float* v_scales, cudaStream_t stream,
+                                const char* tag, int ring_pages);
 
 // =========================================================================
 // Query-tiled (v2) PAGED launch (FUSED paths, paged KV).
@@ -684,19 +752,18 @@ static inline void launch_paged(const float* Q, void* const* k_pages, void* cons
 // query-tiled v2 kernel instead of the per-(qi,h) tiled kernel.
 // =========================================================================
 template <typename DEQ>
-static inline void launch_qtiled_paged(const float* Q, void* const* k_pages,
-                                       void* const* v_pages, const int32_t* page_ids,
-                                       float* O, int q_len, int kv_len, int num_heads,
-                                       int num_kv_heads, int head_dim, int page_size,
+static inline void launch_qtiled_paged(const float* Q, void* const* k_pages, void* const* v_pages,
+                                       const int32_t* page_ids, float* O, int q_len, int kv_len,
+                                       int num_heads, int num_kv_heads, int head_dim, int page_size,
                                        size_t row_bytes, const float* mask, bool causal,
                                        const float* k_scales, const float* v_scales,
                                        cudaStream_t stream, const char* tag, int ring_pages) {
     // HEAD_DIM must be a multiple of 32 and fit the staged shared-memory budget
     // (float-staged FP32 KV caps at 128); otherwise fall back.
     if (head_dim % 32 != 0 || head_dim > DEQ::kMaxQtiledHD) {
-        launch_paged<DEQ>(Q, k_pages, v_pages, page_ids, O, q_len, kv_len, num_heads,
-                          num_kv_heads, head_dim, page_size, row_bytes, mask, causal,
-                          k_scales, v_scales, stream, tag, ring_pages);
+        launch_paged<DEQ>(Q, k_pages, v_pages, page_ids, O, q_len, kv_len, num_heads, num_kv_heads,
+                          head_dim, page_size, row_bytes, mask, causal, k_scales, v_scales, stream,
+                          tag, ring_pages);
         return;
     }
     const uint8_t* K = nullptr;  // unused when PAGED; KvView resolves via page table
@@ -716,13 +783,29 @@ static inline void launch_qtiled_paged(const float* Q, void* const* k_pages,
     dim3 block(bm * 32);
 
     switch (head_dim) {
-    case 32:  QTILED_V2_CASE(DEQ, true, 32,  8, 32); break;
-    case 64:  QTILED_V2_CASE(DEQ, true, 64,  8, 32); break;
-    case 96:  QTILED_V2_CASE(DEQ, true, 96,  8, 32); break;
-    case 128: QTILED_V2_CASE(DEQ, true, 128, 8, 32); break;
-    case 256: QTILED_V2_CASE(DEQ, true, 256, 4, 32); break;
-    case 512: QTILED_V2_CASE(DEQ, true, 512, 2, 16); break;
-    default:  launch_paged<DEQ>(Q, k_pages, v_pages, page_ids, O, q_len, kv_len, num_heads, num_kv_heads, head_dim, page_size, row_bytes, mask, causal, k_scales, v_scales, stream, tag, ring_pages); break;
+    case 32:
+        QTILED_V2_CASE(DEQ, true, 32, 8, 32);
+        break;
+    case 64:
+        QTILED_V2_CASE(DEQ, true, 64, 8, 32);
+        break;
+    case 96:
+        QTILED_V2_CASE(DEQ, true, 96, 8, 32);
+        break;
+    case 128:
+        QTILED_V2_CASE(DEQ, true, 128, 8, 32);
+        break;
+    case 256:
+        QTILED_V2_CASE(DEQ, true, 256, 4, 32);
+        break;
+    case 512:
+        QTILED_V2_CASE(DEQ, true, 512, 2, 16);
+        break;
+    default:
+        launch_paged<DEQ>(Q, k_pages, v_pages, page_ids, O, q_len, kv_len, num_heads, num_kv_heads,
+                          head_dim, page_size, row_bytes, mask, causal, k_scales, v_scales, stream,
+                          tag, ring_pages);
+        break;
     }
 
     // Optional numeric self-check against the original paged (per-(qi,h)) kernel.
@@ -730,22 +813,32 @@ static inline void launch_qtiled_paged(const float* Q, void* const* k_pages,
         float* Oref = nullptr;
         cudaMalloc(&Oref, (size_t)q_len * num_heads * head_dim * sizeof(float));
         launch_paged<DEQ>(Q, k_pages, v_pages, page_ids, Oref, q_len, kv_len, num_heads,
-                          num_kv_heads, head_dim, page_size, row_bytes, mask, causal,
-                          k_scales, v_scales, stream, tag, ring_pages);
+                          num_kv_heads, head_dim, page_size, row_bytes, mask, causal, k_scales,
+                          v_scales, stream, tag, ring_pages);
         float* h_new = (float*)malloc((size_t)q_len * num_heads * head_dim * sizeof(float));
         float* h_ref = (float*)malloc((size_t)q_len * num_heads * head_dim * sizeof(float));
-        cudaMemcpy(h_new, O, (size_t)q_len * num_heads * head_dim * sizeof(float), cudaMemcpyDeviceToHost);
-        cudaMemcpy(h_ref, Oref, (size_t)q_len * num_heads * head_dim * sizeof(float), cudaMemcpyDeviceToHost);
+        cudaMemcpy(h_new, O, (size_t)q_len * num_heads * head_dim * sizeof(float),
+                   cudaMemcpyDeviceToHost);
+        cudaMemcpy(h_ref, Oref, (size_t)q_len * num_heads * head_dim * sizeof(float),
+                   cudaMemcpyDeviceToHost);
         float maxerr = 0.0f, maxref = 0.0f;
         const size_t n = (size_t)q_len * num_heads * head_dim;
         for (size_t i = 0; i < n; ++i) {
-            float d = h_new[i] - h_ref[i]; if (d < 0.0f) d = -d; if (d > maxerr) maxerr = d;
-            float r = h_ref[i]; if (r < 0.0f) r = -r; if (r > maxref) maxref = r;
+            float d = h_new[i] - h_ref[i];
+            if (d < 0.0f)
+                d = -d;
+            if (d > maxerr)
+                maxerr = d;
+            float r = h_ref[i];
+            if (r < 0.0f)
+                r = -r;
+            if (r > maxref)
+                maxref = r;
         }
-        fprintf(stderr,
-                "[qtiled-check-paged] %s hd=%d q=%d kv=%d max|new-ref|=%.3e max|ref|=%.3e rel=%.3e\n",
-                tag, head_dim, q_len, kv_len, maxerr, maxref,
-                maxref > 0.0f ? maxerr / maxref : 0.0f);
+        fprintf(
+            stderr,
+            "[qtiled-check-paged] %s hd=%d q=%d kv=%d max|new-ref|=%.3e max|ref|=%.3e rel=%.3e\n",
+            tag, head_dim, q_len, kv_len, maxerr, maxref, maxref > 0.0f ? maxerr / maxref : 0.0f);
         free(h_new);
         free(h_ref);
         cudaFree(Oref);
@@ -758,16 +851,15 @@ static inline void launch_qtiled_paged(const float* Q, void* const* k_pages,
 
 // `ring_pages` must be in scope at each expansion site; contiguous launchers
 // define it as 0, paged launchers pass the storage's ring size through.
-#define TILED_PREFILL_LAUNCH(DEQ, PAGED, HD)                                                   \
-    fused_attn_tiled_prefill_kernel<DEQ, PAGED, HD, 128><<<grid, 128, 0, stream>>>(            \
-        Q, K, V, O, q_len, kv_len, num_heads, num_kv_heads, row_bytes, mask, causal, k_pages,  \
+#define TILED_PREFILL_LAUNCH(DEQ, PAGED, HD)                                                  \
+    fused_attn_tiled_prefill_kernel<DEQ, PAGED, HD, 128><<<grid, 128, 0, stream>>>(           \
+        Q, K, V, O, q_len, kv_len, num_heads, num_kv_heads, row_bytes, mask, causal, k_pages, \
         v_pages, page_ids, page_size, k_scales, v_scales, 0, ring_pages)
 
 // Contiguous FP32 KV — no quantization, row_bytes = num_kv_heads*head_dim*4.
 static inline void launch_fp32(const float* Q, const float* Kf, const float* Vf, float* O,
-                               int q_len, int kv_len, int num_heads, int num_kv_heads,
-                               int head_dim, const float* mask, bool causal,
-                               cudaStream_t stream) {
+                               int q_len, int kv_len, int num_heads, int num_kv_heads, int head_dim,
+                               const float* mask, bool causal, cudaStream_t stream) {
     // Query-tiled (v2) for every head dim it covers, matching what the quantized
     // contiguous paths already do. The per-(query, head) kernel below restreams
     // the whole K/V for every single query, which is what made a 2304-token ViT
@@ -793,15 +885,33 @@ static inline void launch_fp32(const float* Q, const float* Kf, const float* Vf,
     const int page_size = 0;
     const int ring_pages = 0;  // contiguous KV: no page table, no ring
     switch (head_dim) {
-    case 16:  TILED_PREFILL_LAUNCH(DqFp32, false, 16);  break;
-    case 32:  TILED_PREFILL_LAUNCH(DqFp32, false, 32);  break;
-    case 64:  TILED_PREFILL_LAUNCH(DqFp32, false, 64);  break;
-    case 72:  TILED_PREFILL_LAUNCH(DqFp32, false, 72);  break;
-    case 96:  TILED_PREFILL_LAUNCH(DqFp32, false, 96);  break;
-    case 128: TILED_PREFILL_LAUNCH(DqFp32, false, 128); break;
-    case 256: TILED_PREFILL_LAUNCH(DqFp32, false, 256); break;
-    case 512: TILED_PREFILL_LAUNCH(DqFp32, false, 512); break;
-    default:  fprintf(stderr, "[ERROR] tiled_prefill_fp32: unsupported head_dim=%d\n", head_dim); break;
+    case 16:
+        TILED_PREFILL_LAUNCH(DqFp32, false, 16);
+        break;
+    case 32:
+        TILED_PREFILL_LAUNCH(DqFp32, false, 32);
+        break;
+    case 64:
+        TILED_PREFILL_LAUNCH(DqFp32, false, 64);
+        break;
+    case 72:
+        TILED_PREFILL_LAUNCH(DqFp32, false, 72);
+        break;
+    case 96:
+        TILED_PREFILL_LAUNCH(DqFp32, false, 96);
+        break;
+    case 128:
+        TILED_PREFILL_LAUNCH(DqFp32, false, 128);
+        break;
+    case 256:
+        TILED_PREFILL_LAUNCH(DqFp32, false, 256);
+        break;
+    case 512:
+        TILED_PREFILL_LAUNCH(DqFp32, false, 512);
+        break;
+    default:
+        fprintf(stderr, "[ERROR] tiled_prefill_fp32: unsupported head_dim=%d\n", head_dim);
+        break;
     }
 }
 
@@ -810,8 +920,8 @@ template <typename DEQ>
 static inline void launch_quant(const float* Q, const void* q_K, const void* q_V, float* O,
                                 int q_len, int kv_len, int num_heads, int num_kv_heads,
                                 int head_dim, size_t row_bytes, const float* mask, bool causal,
-                                const float* k_scales, const float* v_scales,
-                                cudaStream_t stream, const char* tag) {
+                                const float* k_scales, const float* v_scales, cudaStream_t stream,
+                                const char* tag) {
     dim3 grid(q_len, num_heads);
     const uint8_t* K = static_cast<const uint8_t*>(q_K);
     const uint8_t* V = static_cast<const uint8_t*>(q_V);
@@ -826,15 +936,33 @@ static inline void launch_quant(const float* Q, const void* q_K, const void* q_V
         return;
     }
     switch (head_dim) {
-    case 16:  TILED_PREFILL_LAUNCH(DEQ, false, 16);  break;
-    case 32:  TILED_PREFILL_LAUNCH(DEQ, false, 32);  break;
-    case 64:  TILED_PREFILL_LAUNCH(DEQ, false, 64);  break;
-    case 72:  TILED_PREFILL_LAUNCH(DEQ, false, 72);  break;
-    case 96:  TILED_PREFILL_LAUNCH(DEQ, false, 96);  break;
-    case 128: TILED_PREFILL_LAUNCH(DEQ, false, 128); break;
-    case 256: TILED_PREFILL_LAUNCH(DEQ, false, 256); break;
-    case 512: TILED_PREFILL_LAUNCH(DEQ, false, 512); break;
-    default:  fprintf(stderr, "[ERROR] tiled_prefill %s: unsupported head_dim=%d\n", tag, head_dim); break;
+    case 16:
+        TILED_PREFILL_LAUNCH(DEQ, false, 16);
+        break;
+    case 32:
+        TILED_PREFILL_LAUNCH(DEQ, false, 32);
+        break;
+    case 64:
+        TILED_PREFILL_LAUNCH(DEQ, false, 64);
+        break;
+    case 72:
+        TILED_PREFILL_LAUNCH(DEQ, false, 72);
+        break;
+    case 96:
+        TILED_PREFILL_LAUNCH(DEQ, false, 96);
+        break;
+    case 128:
+        TILED_PREFILL_LAUNCH(DEQ, false, 128);
+        break;
+    case 256:
+        TILED_PREFILL_LAUNCH(DEQ, false, 256);
+        break;
+    case 512:
+        TILED_PREFILL_LAUNCH(DEQ, false, 512);
+        break;
+    default:
+        fprintf(stderr, "[ERROR] tiled_prefill %s: unsupported head_dim=%d\n", tag, head_dim);
+        break;
     }
 }
 
@@ -855,64 +983,80 @@ static inline void launch_paged(const float* Q, void* const* k_pages, void* cons
         return;
     }
     switch (head_dim) {
-    case 16:  TILED_PREFILL_LAUNCH(DEQ, true, 16);  break;
-    case 32:  TILED_PREFILL_LAUNCH(DEQ, true, 32);  break;
-    case 64:  TILED_PREFILL_LAUNCH(DEQ, true, 64);  break;
-    case 72:  TILED_PREFILL_LAUNCH(DEQ, true, 72);  break;
-    case 96:  TILED_PREFILL_LAUNCH(DEQ, true, 96);  break;
-    case 128: TILED_PREFILL_LAUNCH(DEQ, true, 128); break;
-    case 256: TILED_PREFILL_LAUNCH(DEQ, true, 256); break;
-    case 512: TILED_PREFILL_LAUNCH(DEQ, true, 512); break;
-    default:  fprintf(stderr, "[ERROR] tiled_paged_prefill %s: unsupported head_dim=%d\n", tag, head_dim); break;
+    case 16:
+        TILED_PREFILL_LAUNCH(DEQ, true, 16);
+        break;
+    case 32:
+        TILED_PREFILL_LAUNCH(DEQ, true, 32);
+        break;
+    case 64:
+        TILED_PREFILL_LAUNCH(DEQ, true, 64);
+        break;
+    case 72:
+        TILED_PREFILL_LAUNCH(DEQ, true, 72);
+        break;
+    case 96:
+        TILED_PREFILL_LAUNCH(DEQ, true, 96);
+        break;
+    case 128:
+        TILED_PREFILL_LAUNCH(DEQ, true, 128);
+        break;
+    case 256:
+        TILED_PREFILL_LAUNCH(DEQ, true, 256);
+        break;
+    case 512:
+        TILED_PREFILL_LAUNCH(DEQ, true, 512);
+        break;
+    default:
+        fprintf(stderr, "[ERROR] tiled_paged_prefill %s: unsupported head_dim=%d\n", tag, head_dim);
+        break;
     }
 }
 
 // ---- Public launch entry points ----
 
 void launch_fused_flash_attention_gqa_prefill_fp32(const float* Q, const float* K, const float* V,
-                                                    float* O, int q_len, int kv_len, int num_heads,
-                                                    int num_kv_heads, int head_dim,
-                                                    const float* mask, bool causal,
-                                                    cudaStream_t stream) {
-    launch_fp32(Q, K, V, O, q_len, kv_len, num_heads, num_kv_heads, head_dim, mask, causal,
-                stream);
+                                                   float* O, int q_len, int kv_len, int num_heads,
+                                                   int num_kv_heads, int head_dim,
+                                                   const float* mask, bool causal,
+                                                   cudaStream_t stream) {
+    launch_fp32(Q, K, V, O, q_len, kv_len, num_heads, num_kv_heads, head_dim, mask, causal, stream);
 }
 
-#define DEFINE_QUANT_PREFILL(NAME, DEQ, TAG)                                                   \
-    void NAME(const float* Q, const void* q_K, const void* q_V, float* O, int q_len, int kv_len, \
-              int num_heads, int num_kv_heads, int head_dim, size_t row_bytes,                 \
-              const float* mask, bool causal, const float* k_scales, const float* v_scales,    \
-              cudaStream_t stream) {                                                           \
-        launch_quant<DEQ>(Q, q_K, q_V, O, q_len, kv_len, num_heads, num_kv_heads, head_dim,    \
-                          row_bytes, mask, causal, k_scales, v_scales, stream, TAG);           \
+#define DEFINE_QUANT_PREFILL(NAME, DEQ, TAG)                                                      \
+    void NAME(const float* Q, const void* q_K, const void* q_V, float* O, int q_len, int kv_len,  \
+              int num_heads, int num_kv_heads, int head_dim, size_t row_bytes, const float* mask, \
+              bool causal, const float* k_scales, const float* v_scales, cudaStream_t stream) {   \
+        launch_quant<DEQ>(Q, q_K, q_V, O, q_len, kv_len, num_heads, num_kv_heads, head_dim,       \
+                          row_bytes, mask, causal, k_scales, v_scales, stream, TAG);              \
     }
 
-#define DEFINE_PAGED_PREFILL(NAME, DEQ, TAG)                                                   \
-    void NAME(const float* Q, void* const* k_pages, void* const* v_pages,                      \
-              const int32_t* page_ids, float* O, int q_len, int kv_len, int num_heads,          \
-              int num_kv_heads, int head_dim, int page_size, size_t row_bytes,                 \
-              const float* mask, bool causal, const float* k_scales, const float* v_scales,    \
-              cudaStream_t stream, int ring_pages) {                                             \
-        launch_qtiled_paged<DEQ>(Q, k_pages, v_pages, page_ids, O, q_len, kv_len, num_heads,   \
-                                 num_kv_heads, head_dim, page_size, row_bytes, mask, causal,    \
-                                 k_scales, v_scales, stream, TAG, ring_pages);                    \
+#define DEFINE_PAGED_PREFILL(NAME, DEQ, TAG)                                                       \
+    void NAME(const float* Q, void* const* k_pages, void* const* v_pages, const int32_t* page_ids, \
+              float* O, int q_len, int kv_len, int num_heads, int num_kv_heads, int head_dim,      \
+              int page_size, size_t row_bytes, const float* mask, bool causal,                     \
+              const float* k_scales, const float* v_scales, cudaStream_t stream, int ring_pages) { \
+        launch_qtiled_paged<DEQ>(Q, k_pages, v_pages, page_ids, O, q_len, kv_len, num_heads,       \
+                                 num_kv_heads, head_dim, page_size, row_bytes, mask, causal,       \
+                                 k_scales, v_scales, stream, TAG, ring_pages);                     \
     }
 
 // FUSED (contiguous) prefill paths now route to the query-tiled v2 kernel.
-#define DEFINE_QUANT_PREFILL_QTILED(NAME, DEQ, TAG)                                             \
-    void NAME(const float* Q, const void* q_K, const void* q_V, float* O, int q_len, int kv_len, \
-              int num_heads, int num_kv_heads, int head_dim, size_t row_bytes,                 \
-              const float* mask, bool causal, const float* k_scales, const float* v_scales,    \
-              cudaStream_t stream) {                                                              \
-        launch_qtiled<DEQ>(Q, q_K, q_V, O, q_len, kv_len, num_heads, num_kv_heads, head_dim,   \
-                           row_bytes, mask, causal, k_scales, v_scales, stream, TAG);            \
+#define DEFINE_QUANT_PREFILL_QTILED(NAME, DEQ, TAG)                                               \
+    void NAME(const float* Q, const void* q_K, const void* q_V, float* O, int q_len, int kv_len,  \
+              int num_heads, int num_kv_heads, int head_dim, size_t row_bytes, const float* mask, \
+              bool causal, const float* k_scales, const float* v_scales, cudaStream_t stream) {   \
+        launch_qtiled<DEQ>(Q, q_K, q_V, O, q_len, kv_len, num_heads, num_kv_heads, head_dim,      \
+                           row_bytes, mask, causal, k_scales, v_scales, stream, TAG);             \
     }
 
 DEFINE_QUANT_PREFILL_QTILED(launch_fused_flash_attention_gqa_prefill_q4_0, DqQ4_0, "q4_0")
 DEFINE_QUANT_PREFILL_QTILED(launch_fused_flash_attention_gqa_prefill_f16, DqF16, "f16")
 DEFINE_QUANT_PREFILL_QTILED(launch_fused_flash_attention_gqa_prefill_q8_0, DqQ8_0, "q8_0")
-DEFINE_QUANT_PREFILL_QTILED(launch_fused_flash_attention_gqa_prefill_fp8_e4m3, DqFp8<Fp8E4M3>, "fp8_e4m3")
-DEFINE_QUANT_PREFILL_QTILED(launch_fused_flash_attention_gqa_prefill_fp8_e5m2, DqFp8<Fp8E5M2>, "fp8_e5m2")
+DEFINE_QUANT_PREFILL_QTILED(launch_fused_flash_attention_gqa_prefill_fp8_e4m3, DqFp8<Fp8E4M3>,
+                            "fp8_e4m3")
+DEFINE_QUANT_PREFILL_QTILED(launch_fused_flash_attention_gqa_prefill_fp8_e5m2, DqFp8<Fp8E5M2>,
+                            "fp8_e5m2")
 
 // Paged FP32: previously the only paged KV layout that materialized; the tiled
 // kernel reads FP32 pages directly through the page table.
@@ -927,16 +1071,12 @@ DEFINE_QUANT_PREFILL_QTILED(launch_fused_flash_attention_gqa_prefill_fp8_e5m2, D
 // Same Dequant policy types as the monomorphic kernels, so K/V dequantisation is
 // literally the same code; only the row/offset arithmetic differs per side.
 template <typename DEQK, typename DEQV>
-static inline void launch_qtiled_paged_mixed(const float* Q, void* const* k_pages,
-                                             void* const* v_pages, const int32_t* page_ids,
-                                             float* O, int q_len, int kv_len, int num_heads,
-                                             int num_kv_heads, int head_dim, int page_size,
-                                             size_t k_row_bytes, size_t v_row_bytes,
-                                             const float* mask, bool causal, const float* k_scales,
-                                             const float* v_scales, cudaStream_t stream,
-                                             const char* tag, int ring_pages) {
-    if (head_dim % 32 != 0 || head_dim > DEQK::kMaxQtiledHD ||
-        head_dim > DEQV::kMaxQtiledHD) {
+static inline void launch_qtiled_paged_mixed(
+    const float* Q, void* const* k_pages, void* const* v_pages, const int32_t* page_ids, float* O,
+    int q_len, int kv_len, int num_heads, int num_kv_heads, int head_dim, int page_size,
+    size_t k_row_bytes, size_t v_row_bytes, const float* mask, bool causal, const float* k_scales,
+    const float* v_scales, cudaStream_t stream, const char* tag, int ring_pages) {
+    if (head_dim % 32 != 0 || head_dim > DEQK::kMaxQtiledHD || head_dim > DEQV::kMaxQtiledHD) {
         fprintf(stderr,
                 "[ERROR] tiled_paged_mixed_prefill %s: unsupported head_dim=%d (need %%32==0 and "
                 "<=%d)\n",
@@ -959,33 +1099,46 @@ static inline void launch_qtiled_paged_mixed(const float* Q, void* const* k_page
     dim3 grid((q_len + bm - 1) / bm, num_heads);
     dim3 block(bm * 32);
 
-#define PAGED_MIXED_CASE(HD, BM, BN)                                                          \
-    qtiled_v2_case<DEQK, true, HD, BM, BN, DEQV>(                                            \
-        Q, K, V, O, q_len, kv_len, num_heads, num_kv_heads, k_row_bytes, mask, causal,         \
-        k_pages, v_pages, page_ids, page_size, k_scales, v_scales, grid, block, stream,         \
-        v_row_bytes, ring_pages)
+#define PAGED_MIXED_CASE(HD, BM, BN)                                                               \
+    qtiled_v2_case<DEQK, true, HD, BM, BN, DEQV>(Q, K, V, O, q_len, kv_len, num_heads,             \
+                                                 num_kv_heads, k_row_bytes, mask, causal, k_pages, \
+                                                 v_pages, page_ids, page_size, k_scales, v_scales, \
+                                                 grid, block, stream, v_row_bytes, ring_pages)
     switch (head_dim) {
-    case 32:  PAGED_MIXED_CASE(32,  8, 32); break;
-    case 64:  PAGED_MIXED_CASE(64,  8, 32); break;
-    case 96:  PAGED_MIXED_CASE(96,  8, 32); break;
-    case 128: PAGED_MIXED_CASE(128, 8, 32); break;
-    case 256: PAGED_MIXED_CASE(256, 4, 32); break;
-    case 512: PAGED_MIXED_CASE(512, 2, 16); break;
-    default: break;
+    case 32:
+        PAGED_MIXED_CASE(32, 8, 32);
+        break;
+    case 64:
+        PAGED_MIXED_CASE(64, 8, 32);
+        break;
+    case 96:
+        PAGED_MIXED_CASE(96, 8, 32);
+        break;
+    case 128:
+        PAGED_MIXED_CASE(128, 8, 32);
+        break;
+    case 256:
+        PAGED_MIXED_CASE(256, 4, 32);
+        break;
+    case 512:
+        PAGED_MIXED_CASE(512, 2, 16);
+        break;
+    default:
+        break;
     }
 #undef PAGED_MIXED_CASE
 }
 
-#define PAGED_MIXED_ENTRY(NAME, K, V)                                                           \
-    void NAME(const float* Q, void* const* k_pages, void* const* v_pages,                      \
-              const int32_t* page_ids, float* O, int q_len, int kv_len, int num_heads,          \
-              int num_kv_heads, int head_dim, int page_size, size_t k_row_bytes,                \
-              size_t v_row_bytes, const float* mask, bool causal, const float* k_scales,        \
-              const float* v_scales, cudaStream_t stream, int ring_pages) {                     \
-        launch_qtiled_paged_mixed<K, V>(Q, k_pages, v_pages, page_ids, O, q_len, kv_len,        \
-                                        num_heads, num_kv_heads, head_dim, page_size,           \
-                                        k_row_bytes, v_row_bytes, mask, causal, k_scales,        \
-                                        v_scales, stream, "mixed", ring_pages);                    \
+#define PAGED_MIXED_ENTRY(NAME, K, V)                                                              \
+    void NAME(const float* Q, void* const* k_pages, void* const* v_pages, const int32_t* page_ids, \
+              float* O, int q_len, int kv_len, int num_heads, int num_kv_heads, int head_dim,      \
+              int page_size, size_t k_row_bytes, size_t v_row_bytes, const float* mask,            \
+              bool causal, const float* k_scales, const float* v_scales, cudaStream_t stream,      \
+              int ring_pages) {                                                                    \
+        launch_qtiled_paged_mixed<K, V>(Q, k_pages, v_pages, page_ids, O, q_len, kv_len,           \
+                                        num_heads, num_kv_heads, head_dim, page_size, k_row_bytes, \
+                                        v_row_bytes, mask, causal, k_scales, v_scales, stream,     \
+                                        "mixed", ring_pages);                                      \
     }
 
 PAGED_MIXED_ENTRY(launch_paged_flash_attention_gqa_prefill_q8_0_q4_0, DqQ8_0, DqQ4_0)

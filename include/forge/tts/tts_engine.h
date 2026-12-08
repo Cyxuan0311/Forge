@@ -37,7 +37,8 @@ public:
 
     // Loads whatever `paths` entries this family needs. Implementations must
     // ignore unused fields so one TtsPaths can be passed to any engine.
-    virtual bool load(const TtsPaths& paths, const TtsRunConfig& cfg, std::string* err = nullptr) = 0;
+    virtual bool load(const TtsPaths& paths, const TtsRunConfig& cfg,
+                      std::string* err = nullptr) = 0;
 
     // Synthesizes one utterance. Not reentrant; each call rewinds KV state.
     virtual bool synthesize(const std::string& text, TtsResult* out,
@@ -48,7 +49,8 @@ public:
     // backbone (used to validate the decoder against a reference waveform).
     // Engines without an offline codes format keep the default.
     virtual bool decode_codes_file(const std::string& path, TtsResult* out, std::string* err) {
-        if (err) *err = std::string(name()) + ": no offline codes decoder";
+        if (err)
+            *err = std::string(name()) + ": no offline codes decoder";
         return false;
     }
 };

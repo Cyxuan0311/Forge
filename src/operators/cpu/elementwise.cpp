@@ -4,15 +4,14 @@
 #include <stdexcept>
 #include <string>
 
+#include "cpu/simd.h"
 #include "forge/cuda_kernels.h"
+#include "forge/dtype_contract.h"
 #include "forge/logger.h"
 #include "forge/op_dispatch.h"
 #include "forge/operator_activation.h"
 #include "forge/operator_elementwise.h"
 #include "forge/perf_profiler.h"
-#include "forge/dtype_contract.h"
-
-#include "cpu/simd.h"
 
 #ifdef USE_CUDA
 #    include <cuda_runtime.h>
@@ -197,20 +196,17 @@ TensorPtr situ_multiply(const TensorPtr& gate, const TensorPtr& up, float situ_b
     if (gate->device() == DeviceType::CUDA) {
 #ifdef USE_CUDA
         if (dt != DataType::FP32 || up->dtype() != DataType::FP32) {
-            throw std::runtime_error(
-                std::string("ops::situ_multiply (CUDA): FP32 only; got '") + dtype_name(dt) +
-                "' and '" + dtype_name(up->dtype()) + "'.");
+            throw std::runtime_error(std::string("ops::situ_multiply (CUDA): FP32 only; got '") +
+                                     dtype_name(dt) + "' and '" + dtype_name(up->dtype()) + "'.");
         }
-        cuda::launch_situ_multiply(static_cast<const float*>(gate->data()),
-                                   static_cast<const float*>(up->data()),
-                                   static_cast<float*>(out->data()), situ_beta, situ_linear_beta,
-                                   n, 0);
+        cuda::launch_situ_multiply(
+            static_cast<const float*>(gate->data()), static_cast<const float*>(up->data()),
+            static_cast<float*>(out->data()), situ_beta, situ_linear_beta, n, 0);
 #endif
     } else {
         if (dt != DataType::FP32 || up->dtype() != DataType::FP32) {
-            throw std::runtime_error(
-                std::string("ops::situ_multiply (CPU): FP32 only; got '") + dtype_name(dt) +
-                "' and '" + dtype_name(up->dtype()) + "'.");
+            throw std::runtime_error(std::string("ops::situ_multiply (CPU): FP32 only; got '") +
+                                     dtype_name(dt) + "' and '" + dtype_name(up->dtype()) + "'.");
         }
         PERF_SCOPE("situ_multiply/cpu");
         const float* g_data = static_cast<const float*>(gate->data());
@@ -218,8 +214,7 @@ TensorPtr situ_multiply(const TensorPtr& gate, const TensorPtr& up, float situ_b
         float* o_data = static_cast<float*>(out->data());
         for (int i = 0; i < n; ++i) {
             const float g = g_data[i];
-            const float silu_part =
-                situ_beta * std::tanh(g / situ_beta) / (1.0f + std::exp(-g));
+            const float silu_part = situ_beta * std::tanh(g / situ_beta) / (1.0f + std::exp(-g));
             const float u = u_data[i];
             const float up_part =
                 situ_linear_beta > 0.0f ? situ_linear_beta * std::tanh(u / situ_linear_beta) : u;
@@ -333,7 +328,8 @@ TensorPtr softmax(const TensorPtr& x, float temperature) {
 // Per-row L2 normalization: out[i] = x[i] / sqrt(sum(x^2) + eps).
 // Used by Olala to normalize each token's embedding row before block 0.
 TensorPtr l2_normalize(const TensorPtr& x, float eps) {
-    if (!x) return nullptr;
+    if (!x)
+        return nullptr;
     if (x->device() != DeviceType::CPU || x->dtype() != DataType::FP32)
         throw std::runtime_error("l2_normalize: expects FP32 CPU input");
     auto out = std::make_shared<Tensor>(DataType::FP32, x->shape(), DeviceType::CPU);
@@ -342,12 +338,14 @@ TensorPtr l2_normalize(const TensorPtr& x, float eps) {
     const int64_t rows = x->shape()[0];
     const int64_t dim = x->numel() / rows;
     for (int64_t r = 0; r < rows; ++r) {
-        const float* xr = xd + (size_t)r*dim;
-        float* orow = od + (size_t)r*dim;
+        const float* xr = xd + (size_t)r * dim;
+        float* orow = od + (size_t)r * dim;
         double ss = 0.0;
-        for (int64_t i = 0; i < dim; ++i) ss += (double)xr[i]*xr[i];
-        const float inv = 1.0f/std::sqrt((float)ss + eps);
-        for (int64_t i = 0; i < dim; ++i) orow[i] = xr[i]*inv;
+        for (int64_t i = 0; i < dim; ++i)
+            ss += (double)xr[i] * xr[i];
+        const float inv = 1.0f / std::sqrt((float)ss + eps);
+        for (int64_t i = 0; i < dim; ++i)
+            orow[i] = xr[i] * inv;
     }
     return out;
 }
@@ -360,36 +358,35 @@ static void register_elementwise_ops() {
 
     // ADD: inputs[0] = a, inputs[1] = b
     // 6-A-6.4: legacy kernels keep legacy-stream behavior; stream ignored.
-    dispatch.register_kernel(OpType::ADD, DeviceType::CPU,
-                             [](const std::vector<TensorPtr>& inputs, const int32_t*,
-                                cudaStream_t) -> TensorPtr {
-                                 return ops::add(inputs[0], inputs[1]);
-                             });
+    dispatch.register_kernel(
+        OpType::ADD, DeviceType::CPU,
+        [](const std::vector<TensorPtr>& inputs, const int32_t*, cudaStream_t) -> TensorPtr {
+            return ops::add(inputs[0], inputs[1]);
+        });
 
-    dispatch.register_kernel(OpType::ADD, DeviceType::CUDA,
-                             [](const std::vector<TensorPtr>& inputs, const int32_t*,
-                                cudaStream_t) -> TensorPtr {
-                                 return ops::add(inputs[0], inputs[1]);
-                             });
+    dispatch.register_kernel(
+        OpType::ADD, DeviceType::CUDA,
+        [](const std::vector<TensorPtr>& inputs, const int32_t*, cudaStream_t) -> TensorPtr {
+            return ops::add(inputs[0], inputs[1]);
+        });
 
     // MUL: inputs[0] = a, inputs[1] = b
-    dispatch.register_kernel(OpType::MUL, DeviceType::CPU,
-                             [](const std::vector<TensorPtr>& inputs, const int32_t*,
-                                cudaStream_t) -> TensorPtr {
-                                 return ops::multiply(inputs[0], inputs[1]);
-                             });
+    dispatch.register_kernel(
+        OpType::MUL, DeviceType::CPU,
+        [](const std::vector<TensorPtr>& inputs, const int32_t*, cudaStream_t) -> TensorPtr {
+            return ops::multiply(inputs[0], inputs[1]);
+        });
 
-    dispatch.register_kernel(OpType::MUL, DeviceType::CUDA,
-                             [](const std::vector<TensorPtr>& inputs, const int32_t*,
-                                cudaStream_t) -> TensorPtr {
-                                 return ops::multiply(inputs[0], inputs[1]);
-                             });
+    dispatch.register_kernel(
+        OpType::MUL, DeviceType::CUDA,
+        [](const std::vector<TensorPtr>& inputs, const int32_t*, cudaStream_t) -> TensorPtr {
+            return ops::multiply(inputs[0], inputs[1]);
+        });
 
     // SOFT_MAX: inputs[0] = x, op_params[0] = float temperature (bit-cast)
     dispatch.register_kernel(
         OpType::SOFT_MAX, DeviceType::CPU,
-        [](const std::vector<TensorPtr>& inputs, const int32_t* params,
-           cudaStream_t) -> TensorPtr {
+        [](const std::vector<TensorPtr>& inputs, const int32_t* params, cudaStream_t) -> TensorPtr {
             float temp = 1.0f;
             if (params)
                 std::memcpy(&temp, params, sizeof(temp));

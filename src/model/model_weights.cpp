@@ -72,8 +72,8 @@ static TensorPtr transpose_markov_head(const TensorPtr& src) {
         return nullptr;
     // forge shape after reverse = [vocab, d] = [shp[0], shp[1]]
     const int64_t vocab = shp[0], D = shp[1];
-    auto out = std::make_shared<Tensor>(DataType::FP32,
-                                        std::vector<int64_t>{vocab, D}, DeviceType::CPU);
+    auto out =
+        std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{vocab, D}, DeviceType::CPU);
     const int64_t total = vocab * D;
     float* o = static_cast<float*>(out->data());
     if (s->dtype() == DataType::BF16) {
@@ -200,12 +200,12 @@ bool ModelWeights::init(const WeightStore& store, const ModelConfig& config) {
     dflash_conf_proj_bias = to_cpu_f32(dflash_conf_proj_bias);
 
     if (dflash_markov_embed && dflash_markov_bias) {
-        LOG_INFO("DSpark markov head loaded: embed=" +
-                 std::to_string(dflash_markov_embed->shape()[0]) + "x" +
-                 std::to_string(dflash_markov_embed->shape()[1]) + " bias=" +
-                 std::to_string(dflash_markov_bias->shape()[0]) + "x" +
-                 std::to_string(dflash_markov_bias->shape()[1]) +
-                 " confidence=" + (dflash_conf_proj_weight ? "yes" : "no"));
+        LOG_INFO(
+            "DSpark markov head loaded: embed=" + std::to_string(dflash_markov_embed->shape()[0]) +
+            "x" + std::to_string(dflash_markov_embed->shape()[1]) +
+            " bias=" + std::to_string(dflash_markov_bias->shape()[0]) + "x" +
+            std::to_string(dflash_markov_bias->shape()[1]) +
+            " confidence=" + (dflash_conf_proj_weight ? "yes" : "no"));
     } else {
         LOG_INFO("DSpark markov head NOT loaded");
     }
@@ -224,8 +224,8 @@ bool ModelWeights::init(const WeightStore& store, const ModelConfig& config) {
     // so matmul_transB's row dequant applies the same Hadamard transform as
     // every other weight; skips the lossy dequant->Q8_0 round trip.
     static const bool no_head_requant = std::getenv("FORGE_NO_HEAD_REQUANT") != nullptr;
-    if (!no_head_requant && output_weight &&
-        output_weight->device() == DeviceType::CPU && config.n_embd_out == 0) {
+    if (!no_head_requant && output_weight && output_weight->device() == DeviceType::CPU &&
+        config.n_embd_out == 0) {
         bool has_fused_kernel =
             (output_weight->dtype() == DataType::Q4_0 || output_weight->dtype() == DataType::Q8_0 ||
              output_weight->dtype() == DataType::Q4_1 || output_weight->dtype() == DataType::Q4_K ||
@@ -233,8 +233,8 @@ bool ModelWeights::init(const WeightStore& store, const ModelConfig& config) {
         // Native 2-byte dtypes keep their dedicated f16like GEMV kernel (already
         // the fastest CPU path) and must NOT be re-quantized: quantize_q8_0_weight
         // reads the source as FP32, so feeding a BF16/FP16 tensor corrupts it.
-        bool is_f16like = (output_weight->dtype() == DataType::FP16 ||
-                           output_weight->dtype() == DataType::BF16);
+        bool is_f16like =
+            (output_weight->dtype() == DataType::FP16 || output_weight->dtype() == DataType::BF16);
         if (has_fused_kernel || is_f16like) {
             LOG_INFO("Output_weight is " +
                      std::to_string(static_cast<int>(output_weight->dtype())) + " (" +
@@ -302,18 +302,19 @@ bool ModelWeights::init(const WeightStore& store, const ModelConfig& config) {
             } else {
                 is_full_attn = ((i + 1) % full_attn_interval == 0);
                 std::string base = "layers." + std::to_string(i);
-                if (store.has(base + ".attn_q")) is_full_attn = true;
+                if (store.has(base + ".attn_q"))
+                    is_full_attn = true;
             }
             lw.layer_type = is_full_attn ? LayerType::FullAttention : LayerType::LinearAttention;
         } else if (config.arch_type == "bailingmoe3") {
             // Ling 3.0: head_count_kv[i]==0 => GDN recurrent, >0 => absorbed MLA
-            bool is_recurrent = (i < (int)config.head_count_kv.size()) &&
-                                config.head_count_kv[i] == 0;
+            bool is_recurrent =
+                (i < (int)config.head_count_kv.size()) && config.head_count_kv[i] == 0;
             lw.layer_type = is_recurrent ? LayerType::LinearAttention : LayerType::MLA;
         } else if (config.arch_type == "raon1") {
             // Raon-1 mini: head_count_kv[i]==0 => RDA recurrent, >0 => gated MLA
-            bool is_recurrent = (i < (int)config.head_count_kv.size()) &&
-                                config.head_count_kv[i] == 0;
+            bool is_recurrent =
+                (i < (int)config.head_count_kv.size()) && config.head_count_kv[i] == 0;
             lw.layer_type = is_recurrent ? LayerType::LinearAttention : LayerType::MLA;
         } else if (config.arch_type == "lfm2" || config.arch_type == "lfm3") {
             // LiquidAI LFM2/LFM3: head_count_kv[i]==0 => shortconv operator layer,
@@ -321,8 +322,7 @@ bool ModelWeights::init(const WeightStore& store, const ModelConfig& config) {
             // whose head_count_kv is scalar (parse_lfm2_config then fills the
             // array with the scalar for every layer).
             std::string lbase = "layers." + std::to_string(i);
-            bool is_conv = (i < (int)config.head_count_kv.size() &&
-                            config.head_count_kv[i] == 0) ||
+            bool is_conv = (i < (int)config.head_count_kv.size() && config.head_count_kv[i] == 0) ||
                            store.has(lbase + ".shortconv_in_proj");
             lw.layer_type = is_conv ? LayerType::ShortConv : LayerType::FullAttention;
         } else if (config.use_mla) {
@@ -362,8 +362,8 @@ bool ModelWeights::init(const WeightStore& store, const ModelConfig& config) {
 
         if (lw.layer_type == LayerType::FullAttention && !is_qwen35 && !is_sensenova &&
             !is_qwen4exp && !is_olala) {
-            bool is_gemma4 = (config.arch_type == "gemma4" ||
-                              config.arch_type == "gemma-embedding2");
+            bool is_gemma4 =
+                (config.arch_type == "gemma4" || config.arch_type == "gemma-embedding2");
             bool is_lfm2 = (config.arch_type == "lfm2" || config.arch_type == "lfm3");
             // Gemma4: wv is optional (may use wk as fallback);
             // lfm2 attention layers use the canonical attn_* names.

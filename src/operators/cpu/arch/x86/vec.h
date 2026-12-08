@@ -63,9 +63,8 @@ static inline float fp16_to_float_scalar(uint16_t h) {
     const float denormalized_value = std::bit_cast<float>((two_w >> 17) | magic_mask) - magic_bias;
     const uint32_t denormalized_cutoff = 1u << 27;
     const uint32_t result =
-        sign | (two_w < denormalized_cutoff
-                    ? std::bit_cast<uint32_t>(denormalized_value)
-                    : std::bit_cast<uint32_t>(normalized_value));
+        sign | (two_w < denormalized_cutoff ? std::bit_cast<uint32_t>(denormalized_value)
+                                            : std::bit_cast<uint32_t>(normalized_value));
     return std::bit_cast<float>(result);
 }
 

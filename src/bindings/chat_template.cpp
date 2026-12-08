@@ -1,5 +1,6 @@
-#include "common.h"
 #include "forge/chat_template.h"
+
+#include "common.h"
 
 void register_chat_template(py::module_& m) {
     py::class_<ChatTemplateMessage>(m, "ChatTemplateMessage")

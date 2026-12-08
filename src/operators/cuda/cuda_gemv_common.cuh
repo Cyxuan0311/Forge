@@ -45,8 +45,8 @@
 // the same weights on CPU and per-layer drift is amplified by GDN recurrence.
 // ============================================================================
 struct block_q8_1_gemv {
-    float2 ds;        // ds.x = d (fp32 scale, CPU block_q8_K d), ds.y unused
-    int8_t qs[32];   // quantized values
+    float2 ds;      // ds.x = d (fp32 scale, CPU block_q8_K d), ds.y unused
+    int8_t qs[32];  // quantized values
 };
 
 // ============================================================================
@@ -75,7 +75,7 @@ static __device__ __forceinline__ int2 get_int_from_table_16(const int& q4, cons
 #pragma unroll
     for (uint32_t i = 0; i < 2; ++i) {
         const uint32_t shift = 16 * i;
-        const uint32_t low  = __byte_perm(table32[0], table32[1], q4 >> shift);
+        const uint32_t low = __byte_perm(table32[0], table32[1], q4 >> shift);
         const uint32_t high = __byte_perm(table32[2], table32[3], q4 >> shift);
         tmp[i] = __byte_perm(low, high, sel >> shift);
     }
@@ -106,9 +106,7 @@ static __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
 
 // Q4_0 block (32 elems, 18 bytes) × one Q8_1 block (32 elems) — 1:1 mapping.
 static __device__ __forceinline__ float vec_dot_q4_0_q8_1(
-    const uint8_t* __restrict__ block_ptr,
-    const block_q8_1_gemv* __restrict__ q8_blk)
-{
+    const uint8_t* __restrict__ block_ptr, const block_q8_1_gemv* __restrict__ q8_blk) {
     uint16_t scale_bits;
     memcpy(&scale_bits, block_ptr, sizeof(uint16_t));
     float scale = __half2float(reinterpret_cast<const __half&>(scale_bits));
@@ -131,8 +129,10 @@ static __device__ __forceinline__ float vec_dot_q4_0_q8_1(
         int u_low = q8_int[j];
         int u_high = q8_int[j + 4];
 
-        block_sum += (float)(forge::cuda::forge_dp4a(q4_low, u_low, 0) + forge::cuda::forge_dp4a(q4_high, u_high, 0));
-        bsum += forge::cuda::forge_dp4a(0x01010101, u_low, 0) + forge::cuda::forge_dp4a(0x01010101, u_high, 0);
+        block_sum += (float)(forge::cuda::forge_dp4a(q4_low, u_low, 0) +
+                             forge::cuda::forge_dp4a(q4_high, u_high, 0));
+        bsum += forge::cuda::forge_dp4a(0x01010101, u_low, 0) +
+                forge::cuda::forge_dp4a(0x01010101, u_high, 0);
     }
 
     block_sum -= 8.0f * (float)bsum;
@@ -141,9 +141,7 @@ static __device__ __forceinline__ float vec_dot_q4_0_q8_1(
 
 // Q8_0 block (32 elems, 34 bytes) × one Q8_1 block — 1:1 mapping.
 static __device__ __forceinline__ float vec_dot_q8_0_q8_1(
-    const uint8_t* __restrict__ block_ptr,
-    const block_q8_1_gemv* __restrict__ q8_blk)
-{
+    const uint8_t* __restrict__ block_ptr, const block_q8_1_gemv* __restrict__ q8_blk) {
     uint16_t d_bits;
     memcpy(&d_bits, block_ptr, sizeof(uint16_t));
     float d = __half2float(reinterpret_cast<const __half&>(d_bits));
@@ -167,9 +165,7 @@ static __device__ __forceinline__ float vec_dot_q8_0_q8_1(
 // Layout: d(f16, 2B) + qh[4] (bit5 high bits) + qs[16] (4-bit nibbles).
 // value = (5-bit - 16) * d, 5-bit = nibble | (bit5 << 4).
 static __device__ __forceinline__ float vec_dot_q5_0_q8_1(
-    const uint8_t* __restrict__ block_ptr,
-    const block_q8_1_gemv* __restrict__ q8_blk)
-{
+    const uint8_t* __restrict__ block_ptr, const block_q8_1_gemv* __restrict__ q8_blk) {
     float d = __half2float(reinterpret_cast<const __half&>(*(const uint16_t*)block_ptr));
     float d8 = q8_blk->ds.x;
 
@@ -189,10 +185,9 @@ static __device__ __forceinline__ float vec_dot_q5_0_q8_1(
 
 // Q4_K block (256 elems, 144 bytes) × 8 Q8_1 blocks. One call covers one iqs
 // step (iqs in 0,2,..,30); the caller iterates the iqs steps within a block.
-static __device__ __forceinline__ float vec_dot_q4_K_q8_1(
-    const void* __restrict__ vbq, const block_q8_1_gemv* __restrict__ bq8_1,
-    const int& kbx, const int& iqs)
-{
+static __device__ __forceinline__ float vec_dot_q4_K_q8_1(const void* __restrict__ vbq,
+                                                          const block_q8_1_gemv* __restrict__ bq8_1,
+                                                          const int& kbx, const int& iqs) {
     const uint8_t* bq4_K = (const uint8_t*)vbq + kbx * 144;
 
     int v[2];
@@ -216,16 +211,18 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1(
     // linear-index version desynced sc/m across the two halves (j=0,1 m wrong;
     // j=2,3 sc wrong) -> CUDA garbage.
     {
-        int  jm = j & 1;
+        int jm = j & 1;
         uint32_t s0 = scales[jm + 0];
         uint32_t s2 = scales[jm + 2];
         uint32_t s4 = scales[jm + 4];
-        uint32_t hi = (uint32_t) - (int32_t)(j >= 2);
-        aux[0] = (uint16_t)(((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
-        aux[1] = (uint16_t)(((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
+        uint32_t hi = (uint32_t)-(int32_t)(j >= 2);
+        aux[0] = (uint16_t)(((s0 & 0x3f3f) & ~hi) |
+                            ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
+        aux[1] = (uint16_t)(((s2 & 0x3f3f) & ~hi) |
+                            ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
     }
     const uint8_t* sc = (const uint8_t*)aux;
-    const uint8_t* m  = sc + 2;
+    const uint8_t* m = sc + 2;
 
 #pragma unroll
     for (int i = 0; i < GEMV_QR4_K; ++i) {
@@ -244,8 +241,10 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1(
         const int v0i = (v[0] >> (4 * i)) & 0x0F0F0F0F;
         const int v1i = (v[1] >> (4 * i)) & 0x0F0F0F0F;
 
-        const int dot1 = forge::cuda::forge_dp4a(v1i, u[2 * i + 1], forge::cuda::forge_dp4a(v0i, u[2 * i + 0], 0));
-        const int dot2 = forge::cuda::forge_dp4a(0x01010101, u[2 * i + 1], forge::cuda::forge_dp4a(0x01010101, u[2 * i + 0], 0));
+        const int dot1 = forge::cuda::forge_dp4a(v1i, u[2 * i + 1],
+                                                 forge::cuda::forge_dp4a(v0i, u[2 * i + 0], 0));
+        const int dot2 = forge::cuda::forge_dp4a(
+            0x01010101, u[2 * i + 1], forge::cuda::forge_dp4a(0x01010101, u[2 * i + 0], 0));
 
         sumf_d += d8[i] * (dot1 * sc[i]);
         sumf_m += d8[i] * (dot2 * m[i]);
@@ -258,10 +257,9 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1(
 // Q5_K block (256 elems, 176 bytes) x 2 Q8_1 blocks per iqs step.
 // Weight = d*scale*(lo + hi*16) - dmin*min. Moved here from cuda_gemv.cu so
 // MoE slots kernels can use it for Q5_K expert weights (Olala Q5_K_M).
-static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
-    const void* __restrict__ vbq, const block_q8_1_gemv* __restrict__ bq8_1,
-    const int& kbx, const int& iqs)
-{
+static __device__ __forceinline__ float vec_dot_q5_K_q8_1(const void* __restrict__ vbq,
+                                                          const block_q8_1_gemv* __restrict__ bq8_1,
+                                                          const int& kbx, const int& iqs) {
     const uint8_t* bq5_K = (const uint8_t*)vbq + kbx * 176;
     const int bq8_offset = GEMV_QR5_K * ((iqs / 2) / (GEMV_QI8_1 / 2));
     const float2 dm5f = __half22float2(*(const half2*)bq5_K);
@@ -277,9 +275,11 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
         const uint32_t s0 = scales[jm + 0];
         const uint32_t s2 = scales[jm + 2];
         const uint32_t s4 = scales[jm + 4];
-        const uint32_t hi = (uint32_t) - (int32_t)(j >= 2);
-        aux[0] = (uint16_t)(((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
-        aux[1] = (uint16_t)(((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
+        const uint32_t hi = (uint32_t)-(int32_t)(j >= 2);
+        aux[0] = (uint16_t)(((s0 & 0x3f3f) & ~hi) |
+                            ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
+        aux[1] = (uint16_t)(((s2 & 0x3f3f) & ~hi) |
+                            ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
     }
     const uint8_t* sc = (const uint8_t*)aux;
     const uint8_t* m = sc + 2;
@@ -298,8 +298,10 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
     for (int i = 0; i < GEMV_QR5_K; ++i) {
         const int v0i = ((vl[0] >> (4 * i)) & 0x0F0F0F0F) | (((vh[0] >> i) << 4) & 0x10101010);
         const int v1i = ((vl[1] >> (4 * i)) & 0x0F0F0F0F) | (((vh[1] >> i) << 4) & 0x10101010);
-        const int dot1 = forge::cuda::forge_dp4a(v1i, u[2 * i + 1], forge::cuda::forge_dp4a(v0i, u[2 * i + 0], 0));
-        const int dot2 = forge::cuda::forge_dp4a(0x01010101, u[2 * i + 1], forge::cuda::forge_dp4a(0x01010101, u[2 * i + 0], 0));
+        const int dot1 = forge::cuda::forge_dp4a(v1i, u[2 * i + 1],
+                                                 forge::cuda::forge_dp4a(v0i, u[2 * i + 0], 0));
+        const int dot2 = forge::cuda::forge_dp4a(
+            0x01010101, u[2 * i + 1], forge::cuda::forge_dp4a(0x01010101, u[2 * i + 0], 0));
         sumf_d += d8[i] * (dot1 * sc[i]);
         sumf_m += d8[i] * (dot2 * m[i]);
     }
@@ -308,18 +310,21 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
 
 // Q6_K block (256 elems, 210 bytes) × 8 Q8_1 blocks. One call covers one iqs
 // step (iqs in 0..31); the caller iterates the iqs steps within a block.
-static __device__ __forceinline__ float vec_dot_q6_K_q8_1(
-    const void* __restrict__ vbq, const block_q8_1_gemv* __restrict__ bq8_1,
-    const int& kbx, const int& iqs)
-{
+static __device__ __forceinline__ float vec_dot_q6_K_q8_1(const void* __restrict__ vbq,
+                                                          const block_q8_1_gemv* __restrict__ bq8_1,
+                                                          const int& kbx, const int& iqs) {
     const uint8_t* bq6_K = (const uint8_t*)vbq + kbx * 210;
 
-    const int bq8_offset = 2 * GEMV_QR6_K * (iqs / (GEMV_QI6_K / 2)) + (iqs % (GEMV_QI6_K / 2)) / (GEMV_QI6_K / 4);
-    const int scale_offset = (GEMV_QI6_K / 4) * (iqs / (GEMV_QI6_K / 2)) + (iqs % (GEMV_QI6_K / 2)) / (GEMV_QI6_K / 8);
+    const int bq8_offset =
+        2 * GEMV_QR6_K * (iqs / (GEMV_QI6_K / 2)) + (iqs % (GEMV_QI6_K / 2)) / (GEMV_QI6_K / 4);
+    const int scale_offset =
+        (GEMV_QI6_K / 4) * (iqs / (GEMV_QI6_K / 2)) + (iqs % (GEMV_QI6_K / 2)) / (GEMV_QI6_K / 8);
     const int vh_shift = 2 * ((iqs % (GEMV_QI6_K / 2)) / (GEMV_QI6_K / 4));
 
     const int vl = get_int_b2(bq6_K, iqs);
-    const int vh = get_int_b2(bq6_K + 128, (GEMV_QI6_K / 4) * (iqs / (GEMV_QI6_K / 2)) + iqs % (GEMV_QI6_K / 4)) >> vh_shift;
+    const int vh = get_int_b2(bq6_K + 128, (GEMV_QI6_K / 4) * (iqs / (GEMV_QI6_K / 2)) +
+                                               iqs % (GEMV_QI6_K / 4)) >>
+                   vh_shift;
 
     uint16_t d_bits;
     memcpy(&d_bits, bq6_K + 208, 2);
@@ -362,26 +367,25 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1(
 // cuda_moe.cu uploads its copy via ensure_iq_moe_tables() (called from the MoE
 // launch path before first use).
 // ============================================================================
-static __constant__ int8_t   c_kvalues_iq4nl[16];
-static __constant__ uint8_t  c_ksigns_iq2xs[128];
+static __constant__ int8_t c_kvalues_iq4nl[16];
+static __constant__ uint8_t c_ksigns_iq2xs[128];
 static __constant__ uint64_t c_iq2xs_grid[512];
 
 // Host-side ksigns data (mirrors h_ksigns_iq2xs in cuda_quant.cu).
 static const uint8_t h_ksigns_iq2xs_gemv[128] = {
-      0, 129, 130,   3, 132,   5,   6, 135, 136,   9,  10, 139,  12, 141, 142,  15,
-    144,  17,  18, 147,  20, 149, 150,  23,  24, 153, 154,  27, 156,  29,  30, 159,
-    160,  33,  34, 163,  36, 165, 166,  39,  40, 169, 170,  43, 172,  45,  46, 175,
-     48, 177, 178,  51, 180,  53,  54, 183, 184,  57,  58, 187,  60, 189, 190,  63,
-    192,  65,  66, 195,  68, 197, 198,  71,  72, 201, 202,  75, 204,  77,  78, 207,
-     80, 209, 210,  83, 212,  85,  86, 215, 216,  89,  90, 219,  92, 221, 222,  95,
-     96, 225, 226,  99, 228, 101, 102, 231, 232, 105, 106, 235, 108, 237, 238, 111,
-    240, 113, 114, 243, 116, 245, 246, 119, 120, 249, 250, 123, 252, 125, 126, 255,
+    0,   129, 130, 3,   132, 5,   6,   135, 136, 9,   10,  139, 12,  141, 142, 15,  144, 17,  18,
+    147, 20,  149, 150, 23,  24,  153, 154, 27,  156, 29,  30,  159, 160, 33,  34,  163, 36,  165,
+    166, 39,  40,  169, 170, 43,  172, 45,  46,  175, 48,  177, 178, 51,  180, 53,  54,  183, 184,
+    57,  58,  187, 60,  189, 190, 63,  192, 65,  66,  195, 68,  197, 198, 71,  72,  201, 202, 75,
+    204, 77,  78,  207, 80,  209, 210, 83,  212, 85,  86,  215, 216, 89,  90,  219, 92,  221, 222,
+    95,  96,  225, 226, 99,  228, 101, 102, 231, 232, 105, 106, 235, 108, 237, 238, 111, 240, 113,
+    114, 243, 116, 245, 246, 119, 120, 249, 250, 123, 252, 125, 126, 255,
 };
 
 // Host source arrays (defined in cpu/matmul.cpp as forge::ops::*).
 namespace forge {
 namespace ops {
-extern const int8_t   kvalues_iq4nl[16];
+extern const int8_t kvalues_iq4nl[16];
 extern const uint64_t iq2xs_grid[512];
 }  // namespace ops
 }  // namespace forge
@@ -395,9 +399,7 @@ static __device__ __forceinline__ int expand_sign_mask_4(uint8_t sb, int half) {
 
 // IQ4_NL block = 32 elements / 18 bytes, 1:1 with a single Q8_1 block.
 static __device__ __forceinline__ float vec_dot_iq4_nl_q8_1(
-    const uint8_t* __restrict__ block_ptr,
-    const block_q8_1_gemv* __restrict__ q8_blk)
-{
+    const uint8_t* __restrict__ block_ptr, const block_q8_1_gemv* __restrict__ q8_blk) {
     float d = __half2float(reinterpret_cast<const __half&>(*(const uint16_t*)block_ptr));
     float d8 = q8_blk->ds.x;
 
@@ -423,15 +425,14 @@ static __device__ __forceinline__ float vec_dot_iq4_nl_q8_1(
 
 // IQ2_XS block = 256 elements / 74 bytes, 8 Q8_1 sub-blocks (q8_stride = 8).
 static __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(
-    const void* __restrict__ vbq, const block_q8_1_gemv* __restrict__ bq8_1,
-    const int& kbx, const int& iqs)
-{
+    const void* __restrict__ vbq, const block_q8_1_gemv* __restrict__ bq8_1, const int& kbx,
+    const int& iqs) {
     const uint8_t* bq2 = (const uint8_t*)vbq + kbx * 74;
     const float d = __half2float(reinterpret_cast<const __half&>(*(const uint16_t*)bq2));
-    const uint16_t* qs = (const uint16_t*)(bq2 + 2);     // 32 uint16_t
-    const uint8_t* scales = bq2 + 66;                     // 8 bytes
+    const uint16_t* qs = (const uint16_t*)(bq2 + 2);  // 32 uint16_t
+    const uint8_t* scales = bq2 + 66;                 // 8 bytes
 
-    const int ib32 = iqs;  // 0..7
+    const int ib32 = iqs;                                     // 0..7
     const float db0 = (0.5f + (scales[ib32] & 0xF)) * 0.25f;  // l=0,1
     const float db1 = (0.5f + (scales[ib32] >> 4)) * 0.25f;   // l=2,3
 
@@ -450,8 +451,12 @@ static __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(
         const int sgrid_hi = __vsub4(grid_ptr[1] ^ smask_hi, smask_hi);
         const int u_lo = get_int_b4(q8.qs, l * 2 + 0);
         const int u_hi = get_int_b4(q8.qs, l * 2 + 1);
-        const int dp = forge::cuda::forge_dp4a(sgrid_lo, u_lo, 0) + forge::cuda::forge_dp4a(sgrid_hi, u_hi, 0);
-        if (l < 2) sum_l01 += dp; else sum_l23 += dp;
+        const int dp =
+            forge::cuda::forge_dp4a(sgrid_lo, u_lo, 0) + forge::cuda::forge_dp4a(sgrid_hi, u_hi, 0);
+        if (l < 2)
+            sum_l01 += dp;
+        else
+            sum_l23 += dp;
     }
     return d * d_q8 * ((float)sum_l01 * db0 + (float)sum_l23 * db1);
 }
@@ -485,8 +490,7 @@ static __device__ __forceinline__ int ptq1_0_trit_at(const uint8_t* db, int e) {
     }
     // Mirror CPU: q = (uint8_t)(b * 3^level); trit = ((uint16_t)q * 3 >> 8) - 1.
     static const int kPow3[5] = {1, 3, 9, 27, 81};
-    const uint8_t q =
-        static_cast<uint8_t>(static_cast<int>(db[byte]) * kPow3[level]);
+    const uint8_t q = static_cast<uint8_t>(static_cast<int>(db[byte]) * kPow3[level]);
     return static_cast<int>((static_cast<uint16_t>(q) * 3u) >> 8) - 1;
 }
 
@@ -507,23 +511,19 @@ static __device__ __forceinline__ int ptq1_0_trit_at(const uint8_t* db, int e) {
 static __device__ __forceinline__ int32_t ptq1_0_trits4_swar(uint32_t b4, int level) {
     constexpr int kPow3[5] = {1, 3, 9, 27, 81};
     const uint32_t k = static_cast<uint32_t>(kPow3[level]);
-    const uint32_t a = b4 & 0x00FF00FFu;          // bytes 0 and 2 as 16-bit lanes
-    const uint32_t c = (b4 >> 8) & 0x00FF00FFu;   // bytes 1 and 3
+    const uint32_t a = b4 & 0x00FF00FFu;         // bytes 0 and 2 as 16-bit lanes
+    const uint32_t c = (b4 >> 8) & 0x00FF00FFu;  // bytes 1 and 3
     // __vsub2 is a per-16-bit-lane subtract: a plain `- 0x00010001` borrows from
     // lane 1 when lane 0 underflows (digit 0 -> -1), corrupting its trit.
     constexpr uint32_t kOne = 0x00010001u;
-    const uint32_t ta =
-        __vsub2(((((a * k) & 0x00FF00FFu) * 3u >> 8) & 0x00030003u), kOne);
-    const uint32_t tc =
-        __vsub2(((((c * k) & 0x00FF00FFu) * 3u >> 8) & 0x00030003u), kOne);
+    const uint32_t ta = __vsub2(((((a * k) & 0x00FF00FFu) * 3u >> 8) & 0x00030003u), kOne);
+    const uint32_t tc = __vsub2(((((c * k) & 0x00FF00FFu) * 3u >> 8) & 0x00030003u), kOne);
     // ta lanes -> trits 0,2; tc lanes -> trits 1,3. Gather x.b0, y.b0, x.b2, y.b2.
     return static_cast<int32_t>(__byte_perm(ta, tc, 0x6240));
 }
 
 static __device__ __forceinline__ float vec_dot_ptq1_0_q8_1(
-    const uint8_t* __restrict__ block_ptr,
-    const block_q8_1_gemv* __restrict__ bq8_1)
-{
+    const uint8_t* __restrict__ block_ptr, const block_q8_1_gemv* __restrict__ bq8_1) {
     uint16_t d_bits;
     memcpy(&d_bits, block_ptr + 26, sizeof(uint16_t));
     const float d = __half2float(reinterpret_cast<const __half&>(d_bits));
@@ -560,16 +560,14 @@ static __device__ __forceinline__ float vec_dot_ptq1_0_q8_1(
             (static_cast<int32_t>(static_cast<uint8_t>(ptq1_0_trit_at(block_ptr, e + 3))) << 24);
         sumi[sb] += forge::cuda::forge_dp4a(packed, get_int_b4(bq8_1[sb].qs, (e % 32) / 4), 0);
     }
-    return d * (bq8_1[0].ds.x * sumi[0] + bq8_1[1].ds.x * sumi[1] +
-                bq8_1[2].ds.x * sumi[2] + bq8_1[3].ds.x * sumi[3]);
+    return d * (bq8_1[0].ds.x * sumi[0] + bq8_1[1].ds.x * sumi[1] + bq8_1[2].ds.x * sumi[2] +
+                bq8_1[3].ds.x * sumi[3]);
 }
 
 // Scalar reference decode (pre-SWAR). Kept as the bit-exactness oracle: the
 // legacy GEMV kernel and the parity bench use it.
 static __device__ __forceinline__ float vec_dot_ptq1_0_q8_1_ref(
-    const uint8_t* __restrict__ block_ptr,
-    const block_q8_1_gemv* __restrict__ bq8_1)
-{
+    const uint8_t* __restrict__ block_ptr, const block_q8_1_gemv* __restrict__ bq8_1) {
     uint16_t d_bits;
     memcpy(&d_bits, block_ptr + 26, sizeof(uint16_t));
     const float d = __half2float(reinterpret_cast<const __half&>(d_bits));
@@ -592,8 +590,8 @@ static __device__ __forceinline__ float vec_dot_ptq1_0_q8_1_ref(
         const int q8 = get_int_b4(bq8_1[sb].qs, (e % 32) / 4);
         sumi[sb] += forge::cuda::forge_dp4a(packed, q8, 0);
     }
-    return d * (bq8_1[0].ds.x * sumi[0] + bq8_1[1].ds.x * sumi[1] +
-                bq8_1[2].ds.x * sumi[2] + bq8_1[3].ds.x * sumi[3]);
+    return d * (bq8_1[0].ds.x * sumi[0] + bq8_1[1].ds.x * sumi[1] + bq8_1[2].ds.x * sumi[2] +
+                bq8_1[3].ds.x * sumi[3]);
 }
 
 // Upload the IQ2_XS / IQ4_NL dequant tables for the CURRENT TU. Each TU that
@@ -602,7 +600,8 @@ static __device__ __forceinline__ float vec_dot_ptq1_0_q8_1_ref(
 // launching the kernels. Self-guarding so repeated calls are cheap.
 static inline void ensure_iq_moe_tables() {
     static bool uploaded = false;
-    if (uploaded) return;
+    if (uploaded)
+        return;
     cudaMemcpyToSymbol(c_kvalues_iq4nl, forge::ops::kvalues_iq4nl, sizeof(int8_t) * 16);
     cudaMemcpyToSymbol(c_ksigns_iq2xs, h_ksigns_iq2xs_gemv, sizeof(uint8_t) * 128);
     cudaMemcpyToSymbol(c_iq2xs_grid, forge::ops::iq2xs_grid, sizeof(uint64_t) * 512);

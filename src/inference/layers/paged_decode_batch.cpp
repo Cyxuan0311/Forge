@@ -92,8 +92,8 @@ TensorPtr paged_kv_write_and_attend_rows(KVMemory* kv_mem, KVStorage& st, int la
         cuda::launch_kv_scatter_rows(
             static_cast<const float*>(k_rope->data()), static_cast<const float*>(v->data()),
             st.d_key_page_ptrs(layer_idx), st.d_value_page_ptrs(layer_idx),
-            gb->d_tables_write + static_cast<size_t>(layer_idx) * rows, gb->d_pos, rows,
-            page_size, kv_dim,             KVCache::block_nbytes(st.kv_type_k(), kv_dim),
+            gb->d_tables_write + static_cast<size_t>(layer_idx) * rows, gb->d_pos, rows, page_size,
+            kv_dim, KVCache::block_nbytes(st.kv_type_k(), kv_dim),
             KVCache::block_nbytes(st.kv_type_v(), kv_dim), tk, tv, 0, ring_pages);
     } else {
         if (!kv_mem)
@@ -107,9 +107,8 @@ TensorPtr paged_kv_write_and_attend_rows(KVMemory* kv_mem, KVStorage& st, int la
                                   k_row, v_row)) {
                 // 页池耗尽 = 该上下文已装不下, 与逐序列路径同语义: 大声失败,
                 // 而不是让回退路径在部分写入的 KV 上继续(静默出错码)。
-                throw std::runtime_error(
-                    "paged batch decode: KV write failed at layer " + std::to_string(layer_idx) +
-                    " (page pool exhausted)");
+                throw std::runtime_error("paged batch decode: KV write failed at layer " +
+                                         std::to_string(layer_idx) + " (page pool exhausted)");
             }
         }
     }
@@ -164,9 +163,8 @@ TensorPtr paged_kv_write_and_attend_rows(KVMemory* kv_mem, KVStorage& st, int la
     if (!k_pages || !v_pages)
         return nullptr;
 
-    auto out = std::make_shared<Tensor>(DataType::FP32,
-                                        std::vector<int64_t>{rows, num_heads * head_dim},
-                                        DeviceType::CUDA);
+    auto out = std::make_shared<Tensor>(
+        DataType::FP32, std::vector<int64_t>{rows, num_heads * head_dim}, DeviceType::CUDA);
     const float* Q = static_cast<const float*>(q_rope->data());
     float* O = static_cast<float*>(out->data());
 
@@ -175,13 +173,13 @@ TensorPtr paged_kv_write_and_attend_rows(KVMemory* kv_mem, KVStorage& st, int la
     // (nullptr), 不静默吞掉语义。
     if (window && window->sinks && tk != KVCacheDType::FP32 && tk != KVCacheDType::Q8_0)
         return nullptr;
-#define FORGE_PAGED_DECODE_ROWS(LAUNCH_FN)                                                    \
-    LAUNCH_FN(Q, k_pages, v_pages, d_tables, O, rows, d_len, d_start, num_heads,              \
-              num_kv_heads, head_dim, page_size, row_bytes, max_len, ring_pages, 0)
-#define FORGE_PAGED_DECODE_ROWS_SINKS(LAUNCH_FN)                                              \
-    LAUNCH_FN(Q, k_pages, v_pages, d_tables, O, rows, d_len, d_start, num_heads,              \
-              num_kv_heads, head_dim, page_size, row_bytes, max_len, 0,                       \
-              window ? window->sinks : nullptr, ring_pages)
+#    define FORGE_PAGED_DECODE_ROWS(LAUNCH_FN)                                                     \
+        LAUNCH_FN(Q, k_pages, v_pages, d_tables, O, rows, d_len, d_start, num_heads, num_kv_heads, \
+                  head_dim, page_size, row_bytes, max_len, ring_pages, 0)
+#    define FORGE_PAGED_DECODE_ROWS_SINKS(LAUNCH_FN)                                               \
+        LAUNCH_FN(Q, k_pages, v_pages, d_tables, O, rows, d_len, d_start, num_heads, num_kv_heads, \
+                  head_dim, page_size, row_bytes, max_len, 0, window ? window->sinks : nullptr,    \
+                  ring_pages)
 
     switch (tk) {
     case KVCacheDType::FP32:
@@ -213,7 +211,7 @@ TensorPtr paged_kv_write_and_attend_rows(KVMemory* kv_mem, KVStorage& st, int la
     default:
         return nullptr;
     }
-#undef FORGE_PAGED_DECODE_ROWS
+#    undef FORGE_PAGED_DECODE_ROWS
 
     return out;
 #else

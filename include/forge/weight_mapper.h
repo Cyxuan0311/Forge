@@ -4,5 +4,5 @@
 // This header provides the mapping definitions for each architecture.
 #include "model.h"
 
-// No additional type definitions here - all types (WeightAlias, 
+// No additional type definitions here - all types (WeightAlias,
 // LayerWeightMapping, ArchWeightMapping, WeightMapper) are in model.h

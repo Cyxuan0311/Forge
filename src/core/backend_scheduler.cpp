@@ -100,8 +100,7 @@ std::vector<int> BackendScheduler::greedy_assign(const ComputeGraph& graph,
             // instead of forcing CPU (device 0). Forcing GPU-resident weights onto
             // the CPU kernel crashes (GPU pointer dereferenced from CPU) and is
             // slower than the imperative path.
-            assignments[node_idx] =
-                device_index_for_type(devices, graph.node(node_idx).device);
+            assignments[node_idx] = device_index_for_type(devices, graph.node(node_idx).device);
             continue;
         }
         assignments[node_idx] = pick_device(node_idx, assignments, node_sizes, devices,

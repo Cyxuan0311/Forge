@@ -52,15 +52,14 @@ private:
     struct PrepackedExperts {
         bool valid = false;
         DataType down_dtype = DataType::FP32;
-        int K = 0, N = 0;              // gate/up: [N, K]
-        int down_K = 0, down_N = 0;    // down:    [down_N, down_K]
+        int K = 0, N = 0;            // gate/up: [N, K]
+        int down_K = 0, down_N = 0;  // down:    [down_N, down_K]
         int n_expert = 0;
         TensorPtr gate_w, up_w, down_w;
-        std::mutex mutex;              // guards lazy pointer fills only
+        std::mutex mutex;  // guards lazy pointer fills only
         std::unique_ptr<std::atomic<const uint8_t*>[]> gate, up, down;
     };
-    std::shared_ptr<PrepackedExperts> get_prepacked_experts(const LayerWeights& lw,
-                                                            int layer_idx);
+    std::shared_ptr<PrepackedExperts> get_prepacked_experts(const LayerWeights& lw, int layer_idx);
     bool ensure_prepacked_expert(const std::shared_ptr<PrepackedExperts>& cache, int e);
 
     // ---- 批量 decode(paged)支持 ----

@@ -28,7 +28,8 @@ static const uint8_t* embedding_weight_cpu_ptr(const TensorPtr& weight) {
     static thread_local std::unordered_map<uintptr_t, std::vector<uint8_t>> cache;
     auto key = reinterpret_cast<uintptr_t>(weight->data());
     auto it = cache.find(key);
-    if (it != cache.end()) return it->second.data();
+    if (it != cache.end())
+        return it->second.data();
     auto& entry = cache[key];
     entry.resize(weight->nbytes());
     cudaMemcpy(entry.data(), weight->data(), weight->nbytes(), cudaMemcpyDeviceToHost);
@@ -228,20 +229,26 @@ static void dequant_q5_k_rows(const uint8_t* q_data, float* out, const int32_t* 
             for (int j = 0; j < QK_K_EMB; j += 64) {
                 uint8_t sc, m;
                 get_scale_min_k4_emb(is + 0, scales, &sc, &m);
-                float d1 = d * sc; float m1 = dmin * m;
+                float d1 = d * sc;
+                float m1 = dmin * m;
                 get_scale_min_k4_emb(is + 1, scales, &sc, &m);
-                float d2 = d * sc; float m2 = dmin * m;
+                float d2 = d * sc;
+                float m2 = dmin * m;
                 int base = bi * QK_K_EMB + j;
                 for (int l = 0; l < 32; ++l) {
                     if (base + l < embed_dim)
-                        y[j + l] = d1 * static_cast<float>((ql[l] & 0xF) + ((qh[l] & u1) ? 16 : 0)) - m1;
+                        y[j + l] =
+                            d1 * static_cast<float>((ql[l] & 0xF) + ((qh[l] & u1) ? 16 : 0)) - m1;
                 }
                 for (int l = 0; l < 32; ++l) {
                     if (base + 32 + l < embed_dim)
-                        y[j + 32 + l] = d2 * static_cast<float>((ql[l] >> 4) + ((qh[l] & u2) ? 16 : 0)) - m2;
+                        y[j + 32 + l] =
+                            d2 * static_cast<float>((ql[l] >> 4) + ((qh[l] & u2) ? 16 : 0)) - m2;
                 }
-                ql += 32; is += 2;
-                u1 <<= 2; u2 <<= 2;
+                ql += 32;
+                is += 2;
+                u1 <<= 2;
+                u2 <<= 2;
             }
         }
     }
@@ -300,7 +307,7 @@ static void dequant_q6_k_rows(const uint8_t* q_data, float* out, const int32_t* 
 }
 
 static void dequant_q2_k_rows(const uint8_t* q_data, float* out, const int32_t* indices,
-                               int num_indices, int vocab_size, int embed_dim) {
+                              int num_indices, int vocab_size, int embed_dim) {
     constexpr int Q2_K_BLOCK_SIZE = 84;
     int blocks_per_row = (embed_dim + QK_K_EMB - 1) / QK_K_EMB;
     size_t row_bytes = blocks_per_row * Q2_K_BLOCK_SIZE;
@@ -332,13 +339,16 @@ static void dequant_q2_k_rows(const uint8_t* q_data, float* out, const int32_t* 
                     float dl = d * (sc & 0xF);
                     float ml = min * (sc >> 4);
                     for (int l = 0; l < 16; ++l) {
-                        y[l] = dl * static_cast<float>(static_cast<int8_t>((q[l] >> shift) & 3)) - ml;
+                        y[l] =
+                            dl * static_cast<float>(static_cast<int8_t>((q[l] >> shift) & 3)) - ml;
                     }
                     sc = scales[is++];
                     dl = d * (sc & 0xF);
                     ml = min * (sc >> 4);
                     for (int l = 0; l < 16; ++l) {
-                        y[16 + l] = dl * static_cast<float>(static_cast<int8_t>((q[l + 16] >> shift) & 3)) - ml;
+                        y[16 + l] =
+                            dl * static_cast<float>(static_cast<int8_t>((q[l + 16] >> shift) & 3)) -
+                            ml;
                     }
                     shift += 2;
                     y += 32;
@@ -350,7 +360,7 @@ static void dequant_q2_k_rows(const uint8_t* q_data, float* out, const int32_t* 
 }
 
 static void dequant_q3_k_rows(const uint8_t* q_data, float* out, const int32_t* indices,
-                               int num_indices, int vocab_size, int embed_dim) {
+                              int num_indices, int vocab_size, int embed_dim) {
     constexpr int Q3_K_BLOCK_SIZE = 110;
     int blocks_per_row = (embed_dim + QK_K_EMB - 1) / QK_K_EMB;
     size_t row_bytes = blocks_per_row * Q3_K_BLOCK_SIZE;
@@ -391,15 +401,14 @@ static void dequant_q3_k_rows(const uint8_t* q_data, float* out, const int32_t* 
                 for (int j = 0; j < 4; ++j) {
                     float dl = d_all * static_cast<float>(scales[is++] - 32);
                     for (int l = 0; l < 16; ++l) {
-                        *y++ = dl * static_cast<float>(
-                            static_cast<int8_t>((q[l] >> shift) & 3) -
-                            ((hm[l] & m) ? 0 : 4));
+                        *y++ = dl * static_cast<float>(static_cast<int8_t>((q[l] >> shift) & 3) -
+                                                       ((hm[l] & m) ? 0 : 4));
                     }
                     dl = d_all * static_cast<float>(scales[is++] - 32);
                     for (int l = 0; l < 16; ++l) {
-                        *y++ = dl * static_cast<float>(
-                            static_cast<int8_t>((q[l + 16] >> shift) & 3) -
-                            ((hm[l + 16] & m) ? 0 : 4));
+                        *y++ =
+                            dl * static_cast<float>(static_cast<int8_t>((q[l + 16] >> shift) & 3) -
+                                                    ((hm[l + 16] & m) ? 0 : 4));
                     }
                     shift += 2;
                     m <<= 1;
@@ -461,40 +470,33 @@ TensorPtr embedding(const TensorPtr& weight, const TensorPtr& indices,
         TensorPtr idx_dev;
         const int32_t* idx_ptr = static_cast<const int32_t*>(indices->data());
         if (indices->device() != DeviceType::CUDA) {
-            idx_dev = std::make_shared<Tensor>(indices->dtype(), indices->shape(),
-                                               DeviceType::CUDA);
+            idx_dev =
+                std::make_shared<Tensor>(indices->dtype(), indices->shape(), DeviceType::CUDA);
             idx_dev->copy_from(*indices);
             idx_ptr = static_cast<const int32_t*>(idx_dev->data());
         }
         bool transposed = (weight->shape().size() >= 2 && weight->shape()[0] < weight->shape()[1]);
         if (weight->dtype() == DataType::Q4_0) {
-            cuda::launch_embedding_q4_0(
-                weight->data(), idx_ptr, static_cast<float*>(out->data()), num_indices,
-                embed_dim, vocab_size, transposed);
+            cuda::launch_embedding_q4_0(weight->data(), idx_ptr, static_cast<float*>(out->data()),
+                                        num_indices, embed_dim, vocab_size, transposed);
         } else if (weight->dtype() == DataType::Q4_1) {
-            cuda::launch_embedding_q4_1(
-                weight->data(), idx_ptr, static_cast<float*>(out->data()), num_indices,
-                embed_dim, vocab_size, transposed);
+            cuda::launch_embedding_q4_1(weight->data(), idx_ptr, static_cast<float*>(out->data()),
+                                        num_indices, embed_dim, vocab_size, transposed);
         } else if (weight->dtype() == DataType::Q4_K) {
-            cuda::launch_embedding_q4_k(
-                weight->data(), idx_ptr, static_cast<float*>(out->data()), num_indices,
-                embed_dim, vocab_size, transposed);
+            cuda::launch_embedding_q4_k(weight->data(), idx_ptr, static_cast<float*>(out->data()),
+                                        num_indices, embed_dim, vocab_size, transposed);
         } else if (weight->dtype() == DataType::Q5_K) {
-            cuda::launch_embedding_q5_k(
-                weight->data(), idx_ptr, static_cast<float*>(out->data()), num_indices,
-                embed_dim, vocab_size, transposed);
+            cuda::launch_embedding_q5_k(weight->data(), idx_ptr, static_cast<float*>(out->data()),
+                                        num_indices, embed_dim, vocab_size, transposed);
         } else if (weight->dtype() == DataType::Q6_K) {
-            cuda::launch_embedding_q6_k(
-                weight->data(), idx_ptr, static_cast<float*>(out->data()), num_indices,
-                embed_dim, vocab_size, transposed);
+            cuda::launch_embedding_q6_k(weight->data(), idx_ptr, static_cast<float*>(out->data()),
+                                        num_indices, embed_dim, vocab_size, transposed);
         } else if (weight->dtype() == DataType::Q2_K) {
-            cuda::launch_embedding_q2_k(
-                weight->data(), idx_ptr, static_cast<float*>(out->data()), num_indices,
-                embed_dim, vocab_size, transposed);
+            cuda::launch_embedding_q2_k(weight->data(), idx_ptr, static_cast<float*>(out->data()),
+                                        num_indices, embed_dim, vocab_size, transposed);
         } else if (weight->dtype() == DataType::Q3_K) {
-            cuda::launch_embedding_q3_k(
-                weight->data(), idx_ptr, static_cast<float*>(out->data()), num_indices,
-                embed_dim, vocab_size, transposed);
+            cuda::launch_embedding_q3_k(weight->data(), idx_ptr, static_cast<float*>(out->data()),
+                                        num_indices, embed_dim, vocab_size, transposed);
         } else if (weight->dtype() == DataType::IQ3_S) {
             // Device-side row gather straight from the quantized table: keeps
             // the indices on device (the generic fallback below does a blocking
@@ -502,9 +504,8 @@ TensorPtr embedding(const TensorPtr& weight, const TensorPtr& indices,
             // decode step — measured 35ms/step on RTX 4050).
             bool transposed =
                 (weight->shape().size() >= 2 && weight->shape()[0] < weight->shape()[1]);
-            cuda::launch_embedding_iq3_s(
-                weight->data(), idx_ptr, static_cast<float*>(out->data()), num_indices,
-                embed_dim, vocab_size, transposed);
+            cuda::launch_embedding_iq3_s(weight->data(), idx_ptr, static_cast<float*>(out->data()),
+                                         num_indices, embed_dim, vocab_size, transposed);
         } else if (is_quantized_type(weight->dtype())) {
             auto dequant_fn = get_dequant_emb_fn(weight->dtype());
             if (dequant_fn) {
@@ -530,13 +531,11 @@ TensorPtr embedding(const TensorPtr& weight, const TensorPtr& indices,
                         DataType::FP32, std::vector<int64_t>{num_indices, embed_dim},
                         DeviceType::CPU);
                     const uint8_t* q_data = embedding_weight_cpu_ptr(weight);
-                    const int32_t* idx_data =
-                        static_cast<const int32_t*>(indices->data());
+                    const int32_t* idx_data = static_cast<const int32_t*>(indices->data());
                     std::vector<int32_t> host_idx;
                     if (indices->device() == DeviceType::CUDA) {
                         host_idx.resize(num_indices);
-                        cudaMemcpy(host_idx.data(), idx_data,
-                                   num_indices * sizeof(int32_t),
+                        cudaMemcpy(host_idx.data(), idx_data, num_indices * sizeof(int32_t),
                                    cudaMemcpyDeviceToHost);
                         idx_data = host_idx.data();
                     }
@@ -545,8 +544,7 @@ TensorPtr embedding(const TensorPtr& weight, const TensorPtr& indices,
                     for (int i = 0; i < num_indices; ++i) {
                         int vocab_idx = idx_data[i];
                         if (vocab_idx < 0 || vocab_idx >= vocab_size) {
-                            std::memset(o_data + i * embed_dim, 0,
-                                        embed_dim * sizeof(float));
+                            std::memset(o_data + i * embed_dim, 0, embed_dim * sizeof(float));
                             continue;
                         }
                         row_fn(q_data, row_buf.data(), embed_dim, vocab_idx);
@@ -559,13 +557,11 @@ TensorPtr embedding(const TensorPtr& weight, const TensorPtr& indices,
                 }
             }
         } else if (weight->dtype() == DataType::FP16) {
-            cuda::launch_embedding_fp16(weight->data(), idx_ptr,
-                                        static_cast<float*>(out->data()), num_indices, embed_dim,
-                                        vocab_size, transposed);
+            cuda::launch_embedding_fp16(weight->data(), idx_ptr, static_cast<float*>(out->data()),
+                                        num_indices, embed_dim, vocab_size, transposed);
         } else if (weight->dtype() == DataType::BF16) {
-            cuda::launch_embedding_bf16(weight->data(), idx_ptr,
-                                        static_cast<float*>(out->data()), num_indices, embed_dim,
-                                        vocab_size, transposed);
+            cuda::launch_embedding_bf16(weight->data(), idx_ptr, static_cast<float*>(out->data()),
+                                        num_indices, embed_dim, vocab_size, transposed);
         } else {
             cuda::launch_embedding_fp32(static_cast<const float*>(weight->data()), idx_ptr,
                                         static_cast<float*>(out->data()), num_indices, embed_dim,
@@ -611,8 +607,7 @@ TensorPtr embedding(const TensorPtr& weight, const TensorPtr& indices,
                                     }
                                 }
                             } else {
-                                std::memset(o_data, 0,
-                                            num_indices * embed_dim * sizeof(float));
+                                std::memset(o_data, 0, num_indices * embed_dim * sizeof(float));
                             }
                         }
                         return out;
@@ -637,14 +632,12 @@ TensorPtr embedding(const TensorPtr& weight, const TensorPtr& indices,
                     // get_dequant_emb_fn (e.g. IQ2_S, IQ2_XS, IQ3_S, IQ4_NL).
                     auto row_fn = get_dequant_row_fn(weight->dtype());
                     if (row_fn) {
-                        const uint8_t* q_data =
-                            static_cast<const uint8_t*>(weight->data());
+                        const uint8_t* q_data = static_cast<const uint8_t*>(weight->data());
                         std::vector<float> row_buf(embed_dim);
                         for (int i = 0; i < num_indices; ++i) {
                             int vocab_idx = idx_data[i];
                             if (vocab_idx < 0 || vocab_idx >= vocab_size) {
-                                std::memset(o_data + i * embed_dim, 0,
-                                            embed_dim * sizeof(float));
+                                std::memset(o_data + i * embed_dim, 0, embed_dim * sizeof(float));
                                 continue;
                             }
                             row_fn(q_data, row_buf.data(), embed_dim, vocab_idx);

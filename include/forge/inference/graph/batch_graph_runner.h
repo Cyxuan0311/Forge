@@ -100,14 +100,11 @@ struct BatchGraphTierPlan {
 };
 
 inline BatchGraphTierPlan batch_graph_plan_tier(int bs, int rows_reserve, int rows_buf,
-                                                const std::vector<int>& cached,
-                                                size_t max_tiers) {
+                                                const std::vector<int>& cached, size_t max_tiers) {
     const int tier = batch_graph_tier_for(bs);
     if (rows_reserve > 0 && tier > rows_reserve)
         return {tier, false, true};  // over reserved ceiling
-    auto has = [&](int t) {
-        return std::find(cached.begin(), cached.end(), t) != cached.end();
-    };
+    auto has = [&](int t) { return std::find(cached.begin(), cached.end(), t) != cached.end(); };
     if (has(tier))
         return {tier, true, false};  // exact tier cached -> zero padding
     // Reserved mode: once the max-tier graph exists, every smaller tier replays
@@ -153,7 +150,7 @@ public:
     // hooks 生命周期由调用方管理。n_layers/hidden_dim/vocab 决定稳定缓冲
     // 尺寸; vocab 需按 tie_embeddings 解析后的 output weight 行数传入。
     BatchGraphRunner(BatchGraphHooks* hooks, int n_layers, int hidden_dim, int vocab,
-                      int rows_reserve = 0);
+                     int rows_reserve = 0);
     ~BatchGraphRunner();
     BatchGraphRunner(const BatchGraphRunner&) = delete;
     BatchGraphRunner& operator=(const BatchGraphRunner&) = delete;
@@ -221,15 +218,15 @@ private:
     size_t hidden_row_bytes_ = 0;
     GraphBatchState state_;
 
-    TensorPtr hidden_in_;    // [rows_buf, hidden] 图输入稳定缓冲(按最大档分配)
-    TensorPtr logits_out_;   // [rows_buf, vocab] 图输出稳定缓冲(按最大档分配)
+    TensorPtr hidden_in_;   // [rows_buf, hidden] 图输入稳定缓冲(按最大档分配)
+    TensorPtr logits_out_;  // [rows_buf, vocab] 图输出稳定缓冲(按最大档分配)
 
     // pinned staging(host) — 常量地址, cudaGraphLaunch 前 H2D 刷新
     int32_t* h_ids_ = nullptr;
     int64_t* h_pos_ = nullptr;
     int32_t* h_kv_len_ = nullptr;
-    int32_t* h_kv_start_ = nullptr;           // [2][rows_cap]
-    const int32_t** h_tables_attn_ = nullptr; // [n_layers][rows_cap]
+    int32_t* h_kv_start_ = nullptr;            // [2][rows_cap]
+    const int32_t** h_tables_attn_ = nullptr;  // [n_layers][rows_cap]
     const int32_t** h_tables_write_ = nullptr;
 
     // 设备 staging(分配器常量缓冲, 指针烤入图)

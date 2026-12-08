@@ -16,21 +16,20 @@ using namespace forge;
 static int g_fail = 0;
 static int g_checks = 0;
 
-#define CHECK(cond, msg)                                                     \
-    do {                                                                     \
-        ++g_checks;                                                          \
-        if (!(cond)) {                                                       \
-            std::printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, (msg));      \
-            ++g_fail;                                                        \
-        } else {                                                             \
-            std::printf("ok   %s\n", (msg));                                  \
-        }                                                                     \
+#define CHECK(cond, msg)                                                \
+    do {                                                                \
+        ++g_checks;                                                     \
+        if (!(cond)) {                                                  \
+            std::printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, (msg)); \
+            ++g_fail;                                                   \
+        } else {                                                        \
+            std::printf("ok   %s\n", (msg));                            \
+        }                                                               \
     } while (0)
 
 // The pre-wiring batch tail: no tool_calls concept at all.
 static const char* legacy_batch_finish(bool stop_hit, const char* gen_reason) {
-    return (stop_hit || (gen_reason && std::strcmp(gen_reason, "length") != 0)) ? "stop"
-                                                                                : "length";
+    return (stop_hit || (gen_reason && std::strcmp(gen_reason, "length") != 0)) ? "stop" : "length";
 }
 
 int main() {
@@ -42,12 +41,14 @@ int main() {
             for (int calls = 0; calls < 2; ++calls) {
                 const char* got = chat_finish_reason(calls != 0, stop != 0, gen);
                 const char* want = "stop";
-                if (calls) want = "tool_calls";
-                else if (stop) want = "stop";
-                else if (gen && std::strcmp(gen, "length") == 0) want = "length";
+                if (calls)
+                    want = "tool_calls";
+                else if (stop)
+                    want = "stop";
+                else if (gen && std::strcmp(gen, "length") == 0)
+                    want = "length";
                 char msg[220];
-                std::snprintf(msg, sizeof(msg),
-                              "gen=%-8s stop=%d calls=%d -> %-11s (want %-11s)",
+                std::snprintf(msg, sizeof(msg), "gen=%-8s stop=%d calls=%d -> %-11s (want %-11s)",
                               gen ? gen : "(null)", stop, calls, got, want);
                 CHECK(std::strcmp(got, want) == 0, msg);
             }
@@ -84,7 +85,7 @@ int main() {
                   "detector power: legacy batch tail rejected in %d/10 tool-call cases", rejected);
     CHECK(rejected == 10, msg);
 
-    std::printf("\n%s (%d checks, %d failures)\n", g_fail == 0 ? "PASSED" : "FAILED",
-                g_checks, g_fail);
+    std::printf("\n%s (%d checks, %d failures)\n", g_fail == 0 ? "PASSED" : "FAILED", g_checks,
+                g_fail);
     return g_fail == 0 ? 0 : 1;
 }

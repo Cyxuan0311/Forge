@@ -25,10 +25,10 @@ class Backend;
 // TensorStorage owns the raw memory buffer.
 // Multiple Tensor views can share the same TensorStorage.
 struct TensorStorage {
-    void* base = nullptr;         // base pointer (may differ from view data ptr)
-    size_t capacity = 0;          // total allocated bytes
+    void* base = nullptr;  // base pointer (may differ from view data ptr)
+    size_t capacity = 0;   // total allocated bytes
     DeviceType device = DeviceType::CPU;
-    Backend* backend = nullptr;   // which backend owns this memory
+    Backend* backend = nullptr;  // which backend owns this memory
 
     // Returns true if this storage object is valid (has a base pointer)
     bool valid() const { return base != nullptr; }
@@ -38,10 +38,10 @@ struct TensorStorage {
 // It references TensorStorage via byte_offset.
 struct TensorLayout {
     std::vector<int64_t> shape;
-    std::vector<int64_t> strides;   // element strides (not byte strides)
-    size_t byte_offset = 0;         // byte offset from storage.base to data()
-    size_t logical_bytes = 0;       // nbytes() — logical byte count
-    size_t allocation_bytes = 0;    // bytes needed for allocation (planner uses this)
+    std::vector<int64_t> strides;  // element strides (not byte strides)
+    size_t byte_offset = 0;        // byte offset from storage.base to data()
+    size_t logical_bytes = 0;      // nbytes() — logical byte count
+    size_t allocation_bytes = 0;   // bytes needed for allocation (planner uses this)
 };
 
 class Tensor : public std::enable_shared_from_this<Tensor> {

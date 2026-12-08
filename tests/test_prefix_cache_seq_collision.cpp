@@ -65,7 +65,8 @@ void write_prefix(PagedKVStorage& storage, int seq_id, int len, int row_offset) 
 
 std::vector<int32_t> tokens(int base, int n) {
     std::vector<int32_t> t(n);
-    for (int i = 0; i < n; ++i) t[i] = base + i;
+    for (int i = 0; i < n; ++i)
+        t[i] = base + i;
     return t;
 }
 

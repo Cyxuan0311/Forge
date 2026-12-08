@@ -625,13 +625,11 @@ void check_graph_node(int kv_len, int nh, int nkv, int hd, std::mt19937& g) {
     CHECK(cudaStreamCreate(&cs) == cudaSuccess);
     forge::CudaGraphRunner runner;
     runner.set_enabled(true);
-    bool captured = runner.try_replay_or_capture(
-        *graph, [&]() { graph->execute(cs); }, cs);
+    bool captured = runner.try_replay_or_capture(*graph, [&]() { graph->execute(cs); }, cs);
     cudaStreamSynchronize(cs);
     CHECK(captured);
     CHECK(to_host_u16(graph->last_output()) == codesA);
-    bool replayed = runner.try_replay_or_capture(
-        *graph, [&]() { graph->execute(cs); }, cs);
+    bool replayed = runner.try_replay_or_capture(*graph, [&]() { graph->execute(cs); }, cs);
     cudaStreamSynchronize(cs);
     CHECK(replayed);
     CHECK(to_host_u16(graph->last_output()) == codesA);
@@ -681,13 +679,11 @@ void check_graph_node_bf16kv(int kv_len, int nh, int nkv, int hd, std::mt19937& 
     CHECK(cudaStreamCreate(&cs) == cudaSuccess);
     forge::CudaGraphRunner runner;
     runner.set_enabled(true);
-    bool captured = runner.try_replay_or_capture(
-        *graph, [&]() { graph->execute(cs); }, cs);
+    bool captured = runner.try_replay_or_capture(*graph, [&]() { graph->execute(cs); }, cs);
     cudaStreamSynchronize(cs);
     CHECK(captured);
     CHECK(to_host_u16(graph->last_output()) == codesA);
-    bool replayed = runner.try_replay_or_capture(
-        *graph, [&]() { graph->execute(cs); }, cs);
+    bool replayed = runner.try_replay_or_capture(*graph, [&]() { graph->execute(cs); }, cs);
     cudaStreamSynchronize(cs);
     CHECK(replayed);
     CHECK(to_host_u16(graph->last_output()) == codesA);

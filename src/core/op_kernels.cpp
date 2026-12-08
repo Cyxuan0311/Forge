@@ -1,4 +1,3 @@
-#include "cpu/common/thread_pool.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -7,20 +6,20 @@
 #include <stdexcept>
 #include <string>
 
+#include "cpu/common/thread_pool.h"
+
 #ifdef USE_CUDA
-#    include "../operators/cuda/matmul_cuda.h"
-#    include "../operators/cuda/cuda_gemv.h"
 #    include "../operators/cuda/cuda_elementwise.h"
+#    include "../operators/cuda/cuda_gemv.h"
+#    include "../operators/cuda/matmul_cuda.h"
 #endif
 
+#include "cpu/simd.h"
 #include "forge/cuda_kernels.h"
 #include "forge/dtype_contract.h"
 #include "forge/fp8_utils.h"
 #include "forge/op_dispatch.h"
 #include "forge/operators.h"
-
-#include "cpu/simd.h"
-
 
 namespace forge {
 namespace {
@@ -71,9 +70,8 @@ void add_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst, const i
     // so BF16 never reaches a float* cast.
     if (a->dtype() == DataType::BF16) {
         if (b->dtype() != DataType::BF16) {
-            throw std::runtime_error(
-                std::string("add_kernel_dst: BF16 a needs a BF16 b, got '") +
-                dtype_name(b->dtype()) + "' (mixed dtypes fail loudly).");
+            throw std::runtime_error(std::string("add_kernel_dst: BF16 a needs a BF16 b, got '") +
+                                     dtype_name(b->dtype()) + "' (mixed dtypes fail loudly).");
         }
         const __nv_bfloat16* a_h = reinterpret_cast<const __nv_bfloat16*>(a->data());
         const __nv_bfloat16* b_h = reinterpret_cast<const __nv_bfloat16*>(b->data());
@@ -149,9 +147,8 @@ void mul_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst, const i
     // so BF16 never reaches a float* cast.
     if (a->dtype() == DataType::BF16) {
         if (b->dtype() != DataType::BF16) {
-            throw std::runtime_error(
-                std::string("mul_kernel_dst: BF16 a needs a BF16 b, got '") +
-                dtype_name(b->dtype()) + "' (mixed dtypes fail loudly).");
+            throw std::runtime_error(std::string("mul_kernel_dst: BF16 a needs a BF16 b, got '") +
+                                     dtype_name(b->dtype()) + "' (mixed dtypes fail loudly).");
         }
         const __nv_bfloat16* a_h = reinterpret_cast<const __nv_bfloat16*>(a->data());
         const __nv_bfloat16* b_h = reinterpret_cast<const __nv_bfloat16*>(b->data());
@@ -273,9 +270,9 @@ void gelu_mul_per_layer_kernel_dst(const std::vector<TensorPtr>& inputs, TensorP
     if (gate->device() == DeviceType::CUDA) {
 #ifdef USE_CUDA
         cuda::launch_gelu_mul_per_layer(static_cast<const float*>(gate->data()),
-                                       static_cast<const float*>(ple->data()),
-                                       static_cast<float*>(dst->data()), seq_len, n_per, n_layer,
-                                       layer_idx, host_ro, ro_dev, stream);
+                                        static_cast<const float*>(ple->data()),
+                                        static_cast<float*>(dst->data()), seq_len, n_per, n_layer,
+                                        layer_idx, host_ro, ro_dev, stream);
 #endif
     } else {
         const float* g = static_cast<const float*>(gate->data());
@@ -354,17 +351,20 @@ void silu_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst, const 
 #endif
         } else {
             std::vector<float> xf(n), of(n);
-            for (int i = 0; i < n; ++i) xf[i] = __half2float(x_h[i]);
-            for (int i = 0; i < n; ++i) of[i] = xf[i] / (1.0f + std::exp(-xf[i]));
-            for (int i = 0; i < n; ++i) o_h[i] = __float2half(of[i]);
+            for (int i = 0; i < n; ++i)
+                xf[i] = __half2float(x_h[i]);
+            for (int i = 0; i < n; ++i)
+                of[i] = xf[i] / (1.0f + std::exp(-xf[i]));
+            for (int i = 0; i < n; ++i)
+                o_h[i] = __float2half(of[i]);
         }
         return;
     }
     if (x->device() == DeviceType::CUDA) {
 #ifdef USE_CUDA
         require_dtype_supported("silu_kernel_dst", OpType::SILU, x->dtype());
-        cuda::launch_silu(static_cast<const float*>(x->data()),
-                          static_cast<float*>(dst->data()), n, stream);
+        cuda::launch_silu(static_cast<const float*>(x->data()), static_cast<float*>(dst->data()), n,
+                          stream);
 #endif
     } else {
         const float* x_data = static_cast<const float*>(x->data());
@@ -379,8 +379,8 @@ void silu_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst, const 
 // ---- RMS_NORM (dst injection) ----
 // inputs[0] = x, inputs[1] = weight
 // params[0..1] = float eps
-void rms_norm_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst,
-                         const int32_t* params, cudaStream_t stream) {
+void rms_norm_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst, const int32_t* params,
+                         cudaStream_t stream) {
     auto x = inputs[0];
     auto weight = (inputs.size() > 1) ? inputs[1] : nullptr;
     float eps = 1e-6f;
@@ -419,22 +419,26 @@ void rms_norm_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst,
             // CPU path is FP32-only by design: upcast locally, run the FP32 row kernel, store BF16.
             std::vector<float> xf(cols), of(rows * cols);
             for (int r = 0; r < rows; ++r) {
-                for (int c = 0; c < cols; ++c) xf[c] = __bfloat162float(x_h[r * cols + c]);
+                for (int c = 0; c < cols; ++c)
+                    xf[c] = __bfloat162float(x_h[r * cols + c]);
                 const float* wrow = nullptr;
                 std::vector<float> wf;
                 if (weight) {
                     if (weight->dtype() != DataType::BF16) {
                         throw std::runtime_error(
-                            std::string("rms_norm_kernel_dst (CPU): BF16 x needs a BF16 weight, got '") +
+                            std::string(
+                                "rms_norm_kernel_dst (CPU): BF16 x needs a BF16 weight, got '") +
                             dtype_name(weight->dtype()) + "'.");
                     }
                     wf.assign(cols, 0.0f);
-                    for (int c = 0; c < cols; ++c) wf[c] = __bfloat162float(w_h[c]);
+                    for (int c = 0; c < cols; ++c)
+                        wf[c] = __bfloat162float(w_h[c]);
                     wrow = wf.data();
                 }
                 forge::cpu::rms_norm_row_f32(xf.data(), wrow, of.data() + r * cols, cols, eps);
             }
-            for (size_t k = 0; k < of.size(); ++k) o_h[k] = __float2bfloat16(of[k]);
+            for (size_t k = 0; k < of.size(); ++k)
+                o_h[k] = __float2bfloat16(of[k]);
         }
         return;
     }
@@ -449,15 +453,14 @@ void rms_norm_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst,
     // to the real FP8 kernel (RMS_NORM retired from the op_supports_fp8
     // ledger). Mixed FP8/FP32 falls through to require_no_fp8 below and fails
     // loudly (no silent re-cast of the weight as uint8_t).
-    if (x->dtype() == DataType::FP8_E4M3 &&
-        (!weight || weight->dtype() == DataType::FP8_E4M3)) {
+    if (x->dtype() == DataType::FP8_E4M3 && (!weight || weight->dtype() == DataType::FP8_E4M3)) {
         const uint8_t* x_p = static_cast<const uint8_t*>(x->data());
         uint8_t* o_p = static_cast<uint8_t*>(dst->data());
         if (x->device() == DeviceType::CUDA) {
 #ifdef USE_CUDA
             if (weight) {
-                cuda::launch_rms_norm_fp8(x_p, static_cast<const uint8_t*>(weight->data()),
-                                          o_p, rows, cols, eps, stream);
+                cuda::launch_rms_norm_fp8(x_p, static_cast<const uint8_t*>(weight->data()), o_p,
+                                          rows, cols, eps, stream);
             } else {
                 cuda::launch_rms_norm_unweighted_fp8(x_p, o_p, rows, cols, eps, stream);
             }
@@ -474,14 +477,15 @@ void rms_norm_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst,
                 if (weight) {
                     const uint8_t* w_p = static_cast<const uint8_t*>(weight->data());
                     wf.assign(cols, 0.0f);
-                    for (int c = 0; c < cols; ++c) wf[c] = fp8_e4m3_to_fp32(w_p[c]);
+                    for (int c = 0; c < cols; ++c)
+                        wf[c] = fp8_e4m3_to_fp32(w_p[c]);
                     wrow = wf.data();
                 }
                 forge::cpu::rms_norm_row_f32(xf.data(), wrow,
-                                             of.data() + static_cast<size_t>(r) * cols, cols,
-                                             eps);
+                                             of.data() + static_cast<size_t>(r) * cols, cols, eps);
             }
-            for (size_t k = 0; k < of.size(); ++k) o_p[k] = fp32_to_fp8_e4m3(of[k]);
+            for (size_t k = 0; k < of.size(); ++k)
+                o_p[k] = fp32_to_fp8_e4m3(of[k]);
         }
         return;
     }
@@ -508,17 +512,20 @@ void rms_norm_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst,
             // CPU path is FP32-only by design: upcast locally, run the FP32 row kernel, store FP16.
             std::vector<float> xf(cols), of(rows * cols);
             for (int r = 0; r < rows; ++r) {
-                for (int c = 0; c < cols; ++c) xf[c] = __half2float(x_h[r * cols + c]);
+                for (int c = 0; c < cols; ++c)
+                    xf[c] = __half2float(x_h[r * cols + c]);
                 const float* wrow = nullptr;
                 std::vector<float> wf;
                 if (weight) {
                     wf.assign(cols, 0.0f);
-                    for (int c = 0; c < cols; ++c) wf[c] = __half2float(w_h[c]);
+                    for (int c = 0; c < cols; ++c)
+                        wf[c] = __half2float(w_h[c]);
                     wrow = wf.data();
                 }
                 forge::cpu::rms_norm_row_f32(xf.data(), wrow, of.data() + r * cols, cols, eps);
             }
-            for (size_t k = 0; k < of.size(); ++k) o_h[k] = __float2half(of[k]);
+            for (size_t k = 0; k < of.size(); ++k)
+                o_h[k] = __float2half(of[k]);
         }
         return;
     }
@@ -548,7 +555,7 @@ void rms_norm_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst,
             const float* x_row = x_data + r * cols;
             float* o_row = o_data + r * cols;
             forge::cpu::rms_norm_row_f32(x_row, w_data, o_row, cols, eps);
-            });
+        });
     }
 }
 
@@ -622,8 +629,8 @@ void rope_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst, const 
                                               stream, dev_pos);
             } else {
                 cuda::launch_rope_gqa(static_cast<const float*>(x->data()), nullptr,
-                                      static_cast<float*>(dst->data()), nullptr, num_h, 0,
-                                      head_dim, seq_len, start_pos, rope_theta, stream, dev_pos);
+                                      static_cast<float*>(dst->data()), nullptr, num_h, 0, head_dim,
+                                      seq_len, start_pos, rope_theta, stream, dev_pos);
             }
         } else {
             if (n_rot != head_dim) {
@@ -683,9 +690,9 @@ void rope_mrope_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst,
     require_dtype_supported("rope_mrope_kernel_dst", OpType::ROPE_MROPE, x->dtype());
     require_no_bf16("rope_mrope_kernel_dst", OpType::ROPE_MROPE, x->dtype());
     if (x->dtype() != DataType::FP32) {
-        throw std::runtime_error(
-            std::string("rope_mrope_kernel_dst: dtype '") + dtype_name(x->dtype()) +
-            "' has no native kernel. ROPE_MROPE is FP32-only.");
+        throw std::runtime_error(std::string("rope_mrope_kernel_dst: dtype '") +
+                                 dtype_name(x->dtype()) +
+                                 "' has no native kernel. ROPE_MROPE is FP32-only.");
     }
 
     int is_q = params[0];
@@ -714,10 +721,10 @@ void rope_mrope_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst,
         // the head count per side via is_q (k path uses 0 kv heads for the q dim).
         if (is_q) {
             cuda::launch_rope_mrope(x_ptr, dst_ptr, num_h, head_dim, n_rot, seq_len, start_pos,
-                              rope_theta, stream, dev_pos, pos3);
+                                    rope_theta, stream, dev_pos, pos3);
         } else {
             cuda::launch_rope_mrope(x_ptr, dst_ptr, num_h, head_dim, n_rot, seq_len, start_pos,
-                              rope_theta, stream, dev_pos, pos3);
+                                    rope_theta, stream, dev_pos, pos3);
         }
 #endif
     } else {
@@ -752,8 +759,8 @@ void rope_mrope_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst,
 // ROPE for [0..2] (is_q, num_h, head_dim), [4..5] = start_pos i64, [6..7] = theta,
 // [8] = dev_type, [9..10] = freq_factors device pointer, [11..12] = dev_dyn
 // pointer (dev_dyn[0] drives the per-step position under CUDA-graph capture).
-void rope_lfm3_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst, const int32_t* params,
-                          cudaStream_t stream) {
+void rope_lfm3_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst,
+                          const int32_t* params, cudaStream_t stream) {
     auto x = inputs[0];
     if (!params)
         return;
@@ -789,8 +796,10 @@ void rope_lfm3_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst, c
             const int64_t pos = start_pos + s;
             for (int h = 0; h < num_h; ++h) {
                 for (int d = 0; d < half_dim; ++d) {
-                    float freq = 1.0f / std::pow(rope_theta, 2.0f * d / static_cast<float>(head_dim));
-                    if (freq_factors) freq /= freq_factors[d];
+                    float freq =
+                        1.0f / std::pow(rope_theta, 2.0f * d / static_cast<float>(head_dim));
+                    if (freq_factors)
+                        freq /= freq_factors[d];
                     float angle = static_cast<float>(pos) * freq;
                     float c = std::cos(angle);
                     float sn = std::sin(angle);
@@ -836,10 +845,9 @@ void rope_gemma4_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst,
     if (dev == DeviceType::CUDA) {
 #ifdef USE_CUDA
         const int64_t* dev_pos = dev_dyn;  // dev_dyn[0] = start_pos
-        cuda::launch_rope_gemma4_single(static_cast<const float*>(x->data()),
-                                        static_cast<float*>(dst->data()), num_h, head_dim,
-                                        seq_len, start_pos, rope_theta, freq_factors, scale,
-                                        stream, dev_pos);
+        cuda::launch_rope_gemma4_single(
+            static_cast<const float*>(x->data()), static_cast<float*>(dst->data()), num_h, head_dim,
+            seq_len, start_pos, rope_theta, freq_factors, scale, stream, dev_pos);
 #endif
     } else {
         // CPU fallback: NeoX split-half with optional freq divisor + Q prescale.
@@ -851,8 +859,10 @@ void rope_gemma4_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst,
             const int64_t pos = start_pos + s;
             for (int h = 0; h < num_h; ++h) {
                 for (int d = 0; d < half_dim; ++d) {
-                    float freq = 1.0f / std::pow(rope_theta, 2.0f * d / static_cast<float>(head_dim));
-                    if (freq_factors) freq /= freq_factors[d];
+                    float freq =
+                        1.0f / std::pow(rope_theta, 2.0f * d / static_cast<float>(head_dim));
+                    if (freq_factors)
+                        freq /= freq_factors[d];
                     float angle = static_cast<float>(pos) * freq;
                     float c = std::cos(angle);
                     float sn = std::sin(angle);
@@ -887,7 +897,8 @@ void scale_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst, const
     } else {
         const float* x = static_cast<const float*>(inputs[0]->data());
         float* y = static_cast<float*>(dst->data());
-        for (int i = 0; i < n; ++i) y[i] = x[i] * s;
+        for (int i = 0; i < n; ++i)
+            y[i] = x[i] * s;
     }
 }
 
@@ -986,8 +997,8 @@ TensorPtr flash_attn_gqa_kernel(const std::vector<TensorPtr>& inputs, const int3
                 reinterpret_cast<const __nv_bfloat16*>(q->data()),
                 reinterpret_cast<const __nv_bfloat16*>(k->data()),
                 reinterpret_cast<const __nv_bfloat16*>(v->data()),
-                reinterpret_cast<__nv_bfloat16*>(attn_out->data()), seq_len_q, total_len,
-                num_heads, num_kv_heads, head_dim, nullptr, causal, stream);
+                reinterpret_cast<__nv_bfloat16*>(attn_out->data()), seq_len_q, total_len, num_heads,
+                num_kv_heads, head_dim, nullptr, causal, stream);
         } else if (kv_bf16) {
             cuda::launch_flash_attention_gqa_decode_bf16(
                 reinterpret_cast<const __nv_bfloat16*>(q->data()),
@@ -1223,12 +1234,10 @@ void flash_attn_gqa_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr d
     // so the graph stays bit-identical to it. kv_len tracks the device scalar
     // under capture; the store pointer is the graph input.
     bool q4_0_decode =
-        (dev == DeviceType::CUDA) && q->dtype() == DataType::FP32 &&
-        k->dtype() == DataType::Q4_0 && v->dtype() == DataType::Q4_0 &&
-        dst->dtype() == DataType::FP32 && num_kv_heads > 0 && num_kv_heads < num_heads &&
-        seq_len_q == 1 &&
-        (head_dim == 64 || head_dim == 96 || head_dim == 128 || head_dim == 256 ||
-         head_dim == 512);
+        (dev == DeviceType::CUDA) && q->dtype() == DataType::FP32 && k->dtype() == DataType::Q4_0 &&
+        v->dtype() == DataType::Q4_0 && dst->dtype() == DataType::FP32 && num_kv_heads > 0 &&
+        num_kv_heads < num_heads && seq_len_q == 1 &&
+        (head_dim == 64 || head_dim == 96 || head_dim == 128 || head_dim == 256 || head_dim == 512);
     if (q4_0_decode) {
 #ifdef USE_CUDA
         const int kv_dim = num_kv_heads * head_dim;
@@ -1248,12 +1257,10 @@ void flash_attn_gqa_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr d
     // cache. Contiguous non-ring store only; ring SWA layers keep the FP32-mirror lane below
     // (their RING_GATHER reads the mirror, and a FP16-capable ring gather is out of scope).
     bool f16_decode =
-        (dev == DeviceType::CUDA) && q->dtype() == DataType::FP32 &&
-        k->dtype() == DataType::FP16 && v->dtype() == DataType::FP16 &&
-        dst->dtype() == DataType::FP32 && num_kv_heads > 0 && num_kv_heads < num_heads &&
-        seq_len_q == 1 &&
-        (head_dim == 64 || head_dim == 96 || head_dim == 128 || head_dim == 256 ||
-         head_dim == 512);
+        (dev == DeviceType::CUDA) && q->dtype() == DataType::FP32 && k->dtype() == DataType::FP16 &&
+        v->dtype() == DataType::FP16 && dst->dtype() == DataType::FP32 && num_kv_heads > 0 &&
+        num_kv_heads < num_heads && seq_len_q == 1 &&
+        (head_dim == 64 || head_dim == 96 || head_dim == 128 || head_dim == 256 || head_dim == 512);
     if (f16_decode) {
 #ifdef USE_CUDA
         // Row stride in bytes for the contiguous FP16 store (F16 has no block padding).
@@ -1272,8 +1279,8 @@ void flash_attn_gqa_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr d
     // back to the legacy kernel and blits the result into dst, which is exactly
     // what the non-dst path would have done anyway.
     bool fast = (dev == DeviceType::CUDA) && q->dtype() == DataType::FP32 &&
-                k->dtype() == DataType::FP32 && v->dtype() == DataType::FP32 &&
-                num_kv_heads > 0 && num_kv_heads < num_heads && dst->dtype() == DataType::FP32 &&
+                k->dtype() == DataType::FP32 && v->dtype() == DataType::FP32 && num_kv_heads > 0 &&
+                num_kv_heads < num_heads && dst->dtype() == DataType::FP32 &&
                 dst->numel() == static_cast<int64_t>(seq_len_q) * num_heads * head_dim &&
                 (head_dim == 16 || head_dim == 32 || head_dim == 64 || head_dim == 96 ||
                  head_dim == 128 || head_dim == 256 || head_dim == 512);
@@ -1305,10 +1312,13 @@ void flash_attn_gqa_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr d
     // checked inside): skips the throwaway allocation + D2D copy this closure
     // used to do per attention node (40 layers x 2 ops per decode step).
     auto out = flash_attn_gqa_kernel(inputs, params, stream, dst);
-    if (!out) return;
-    if (out->data() == dst->data()) return;
+    if (!out)
+        return;
+    if (out->data() == dst->data())
+        return;
     const size_t n = std::min(dst->nbytes(), out->nbytes());
-    if (n == 0) return;
+    if (n == 0)
+        return;
     if (out->device() == DeviceType::CUDA) {
 #ifdef USE_CUDA
         cudaMemcpyAsync(dst->data(), out->data(), n, cudaMemcpyDeviceToDevice, stream);
@@ -1332,16 +1342,14 @@ void shared_x_quant_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr d
         return;
 #ifdef USE_CUDA
     auto x = inputs[0];
-    if (x->device() != DeviceType::CUDA || x->dtype() != DataType::FP32 ||
-        x->shape().size() < 2)
+    if (x->device() != DeviceType::CUDA || x->dtype() != DataType::FP32 || x->shape().size() < 2)
         return;
     const int K = static_cast<int>(x->shape()[1]);
     // uses 由节点 op_params[0] 给出（qwen35 GDN 的 qkvz 是 4 个消费者）; 缺省 3
     // （q/k/v）。必须与紧随其后的消费 GEMV 数一致, 否则槽残留可能污染后续
     // 复用同地址缓冲的 matmul。
     const int uses = (params && params[0] > 0) ? params[0] : 3;
-    cuda::gemv_prepare_shared_x(static_cast<const float*>(x->data()), K, /*M=*/1, uses,
-                                stream);
+    cuda::gemv_prepare_shared_x(static_cast<const float*>(x->data()), K, /*M=*/1, uses, stream);
 #endif
 }
 
@@ -1435,10 +1443,8 @@ void cpy_k_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst, const
             const int64_t row = dev_dyn ? *dev_dyn : host_row;
             if (row < 0 || row >= max_rows)
                 return;
-            std::memcpy(kd + static_cast<size_t>(row) * kv_dim, k_row,
-                        sizeof(float) * kv_dim);
-            std::memcpy(vd + static_cast<size_t>(row) * kv_dim, v_row,
-                        sizeof(float) * kv_dim);
+            std::memcpy(kd + static_cast<size_t>(row) * kv_dim, k_row, sizeof(float) * kv_dim);
+            std::memcpy(vd + static_cast<size_t>(row) * kv_dim, v_row, sizeof(float) * kv_dim);
         } else {
             throw std::runtime_error("cpy_k_kernel_dst: quantized KV stores are CUDA-only");
         }
@@ -1450,8 +1456,8 @@ void cpy_k_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst, const
 // shape [M, inter]. Same cuda_ffn_up_fused the closure called, so results are
 // bit-identical; only the output buffer is pre-planned (dst) instead of
 // allocated per step.
-void ffn_up_fused_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst,
-                             const int32_t*, cudaStream_t stream) {
+void ffn_up_fused_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst, const int32_t*,
+                             cudaStream_t stream) {
     if (inputs.size() < 3 || !inputs[0] || !inputs[1] || !inputs[2] || !dst)
         throw std::runtime_error("ffn_up_fused_kernel_dst: needs x, w1, w3");
     auto x = inputs[0];
@@ -1546,8 +1552,8 @@ void ffn_down_fused_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr d
 // launcher the closure used (launch_output_proj_q4_0_q8_1, bit-identical);
 // everything else runs through the same CUDA matmul_transB dst path the
 // MUL_MAT_TRANSB nodes use. CPU falls back to ops::matmul_transB + blit.
-void output_proj_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst,
-                            const int32_t*, cudaStream_t stream) {
+void output_proj_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst, const int32_t*,
+                            cudaStream_t stream) {
     if (inputs.size() < 2 || !inputs[0] || !inputs[1] || !dst)
         throw std::runtime_error("output_proj_kernel_dst: needs x and out_weight");
     auto x = inputs[0];
@@ -1558,8 +1564,7 @@ void output_proj_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst,
 
     if (x->device() == DeviceType::CUDA) {
 #ifdef USE_CUDA
-        if (M == 1 && w->dtype() == DataType::Q4_0 &&
-            w->device() == DeviceType::CUDA) {
+        if (M == 1 && w->dtype() == DataType::Q4_0 && w->device() == DeviceType::CUDA) {
             cuda::launch_output_proj_q4_0_q8_1(static_cast<const float*>(x->data()), w->data(),
                                                static_cast<float*>(dst->data()), K, N, stream);
         } else {
@@ -1589,8 +1594,8 @@ static void split_q_half_compute(const TensorPtr& x, TensorPtr dst, int num_head
     const int q_dim = num_heads * head_dim;
     for (int s = 0; s < M; ++s) {
         for (int h = 0; h < num_heads; ++h) {
-            const float* hsrc = src + (static_cast<size_t>(s) * num_heads + h) * head_dim * 2 +
-                                part * head_dim;
+            const float* hsrc =
+                src + (static_cast<size_t>(s) * num_heads + h) * head_dim * 2 + part * head_dim;
             std::memcpy(out + (static_cast<size_t>(s) * num_heads + h) * head_dim, hsrc,
                         sizeof(float) * head_dim);
         }
@@ -1677,12 +1682,15 @@ void qk_norm_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst, con
             const float* xr = x + static_cast<size_t>(r) * head_dim;
             float* orow = o + static_cast<size_t>(r) * head_dim;
             float ss = 0.0f;
-            for (int c = 0; c < head_dim; ++c) ss += xr[c] * xr[c];
+            for (int c = 0; c < head_dim; ++c)
+                ss += xr[c] * xr[c];
             const float inv = 1.0f / std::sqrt(ss / head_dim + eps);
             if (w) {
-                for (int c = 0; c < head_dim; ++c) orow[c] = xr[c] * inv * w[c];
+                for (int c = 0; c < head_dim; ++c)
+                    orow[c] = xr[c] * inv * w[c];
             } else {
-                for (int c = 0; c < head_dim; ++c) orow[c] = xr[c] * inv;
+                for (int c = 0; c < head_dim; ++c)
+                    orow[c] = xr[c] * inv;
             }
         }
     }
@@ -1709,7 +1717,8 @@ void sigmoid_mul_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst,
         const float* g = static_cast<const float*>(inputs[0]->data());
         const float* x = static_cast<const float*>(inputs[1]->data());
         float* o = static_cast<float*>(dst->data());
-        for (size_t i = 0; i < n; ++i) o[i] = x[i] / (1.0f + std::exp(-g[i]));
+        for (size_t i = 0; i < n; ++i)
+            o[i] = x[i] / (1.0f + std::exp(-g[i]));
     }
 }
 
@@ -1717,19 +1726,17 @@ void sigmoid_mul_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst,
 // FORGE_NO_DST / legacy paths keep working (a dst-only registration would
 // throw "no kernel" there).
 TensorPtr split_q_kernel(const std::vector<TensorPtr>& in, const int32_t* p, cudaStream_t s) {
-    auto out = std::make_shared<Tensor>(DataType::FP32,
-                                        std::vector<int64_t>{in[0]->shape()[0],
-                                                             in[0]->shape()[1] / 2},
-                                        in[0]->device());
+    auto out = std::make_shared<Tensor>(
+        DataType::FP32, std::vector<int64_t>{in[0]->shape()[0], in[0]->shape()[1] / 2},
+        in[0]->device());
     split_q_kernel_dst(in, out, p, s);
     return out;
 }
 
 TensorPtr split_q_gate_kernel(const std::vector<TensorPtr>& in, const int32_t* p, cudaStream_t s) {
-    auto out = std::make_shared<Tensor>(DataType::FP32,
-                                        std::vector<int64_t>{in[0]->shape()[0],
-                                                             in[0]->shape()[1] / 2},
-                                        in[0]->device());
+    auto out = std::make_shared<Tensor>(
+        DataType::FP32, std::vector<int64_t>{in[0]->shape()[0], in[0]->shape()[1] / 2},
+        in[0]->device());
     split_q_gate_kernel_dst(in, out, p, s);
     return out;
 }
@@ -1764,10 +1771,9 @@ void sigmoid_mul_head_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr
     const int seq_len = static_cast<int>(x->shape()[0]);
     if (x->device() == DeviceType::CUDA) {
 #ifdef USE_CUDA
-        cuda::launch_sigmoid_mul_head(static_cast<const float*>(gate->data()),
-                                     static_cast<const float*>(x->data()),
-                                     static_cast<float*>(dst->data()), seq_len, num_heads,
-                                     head_dim, stream);
+        cuda::launch_sigmoid_mul_head(
+            static_cast<const float*>(gate->data()), static_cast<const float*>(x->data()),
+            static_cast<float*>(dst->data()), seq_len, num_heads, head_dim, stream);
 #endif
     } else {
         const float* g = static_cast<const float*>(gate->data());
@@ -1826,8 +1832,8 @@ void rope_partial_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst
     if (x->device() == DeviceType::CUDA) {
 #ifdef USE_CUDA
         cuda::launch_rope_partial_one(static_cast<const float*>(x->data()),
-                                     static_cast<float*>(dst->data()), num_heads, head_dim, n_rot,
-                                     seq_len, pos, theta, stream, pos_dev);
+                                      static_cast<float*>(dst->data()), num_heads, head_dim, n_rot,
+                                      seq_len, pos, theta, stream, pos_dev);
 #else
         throw std::runtime_error("rope_partial_kernel_dst: CUDA build required");
 #endif
@@ -1885,14 +1891,14 @@ void ssm_preprocess_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr d
     const int part = params[0];
     const int num_v_heads = params[1];
 #ifdef USE_CUDA
-    cuda::launch_ssm_preprocess_part(static_cast<const float*>(inputs[0]->data()),
-                                     static_cast<const float*>(inputs[1]->data()),
-                                     static_cast<const float*>(inputs[2]->data()),
-                                     static_cast<const float*>(inputs[3]->data()),
-                                     static_cast<float*>(dst->data()),
-                                     static_cast<int>(dst->shape()[0]), num_v_heads, part, stream);
+    cuda::launch_ssm_preprocess_part(
+        static_cast<const float*>(inputs[0]->data()), static_cast<const float*>(inputs[1]->data()),
+        static_cast<const float*>(inputs[2]->data()), static_cast<const float*>(inputs[3]->data()),
+        static_cast<float*>(dst->data()), static_cast<int>(dst->shape()[0]), num_v_heads, part,
+        stream);
 #else
-    throw std::runtime_error("ssm_preprocess_kernel_dst: CUDA kernel unavailable in CPU-only build");
+    throw std::runtime_error(
+        "ssm_preprocess_kernel_dst: CUDA kernel unavailable in CPU-only build");
 #endif
 }
 
@@ -1916,8 +1922,7 @@ void ssm_conv1d_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst,
     cuda::launch_ssm_conv1d(static_cast<const float*>(inputs[0]->data()),
                             static_cast<const float*>(inputs[1]->data()),
                             static_cast<float*>(conv_state), static_cast<float*>(dst->data()),
-                            static_cast<int>(inputs[0]->shape()[0]), conv_channels, d_conv,
-                            stream);
+                            static_cast<int>(inputs[0]->shape()[0]), conv_channels, d_conv, stream);
 #else
     throw std::runtime_error("ssm_conv1d_kernel_dst: CUDA kernel unavailable in CPU-only build");
 #endif
@@ -1970,7 +1975,8 @@ void lfm_bcx_split_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr ds
         const float* row = reinterpret_cast<const float*>(src + m * row_bytes);
         float* orow = reinterpret_cast<float*>(out + m * part_bytes);
         if (part == 0) {
-            for (int64_t i = 0; i < H; ++i) orow[i] = row[i] * row[2 * H + i];
+            for (int64_t i = 0; i < H; ++i)
+                orow[i] = row[i] * row[2 * H + i];
         } else {
             std::memcpy(orow, row + H, part_bytes);
         }
@@ -2033,9 +2039,11 @@ void ssm_l2norm_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst,
                 const float* src = in + s * stride + h * head_dim;
                 float* dst_head = out + s * stride + h * head_dim;
                 double sum = 0.0;
-                for (int d = 0; d < head_dim; ++d) sum += (double)src[d] * src[d];
+                for (int d = 0; d < head_dim; ++d)
+                    sum += (double)src[d] * src[d];
                 const float inv = 1.0f / std::sqrt((float)sum + eps);
-                for (int d = 0; d < head_dim; ++d) dst_head[d] = src[d] * inv;
+                for (int d = 0; d < head_dim; ++d)
+                    dst_head[d] = src[d] * inv;
             }
         }
     } else {
@@ -2093,24 +2101,23 @@ void ssm_gated_norm_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr d
     float eps = 1e-6f;
     std::memcpy(&eps, params + 2, sizeof(float));
 #ifdef USE_CUDA
-    cuda::launch_ssm_gated_norm_out(static_cast<const float*>(inputs[0]->data()),
-                                    static_cast<const float*>(inputs[1]->data()),
-                                    static_cast<const float*>(inputs[2]->data()),
-                                    static_cast<float*>(dst->data()),
-                                    static_cast<int>(inputs[0]->shape()[0]), head_v_dim,
-                                    num_v_heads, eps, stream);
+    cuda::launch_ssm_gated_norm_out(
+        static_cast<const float*>(inputs[0]->data()), static_cast<const float*>(inputs[1]->data()),
+        static_cast<const float*>(inputs[2]->data()), static_cast<float*>(dst->data()),
+        static_cast<int>(inputs[0]->shape()[0]), head_v_dim, num_v_heads, eps, stream);
 #else
-    throw std::runtime_error("ssm_gated_norm_kernel_dst: CUDA kernel unavailable in CPU-only build");
+    throw std::runtime_error(
+        "ssm_gated_norm_kernel_dst: CUDA kernel unavailable in CPU-only build");
 #endif
 }
 
 // Legacy (allocate + compute) CUDA wrappers so FORGE_NO_DST / non-planned
 // execution of these ops still works. CPU has no kernels here by design: the
 // builder keeps the monolithic closure on CPU, so these ops never run there.
-TensorPtr ssm_preprocess_kernel(const std::vector<TensorPtr>& in, const int32_t* p, cudaStream_t s) {
-    auto out = std::make_shared<Tensor>(DataType::FP32,
-                                        std::vector<int64_t>{in[0]->shape()[0], p[1]},
-                                        DeviceType::CUDA);
+TensorPtr ssm_preprocess_kernel(const std::vector<TensorPtr>& in, const int32_t* p,
+                                cudaStream_t s) {
+    auto out = std::make_shared<Tensor>(
+        DataType::FP32, std::vector<int64_t>{in[0]->shape()[0], p[1]}, DeviceType::CUDA);
     ssm_preprocess_kernel_dst(in, out, p, s);
     return out;
 }
@@ -2121,11 +2128,11 @@ TensorPtr ssm_conv1d_kernel(const std::vector<TensorPtr>& in, const int32_t* p, 
     return out;
 }
 
-TensorPtr ssm_silu_split_kernel(const std::vector<TensorPtr>& in, const int32_t* p, cudaStream_t s) {
+TensorPtr ssm_silu_split_kernel(const std::vector<TensorPtr>& in, const int32_t* p,
+                                cudaStream_t s) {
     const int width = (p[0] == 2) ? p[2] : p[1];
-    auto out = std::make_shared<Tensor>(DataType::FP32,
-                                        std::vector<int64_t>{in[0]->shape()[0], width},
-                                        DeviceType::CUDA);
+    auto out = std::make_shared<Tensor>(
+        DataType::FP32, std::vector<int64_t>{in[0]->shape()[0], width}, DeviceType::CUDA);
     ssm_silu_split_kernel_dst(in, out, p, s);
     return out;
 }
@@ -2138,15 +2145,14 @@ TensorPtr ssm_l2norm_kernel(const std::vector<TensorPtr>& in, const int32_t* p, 
 
 TensorPtr ssm_gated_delta_net_kernel(const std::vector<TensorPtr>& in, const int32_t* p,
                                      cudaStream_t s) {
-    auto out = std::make_shared<Tensor>(DataType::FP32,
-                                        std::vector<int64_t>{in[0]->shape()[0],
-                                                             p[3] * p[5]},
-                                        DeviceType::CUDA);
+    auto out = std::make_shared<Tensor>(
+        DataType::FP32, std::vector<int64_t>{in[0]->shape()[0], p[3] * p[5]}, DeviceType::CUDA);
     ssm_gated_delta_net_kernel_dst(in, out, p, s);
     return out;
 }
 
-TensorPtr ssm_gated_norm_kernel(const std::vector<TensorPtr>& in, const int32_t* p, cudaStream_t s) {
+TensorPtr ssm_gated_norm_kernel(const std::vector<TensorPtr>& in, const int32_t* p,
+                                cudaStream_t s) {
     auto out = std::make_shared<Tensor>(DataType::FP32, in[0]->shape(), DeviceType::CUDA);
     ssm_gated_norm_kernel_dst(in, out, p, s);
     return out;
@@ -2188,15 +2194,15 @@ void silu_mul_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst, co
             throw std::runtime_error("silu_mul_kernel_dst: CUDA path is FP32 only");
         cuda::launch_silu_multiply(static_cast<const float*>(gate->data()),
                                    static_cast<const float*>(up->data()),
-                                   static_cast<float*>(dst->data()),
-                                   static_cast<int>(n), stream);
+                                   static_cast<float*>(dst->data()), static_cast<int>(n), stream);
 #endif
         return;
     }
     const float* g = static_cast<const float*>(gate->data());
     const float* u = static_cast<const float*>(up->data());
     float* o = static_cast<float*>(dst->data());
-    for (int64_t i = 0; i < n; ++i) o[i] = (g[i] / (1.0f + std::exp(-g[i]))) * u[i];
+    for (int64_t i = 0; i < n; ++i)
+        o[i] = (g[i] / (1.0f + std::exp(-g[i]))) * u[i];
 }
 
 // ---- Phimoe typed MoE (all-device grouped path; CUDA only) ----
@@ -2216,8 +2222,8 @@ void moe_router_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst,
     int* idx = static_cast<int*>(dst->data());
     float* wgt = reinterpret_cast<float*>(idx + n_ids);
     float* sm = reinterpret_cast<float*>(idx + 2 * n_ids);
-    cuda::launch_moe_router(static_cast<const float*>(inputs[0]->data()), idx, wgt, sm,
-                            n_expert, n_used, seq_len, stream);
+    cuda::launch_moe_router(static_cast<const float*>(inputs[0]->data()), idx, wgt, sm, n_expert,
+                            n_used, seq_len, stream);
 }
 
 void moe_gateup_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst,
@@ -2260,8 +2266,8 @@ void moe_silu_mul_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst
                                static_cast<int>(n_gated), stream);
 }
 
-void moe_down_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst,
-                         const int32_t* params, cudaStream_t stream) {
+void moe_down_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst, const int32_t* params,
+                         cudaStream_t stream) {
     if (!params || inputs.size() < 3 || !inputs[0] || !inputs[1] || !inputs[2] || !dst)
         throw std::runtime_error("moe_down_kernel_dst: needs gated, down3d, router");
     const int seq_len = params[0];
@@ -2276,8 +2282,7 @@ void moe_down_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst,
     case DataType::IQ4_NL:
         cuda::launch_moe_expert_down_slots<DataType::IQ4_NL>(
             static_cast<const float*>(inputs[0]->data()), inputs[1]->data(),
-            static_cast<float*>(dst->data()), idx, wgt, K, N, n_expert, n_used, seq_len,
-            stream);
+            static_cast<float*>(dst->data()), idx, wgt, K, N, n_expert, n_used, seq_len, stream);
         break;
     default:
         throw std::runtime_error("moe_down_kernel_dst: unsupported dtype " +
@@ -2433,7 +2438,8 @@ static bool _kernels_registered = register_all_kernels();
 // ---- 显式注册入口 ----
 void register_builtin_op_kernels() {
     static bool done = false;
-    if (done) return;
+    if (done)
+        return;
     register_all_kernels();
     done = true;
 }

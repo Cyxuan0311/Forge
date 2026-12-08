@@ -20,12 +20,12 @@
 //
 // Skips gracefully when no CUDA device is available.
 
+#include <cuda_runtime.h>
+
 #include <array>
 #include <cstdio>
 #include <cstring>
 #include <vector>
-
-#include <cuda_runtime.h>
 
 #include "forge/kv_storage.h"
 
@@ -55,7 +55,7 @@ bool check_cuda(cudaError_t e, const char* what) {
 
 constexpr int kLayers = 2;
 constexpr int kDim = 4;
-constexpr int kPage = 4;      // tokens per page (small so tests grow quickly)
+constexpr int kPage = 4;  // tokens per page (small so tests grow quickly)
 constexpr int kMaxSeqLen = 128;
 constexpr int kMaxSeqs = 2;
 // pages per layer pool: ceil(max_seqs * max_seq_len / page_size)
@@ -70,16 +70,18 @@ bool cuda_available() {
 // NOTE: every layer has its own independent page pool; allocs pop from the
 // back of that pool's free list (same rule as alloc_page()).
 struct AllocSim {
-    std::array<std::vector<int>, kLayers> free_pool;         // per layer
+    std::array<std::vector<int>, kLayers> free_pool;                    // per layer
     std::array<std::array<std::vector<int>, kMaxSeqs>, kLayers> pages;  // [layer][seq]
 
     void init() {
         for (auto& pool : free_pool) {
             pool.clear();
-            for (int i = 0; i < kPoolPages; ++i) pool.push_back(i);  // 0..63 per layer
+            for (int i = 0; i < kPoolPages; ++i)
+                pool.push_back(i);  // 0..63 per layer
         }
         for (auto& by_seq : pages)
-            for (auto& p : by_seq) p.clear();
+            for (auto& p : by_seq)
+                p.clear();
     }
 
     // Replicate ensure_seq_capacity(): pop pages from the layer's free list
@@ -156,19 +158,23 @@ void verify_mirror(PagedKVStorage& s, const AllocSim& sim, int layer, int seq) {
 
     std::vector<int32_t> got(expect.size(), -1);
     const size_t bytes = expect.size() * sizeof(int32_t);
-    check_cuda(cudaMemcpy(got.data(), d, bytes, cudaMemcpyDeviceToHost),
-               "D2H mirror copy");
+    check_cuda(cudaMemcpy(got.data(), d, bytes, cudaMemcpyDeviceToHost), "D2H mirror copy");
     std::snprintf(msg, sizeof(msg), "mirror L%d S%d matches host simulation", layer, seq);
     bool same = (got.size() == expect.size());
     if (same) {
         for (size_t i = 0; i < expect.size(); ++i)
-            if (got[i] != expect[i]) { same = false; break; }
+            if (got[i] != expect[i]) {
+                same = false;
+                break;
+            }
     }
     if (!same) {
         printf("    got    :");
-        for (size_t i = 0; i < got.size(); ++i) printf(" %d", got[i]);
+        for (size_t i = 0; i < got.size(); ++i)
+            printf(" %d", got[i]);
         printf("\n    expect :");
-        for (size_t i = 0; i < expect.size(); ++i) printf(" %d", expect[i]);
+        for (size_t i = 0; i < expect.size(); ++i)
+            printf(" %d", expect[i]);
         printf("\n");
     }
     check(same, msg);
@@ -195,9 +201,9 @@ int main() {
     // [1] append-only growth across page boundaries.
     printf("[1] append growth (single page at a time)\n");
     for (int l = 0; l < kLayers; ++l) {
-        write_rows(storage, sim, l, 0, 0, 3);    // page 0
+        write_rows(storage, sim, l, 0, 0, 3);  // page 0
         verify_mirror(storage, sim, l, 0);
-        write_rows(storage, sim, l, 0, 3, 13);   // reaches token 16 -> pages 2..4
+        write_rows(storage, sim, l, 0, 3, 13);  // reaches token 16 -> pages 2..4
         verify_mirror(storage, sim, l, 0);
     }
 
@@ -216,7 +222,7 @@ int main() {
 
     // [3] two live sequences -> distinct mirrors that never clobber.
     printf("[3] two live sequences use independent mirrors\n");
-    write_rows(storage, sim, 0, 1, 0, 5);   // seq1: 2 pages
+    write_rows(storage, sim, 0, 1, 0, 5);  // seq1: 2 pages
     write_rows(storage, sim, 1, 1, 0, 5);
     verify_mirror(storage, sim, 0, 1);
     verify_mirror(storage, sim, 1, 1);

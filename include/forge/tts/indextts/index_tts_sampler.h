@@ -48,20 +48,18 @@ public:
     // subject to repetition penalty.
     // Returns the selected token id. last_scores()/last_probs() are valid
     // after the call.
-    int64_t sample(const float* scores, int64_t vocab,
-                   const std::vector<int64_t>& history);
+    int64_t sample(const float* scores, int64_t vocab, const std::vector<int64_t>& history);
 
     // Applies the full logits pipeline in place (no selection); fills
     // last_scores()/last_probs(). Test hook.
-    void apply_pipeline(std::vector<float>& scores,
-                        const std::vector<int64_t>& history);
+    void apply_pipeline(std::vector<float>& scores, const std::vector<int64_t>& history);
 
     const std::vector<float>& last_scores() const { return last_scores_; }
     const std::vector<float>& last_probs() const { return last_probs_; }
 
     // Individual stages (public for golden tests).
-    static void repetition_penalty(std::vector<float>& scores,
-                                   const std::vector<int64_t>& history, float p);
+    static void repetition_penalty(std::vector<float>& scores, const std::vector<int64_t>& history,
+                                   float p);
     static void typical_filter(std::vector<float>& scores, float mass);
     static void temperature_warp(std::vector<float>& scores, float t);
     static void top_k_filter(std::vector<float>& scores, int k);

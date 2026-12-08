@@ -16,7 +16,7 @@ bool DeepSeekEngine::init_weights() {
 }
 
 TensorPtr DeepSeekEngine::forward_layer(const TensorPtr& hidden,
-                                       const LayerExecutionContext& lctx) {
+                                        const LayerExecutionContext& lctx) {
     return layer_executor_.execute(hidden, lctx);
 }
 

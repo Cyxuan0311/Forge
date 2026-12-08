@@ -1,10 +1,10 @@
-#include "cpu/common/thread_pool.h"
 #include "forge/inference/layers/qwen35_full_attention.h"
 
 #include <cmath>
 #include <cstring>
 #include <vector>
 
+#include "cpu/common/thread_pool.h"
 #include "forge/cuda_kernels.h"  // fused + paged decode launches (F16/Q8_0/Q4_0/FP8)
 #include "forge/inference/layers/attention_executor.h"
 #include "forge/inference/layers/per_head_norm.h"
@@ -95,11 +95,10 @@ TensorPtr Qwen35FullAttention::attend_cpu(const TensorPtr& normed,
     float* g_data = static_cast<float*>(gate->data());
 
     cpu::parallel_for2(seq_len, num_heads, [&](int s, int h) {
-            const float* src = qf_data + s * num_heads * head_dim * 2 + h * head_dim * 2;
-            std::memcpy(q_data + s * q_dim + h * head_dim, src, head_dim * sizeof(float));
-            std::memcpy(g_data + s * q_dim + h * head_dim, src + head_dim,
-                        head_dim * sizeof(float));
-        });
+        const float* src = qf_data + s * num_heads * head_dim * 2 + h * head_dim * 2;
+        std::memcpy(q_data + s * q_dim + h * head_dim, src, head_dim * sizeof(float));
+        std::memcpy(g_data + s * q_dim + h * head_dim, src + head_dim, head_dim * sizeof(float));
+    });
 
     if (lw.attn_q_norm()) {
         per_head_rms_norm_cpu(static_cast<float*>(q->data()),
@@ -128,14 +127,14 @@ TensorPtr Qwen35FullAttention::attend_cpu(const TensorPtr& normed,
         }
         Qwen35Rope::apply_yarn_cpu(
             static_cast<const float*>(q->data()), static_cast<const float*>(k->data()),
-            static_cast<float*>(q_rope->data()), static_cast<float*>(k_rope->data()),
-            seq_len, num_heads, num_kv_heads, head_dim, n_rot, lctx.rope_pos(),
-            cfg.rope_theta, yarn_pairs.data(), yarn_mscale);
+            static_cast<float*>(q_rope->data()), static_cast<float*>(k_rope->data()), seq_len,
+            num_heads, num_kv_heads, head_dim, n_rot, lctx.rope_pos(), cfg.rope_theta,
+            yarn_pairs.data(), yarn_mscale);
     } else {
-        Qwen35Rope::apply_cpu(static_cast<const float*>(q->data()),
-                              static_cast<const float*>(k->data()), static_cast<float*>(q_rope->data()),
-                              static_cast<float*>(k_rope->data()), seq_len, num_heads, num_kv_heads,
-                              head_dim, n_rot, lctx.rope_pos(), cfg.rope_theta);
+        Qwen35Rope::apply_cpu(
+            static_cast<const float*>(q->data()), static_cast<const float*>(k->data()),
+            static_cast<float*>(q_rope->data()), static_cast<float*>(k_rope->data()), seq_len,
+            num_heads, num_kv_heads, head_dim, n_rot, lctx.rope_pos(), cfg.rope_theta);
     }
 
     // ---- KV write (storage-aware: paged PagedKVStorage or contiguous KVCache) ----
@@ -189,19 +188,16 @@ TensorPtr Qwen35FullAttention::attend_cuda(const TensorPtr& normed,
 
     TensorPtr q_full, k;
     if (seq_len == 1 && lw.attn_q()->dtype() == DataType::PTQ1_0 &&
-        lw.attn_k()->dtype() == DataType::PTQ1_0 &&
-        !std::getenv("FORGE_NO_FUSED_PTQ1_QKVZ")) {
+        lw.attn_k()->dtype() == DataType::PTQ1_0 && !std::getenv("FORGE_NO_FUSED_PTQ1_QKVZ")) {
         const int Kproj = static_cast<int>(lw.attn_q()->shape()[1]);
         const int Nq = static_cast<int>(lw.attn_q()->shape()[0]);
         const int Nk = static_cast<int>(lw.attn_k()->shape()[0]);
-        q_full = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, Nq},
-                                          DeviceType::CUDA);
-        k = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, Nk},
-                                     DeviceType::CUDA);
+        q_full =
+            std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, Nq}, DeviceType::CUDA);
+        k = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, Nk}, DeviceType::CUDA);
         forge::cuda::launch_gemv_ptq1_0_pair(
-            static_cast<const float*>(normed->data()), lw.attn_q()->data(),
-            lw.attn_k()->data(), static_cast<float*>(q_full->data()),
-            static_cast<float*>(k->data()), Kproj, Nq, Nk);
+            static_cast<const float*>(normed->data()), lw.attn_q()->data(), lw.attn_k()->data(),
+            static_cast<float*>(q_full->data()), static_cast<float*>(k->data()), Kproj, Nq, Nk);
     } else {
         q_full = ops::matmul_transB(normed, lw.attn_q());
         k = ops::matmul_transB(normed, lw.attn_k());

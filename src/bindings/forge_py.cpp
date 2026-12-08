@@ -14,8 +14,8 @@
  */
 
 #include "common.h"
-#include "forge/threads.h"
 #include "cpu/common/thread_pool.h"
+#include "forge/threads.h"
 
 // Thread count requested via forge.set_num_threads(). create_context() applies
 // it to the engine ContextParams so the engine's set_num_threads() (which

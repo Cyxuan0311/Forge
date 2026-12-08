@@ -35,18 +35,24 @@ struct GaussianRng {
 
 bool IndexTtsS2mel::load(GgufModel& gguf, std::string* err) {
     w_.clear();
-    if (!w_.load(gguf, "s2mel.", err)) return false;
-    if (!w_.require("length_regulator.content_in_proj.weight", err)) return false;
+    if (!w_.load(gguf, "s2mel.", err))
+        return false;
+    if (!w_.require("length_regulator.content_in_proj.weight", err))
+        return false;
     return true;
 }
 
-bool IndexTtsS2mel::regulate(const float* sem, int T, int target_frames,
-                             std::vector<float>& out, std::string* err) {
+bool IndexTtsS2mel::regulate(const float* sem, int T, int target_frames, std::vector<float>& out,
+                             std::string* err) {
     constexpr int C = 512;
     const std::string P = "length_regulator.";
     const auto* cw = w_.get(P + "content_in_proj.weight");
     const auto* cb = w_.get(P + "content_in_proj.bias");
-    if (!cw || !cb) { if (err) *err = "s2mel: missing content_in_proj"; return false; }
+    if (!cw || !cb) {
+        if (err)
+            *err = "s2mel: missing content_in_proj";
+        return false;
+    }
     // Linear(1024->512): [T,1024] -> [T,512]
     std::vector<float> h(static_cast<size_t>(T) * C);
     linear_rows(sem, T, 1024, cw->data(), cb->data(), C, h.data());
@@ -71,8 +77,7 @@ bool IndexTtsS2mel::regulate(const float* sem, int T, int target_frames,
         int to = 0;
         const auto* kw = w_.get(P + "model." + std::to_string(i * 3) + ".weight");
         const auto* kb = w_.get(P + "model." + std::to_string(i * 3) + ".bias");
-        conv1d(c.data(), C, target_frames, kw->data(), kb->data(), C, 3, 1, 1, 1, 1,
-               y.data(), to);
+        conv1d(c.data(), C, target_frames, kw->data(), kb->data(), C, 3, 1, 1, 1, 1, y.data(), to);
         // GroupNorm(groups=1): normalize over ALL [C,T] elements (one group),
         // not per-frame. gamma/beta are per-channel.
         const auto* gw = w_.get(P + "model." + std::to_string(i * 3 + 1) + ".weight");
@@ -80,9 +85,11 @@ bool IndexTtsS2mel::regulate(const float* sem, int T, int target_frames,
         {
             const size_t n = y.size();
             float mean = 0.0f, var = 0.0f;
-            for (size_t k = 0; k < n; ++k) mean += y[k];
+            for (size_t k = 0; k < n; ++k)
+                mean += y[k];
             mean /= n;
-            for (size_t k = 0; k < n; ++k) var += (y[k] - mean) * (y[k] - mean);
+            for (size_t k = 0; k < n; ++k)
+                var += (y[k] - mean) * (y[k] - mean);
             var /= n;
             const float inv = 1.0f / std::sqrt(var + 1e-5f);
             for (size_t k = 0; k < n; ++k) {
@@ -99,8 +106,7 @@ bool IndexTtsS2mel::regulate(const float* sem, int T, int target_frames,
         const auto* kb = w_.get(P + "model.12.bias");
         std::vector<float> y(static_cast<size_t>(C) * target_frames);
         int to = 0;
-        conv1d(c.data(), C, target_frames, kw->data(), kb->data(), C, 1, 1, 0, 1, 1,
-               y.data(), to);
+        conv1d(c.data(), C, target_frames, kw->data(), kb->data(), C, 1, 1, 0, 1, 1, y.data(), to);
         c.swap(y);
     }
     out.resize(static_cast<size_t>(target_frames) * C);
@@ -108,14 +114,17 @@ bool IndexTtsS2mel::regulate(const float* sem, int T, int target_frames,
     return true;
 }
 
-bool IndexTtsS2mel::flow_synthesize(const float* mu, int total_frames,
-                                    const float* prompt_mel, int prompt_frames,
-                                    const float* style, int steps, float cfg_rate,
-                                    uint64_t seed, std::vector<float>& mel,
+bool IndexTtsS2mel::flow_synthesize(const float* mu, int total_frames, const float* prompt_mel,
+                                    int prompt_frames, const float* style, int steps,
+                                    float cfg_rate, uint64_t seed, std::vector<float>& mel,
                                     std::string* err, const float* z0) {
     constexpr int MEL = 80;
     const int T = total_frames;
-    if (T <= 0) { if (err) *err = "s2mel: empty frames"; return false; }
+    if (T <= 0) {
+        if (err)
+            *err = "s2mel: empty frames";
+        return false;
+    }
 
     // z ~ N(0,1) [MEL, T] channels-first (official: [B, in_channels, T]).
     std::vector<float> z(static_cast<size_t>(MEL) * T);
@@ -123,7 +132,8 @@ bool IndexTtsS2mel::flow_synthesize(const float* mu, int total_frames,
         std::copy(z0, z0 + z.size(), z.begin());
     } else {
         GaussianRng rng(seed);
-        for (size_t i = 0; i < z.size(); ++i) z[i] = rng.next_gauss();
+        for (size_t i = 0; i < z.size(); ++i)
+            z[i] = rng.next_gauss();
     }
 
     // prompt_x: reference mel in first prompt_frames, zeros elsewhere;
@@ -133,7 +143,8 @@ bool IndexTtsS2mel::flow_synthesize(const float* mu, int total_frames,
         for (int c = 0; c < MEL; ++c)
             prompt_x[static_cast<size_t>(c) * T + f] = prompt_mel[static_cast<size_t>(f) * MEL + c];
     for (int f = 0; f < prompt_frames && f < T; ++f)
-        for (int c = 0; c < MEL; ++c) z[static_cast<size_t>(c) * T + f] = 0.0f;
+        for (int c = 0; c < MEL; ++c)
+            z[static_cast<size_t>(c) * T + f] = 0.0f;
 
     const float dt = 1.0f / steps;
     std::vector<float> x = z;
@@ -144,15 +155,17 @@ bool IndexTtsS2mel::flow_synthesize(const float* mu, int total_frames,
         transpose_2d(x.data(), xr.data(), MEL, T);
         transpose_2d(prompt_x.data(), pr.data(), MEL, T);
         std::vector<float> vel;
-        if (!dit_.forward(xr.data(), pr.data(), T, t, style, mu, vel, err)) return false;
+        if (!dit_.forward(xr.data(), pr.data(), T, t, style, mu, vel, err))
+            return false;
         // CFG: velocity = (1+r)*v(cond) - r*v(null cond/style=0). The official
         // null branch also zeroes prompt_x (stacked_prompt_x = [prompt, 0]).
         if (cfg_rate > 0.0f) {
             std::vector<float> zstyle(192, 0.0f), zmu(static_cast<size_t>(T) * 512, 0.0f);
             std::vector<float> zpr(static_cast<size_t>(T) * MEL, 0.0f);
             std::vector<float> vel_null;
-            if (!dit_.forward(xr.data(), zpr.data(), T, t, zstyle.data(), zmu.data(),
-                              vel_null, err)) return false;
+            if (!dit_.forward(xr.data(), zpr.data(), T, t, zstyle.data(), zmu.data(), vel_null,
+                              err))
+                return false;
             for (size_t i = 0; i < vel.size() && i < vel_null.size(); ++i)
                 vel[i] = (1.0f + cfg_rate) * vel[i] - cfg_rate * vel_null[i];
         }
@@ -160,18 +173,19 @@ bool IndexTtsS2mel::flow_synthesize(const float* mu, int total_frames,
         // [MEL,T]. Transpose before the Euler update.
         for (int f = 0; f < T; ++f)
             for (int c = 0; c < MEL; ++c)
-                x[static_cast<size_t>(c) * T + f] +=
-                    dt * vel[static_cast<size_t>(f) * MEL + c];
+                x[static_cast<size_t>(c) * T + f] += dt * vel[static_cast<size_t>(f) * MEL + c];
         // re-zero prompt region after each step
         for (int f = 0; f < prompt_frames && f < T; ++f)
-            for (int c = 0; c < MEL; ++c) x[static_cast<size_t>(c) * T + f] = 0.0f;
+            for (int c = 0; c < MEL; ++c)
+                x[static_cast<size_t>(c) * T + f] = 0.0f;
     }
     // official: vc_target = result[..., prompt_len:] -> [T-prompt, MEL]
     const int out_frames = T - prompt_frames;
     mel.assign(static_cast<size_t>(out_frames) * MEL, 0.0f);
     for (int f = 0; f < out_frames; ++f)
         for (int c = 0; c < MEL; ++c)
-            mel[static_cast<size_t>(f) * MEL + c] = x[static_cast<size_t>(c) * T + prompt_frames + f];
+            mel[static_cast<size_t>(f) * MEL + c] =
+                x[static_cast<size_t>(c) * T + prompt_frames + f];
     return true;
 }
 

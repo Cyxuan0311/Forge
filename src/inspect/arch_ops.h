@@ -15,18 +15,18 @@ struct OpStep {
 // Describes the operator pipeline Forge uses to execute a given architecture.
 // Derived from the graph builders (src/inference/graph/*) and engines.
 struct ArchOpPipeline {
-    std::vector<OpStep> pre_steps;     // before the layer stack (embedding etc.)
-    std::vector<OpStep> layer_steps;   // per-transformer-layer steps
-    std::vector<OpStep> post_steps;    // after the layer stack (output norm + proj)
+    std::vector<OpStep> pre_steps;    // before the layer stack (embedding etc.)
+    std::vector<OpStep> layer_steps;  // per-transformer-layer steps
+    std::vector<OpStep> post_steps;   // after the layer stack (output norm + proj)
 };
 
 // Architecture families. Architectures that execute identically share one.
 enum class ArchFamily {
-    Gqa,      // standard GQA/MHA decoder: llama, mistral, qwen2, phi3, ...
-    Gemma,    // gemma / gemma2 (norm placement differs)
-    Mla,      // deepseek multi-head latent attention
-    Moe,      // mixture of experts
-    Hybrid,   // qwen35: interleaved attention and linear-attention layers
+    Gqa,     // standard GQA/MHA decoder: llama, mistral, qwen2, phi3, ...
+    Gemma,   // gemma / gemma2 (norm placement differs)
+    Mla,     // deepseek multi-head latent attention
+    Moe,     // mixture of experts
+    Hybrid,  // qwen35: interleaved attention and linear-attention layers
     Unknown,
 };
 

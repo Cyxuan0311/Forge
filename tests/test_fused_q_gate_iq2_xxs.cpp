@@ -15,8 +15,12 @@ int g_pass = 0;
 int g_fail = 0;
 
 void check(bool ok, const char* what) {
-    if (ok) ++g_pass;
-    else { ++g_fail; std::printf("FAIL: %s\n", what); }
+    if (ok)
+        ++g_pass;
+    else {
+        ++g_fail;
+        std::printf("FAIL: %s\n", what);
+    }
 }
 
 std::vector<uint8_t> make_iq2_xxs(int K, int N) {
@@ -49,19 +53,20 @@ bool close_range(const float* fused, const float* ref, int n, const char* what) 
 int main() {
     constexpr int K = 512, Nq = 64, Ng = 32;
     std::vector<float> a(K);
-    for (int i = 0; i < K; ++i) a[i] = std::sin(0.1f * i);
+    for (int i = 0; i < K; ++i)
+        a[i] = std::sin(0.1f * i);
     auto wq = make_iq2_xxs(K, Nq);
     auto wg = make_iq2_xxs(K, Ng);
 
-    auto x = std::make_shared<forge::Tensor>(forge::Tensor::from_buffer(
-        a.data(), forge::DataType::FP32, std::vector<int64_t>{1, K}, forge::DeviceType::CPU,
-        false));
-    auto tq = std::make_shared<forge::Tensor>(forge::Tensor::from_buffer(
-        wq.data(), forge::DataType::IQ2_XXS, std::vector<int64_t>{Nq, K}, forge::DeviceType::CPU,
-        false));
-    auto tg = std::make_shared<forge::Tensor>(forge::Tensor::from_buffer(
-        wg.data(), forge::DataType::IQ2_XXS, std::vector<int64_t>{Ng, K}, forge::DeviceType::CPU,
-        false));
+    auto x = std::make_shared<forge::Tensor>(
+        forge::Tensor::from_buffer(a.data(), forge::DataType::FP32, std::vector<int64_t>{1, K},
+                                   forge::DeviceType::CPU, false));
+    auto tq = std::make_shared<forge::Tensor>(
+        forge::Tensor::from_buffer(wq.data(), forge::DataType::IQ2_XXS, std::vector<int64_t>{Nq, K},
+                                   forge::DeviceType::CPU, false));
+    auto tg = std::make_shared<forge::Tensor>(
+        forge::Tensor::from_buffer(wg.data(), forge::DataType::IQ2_XXS, std::vector<int64_t>{Ng, K},
+                                   forge::DeviceType::CPU, false));
 
     auto fused = forge::ops::matmul_transB_fused_q_gate_iq2_xxs(x, tq, tg);
     auto q = forge::ops::matmul_transB(x, tq);

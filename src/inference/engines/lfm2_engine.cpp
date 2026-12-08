@@ -120,8 +120,8 @@ TensorPtr Lfm2Engine::apply_ffn(const TensorPtr& hidden_after_attn,
     TensorPtr ffn_out;
     {
         PERF_SCOPE("layer/ffn");
-        ffn_out = FfnExecutor::apply(ffn_input, hidden_after_attn, cfg, lw, seq_len,
-                                     lctx.device.type);
+        ffn_out =
+            FfnExecutor::apply(ffn_input, hidden_after_attn, cfg, lw, seq_len, lctx.device.type);
     }
     if (FfnExecutor::residual_fused(cfg, lw, seq_len, lctx.device.type)) {
         return ffn_out;
@@ -146,9 +146,8 @@ float* Lfm2Engine::conv_state(int seq_id, int layer_idx, int64_t start_pos, int 
         // point): stale history rows would poison the window, restart clean.
         if (!entry.state || entry.state->shape()[0] != state_rows ||
             entry.state->shape()[1] != hidden_dim) {
-            entry.state = std::make_shared<Tensor>(DataType::FP32,
-                                                   std::vector<int64_t>{state_rows, hidden_dim},
-                                                   dev);
+            entry.state = std::make_shared<Tensor>(
+                DataType::FP32, std::vector<int64_t>{state_rows, hidden_dim}, dev);
         }
         entry.state->zero_();
         entry.valid = true;
@@ -174,9 +173,9 @@ TensorPtr Lfm2Engine::shortconv_cpu(const TensorPtr& normed, const LayerExecutio
     // bcx = in_proj(normed): [T, 3H]; chunk order b|c|x (llama.cpp build_rs split).
     auto bcx = ensure_cpu(ops::matmul_transB(normed, lw.shortconv_in_proj()));
 
-
     auto bx = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{T, H}, DeviceType::CPU);
-    auto gate = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{T, H}, DeviceType::CPU);
+    auto gate =
+        std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{T, H}, DeviceType::CPU);
 
     const float* src = static_cast<const float*>(bcx->data());
     float* bx_data = static_cast<float*>(bx->data());
@@ -189,11 +188,12 @@ TensorPtr Lfm2Engine::shortconv_cpu(const TensorPtr& normed, const LayerExecutio
     });
 
     auto y = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{T, H}, DeviceType::CPU);
-    float* state = conv_state(lctx.seq_id(), lctx.layer_idx, lctx.start_pos(), T, DeviceType::CPU,
-                              SR, H);
+    float* state =
+        conv_state(lctx.seq_id(), lctx.layer_idx, lctx.start_pos(), T, DeviceType::CPU, SR, H);
     // Weight layout [H, KW] (weight[c * KW + k]) — identical to the qwen35 GDN
     // conv; the state slides forward in place.
-    Qwen35LinearAttention::conv1d_cpu(bx_data, static_cast<const float*>(lw.shortconv_conv()->data()),
+    Qwen35LinearAttention::conv1d_cpu(bx_data,
+                                      static_cast<const float*>(lw.shortconv_conv()->data()),
                                       static_cast<float*>(y->data()), state, T, H, KW);
 
     // y = c ⊙ conv_out
@@ -222,7 +222,8 @@ TensorPtr Lfm2Engine::shortconv_cuda(const TensorPtr& normed, const LayerExecuti
     cudaStream_t stream = 0;
 
     auto bcx = ops::matmul_transB(normed, lw.shortconv_in_proj());  // [T, 3H] on CUDA
-    auto bx = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{T, H}, DeviceType::CUDA);
+    auto bx =
+        std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{T, H}, DeviceType::CUDA);
     auto gate =
         std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{T, H}, DeviceType::CUDA);
     forge::cuda::launch_lfm2_bcx_split(static_cast<const float*>(bcx->data()),
@@ -230,8 +231,8 @@ TensorPtr Lfm2Engine::shortconv_cuda(const TensorPtr& normed, const LayerExecuti
                                        static_cast<float*>(gate->data()), T, H, stream);
 
     auto y = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{T, H}, DeviceType::CUDA);
-    float* state = conv_state(lctx.seq_id(), lctx.layer_idx, lctx.start_pos(), T, DeviceType::CUDA,
-                              SR, H);
+    float* state =
+        conv_state(lctx.seq_id(), lctx.layer_idx, lctx.start_pos(), T, DeviceType::CUDA, SR, H);
     forge::cuda::launch_ssm_conv1d(static_cast<const float*>(bx->data()),
                                    static_cast<const float*>(lw.shortconv_conv()->data()), state,
                                    static_cast<float*>(y->data()), T, H, KW, stream);
@@ -286,8 +287,8 @@ TensorPtr Lfm2Engine::attention_cpu(const TensorPtr& normed, const LayerExecutio
 
     if (lw.attn_q_norm()) {
         per_head_rms_norm_cpu(static_cast<float*>(q->data()),
-                              load_head_norm_weight(lw.attn_q_norm(), head_dim), seq_len,
-                              num_heads, head_dim, cfg.rms_norm_eps);
+                              load_head_norm_weight(lw.attn_q_norm(), head_dim), seq_len, num_heads,
+                              head_dim, cfg.rms_norm_eps);
     }
     if (lw.attn_k_norm()) {
         per_head_rms_norm_cpu(static_cast<float*>(k->data()),
@@ -300,10 +301,9 @@ TensorPtr Lfm2Engine::attention_cpu(const TensorPtr& normed, const LayerExecutio
     auto q_rope = std::make_shared<Tensor>(DataType::FP32, q->shape(), DeviceType::CPU);
     auto k_rope = std::make_shared<Tensor>(DataType::FP32, k->shape(), DeviceType::CPU);
     Qwen35Rope::apply_cpu(static_cast<const float*>(q->data()),
-                          static_cast<const float*>(k->data()),
-                          static_cast<float*>(q_rope->data()), static_cast<float*>(k_rope->data()),
-                          seq_len, num_heads, num_kv_heads, head_dim, n_rot, lctx.rope_pos(),
-                          cfg.rope_theta);
+                          static_cast<const float*>(k->data()), static_cast<float*>(q_rope->data()),
+                          static_cast<float*>(k_rope->data()), seq_len, num_heads, num_kv_heads,
+                          head_dim, n_rot, lctx.rope_pos(), cfg.rope_theta);
 
     // ---- KV write (storage-aware: paged PagedKVStorage or contiguous KVCache) ----
     if (kv_memory_) {
@@ -317,16 +317,15 @@ TensorPtr Lfm2Engine::attention_cpu(const TensorPtr& normed, const LayerExecutio
         if (kv_cache_.update(lctx.layer_idx, lctx.seq_id(), lctx.start_pos(), k_rope, v, seq_len) <
             0) {
             throw std::runtime_error("lfm2: KV cache overflow at layer " +
-                                     std::to_string(lctx.layer_idx) + ": write_pos=" +
-                                     std::to_string(lctx.start_pos()) + " seq_len=" +
-                                     std::to_string(seq_len));
+                                     std::to_string(lctx.layer_idx) +
+                                     ": write_pos=" + std::to_string(lctx.start_pos()) +
+                                     " seq_len=" + std::to_string(seq_len));
         }
     }
 
-    return ops::matmul_transB(
-        attn_.attend(q_rope, cfg, lctx.layer_idx, seq_len, DeviceType::CPU, nullptr,
-                     lctx.seq_id(), /*causal=*/true),
-        lw.attn_output());
+    return ops::matmul_transB(attn_.attend(q_rope, cfg, lctx.layer_idx, seq_len, DeviceType::CPU,
+                                           nullptr, lctx.seq_id(), /*causal=*/true),
+                              lw.attn_output());
 }
 
 #ifdef USE_CUDA
@@ -363,11 +362,10 @@ TensorPtr Lfm2Engine::attention_cuda(const TensorPtr& normed, const LayerExecuti
 
     auto q_rope = std::make_shared<Tensor>(DataType::FP32, q->shape(), DeviceType::CUDA);
     auto k_rope = std::make_shared<Tensor>(DataType::FP32, k->shape(), DeviceType::CUDA);
-    forge::cuda::launch_rope_gqa(static_cast<const float*>(q->data()),
-                                 static_cast<const float*>(k->data()),
-                                 static_cast<float*>(q_rope->data()),
-                                 static_cast<float*>(k_rope->data()), num_heads, num_kv_heads,
-                                 head_dim, seq_len, lctx.rope_pos(), cfg.rope_theta, stream);
+    forge::cuda::launch_rope_gqa(
+        static_cast<const float*>(q->data()), static_cast<const float*>(k->data()),
+        static_cast<float*>(q_rope->data()), static_cast<float*>(k_rope->data()), num_heads,
+        num_kv_heads, head_dim, seq_len, lctx.rope_pos(), cfg.rope_theta, stream);
 
     // ---- KV write (storage-aware: paged PagedKVStorage or contiguous KVCache) ----
     if (kv_memory_) {
@@ -381,9 +379,9 @@ TensorPtr Lfm2Engine::attention_cuda(const TensorPtr& normed, const LayerExecuti
         if (kv_cache_.update(lctx.layer_idx, lctx.seq_id(), lctx.start_pos(), k_rope, v, seq_len) <
             0) {
             throw std::runtime_error("lfm2: KV cache overflow at layer " +
-                                     std::to_string(lctx.layer_idx) + ": write_pos=" +
-                                     std::to_string(lctx.start_pos()) + " seq_len=" +
-                                     std::to_string(seq_len));
+                                     std::to_string(lctx.layer_idx) +
+                                     ": write_pos=" + std::to_string(lctx.start_pos()) +
+                                     " seq_len=" + std::to_string(seq_len));
         }
     }
 

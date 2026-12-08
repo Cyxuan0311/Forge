@@ -2,14 +2,14 @@
 
 #ifdef USE_CUDA
 
-#include <algorithm>
-#include <cstring>
+#    include <algorithm>
+#    include <cstring>
 
-#include "forge/engines/transformer_engine.h"
-#include "forge/inference_batch.h"
-#include "forge/logger.h"
-#include "forge/model.h"
-#include "forge/operators.h"
+#    include "forge/engines/transformer_engine.h"
+#    include "forge/inference_batch.h"
+#    include "forge/logger.h"
+#    include "forge/model.h"
+#    include "forge/operators.h"
 
 namespace forge {
 
@@ -89,9 +89,7 @@ bool CommonBatchGraphHooks::stage(const InferenceBatch& batch, BatchGraphRunner&
         // [1] 半 = SWA 窗口起点(SWA 层消费); 无 SWA 架构(n_swa==0, 门控排除)
         // 退化为 0, 与原 generic/phimoe/flint 的恒 0 填充等价。
         h_kv_start[rows_cap + i] =
-            cfg.n_swa > 0
-                ? static_cast<int32_t>(std::max<int64_t>(0, pos + 1 - cfg.n_swa))
-                : 0;
+            cfg.n_swa > 0 ? static_cast<int32_t>(std::max<int64_t>(0, pos + 1 - cfg.n_swa)) : 0;
     }
     // 补行 = 复制 row0: 同 id/同 pos → 行独立算子产出与 row0 逐位相同的
     // 数据, KV 写落在 row0 的 (seq,pos) 上是幂等覆写。
@@ -129,9 +127,7 @@ bool CommonBatchGraphHooks::stage(const InferenceBatch& batch, BatchGraphRunner&
             h_tables_attn[static_cast<size_t>(read_layer) * rows_cap + i] = t;
             if (has_kv) {
                 h_tables_write[static_cast<size_t>(layer) * rows_cap + i] =
-                    read_layer == layer
-                        ? t
-                        : st.upload_seq_page_table(layer, item.seq_id);
+                    read_layer == layer ? t : st.upload_seq_page_table(layer, item.seq_id);
             }
         }
         for (int i = bs; i < rows_cap; ++i) {  // 补行复制 row0
@@ -145,9 +141,8 @@ bool CommonBatchGraphHooks::stage(const InferenceBatch& batch, BatchGraphRunner&
 
     // ---- embed 在图外(行独立, 行数恒 rows_cap; 引擎差异: gemma4 的
     //      per-layer embedding + ple 稳定设备缓冲在 override 内就绪) ----
-    auto flat_ids = std::make_shared<Tensor>(DataType::INT32,
-                                             std::vector<int64_t>{rows_cap},
-                                             DeviceType::CPU);
+    auto flat_ids =
+        std::make_shared<Tensor>(DataType::INT32, std::vector<int64_t>{rows_cap}, DeviceType::CPU);
     std::memcpy(flat_ids->data(), h_ids, sizeof(int32_t) * static_cast<size_t>(rows_cap));
     const DeviceTarget dev = e.layer_device_target(0);
     auto ids_on_dev = e.transfer_hidden(flat_ids, dev);
@@ -156,20 +151,17 @@ bool CommonBatchGraphHooks::stage(const InferenceBatch& batch, BatchGraphRunner&
         return false;
     if (hidden->device() != dev.type)
         hidden = e.transfer_hidden(hidden, dev);
-    cudaMemcpyAsync(g.hidden_in()->data(), hidden->data(),
-                    g.hidden_row_bytes() * rows_cap, cudaMemcpyDeviceToDevice, 0);
+    cudaMemcpyAsync(g.hidden_in()->data(), hidden->data(), g.hidden_row_bytes() * rows_cap,
+                    cudaMemcpyDeviceToDevice, 0);
 
     // ---- staging H2D(stream 0, 先于图 launch, 天然有序) ----
     cudaMemcpyAsync(g.d_pos(), h_pos, sizeof(int64_t) * rows_cap, cudaMemcpyHostToDevice, 0);
-    cudaMemcpyAsync(g.d_kv_len(), h_kv_len, sizeof(int32_t) * rows_cap,
-                    cudaMemcpyHostToDevice, 0);
+    cudaMemcpyAsync(g.d_kv_len(), h_kv_len, sizeof(int32_t) * rows_cap, cudaMemcpyHostToDevice, 0);
     cudaMemcpyAsync(g.d_kv_start(), h_kv_start, sizeof(int32_t) * 2 * rows_cap,
                     cudaMemcpyHostToDevice, 0);
-    cudaMemcpyAsync(g.d_tables_attn(),
-                    h_tables_attn, sizeof(void*) * g.n_layers() * rows_cap,
+    cudaMemcpyAsync(g.d_tables_attn(), h_tables_attn, sizeof(void*) * g.n_layers() * rows_cap,
                     cudaMemcpyHostToDevice, 0);
-    cudaMemcpyAsync(g.d_tables_write(),
-                    h_tables_write, sizeof(void*) * g.n_layers() * rows_cap,
+    cudaMemcpyAsync(g.d_tables_write(), h_tables_write, sizeof(void*) * g.n_layers() * rows_cap,
                     cudaMemcpyHostToDevice, 0);
     return true;
 }
@@ -197,8 +189,8 @@ void CommonBatchGraphHooks::region(const InferenceBatch& batch, cudaStream_t s_o
     // 否则 capture 步的第一次分配会 miss → 活跃捕获内 cudaMalloc。
     e.last_hidden_ = nullptr;
 
-    ForwardRequest breq = ForwardRequest::from_hidden(
-        g.rows_cap(), batch.items[0].start_pos, batch.items[0].seq_id);
+    ForwardRequest breq =
+        ForwardRequest::from_hidden(g.rows_cap(), batch.items[0].start_pos, batch.items[0].seq_id);
     breq.batch = &batch;
     breq.batch_graph = &g.state();
 

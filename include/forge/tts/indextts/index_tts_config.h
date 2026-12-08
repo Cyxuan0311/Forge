@@ -38,10 +38,10 @@ struct IndexTtsConfig {
     float cfg_rate = 0.7f;
 
     // Tokenizer + decode.
-    std::string tokenizer_path;   // empty => auto-discover next to the GGUF
+    std::string tokenizer_path;  // empty => auto-discover next to the GGUF
     std::vector<int32_t> text_tokens;
     std::string language;
-    int max_frames = 0;           // 0 = bounded by generated mel codes
+    int max_frames = 0;  // 0 = bounded by generated mel codes
     SamplingConfig sampling;
 
     IndexTtsBackend backend = IndexTtsBackend::Auto;

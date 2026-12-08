@@ -8,11 +8,14 @@ namespace host_mem {
 
 void* allocate(size_t bytes) {
     void* p = nullptr;
-    if (posix_memalign(&p, 64, bytes) != 0) return nullptr;
+    if (posix_memalign(&p, 64, bytes) != 0)
+        return nullptr;
     return p;
 }
 
-void deallocate(void* ptr) { free(ptr); }
+void deallocate(void* ptr) {
+    free(ptr);
+}
 
 }  // namespace host_mem
 }  // namespace forge

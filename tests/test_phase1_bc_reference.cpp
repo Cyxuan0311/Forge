@@ -18,8 +18,8 @@
 //   cmake --build build -j --target forge-phase1-bc-ref-test && \
 //   ./build/tests/forge-phase1-bc-ref-test
 
-#include <cuda_runtime.h>
 #include <cuda_fp16.h>
+#include <cuda_runtime.h>
 
 #include <cmath>
 #include <cstdio>
@@ -28,11 +28,11 @@
 #include <vector>
 
 #include "forge/cuda_kernels.h"
-#include "operators/cuda/cuda_gemv.h"
 #include "operators/cpu/common/dequant.h"
+#include "operators/cuda/cuda_gemv.h"
 
-using forge::cuda::launch_output_proj_q4_0_q8_1;
 using forge::cuda::launch_gemv_q4_0_q8_1;
+using forge::cuda::launch_output_proj_q4_0_q8_1;
 using forge::ops::dequantize_q4_0_row;
 
 static uint16_t halfbits(float f) {
@@ -46,7 +46,8 @@ static uint16_t halfbits(float f) {
 // payload bytes, valid positive fp16 scale so the dot never produces NaN/Inf.
 static void fill_q4_0_row(uint8_t* row, int row_bytes, int num_blocks_row, std::mt19937& rng) {
     std::uniform_int_distribution<int> u8(0, 255);
-    for (int i = 0; i < row_bytes; ++i) row[i] = (uint8_t)u8(rng);
+    for (int i = 0; i < row_bytes; ++i)
+        row[i] = (uint8_t)u8(rng);
     for (int k = 0; k < num_blocks_row; ++k) {
         uint16_t s = halfbits(0.02f);
         row[k * 18] = s & 0xff;
@@ -54,12 +55,12 @@ static void fill_q4_0_row(uint8_t* row, int row_bytes, int num_blocks_row, std::
     }
 }
 
-static bool compare(const char* tag, const std::vector<float>& got,
-                    const std::vector<float>& ref) {
+static bool compare(const char* tag, const std::vector<float>& got, const std::vector<float>& ref) {
     double dot = 0, na = 0, nb = 0, maxabs = 0, ref_scale = 0;
     int nan = 0;
     for (size_t i = 0; i < got.size(); ++i) {
-        if (std::isnan(got[i])) ++nan;
+        if (std::isnan(got[i]))
+            ++nan;
         dot += (double)got[i] * (double)ref[i];
         na += (double)got[i] * (double)got[i];
         nb += (double)ref[i] * (double)ref[i];
@@ -68,8 +69,8 @@ static bool compare(const char* tag, const std::vector<float>& got,
     }
     double cos = dot / (std::sqrt(na) * std::sqrt(nb) + 1e-12);
     bool ok = (cos >= 0.9999) && (maxabs <= 1e-2 * (ref_scale + 1e-3)) && (nan == 0);
-    printf("  %-12s cos=%.6f maxabs=%.3e ref_scale=%.3e nan=%d  %s\n", tag, cos, maxabs,
-           ref_scale, nan, ok ? "ok" : "FAIL");
+    printf("  %-12s cos=%.6f maxabs=%.3e ref_scale=%.3e nan=%d  %s\n", tag, cos, maxabs, ref_scale,
+           nan, ok ? "ok" : "FAIL");
     return ok;
 }
 
@@ -85,7 +86,8 @@ static bool test_output_proj(int K, int N, std::mt19937& rng) {
 
     std::vector<float> x_host(K);
     std::uniform_real_distribution<float> ur(-1.0f, 1.0f);
-    for (auto& v : x_host) v = ur(rng);
+    for (auto& v : x_host)
+        v = ur(rng);
 
     float *x_gpu, *out1, *out2;
     uint8_t* w_gpu;
@@ -109,13 +111,15 @@ static bool test_output_proj(int K, int N, std::mt19937& rng) {
     for (int r = 0; r < N; ++r) {
         dequantize_q4_0_row(w_host.data() + (size_t)r * row_bytes, wrow.data(), K, 0);
         double s = 0;
-        for (int k = 0; k < K; ++k) s += (double)x_host[k] * (double)wrow[k];
+        for (int k = 0; k < K; ++k)
+            s += (double)x_host[k] * (double)wrow[k];
         ref[r] = (float)s;
     }
 
     bool repro = true;
     for (int i = 0; i < N; ++i)
-        if (got1[i] != got2[i]) repro = false;
+        if (got1[i] != got2[i])
+            repro = false;
 
     bool ok = compare("output_proj", got1, ref);
     printf("                 repro=%s\n", repro ? "yes" : "NO");
@@ -136,7 +140,8 @@ static bool test_dual(int K, int N1, int N2, std::mt19937& rng) {
 
     auto make_w = [&](int nrows, int rb) {
         std::vector<uint8_t> w((size_t)nrows * rb);
-        for (int r = 0; r < nrows; ++r) fill_q4_0_row(w.data() + (size_t)r * rb, rb, (K + 31) / 32, rng);
+        for (int r = 0; r < nrows; ++r)
+            fill_q4_0_row(w.data() + (size_t)r * rb, rb, (K + 31) / 32, rng);
         return w;
     };
     auto w1 = make_w(N1, rb1);
@@ -144,7 +149,8 @@ static bool test_dual(int K, int N1, int N2, std::mt19937& rng) {
 
     std::vector<float> x_host(K);
     std::uniform_real_distribution<float> ur(-1.0f, 1.0f);
-    for (auto& v : x_host) v = ur(rng);
+    for (auto& v : x_host)
+        v = ur(rng);
 
     float *x_gpu, *out_gpu;
     uint8_t *w1_gpu, *w2_gpu;
@@ -168,13 +174,15 @@ static bool test_dual(int K, int N1, int N2, std::mt19937& rng) {
     for (int r = 0; r < N1; ++r) {
         dequantize_q4_0_row(w1.data() + (size_t)r * rb1, wrow.data(), K, 0);
         double s = 0;
-        for (int k = 0; k < K; ++k) s += (double)x_host[k] * (double)wrow[k];
+        for (int k = 0; k < K; ++k)
+            s += (double)x_host[k] * (double)wrow[k];
         ref[r] = (float)s;
     }
     for (int r = 0; r < N2; ++r) {
         dequantize_q4_0_row(w2.data() + (size_t)r * rb2, wrow.data(), K, 0);
         double s = 0;
-        for (int k = 0; k < K; ++k) s += (double)x_host[k] * (double)wrow[k];
+        for (int k = 0; k < K; ++k)
+            s += (double)x_host[k] * (double)wrow[k];
         ref[N1 + r] = (float)s;
     }
 

@@ -62,9 +62,9 @@ void launch_embedding_fp16(const void* weight, const int32_t* indices, float* ou
     int total = num_indices * embed_dim;
     int threads = 256;
     int blocks = (total + threads - 1) / threads;
-    embedding_fp16_kernel<<<blocks, threads, 0, stream>>>(
-        static_cast<const __half*>(weight), indices, out, num_indices, embed_dim, vocab_size,
-        transposed);
+    embedding_fp16_kernel<<<blocks, threads, 0, stream>>>(static_cast<const __half*>(weight),
+                                                          indices, out, num_indices, embed_dim,
+                                                          vocab_size, transposed);
 }
 
 __global__ void embedding_bf16_kernel(const __nv_bfloat16* weight, const int32_t* indices,
@@ -91,9 +91,9 @@ void launch_embedding_bf16(const void* weight, const int32_t* indices, float* ou
     int total = num_indices * embed_dim;
     int threads = 256;
     int blocks = (total + threads - 1) / threads;
-    embedding_bf16_kernel<<<blocks, threads, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(weight), indices, out, num_indices, embed_dim, vocab_size,
-        transposed);
+    embedding_bf16_kernel<<<blocks, threads, 0, stream>>>(static_cast<const __nv_bfloat16*>(weight),
+                                                          indices, out, num_indices, embed_dim,
+                                                          vocab_size, transposed);
 }
 
 // ---- Q4_0 Embedding ----
@@ -384,8 +384,8 @@ __global__ void embedding_q5_k_kernel(const uint8_t* q_weight, const int32_t* in
     const uint8_t* ql = block_ptr + 48;
 
     // j_in_block is in [0, 255], 4 groups of 64 elements
-    int group = j_in_block / 64;       // 0..3
-    int l_full = j_in_block % 64;      // 0..63
+    int group = j_in_block / 64;   // 0..3
+    int l_full = j_in_block % 64;  // 0..63
     int l = l_full % 32;
     int is = group * 2;
 

@@ -93,16 +93,20 @@ TtsRunConfig OrpheusEngine::default_config() const {
 
 bool OrpheusEngine::load(const TtsPaths& paths, const TtsRunConfig& cfg, std::string* err) {
     auto fail = [&](const std::string& m) {
-        if (err) *err = m;
+        if (err)
+            *err = m;
         LOG_ERROR(m);
         return false;
     };
 
     impl_->cfg = cfg;
-    if (impl_->cfg.max_frames <= 0) impl_->cfg.max_frames = kDefaultMaxFrames;
-    if (impl_->cfg.voice.empty()) impl_->cfg.voice = "tara";
+    if (impl_->cfg.max_frames <= 0)
+        impl_->cfg.max_frames = kDefaultMaxFrames;
+    if (impl_->cfg.voice.empty())
+        impl_->cfg.voice = "tara";
 
-    if (paths.model.empty()) return fail("orpheus: --model (backbone GGUF) is required");
+    if (paths.model.empty())
+        return fail("orpheus: --model (backbone GGUF) is required");
     if (paths.codec.empty()) {
         return fail("orpheus: --snac (SNAC decoder blob) is required");
     }
@@ -131,12 +135,15 @@ bool OrpheusEngine::load(const TtsPaths& paths, const TtsRunConfig& cfg, std::st
 
 bool OrpheusEngine::synthesize(const std::string& text, TtsResult* out, std::string* err) {
     auto fail = [&](const std::string& m) {
-        if (err) *err = m;
+        if (err)
+            *err = m;
         LOG_ERROR(m);
         return false;
     };
-    if (!impl_->loaded) return fail("orpheus: not loaded");
-    if (out) *out = TtsResult{};
+    if (!impl_->loaded)
+        return fail("orpheus: not loaded");
+    if (out)
+        *out = TtsResult{};
 
     // ---- Prompt -------------------------------------------------------------
     std::vector<int32_t> prompt;
@@ -145,13 +152,15 @@ bool OrpheusEngine::synthesize(const std::string& text, TtsResult* out, std::str
         std::vector<int32_t> body = impl_->backbone.tokenizer().encode(
             impl_->cfg.voice + ": " + text, /*add_bos=*/false, /*add_eos=*/false,
             /*add_dummy_prefix=*/false, /*parse_special=*/true);
-        if (body.empty()) return fail("orpheus: prompt tokenized to nothing");
+        if (body.empty())
+            return fail("orpheus: prompt tokenized to nothing");
         prompt.insert(prompt.end(), body.begin(), body.end());
     }
     prompt.insert(prompt.end(), kPromptTail, kPromptTail + 4);
     if (getenv("FORGE_ORPHEUS_DEBUG_IDS")) {
         std::string s = "orpheus ids:";
-        for (int32_t id : prompt) s += " " + std::to_string(id);
+        for (int32_t id : prompt)
+            s += " " + std::to_string(id);
         fprintf(stderr, "%s\n", s.c_str());
     }
 
@@ -173,7 +182,8 @@ bool OrpheusEngine::synthesize(const std::string& text, TtsResult* out, std::str
     // sample, so leaving them out is exact rather than an approximation.
     if (sc.repeat_penalty != 1.0f) {
         for (int32_t id : prompt) {
-            if (id >= kHeadStart) sampler.add_token_to_history(id - kHeadStart);
+            if (id >= kHeadStart)
+                sampler.add_token_to_history(id - kHeadStart);
         }
     }
 
@@ -182,7 +192,8 @@ bool OrpheusEngine::synthesize(const std::string& text, TtsResult* out, std::str
     TtsResult res;
     std::vector<float> logits;
     auto t0 = std::chrono::high_resolution_clock::now();
-    if (!impl_->backbone.forward_ids(prompt, /*start_pos=*/0, &logits, err)) return false;
+    if (!impl_->backbone.forward_ids(prompt, /*start_pos=*/0, &logits, err))
+        return false;
     // Logits are relative to kHeadStart (LM head window), and so is the
     // sampler history.
     int tok = sampler.sample_ptr(logits.data(), (int)logits.size());
@@ -223,11 +234,13 @@ bool OrpheusEngine::synthesize(const std::string& text, TtsResult* out, std::str
             c0.push_back(lanes[0]);
             for (int i = 0; i < 4; ++i) {
                 const int l = kLevelLanes[1][i];
-                if (l >= 0) c1.push_back(lanes[l]);
+                if (l >= 0)
+                    c1.push_back(lanes[l]);
             }
             for (int i = 0; i < 4; ++i) {
                 const int l = kLevelLanes[2][i];
-                if (l >= 0) c2.push_back(lanes[l]);
+                if (l >= 0)
+                    c2.push_back(lanes[l]);
             }
             ++res.frames;
             if (res.frames >= impl_->cfg.max_frames) {
@@ -243,7 +256,8 @@ bool OrpheusEngine::synthesize(const std::string& text, TtsResult* out, std::str
         // Feed the token back and sample the next one. The backbone embedding
         // table is indexed by absolute vocab ids.
         std::vector<int32_t> one{kHeadStart + tok};
-        if (!impl_->backbone.forward_ids(one, pos, &logits, err)) return false;
+        if (!impl_->backbone.forward_ids(one, pos, &logits, err))
+            return false;
         tok = sampler.sample_ptr(logits.data(), (int)logits.size());
         sampler.add_token_to_history(tok);
         ++pos;
@@ -262,25 +276,29 @@ bool OrpheusEngine::synthesize(const std::string& text, TtsResult* out, std::str
 
     // ---- Waveform -----------------------------------------------------------
     auto t4 = std::chrono::high_resolution_clock::now();
-    if (!impl_->snac.decode(c0, c1, c2, &res.samples, err)) return false;
+    if (!impl_->snac.decode(c0, c1, c2, &res.samples, err))
+        return false;
     auto t5 = std::chrono::high_resolution_clock::now();
     res.codec_ms = std::chrono::duration<double, std::milli>(t5 - t4).count();
 
     res.sample_rate = tts::SnacDecoder::kSampleRate;
     tts_finalize_result(&res);
 
-    if (out) *out = std::move(res);
+    if (out)
+        *out = std::move(res);
     return true;
 }
 
 bool OrpheusEngine::decode_codes_file(const std::string& path, TtsResult* out, std::string* err) {
     if (!impl_->loaded) {
-        if (err) *err = "orpheus: not loaded";
+        if (err)
+            *err = "orpheus: not loaded";
         return false;
     }
     FILE* f = fopen(path.c_str(), "r");
     if (!f) {
-        if (err) *err = "orpheus: cannot open codes file " + path;
+        if (err)
+            *err = "orpheus: cannot open codes file " + path;
         return false;
     }
     int frames = 0;
@@ -291,25 +309,31 @@ bool OrpheusEngine::decode_codes_file(const std::string& path, TtsResult* out, s
         c1.resize(frames * 2);
         c2.resize(frames * 4);
     }
-    for (int i = 0; ok && i < frames; ++i) ok = fscanf(f, "%d", &c0[i]) == 1;
-    for (int i = 0; ok && i < frames * 2; ++i) ok = fscanf(f, "%d", &c1[i]) == 1;
-    for (int i = 0; ok && i < frames * 4; ++i) ok = fscanf(f, "%d", &c2[i]) == 1;
+    for (int i = 0; ok && i < frames; ++i)
+        ok = fscanf(f, "%d", &c0[i]) == 1;
+    for (int i = 0; ok && i < frames * 2; ++i)
+        ok = fscanf(f, "%d", &c1[i]) == 1;
+    for (int i = 0; ok && i < frames * 4; ++i)
+        ok = fscanf(f, "%d", &c2[i]) == 1;
     fclose(f);
     if (!ok) {
-        if (err) *err = "orpheus: malformed codes file " + path;
+        if (err)
+            *err = "orpheus: malformed codes file " + path;
         return false;
     }
 
     TtsResult res;
     auto t0 = std::chrono::high_resolution_clock::now();
-    if (!impl_->snac.decode(c0, c1, c2, &res.samples, err)) return false;
+    if (!impl_->snac.decode(c0, c1, c2, &res.samples, err))
+        return false;
     auto t1 = std::chrono::high_resolution_clock::now();
     res.frames = frames;
     res.tokens = frames * 7;
     res.codec_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     res.sample_rate = tts::SnacDecoder::kSampleRate;
     tts_finalize_result(&res);
-    if (out) *out = std::move(res);
+    if (out)
+        *out = std::move(res);
     return true;
 }
 

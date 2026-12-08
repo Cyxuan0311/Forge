@@ -8,7 +8,6 @@
 #include <string>
 
 #include "cli_common.h"
-
 #include "forge/cli_spec_args.h"
 
 static void print_usage(const char* prog) {
@@ -27,8 +26,10 @@ static void print_usage(const char* prog) {
            "       --image PATH          Input image path (multimodal mode)\n"
            "\n"
            "Performance:\n"
-           "  -ngl,--n-gpu-layers N      GPU layers (default: -1=auto=all, 0=CPU only, N=first N layers on GPU, \"auto\"/\"all\" supported)\n"
-           "                           Multi-GPU: -ngl N:M (e.g., -ngl 16:16 = GPU0:16 layers + GPU1:16 layers)\n"
+           "  -ngl,--n-gpu-layers N      GPU layers (default: -1=auto=all, 0=CPU only, N=first N "
+           "layers on GPU, \"auto\"/\"all\" supported)\n"
+           "                           Multi-GPU: -ngl N:M (e.g., -ngl 16:16 = GPU0:16 layers + "
+           "GPU1:16 layers)\n"
            "  -kvo,--kv-offload           Offload KV cache to GPU (default: on)\n"
            "  -nkvo,--no-kv-offload        Keep KV cache on CPU (for long context + small VRAM)\n"
            "  -rkq,--rope-k-quant          Hadamard-rotate Q/K/V before a quantized KV cache;\n"
@@ -36,8 +37,10 @@ static void print_usage(const char* prog) {
            "  -nrkq,--no-rope-k-quant      Disable the above (default)\n"
            "  -t,  --threads N           CPU threads (default: auto)\n"
            "  -b,  --batch-size N        Prompt processing batch size (default: 512)\n"
-           "  -c,  --ctx-size N          Context window / KV cache size in tokens (default: 0 = model\n"
-           "                           native length, clamped to fit memory; use it to cap KV RAM)\n"
+           "  -c,  --ctx-size N          Context window / KV cache size in tokens (default: 0 = "
+           "model\n"
+           "                           native length, clamped to fit memory; use it to cap KV "
+           "RAM)\n"
            "       --kv-cache-dtype TYPE KV cache dtype: fp32, f16, q8_0, q4_0 (default: f16)\n"
            "       --cuda-graph          Enable CUDA Graph for decode (default: off)\n"
            "       --paged-kv            Use paged KV cache storage (default: off, contiguous)\n"
@@ -75,58 +78,71 @@ static void print_usage(const char* prog) {
            "                           | embed (reserved)\n"
            "\n"
            "Memory:\n"
-            "       --load-mode MODE      Memory mapping mode: mmap (default), mlock, mmap_mlock\n"
-            "       --prefetch            Warm model page cache at load (default: on)\n"
-            "       --no-prefetch         Skip load-time page prefetch\n"
-            "       --offload-embedding    Offload token_embedding to GPU (default: on)\n"
+           "       --load-mode MODE      Memory mapping mode: mmap (default), mlock, mmap_mlock\n"
+           "       --prefetch            Warm model page cache at load (default: on)\n"
+           "       --no-prefetch         Skip load-time page prefetch\n"
+           "       --offload-embedding    Offload token_embedding to GPU (default: on)\n"
            "       --no-offload-embedding Keep token_embedding on CPU during partial offload\n"
            "\n"
            "Load-side mixed precision:\n"
            "       --quant-policy NAME   Requant eligible weights at load time by tensor name:\n"
            "                           q3_k_m (ffn_down->Q2_K, output->Q4_K, rest->Q3_K),\n"
            "                           q4_k_m,\n"
-           "                           q4_all (all quantized -> Q4_K, kernels faster than Q3_K/Q5_K here),\n"
+           "                           q4_all (all quantized -> Q4_K, kernels faster than "
+           "Q3_K/Q5_K here),\n"
            "                           q8_to_q4 (all Q8_0 -> Q4_K, others kept),\n"
            "                           none (default)\n"
            "\n"
-            "Speculative Decoding:\n"
-            "       --spec                 Enable speculative decoding (n-gram, off by default)\n"
-            "       --spec-mtp             Use bundled qwen35 DeepSeek-MTP head\n"
-            "       --spec-draft N         Max drafted tokens per round (default: 5)\n"
-            "       --spec-n-min N         Min candidates per round or discard (default: 0)\n"
-            "       --spec-ngram-n N       Longest suffix match length (default: 5)\n"
-            "       --spec-ngram-min N     Shortest suffix match length (default: 2)\n"
-            "       --spec-ngram-mod       Enable global hash-pool ngram-mod (llama.cpp style)\n"
-            "       --spec-ngram-mod-n N   Hash key length for ngram-mod (default: 24)\n"
-            "       --spec-ngram-mod-min N Min draft for ngram-mod to keep (default: 1)\n"
-            "       --spec-ngram-mod-max N Max draft for ngram-mod (default: 64)\n"
-            "       --no-ngram            Disable the plain n-gram fallback (use only with --spec-ngram-mod to isolate mod)\n"
-            "       --spec-p-min FLOAT     Draft confidence early-stop threshold (default: 0.0)\n"
-            "       --spec-model PATH      Standalone small draft model path (Phase 3)\n"
-            "       --spec-draft-ngl N     GPU layers for the draft model (default: same as -ngl)\n"
-            "       --spec-draft-arch NAME Draft model architecture: dflash | dspark\n"
-            "       --spec-draft-target-layers LIST  Target layer indices feeding the draft encoder, e.g. \"2,5,8\"\n"
-            "       --spec-draft-mask-id N MASK token id for the DFlash query block (default: from GGUF)\n"
-            "       --spec-draft-n N       Speculative tokens proposed per round (default: 5)\n"
-            "       --spec-dspark-topk N  DSpark: apply markov bias only to top-N base-logit\n"
-            "                           candidates (default 64; 0 = full vocab)\n"
-            "       --spec-dspark-conf F   DSpark: drop drafted positions whose confidence < F (default: 0.5)\n"
-            "       --spec-min-acc F       Disable drafting (fall back to plain decode) while acceptance EWMA < F\n"
-            "       --adaptive-draft       Size each round's draft length to the recent accepted length\n"
-            "                             (off by default: llama.cpp uses a fixed length, and the\n"
-            "                             controller walks itself down to 1 on a weak drafter)\n"
-            "                           (default: 0 = always speculate; useful when the drafter is larger\n"
-            "                           than the target, e.g. MiniCPM5-2.6B-DSpark over a 2B target)\n"
-            "       --perf                Print per-phase performance breakdown after generation\n"
-            "                           (requires a build with -DFORGE_PROFILING=ON; host wall clock)\n"
-            "       --perf-cuda-events    Same breakdown timed with CUDA events (device time, but\n"
-            "                           costs several extra cudaEventRecord per scope and slows decode)\n"
-            "       --sync-prof           Leaf-level device timing (FORGE_SYNC_PROF=1 internally):\n"
-            "                           hard-syncs around every op, so it is diagnostic-only and slow.\n"
-            "                           Use with --perf; the leaf sum vs forward total is the signal.\n"
-            "       --spec-stats           Print speculation stats after generation\n"
-            "       --expert-stats         Print MoE expert router-distribution after generation\n"
-            "       --expert-paging        Enable per-expert weight movement (partial activation)\n"
+           "Speculative Decoding:\n"
+           "       --spec                 Enable speculative decoding (n-gram, off by default)\n"
+           "       --spec-mtp             Use bundled qwen35 DeepSeek-MTP head\n"
+           "       --spec-draft N         Max drafted tokens per round (default: 5)\n"
+           "       --spec-n-min N         Min candidates per round or discard (default: 0)\n"
+           "       --spec-ngram-n N       Longest suffix match length (default: 5)\n"
+           "       --spec-ngram-min N     Shortest suffix match length (default: 2)\n"
+           "       --spec-ngram-mod       Enable global hash-pool ngram-mod (llama.cpp style)\n"
+           "       --spec-ngram-mod-n N   Hash key length for ngram-mod (default: 24)\n"
+           "       --spec-ngram-mod-min N Min draft for ngram-mod to keep (default: 1)\n"
+           "       --spec-ngram-mod-max N Max draft for ngram-mod (default: 64)\n"
+           "       --no-ngram            Disable the plain n-gram fallback (use only with "
+           "--spec-ngram-mod to isolate mod)\n"
+           "       --spec-p-min FLOAT     Draft confidence early-stop threshold (default: 0.0)\n"
+           "       --spec-model PATH      Standalone small draft model path (Phase 3)\n"
+           "       --spec-draft-ngl N     GPU layers for the draft model (default: same as -ngl)\n"
+           "       --spec-draft-arch NAME Draft model architecture: dflash | dspark\n"
+           "       --spec-draft-target-layers LIST  Target layer indices feeding the draft "
+           "encoder, e.g. \"2,5,8\"\n"
+           "       --spec-draft-mask-id N MASK token id for the DFlash query block (default: from "
+           "GGUF)\n"
+           "       --spec-draft-n N       Speculative tokens proposed per round (default: 5)\n"
+           "       --spec-dspark-topk N  DSpark: apply markov bias only to top-N base-logit\n"
+           "                           candidates (default 64; 0 = full vocab)\n"
+           "       --spec-dspark-conf F   DSpark: drop drafted positions whose confidence < F "
+           "(default: 0.5)\n"
+           "       --spec-min-acc F       Disable drafting (fall back to plain decode) while "
+           "acceptance EWMA < F\n"
+           "       --adaptive-draft       Size each round's draft length to the recent accepted "
+           "length\n"
+           "                             (off by default: llama.cpp uses a fixed length, and the\n"
+           "                             controller walks itself down to 1 on a weak drafter)\n"
+           "                           (default: 0 = always speculate; useful when the drafter is "
+           "larger\n"
+           "                           than the target, e.g. MiniCPM5-2.6B-DSpark over a 2B "
+           "target)\n"
+           "       --perf                Print per-phase performance breakdown after generation\n"
+           "                           (requires a build with -DFORGE_PROFILING=ON; host wall "
+           "clock)\n"
+           "       --perf-cuda-events    Same breakdown timed with CUDA events (device time, but\n"
+           "                           costs several extra cudaEventRecord per scope and slows "
+           "decode)\n"
+           "       --sync-prof           Leaf-level device timing (FORGE_SYNC_PROF=1 internally):\n"
+           "                           hard-syncs around every op, so it is diagnostic-only and "
+           "slow.\n"
+           "                           Use with --perf; the leaf sum vs forward total is the "
+           "signal.\n"
+           "       --spec-stats           Print speculation stats after generation\n"
+           "       --expert-stats         Print MoE expert router-distribution after generation\n"
+           "       --expert-paging        Enable per-expert weight movement (partial activation)\n"
            "       --expert-budget-mb MB  VRAM budget for resident experts, MB (0 = unbounded)\n"
            "\n"
            "Sampling:\n"
@@ -208,7 +224,6 @@ CliArgs parse_args(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
 
-
         // Shared with forge-server: -m, -ngl, -c, -t, the KV cache dtype and the
         // separate -ctk/-ctv types, --paged-kv/--cuda-graph/--kv-offload,
         // --load-mode/--offload-embedding/--prefetch and the whole --kvmem block.
@@ -218,7 +233,8 @@ CliArgs parse_args(int argc, char** argv) {
             std::string err;
             const forge::ParseResult r =
                 forge::parse_common_arg(arg, argc, argv, i, args.common, &err);
-            if (r == forge::ParseResult::Ok) continue;
+            if (r == forge::ParseResult::Ok)
+                continue;
             if (r == forge::ParseResult::Error) {
                 std::cerr << err << "\n";
                 std::exit(1);
@@ -233,7 +249,8 @@ CliArgs parse_args(int argc, char** argv) {
             std::string err;
             const forge::SpecParseResult r =
                 forge::parse_spec_arg(arg, argc, argv, i, args.spec, &err);
-            if (r == forge::SpecParseResult::Ok) continue;
+            if (r == forge::SpecParseResult::Ok)
+                continue;
             if (r == forge::SpecParseResult::Error) {
                 std::cerr << err << "\n";
                 std::exit(1);
@@ -246,7 +263,8 @@ CliArgs parse_args(int argc, char** argv) {
             std::string err;
             const forge::DashboardParseResult r =
                 forge::parse_dashboard_arg(arg, argc, argv, i, args.dashboard, &err);
-            if (r == forge::DashboardParseResult::Ok) continue;
+            if (r == forge::DashboardParseResult::Ok)
+                continue;
             if (r == forge::DashboardParseResult::Error) {
                 std::cerr << err << "\n";
                 std::exit(1);
@@ -296,12 +314,14 @@ CliArgs parse_args(int argc, char** argv) {
                         if (!part.empty()) {
                             args.common.gpu_layers_per_dev.push_back(std::stoi(part));
                         }
-                        if (next == std::string::npos) break;
+                        if (next == std::string::npos)
+                            break;
                         pos = next + 1;
                     }
                     // Sum all per-device layers as total gpu_layers
                     args.common.n_gpu_layers = 0;
-                    for (int n : args.common.gpu_layers_per_dev) args.common.n_gpu_layers += n;
+                    for (int n : args.common.gpu_layers_per_dev)
+                        args.common.n_gpu_layers += n;
                 } else {
                     args.common.n_gpu_layers = std::stoi(val);
                 }
@@ -436,7 +456,8 @@ CliArgs parse_args(int argc, char** argv) {
                 std::exit(1);
             }
             args.common.load_mode = argv[i];
-            if (args.common.load_mode != "mmap" && args.common.load_mode != "mlock" && args.common.load_mode != "mmap_mlock") {
+            if (args.common.load_mode != "mmap" && args.common.load_mode != "mlock" &&
+                args.common.load_mode != "mmap_mlock") {
                 std::cerr << "Error: Invalid --load-mode: " << args.common.load_mode
                           << ". Valid: mmap, mlock, mmap_mlock\n";
                 std::exit(1);
@@ -464,7 +485,8 @@ CliArgs parse_args(int argc, char** argv) {
             } else if (name == "none" || name == "default" || name == "off") {
                 args.quant_policy = forge::QuantPolicy{};  // disabled preset
             } else {
-                std::cerr << "Error: --quant-policy must be q3_k_m | q4_k_m | q4_all | q8_to_q4 | none\n";
+                std::cerr
+                    << "Error: --quant-policy must be q3_k_m | q4_k_m | q4_all | q8_to_q4 | none\n";
                 std::exit(1);
             }
         } else if (arg == "--prefetch") {
@@ -557,9 +579,8 @@ CliArgs parse_args(int argc, char** argv) {
             size_t start = 0;
             while (true) {
                 const size_t comma = list.find(',', start);
-                const std::string piece =
-                    list.substr(start, comma == std::string::npos ? std::string::npos
-                                                                  : comma - start);
+                const std::string piece = list.substr(
+                    start, comma == std::string::npos ? std::string::npos : comma - start);
                 if (!piece.empty()) {
                     try {
                         args.spec.draft_target_layers.push_back(std::stoi(piece));
@@ -569,7 +590,8 @@ CliArgs parse_args(int argc, char** argv) {
                         std::exit(1);
                     }
                 }
-                if (comma == std::string::npos) break;
+                if (comma == std::string::npos)
+                    break;
                 start = comma + 1;
             }
             if (args.spec.draft_target_layers.empty()) {

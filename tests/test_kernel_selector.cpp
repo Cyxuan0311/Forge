@@ -27,12 +27,12 @@ namespace {
 
 int failures = 0;
 
-#define CHECK(cond)                                                        \
-    do {                                                                   \
-        if (!(cond)) {                                                     \
-            std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);    \
-            ++failures;                                                    \
-        }                                                                  \
+#define CHECK(cond)                                                     \
+    do {                                                                \
+        if (!(cond)) {                                                  \
+            std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+            ++failures;                                                 \
+        }                                                               \
     } while (0)
 
 forge::KernelProblem matmul_problem(forge::DataType dt, int M, int N, int K, int sm = 89) {
@@ -247,8 +247,8 @@ void test_env_overrides() {
 void test_cache() {
     forge::kernel_cache_reset();
     auto stats = forge::kernel_cache_stats();
-    CHECK(stats.lookups == 0 && stats.hits == 0 && stats.misses == 0 &&
-          stats.measured == 0 && stats.tc_selected == 0 && stats.dp4a_selected == 0);
+    CHECK(stats.lookups == 0 && stats.hits == 0 && stats.misses == 0 && stats.measured == 0 &&
+          stats.tc_selected == 0 && stats.dp4a_selected == 0);
 
     // First consult of an eligible signature: cache miss, auto rule recorded.
     const auto q0 = matmul_problem(forge::DataType::Q4_0, 128, 4096, 4096, 89);
@@ -288,7 +288,7 @@ void test_cache() {
     CHECK(stats.hits == 2);
     CHECK(stats.misses == 2);
     CHECK(stats.measured == 1);
-    CHECK(stats.tc_selected == 0);    // the single record chose MMQ (dp4a)
+    CHECK(stats.tc_selected == 0);  // the single record chose MMQ (dp4a)
     CHECK(stats.dp4a_selected == 1);
 
     // A TensorCore record is counted separately from a DP4A record.
@@ -313,8 +313,8 @@ void test_cache() {
 
     forge::kernel_cache_reset();
     stats = forge::kernel_cache_stats();
-    CHECK(stats.lookups == 0 && stats.hits == 0 && stats.misses == 0 &&
-          stats.measured == 0 && stats.tc_selected == 0 && stats.dp4a_selected == 0);
+    CHECK(stats.lookups == 0 && stats.hits == 0 && stats.misses == 0 && stats.measured == 0 &&
+          stats.tc_selected == 0 && stats.dp4a_selected == 0);
 }
 
 }  // namespace

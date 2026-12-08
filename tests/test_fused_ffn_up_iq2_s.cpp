@@ -15,8 +15,12 @@ int g_pass = 0;
 int g_fail = 0;
 
 void check(bool ok, const char* what) {
-    if (ok) ++g_pass;
-    else { ++g_fail; std::printf("FAIL: %s\n", what); }
+    if (ok)
+        ++g_pass;
+    else {
+        ++g_fail;
+        std::printf("FAIL: %s\n", what);
+    }
 }
 
 std::vector<uint8_t> make_iq2_s(int K, int N) {
@@ -39,18 +43,19 @@ std::vector<uint8_t> make_iq2_s(int K, int N) {
 int main() {
     constexpr int K = 512, N = 64;
     std::vector<float> a(K);
-    for (int i = 0; i < K; ++i) a[i] = std::sin(0.1f * i);
+    for (int i = 0; i < K; ++i)
+        a[i] = std::sin(0.1f * i);
     auto wg = make_iq2_s(K, N), wu = make_iq2_s(K, N);
 
     auto x = std::make_shared<forge::Tensor>(
-        forge::Tensor::from_buffer(a.data(), forge::DataType::FP32,
-                                   std::vector<int64_t>{1, K}, forge::DeviceType::CPU, false));
+        forge::Tensor::from_buffer(a.data(), forge::DataType::FP32, std::vector<int64_t>{1, K},
+                                   forge::DeviceType::CPU, false));
     auto gw = std::make_shared<forge::Tensor>(
-        forge::Tensor::from_buffer(wg.data(), forge::DataType::IQ2_S,
-                                   std::vector<int64_t>{N, K}, forge::DeviceType::CPU, false));
+        forge::Tensor::from_buffer(wg.data(), forge::DataType::IQ2_S, std::vector<int64_t>{N, K},
+                                   forge::DeviceType::CPU, false));
     auto uw = std::make_shared<forge::Tensor>(
-        forge::Tensor::from_buffer(wu.data(), forge::DataType::IQ2_S,
-                                   std::vector<int64_t>{N, K}, forge::DeviceType::CPU, false));
+        forge::Tensor::from_buffer(wu.data(), forge::DataType::IQ2_S, std::vector<int64_t>{N, K},
+                                   forge::DeviceType::CPU, false));
 
     auto fused = forge::ops::matmul_transB_fused_ffn_up_iq2_s(x, gw, uw);
     auto gate = forge::ops::matmul_transB(x, gw);

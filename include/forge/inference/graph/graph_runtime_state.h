@@ -35,7 +35,7 @@ struct StartPosSlot {
     int node_idx = -1;
     int int32_offset = 0;  // op_params 中 int64_t 的起始下标
     GraphParamSlotKind kind = GraphParamSlotKind::StartPos;
-    int window = 0;        // KvLen: ring window; >0 clamps kv_len to window (SWA)
+    int window = 0;  // KvLen: ring window; >0 clamps kv_len to window (SWA)
 };
 
 }  // namespace forge

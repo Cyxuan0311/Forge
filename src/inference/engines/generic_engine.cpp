@@ -11,6 +11,8 @@
 #    include <cuda_runtime.h>
 #endif
 
+#include "cpu/common/thread_pool.h"
+#include "cpu/simd.h"
 #include "forge/cuda_kernels.h"
 #include "forge/cuda_mem_pool.h"
 #include "forge/inference/graph/batch_graph_hooks.h"
@@ -24,9 +26,6 @@
 #include "forge/operators.h"
 #include "forge/perf_profiler.h"
 #include "forge/quant_traits.h"
-
-#include "cpu/common/thread_pool.h"
-#include "cpu/simd.h"
 
 namespace {
 
@@ -64,7 +63,8 @@ bool GenericEngine::init_weights() {
         if (!rope_freqs) {
             for (int i = 0; i < cfg.num_layers; ++i) {
                 rope_freqs = weights_.layers[i].rope_freqs();
-                if (rope_freqs) break;
+                if (rope_freqs)
+                    break;
             }
         }
         if (rope_freqs && is_quantized_type(rope_freqs->dtype())) {
@@ -379,8 +379,7 @@ void GenericEngine::apply_batch_logit_postprocess(TensorPtr& logits, const Model
 // forward_layer — orchestration only; operators live in inference/layers/*
 // ============================================================================
 
-TensorPtr GenericEngine::forward_layer(const TensorPtr& hidden,
-                                       const LayerExecutionContext& lctx) {
+TensorPtr GenericEngine::forward_layer(const TensorPtr& hidden, const LayerExecutionContext& lctx) {
     const auto& cfg = lctx.config;
     const int layer_idx = lctx.layer_idx;
     const int seq_len = lctx.seq_len();
@@ -439,9 +438,9 @@ TensorPtr GenericEngine::forward_layer(const TensorPtr& hidden,
         auto q2 = qq, k2 = kk;
         if (lw.attn_q_norm() && lw.attn_k_norm() && q2 && k2 &&
             !std::getenv("FORGE_NO_FUSED_QK_NORM_PAIR")) {
-            auto r = NormExecutor::apply_qk_norm_pair(
-                q2, k2, lw.attn_q_norm(), lw.attn_k_norm(), num_heads, num_kv_heads, head_dim,
-                cfg.rms_norm_eps, dev);
+            auto r = NormExecutor::apply_qk_norm_pair(q2, k2, lw.attn_q_norm(), lw.attn_k_norm(),
+                                                      num_heads, num_kv_heads, head_dim,
+                                                      cfg.rms_norm_eps, dev);
             return std::pair<TensorPtr, TensorPtr>(r.q, r.k);
         }
         if (lw.attn_q_norm() && q2) {
@@ -552,7 +551,8 @@ TensorPtr GenericEngine::forward_layer(const TensorPtr& hidden,
             // which meant only the very first token was ever rotated and the
             // un-rotated queries were then dotted against that one rotated row --
             // end-to-end answer accuracy fell from 18/24 to 6/24.
-            if (!rot_.enabled() || rot_.order() != head_dim) rot_.configure(true, head_dim, dev);
+            if (!rot_.enabled() || rot_.order() != head_dim)
+                rot_.configure(true, head_dim, dev);
             if (rot_.enabled()) {
                 rot_.apply_qk(q_rope, k_rope, nullptr, nullptr);
                 rot_.apply_v(v);
@@ -583,40 +583,42 @@ TensorPtr GenericEngine::forward_layer(const TensorPtr& hidden,
             // step with partial offload).
             if (storage_dev == DeviceType::CPU && seq_len == 1 &&
                 k_rope->device() == DeviceType::CUDA && v->device() == DeviceType::CUDA &&
-                kv_memory_->storage().enqueue_device_row_write(layer_idx, lctx.seq_id(),
-                                                               start_pos, k_rope, v)) {
+                kv_memory_->storage().enqueue_device_row_write(layer_idx, lctx.seq_id(), start_pos,
+                                                               k_rope, v)) {
                 // Deferred: logical_len already advanced, pages land at flush.
             } else {
-            const float* k_data;
-            const float* v_data;
-            TensorPtr k_cpu, v_cpu;  // keep alive for CPU path
-            if (storage_dev == DeviceType::CUDA) {
-                k_data = static_cast<const float*>(k_rope->data());
-                v_data = static_cast<const float*>(v->data());
-            } else {
-                k_cpu = k_rope;
-                v_cpu = v;
-                if (k_cpu->device() == DeviceType::CUDA) {
-                    k_cpu = std::make_shared<Tensor>(k_cpu->dtype(), k_cpu->shape(), DeviceType::CPU);
-                    k_cpu->copy_from(*k_rope);
+                const float* k_data;
+                const float* v_data;
+                TensorPtr k_cpu, v_cpu;  // keep alive for CPU path
+                if (storage_dev == DeviceType::CUDA) {
+                    k_data = static_cast<const float*>(k_rope->data());
+                    v_data = static_cast<const float*>(v->data());
+                } else {
+                    k_cpu = k_rope;
+                    v_cpu = v;
+                    if (k_cpu->device() == DeviceType::CUDA) {
+                        k_cpu = std::make_shared<Tensor>(k_cpu->dtype(), k_cpu->shape(),
+                                                         DeviceType::CPU);
+                        k_cpu->copy_from(*k_rope);
+                    }
+                    if (v_cpu->device() == DeviceType::CUDA) {
+                        v_cpu = std::make_shared<Tensor>(v_cpu->dtype(), v_cpu->shape(),
+                                                         DeviceType::CPU);
+                        v_cpu->copy_from(*v);
+                    }
+                    k_data = static_cast<const float*>(k_cpu->data());
+                    v_data = static_cast<const float*>(v_cpu->data());
                 }
-                if (v_cpu->device() == DeviceType::CUDA) {
-                    v_cpu = std::make_shared<Tensor>(v_cpu->dtype(), v_cpu->shape(), DeviceType::CPU);
-                    v_cpu->copy_from(*v);
+                if (!kv_memory_->storage().write_kv_seq(layer_idx, lctx.seq_id(), start_pos,
+                                                        seq_len, k_data, v_data)) {
+                    // Paged pages are sized from free VRAM at init; an exhausted pool means
+                    // the requested context no longer fits. Fail loudly instead of leaving
+                    // unwritten KV pages that would corrupt every later token with garbage.
+                    throw std::runtime_error(
+                        "Paged KV write failed at layer " + std::to_string(layer_idx) + ": pos=" +
+                        std::to_string(start_pos) + " seq_len=" + std::to_string(seq_len) +
+                        " (page pool exhausted — reduce --ctx-size or free VRAM)");
                 }
-                k_data = static_cast<const float*>(k_cpu->data());
-                v_data = static_cast<const float*>(v_cpu->data());
-            }
-            if (!kv_memory_->storage().write_kv_seq(layer_idx, lctx.seq_id(), start_pos,
-                                                    seq_len, k_data, v_data)) {
-                // Paged pages are sized from free VRAM at init; an exhausted pool means
-                // the requested context no longer fits. Fail loudly instead of leaving
-                // unwritten KV pages that would corrupt every later token with garbage.
-                throw std::runtime_error(
-                    "Paged KV write failed at layer " + std::to_string(layer_idx) +
-                    ": pos=" + std::to_string(start_pos) + " seq_len=" + std::to_string(seq_len) +
-                    " (page pool exhausted — reduce --ctx-size or free VRAM)");
-            }
             }
         } else {
             // Contiguous mode: write to KVCache directly
@@ -625,9 +627,8 @@ TensorPtr GenericEngine::forward_layer(const TensorPtr& hidden,
                 // stale/unwritten cells and produce garbage logits. Fail loud
                 // instead of silently corrupting the generation.
                 throw std::runtime_error(
-                    "KV cache overflow at layer " + std::to_string(layer_idx) +
-                    ": write_pos=" + std::to_string(start_pos) +
-                    " seq_len=" + std::to_string(seq_len) +
+                    "KV cache overflow at layer " + std::to_string(layer_idx) + ": write_pos=" +
+                    std::to_string(start_pos) + " seq_len=" + std::to_string(seq_len) +
                     " exceeds max_seq_len=" + std::to_string(kv_cache_.max_seq_len()));
             }
 
@@ -657,10 +658,10 @@ TensorPtr GenericEngine::forward_layer(const TensorPtr& hidden,
             throw std::runtime_error("batch decode requires paged KV (gated in forward_batch)");
         // 批式 paged KV 写 + 逐行 attention(图模式读 runner 设备数组,
         // 非图就地 staging; 写失败/页池耗尽在助手内大声抛出)。
-        attn_out = paged_kv_write_and_attend_rows(
-            kv_memory_.get(), kv_memory_->storage(), layer_idx, q_rope, k_rope, v,
-            *lctx.request.batch, lctx.request.batch_graph, seq_len, num_heads, num_kv_heads,
-            head_dim);
+        attn_out = paged_kv_write_and_attend_rows(kv_memory_.get(), kv_memory_->storage(),
+                                                  layer_idx, q_rope, k_rope, v, *lctx.request.batch,
+                                                  lctx.request.batch_graph, seq_len, num_heads,
+                                                  num_kv_heads, head_dim);
 #endif
         if (!attn_out) {
             // forward_batch 的门控(CUDA paged + dtype 白名单)已排除全部已知
@@ -669,8 +670,8 @@ TensorPtr GenericEngine::forward_layer(const TensorPtr& hidden,
         }
     } else {
         PERF_SCOPE("layer/attention");
-        attn_out = attention_executor_.attend(q_rope, cfg, layer_idx, seq_len, dev,
-                                              nullptr, lctx.seq_id());
+        attn_out = attention_executor_.attend(q_rope, cfg, layer_idx, seq_len, dev, nullptr,
+                                              lctx.seq_id());
         // Self-inverse: same transform that went in comes back out. Only needed
         // for V, and only when V was actually rotated.
         if (rot_.enabled() && rotating_) {
@@ -689,13 +690,12 @@ TensorPtr GenericEngine::forward_layer(const TensorPtr& hidden,
         if (gate) {
 #ifdef USE_CUDA
             if (attn_out->device() == DeviceType::CUDA && gate->device() == DeviceType::CUDA) {
-                auto gated = std::make_shared<Tensor>(DataType::FP32, attn_out->shape(),
-                                                      DeviceType::CUDA);
-                cuda::launch_sigmoid_mul(
-                    static_cast<const float*>(gate->data()),
-                    static_cast<const float*>(attn_out->data()),
-                    static_cast<float*>(gated->data()),
-                    static_cast<int>(attn_out->numel()), 0);
+                auto gated =
+                    std::make_shared<Tensor>(DataType::FP32, attn_out->shape(), DeviceType::CUDA);
+                cuda::launch_sigmoid_mul(static_cast<const float*>(gate->data()),
+                                         static_cast<const float*>(attn_out->data()),
+                                         static_cast<float*>(gated->data()),
+                                         static_cast<int>(attn_out->numel()), 0);
                 attn_out = gated;
             } else
 #endif
@@ -722,7 +722,8 @@ TensorPtr GenericEngine::forward_layer(const TensorPtr& hidden,
             lw.wo()->dtype() == DataType::IQ3_S && cfg.has_post_attention_norm &&
             std::getenv("FORGE_USE_FUSED_IQ3S_ATTN_PROJ")) {
             auto post_norm = lw.attn_post_norm();
-            if (!post_norm) post_norm = lw.post_attention_norm();
+            if (!post_norm)
+                post_norm = lw.post_attention_norm();
             if (post_norm) {
                 attn_proj = ops::matmul_transB_fused_attn_proj_postnorm_residual_iq3_s(
                     attn_out, lw.wo(), hidden, post_norm, cfg.rms_norm_eps);
@@ -753,8 +754,7 @@ TensorPtr GenericEngine::forward_layer(const TensorPtr& hidden,
 #ifdef USE_CUDA
             int K_wo = static_cast<int>(lw.wo()->shape()[1]);
             int N_wo = static_cast<int>(lw.wo()->shape()[0]);
-            attn_proj = std::make_shared<Tensor>(DataType::FP32,
-                                                 std::vector<int64_t>{1, N_wo},
+            attn_proj = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, N_wo},
                                                  DeviceType::CUDA);
             cuda::launch_attn_proj_q5_k_cooperative(
                 static_cast<const float*>(attn_out->data()), lw.wo()->data(),
@@ -770,7 +770,8 @@ TensorPtr GenericEngine::forward_layer(const TensorPtr& hidden,
     if (cfg.has_post_attention_norm && !fused_attn_postnorm) {
         PERF_SCOPE("layer/post_attn_norm");
         auto post_attn_norm = lw.attn_post_norm();
-        if (!post_attn_norm) post_attn_norm = lw.post_attention_norm();
+        if (!post_attn_norm)
+            post_attn_norm = lw.post_attention_norm();
         if (post_attn_norm) {
             attn_proj = NormExecutor::apply(attn_proj, post_attn_norm, nullptr, NormType::RMSNorm,
                                             cfg.rms_norm_eps);
@@ -808,8 +809,7 @@ TensorPtr GenericEngine::forward_layer(const TensorPtr& hidden,
         }
     } else {
         // Sequential: norm→attn→residual→norm→ffn→residual
-        auto hidden_after_attn =
-            fused_attn_residual ? attn_proj : ops::add(hidden, attn_proj);
+        auto hidden_after_attn = fused_attn_residual ? attn_proj : ops::add(hidden, attn_proj);
 
         TensorPtr ffn_normed;
         {
@@ -826,8 +826,7 @@ TensorPtr GenericEngine::forward_layer(const TensorPtr& hidden,
 
         // Post-FFN norm (Gemma2). A fused IQ3_XXS down kernel applies the same
         // RMSNorm before its residual add, so skip the separate pass there.
-        if (cfg.has_post_ffn_norm &&
-            !FfnExecutor::residual_fused(cfg, lw, seq_len, dev)) {
+        if (cfg.has_post_ffn_norm && !FfnExecutor::residual_fused(cfg, lw, seq_len, dev)) {
             PERF_SCOPE("layer/post_ffn_norm");
             auto post_ffn_norm = lw.post_ffn_norm();
             if (post_ffn_norm) {

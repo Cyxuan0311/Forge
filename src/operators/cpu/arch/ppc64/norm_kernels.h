@@ -4,7 +4,7 @@
 // rms = 1/sqrt(sum(x^2)/cols + eps).
 
 #ifdef USE_VSX
-#include <altivec.h>
+#    include <altivec.h>
 #endif
 #include <cmath>
 
@@ -13,8 +13,8 @@ namespace cpu {
 
 #ifdef USE_VSX
 
-static inline void rms_norm_row_f32(const float* x_row, const float* w_row, float* o_row,
-                                    int cols, float eps) {
+static inline void rms_norm_row_f32(const float* x_row, const float* w_row, float* o_row, int cols,
+                                    float eps) {
     // Compute sum of squares using VSX
     __vector float sum_sq0 = vec_splats(0.0f);
     __vector float sum_sq1 = vec_splats(0.0f);
@@ -41,7 +41,10 @@ static inline void rms_norm_row_f32(const float* x_row, const float* w_row, floa
     sum_sq0 = sum_sq0 + sum_sq1;
     sum_sq2 = sum_sq2 + sum_sq3;
     sum_sq0 = sum_sq0 + sum_sq2;
-    union { __vector float vf; float f[4]; } u;
+    union {
+        __vector float vf;
+        float f[4];
+    } u;
     u.vf = sum_sq0;
     float sum_sq = u.f[0] + u.f[1] + u.f[2] + u.f[3];
 
@@ -103,7 +106,7 @@ static inline void rms_norm_row_f32(const float* x_row, const float* w_row, floa
     }
 }
 
-#endif // USE_VSX
+#endif  // USE_VSX
 
 }  // namespace cpu
 }  // namespace forge

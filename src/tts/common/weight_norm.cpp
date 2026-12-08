@@ -5,8 +5,7 @@
 namespace forge {
 namespace tts {
 
-std::vector<float> fold_weight_norm(const std::vector<float>& g,
-                                    const std::vector<float>& v) {
+std::vector<float> fold_weight_norm(const std::vector<float>& g, const std::vector<float>& v) {
     std::vector<float> out;
     fold_weight_norm(g, v, out);
     return out;
@@ -15,7 +14,8 @@ std::vector<float> fold_weight_norm(const std::vector<float>& g,
 void fold_weight_norm(const std::vector<float>& g, const std::vector<float>& v,
                       std::vector<float>& out) {
     out.resize(v.size());
-    if (g.empty() || v.empty()) return;
+    if (g.empty() || v.empty())
+        return;
     const size_t oc = g.size();
     const size_t per = v.size() / oc;
     for (size_t o = 0; o < oc; ++o) {
@@ -32,7 +32,8 @@ void fold_weight_norm(const std::vector<float>& g, const std::vector<float>& v,
 std::vector<float> fold_weight_norm_per_input(const std::vector<float>& g,
                                               const std::vector<float>& v, int K) {
     std::vector<float> out(v.size());
-    if (g.empty() || v.empty() || K <= 0) return out;
+    if (g.empty() || v.empty() || K <= 0)
+        return out;
     const size_t C = v.size() / static_cast<size_t>(K);
     for (size_t c = 0; c < C; ++c) {
         double ss = 0.0;

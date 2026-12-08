@@ -1,8 +1,8 @@
+#include <mma.h>
+
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-
-#include <mma.h>
 
 #include "cuda_attn_common.cuh"
 #include "cuda_flash_attn.h"
@@ -36,11 +36,12 @@ namespace cuda {
 
 template <int HEAD_DIM, int BLOCK_SIZE>
 __global__ void flash_attn_kernel(const float* Q, const float* K, const float* V, float* O,
-                                  int q_len, int kv_len, int num_heads,
-                                  const float* mask, bool causal) {
+                                  int q_len, int kv_len, int num_heads, const float* mask,
+                                  bool causal) {
     int h = blockIdx.y;
     int qi = blockIdx.x;
-    if (h >= num_heads || qi >= q_len) return;
+    if (h >= num_heads || qi >= q_len)
+        return;
 
     int q_pos = kv_len - q_len + qi;
     const float* q_row = Q + qi * num_heads * HEAD_DIM + h * HEAD_DIM;
@@ -56,16 +57,20 @@ __global__ void flash_attn_kernel(const float* Q, const float* K, const float* V
     float local_sum = 0.0f;
     float local_acc[HEAD_DIM];
 #pragma unroll
-    for (int d = 0; d < HEAD_DIM; ++d) local_acc[d] = 0.0f;
+    for (int d = 0; d < HEAD_DIM; ++d)
+        local_acc[d] = 0.0f;
 
     for (int j = tid; j < kv_len; j += BLOCK_SIZE) {
         float m = (mask != nullptr) ? mask[qi * kv_len + j] : 0.0f;
-        if (m < -1e20f) continue;
-        if (!mask && causal && j > q_pos) continue;
+        if (m < -1e20f)
+            continue;
+        if (!mask && causal && j > q_pos)
+            continue;
 
         float dot = 0.0f;
         const float* k_row = K + j * num_heads * HEAD_DIM + h * HEAD_DIM;
-        for (int d = 0; d < HEAD_DIM; ++d) dot += q_row[d] * k_row[d];
+        for (int d = 0; d < HEAD_DIM; ++d)
+            dot += q_row[d] * k_row[d];
         dot *= scale;
         dot += m;
 
@@ -86,24 +91,30 @@ __global__ void flash_attn_kernel(const float* Q, const float* K, const float* V
     float w_sum = warp_reduce_sum(local_sum * rescale);
     float w_acc[HEAD_DIM];
 #pragma unroll
-    for (int d = 0; d < HEAD_DIM; ++d) w_acc[d] = local_acc[d] * rescale;
+    for (int d = 0; d < HEAD_DIM; ++d)
+        w_acc[d] = local_acc[d] * rescale;
 #pragma unroll
-    for (int d = 0; d < HEAD_DIM; ++d) w_acc[d] = warp_reduce_sum(w_acc[d]);
+    for (int d = 0; d < HEAD_DIM; ++d)
+        w_acc[d] = warp_reduce_sum(w_acc[d]);
 
     __shared__ float s_warp_max[NUM_WARPS];
     __shared__ float s_warp_sum[NUM_WARPS];
     __shared__ float s_warp_acc[NUM_WARPS * HEAD_DIM];
-    if (lane == 0) { s_warp_max[warp_id] = w_max; s_warp_sum[warp_id] = w_sum; }
-    for (int d = lane; d < HEAD_DIM; d += 32) s_warp_acc[warp_id * HEAD_DIM + d] = w_acc[d];
+    if (lane == 0) {
+        s_warp_max[warp_id] = w_max;
+        s_warp_sum[warp_id] = w_sum;
+    }
+    for (int d = lane; d < HEAD_DIM; d += 32)
+        s_warp_acc[warp_id * HEAD_DIM + d] = w_acc[d];
     __syncthreads();
 
-    cross_warp_merge_and_write<HEAD_DIM, NUM_WARPS>(
-        s_warp_max, s_warp_sum, s_warp_acc, o_row, 0, lane);
+    cross_warp_merge_and_write<HEAD_DIM, NUM_WARPS>(s_warp_max, s_warp_sum, s_warp_acc, o_row, 0,
+                                                    lane);
 }
 
 void launch_flash_attention(const float* Q, const float* K, const float* V, float* O, int q_len,
-                            int kv_len, int num_heads, int head_dim,
-                            const float* mask, bool causal, cudaStream_t stream) {
+                            int kv_len, int num_heads, int head_dim, const float* mask, bool causal,
+                            cudaStream_t stream) {
     // Prefer the query-tiled FP32 kernel wherever it applies (head_dim a
     // multiple of 32 and within the float-staged shared-memory budget). The
     // kernel below runs one block per (query, head) and re-reads all of K/V for
@@ -118,17 +129,37 @@ void launch_flash_attention(const float* Q, const float* K, const float* V, floa
     }
     dim3 grid(q_len, num_heads);
     int threads = 128;
-#define LAUNCH(HD) flash_attn_kernel<HD, 128><<<grid, threads, 0, stream>>>(Q, K, V, O, q_len, kv_len, num_heads, mask, causal)
+#define LAUNCH(HD)             \
+    flash_attn_kernel<HD, 128> \
+        <<<grid, threads, 0, stream>>>(Q, K, V, O, q_len, kv_len, num_heads, mask, causal)
     switch (head_dim) {
-    case 16:  LAUNCH(16);  break;
-    case 32:  LAUNCH(32);  break;
-    case 64:  LAUNCH(64);  break;
-    case 72:  LAUNCH(72);  break;
-    case 96:  LAUNCH(96);  break;
-    case 128: LAUNCH(128); break;
-    case 256: LAUNCH(256); break;
-    case 512: LAUNCH(512); break;
-    default:  fprintf(stderr, "[ERROR] flash_attn: unsupported head_dim=%d\n", head_dim); break;
+    case 16:
+        LAUNCH(16);
+        break;
+    case 32:
+        LAUNCH(32);
+        break;
+    case 64:
+        LAUNCH(64);
+        break;
+    case 72:
+        LAUNCH(72);
+        break;
+    case 96:
+        LAUNCH(96);
+        break;
+    case 128:
+        LAUNCH(128);
+        break;
+    case 256:
+        LAUNCH(256);
+        break;
+    case 512:
+        LAUNCH(512);
+        break;
+    default:
+        fprintf(stderr, "[ERROR] flash_attn: unsupported head_dim=%d\n", head_dim);
+        break;
     }
 #undef LAUNCH
 }
@@ -143,7 +174,8 @@ __global__ void flash_attn_gqa_kernel(const float* Q, const float* K, const floa
                                       const float* mask, bool causal) {
     int h = blockIdx.y;
     int qi = blockIdx.x;
-    if (h >= num_heads || qi >= q_len) return;
+    if (h >= num_heads || qi >= q_len)
+        return;
 
     int q_pos = kv_len - q_len + qi;
     int kv_groups = num_heads / num_kv_heads;
@@ -162,16 +194,20 @@ __global__ void flash_attn_gqa_kernel(const float* Q, const float* K, const floa
     float local_sum = 0.0f;
     float local_acc[HEAD_DIM];
 #pragma unroll
-    for (int d = 0; d < HEAD_DIM; ++d) local_acc[d] = 0.0f;
+    for (int d = 0; d < HEAD_DIM; ++d)
+        local_acc[d] = 0.0f;
 
     for (int j = tid; j < kv_len; j += BLOCK_SIZE) {
         float m_val = (mask != nullptr) ? mask[qi * kv_len + j] : 0.0f;
-        if (m_val < -1e20f) continue;
-        if (!mask && causal && j > q_pos) continue;
+        if (m_val < -1e20f)
+            continue;
+        if (!mask && causal && j > q_pos)
+            continue;
 
         float dot = 0.0f;
         const float* k_row = K + j * num_kv_heads * HEAD_DIM + kv_h * HEAD_DIM;
-        for (int d = 0; d < HEAD_DIM; ++d) dot += q_row[d] * k_row[d];
+        for (int d = 0; d < HEAD_DIM; ++d)
+            dot += q_row[d] * k_row[d];
         dot *= scale;
         dot += m_val;
 
@@ -192,19 +228,25 @@ __global__ void flash_attn_gqa_kernel(const float* Q, const float* K, const floa
     float w_sum = warp_reduce_sum(local_sum * rescale);
     float w_acc[HEAD_DIM];
 #pragma unroll
-    for (int d = 0; d < HEAD_DIM; ++d) w_acc[d] = local_acc[d] * rescale;
+    for (int d = 0; d < HEAD_DIM; ++d)
+        w_acc[d] = local_acc[d] * rescale;
 #pragma unroll
-    for (int d = 0; d < HEAD_DIM; ++d) w_acc[d] = warp_reduce_sum(w_acc[d]);
+    for (int d = 0; d < HEAD_DIM; ++d)
+        w_acc[d] = warp_reduce_sum(w_acc[d]);
 
     __shared__ float s_warp_max[NUM_WARPS];
     __shared__ float s_warp_sum[NUM_WARPS];
     __shared__ float s_warp_acc[NUM_WARPS * HEAD_DIM];
-    if (lane == 0) { s_warp_max[warp_id] = w_max; s_warp_sum[warp_id] = w_sum; }
-    for (int d = lane; d < HEAD_DIM; d += 32) s_warp_acc[warp_id * HEAD_DIM + d] = w_acc[d];
+    if (lane == 0) {
+        s_warp_max[warp_id] = w_max;
+        s_warp_sum[warp_id] = w_sum;
+    }
+    for (int d = lane; d < HEAD_DIM; d += 32)
+        s_warp_acc[warp_id * HEAD_DIM + d] = w_acc[d];
     __syncthreads();
 
-    cross_warp_merge_and_write<HEAD_DIM, NUM_WARPS>(
-        s_warp_max, s_warp_sum, s_warp_acc, o_row, 0, lane);
+    cross_warp_merge_and_write<HEAD_DIM, NUM_WARPS>(s_warp_max, s_warp_sum, s_warp_acc, o_row, 0,
+                                                    lane);
 }
 
 // =========================================================================
@@ -221,12 +263,13 @@ __global__ void flash_attn_gqa_kernel(const float* Q, const float* K, const floa
 
 template <int HEAD_DIM, int BLOCK_SIZE>
 __global__ void flash_attn_gqa_kernel_vectorized(const float* Q, const float* K, const float* V,
-                                                  float* O, int q_len, int kv_len, int num_heads,
-                                                  int num_kv_heads, const float* mask, bool causal,
-                                                  const float* sinks) {
+                                                 float* O, int q_len, int kv_len, int num_heads,
+                                                 int num_kv_heads, const float* mask, bool causal,
+                                                 const float* sinks) {
     int h = blockIdx.y;
     int qi = blockIdx.x;
-    if (h >= num_heads || qi >= q_len) return;
+    if (h >= num_heads || qi >= q_len)
+        return;
 
     int q_pos = kv_len - q_len + qi;
     int kv_groups = num_heads / num_kv_heads;
@@ -244,7 +287,8 @@ __global__ void flash_attn_gqa_kernel_vectorized(const float* Q, const float* K,
 
     // Q tile in shared memory — loaded cooperatively once, reused per KV position.
     __shared__ float s_q[HEAD_DIM];
-    for (int d = tid; d < HEAD_DIM; d += BLOCK_SIZE) s_q[d] = q_row[d];
+    for (int d = tid; d < HEAD_DIM; d += BLOCK_SIZE)
+        s_q[d] = q_row[d];
     __syncthreads();
 
     // Attention-sink init (flint-style): the per-head sink logit enters the
@@ -254,12 +298,15 @@ __global__ void flash_attn_gqa_kernel_vectorized(const float* Q, const float* K,
     float local_sum = sinks ? 1.0f : 0.0f;
     float local_acc[HEAD_DIM];
 #pragma unroll
-    for (int d = 0; d < HEAD_DIM; ++d) local_acc[d] = 0.0f;
+    for (int d = 0; d < HEAD_DIM; ++d)
+        local_acc[d] = 0.0f;
 
     for (int j = tid; j < kv_len; j += BLOCK_SIZE) {
         float m_val = (mask != nullptr) ? mask[qi * kv_len + j] : 0.0f;
-        if (m_val < -1e20f) continue;
-        if (!mask && causal && j > q_pos) continue;
+        if (m_val < -1e20f)
+            continue;
+        if (!mask && causal && j > q_pos)
+            continue;
 
         const float* k_row = K + j * num_kv_heads * HEAD_DIM + kv_h * HEAD_DIM;
         const float* v_row = V + j * num_kv_heads * HEAD_DIM + kv_h * HEAD_DIM;
@@ -295,19 +342,25 @@ __global__ void flash_attn_gqa_kernel_vectorized(const float* Q, const float* K,
     float w_sum = warp_reduce_sum(local_sum * rescale);
     float w_acc[HEAD_DIM];
 #pragma unroll
-    for (int d = 0; d < HEAD_DIM; ++d) w_acc[d] = local_acc[d] * rescale;
+    for (int d = 0; d < HEAD_DIM; ++d)
+        w_acc[d] = local_acc[d] * rescale;
 #pragma unroll
-    for (int d = 0; d < HEAD_DIM; ++d) w_acc[d] = warp_reduce_sum(w_acc[d]);
+    for (int d = 0; d < HEAD_DIM; ++d)
+        w_acc[d] = warp_reduce_sum(w_acc[d]);
 
     __shared__ float s_warp_max[NUM_WARPS];
     __shared__ float s_warp_sum[NUM_WARPS];
     __shared__ float s_warp_acc[NUM_WARPS * HEAD_DIM];
-    if (lane == 0) { s_warp_max[warp_id] = w_max; s_warp_sum[warp_id] = w_sum; }
-    for (int d = lane; d < HEAD_DIM; d += 32) s_warp_acc[warp_id * HEAD_DIM + d] = w_acc[d];
+    if (lane == 0) {
+        s_warp_max[warp_id] = w_max;
+        s_warp_sum[warp_id] = w_sum;
+    }
+    for (int d = lane; d < HEAD_DIM; d += 32)
+        s_warp_acc[warp_id * HEAD_DIM + d] = w_acc[d];
     __syncthreads();
 
-    cross_warp_merge_and_write<HEAD_DIM, NUM_WARPS>(
-        s_warp_max, s_warp_sum, s_warp_acc, o_row, 0, lane);
+    cross_warp_merge_and_write<HEAD_DIM, NUM_WARPS>(s_warp_max, s_warp_sum, s_warp_acc, o_row, 0,
+                                                    lane);
 }
 
 void launch_flash_attention_gqa(const float* Q, const float* K, const float* V, float* O, int q_len,
@@ -315,38 +368,78 @@ void launch_flash_attention_gqa(const float* Q, const float* K, const float* V, 
                                 const float* mask, bool causal, cudaStream_t stream) {
     dim3 grid(q_len, num_heads);
     int threads = 128;
-#define LAUNCH(HD) flash_attn_gqa_kernel<HD, 128><<<grid, threads, 0, stream>>>(Q, K, V, O, q_len, kv_len, num_heads, num_kv_heads, mask, causal)
+#define LAUNCH(HD)                                                \
+    flash_attn_gqa_kernel<HD, 128><<<grid, threads, 0, stream>>>( \
+        Q, K, V, O, q_len, kv_len, num_heads, num_kv_heads, mask, causal)
     switch (head_dim) {
-    case 16:  LAUNCH(16);  break;
-    case 32:  LAUNCH(32);  break;
-    case 64:  LAUNCH(64);  break;
-    case 72:  LAUNCH(72);  break;
-    case 96:  LAUNCH(96);  break;
-    case 128: LAUNCH(128); break;
-    case 256: LAUNCH(256); break;
-    case 512: LAUNCH(512); break;
-    default:  fprintf(stderr, "[ERROR] flash_attn_gqa: unsupported head_dim=%d\n", head_dim); break;
+    case 16:
+        LAUNCH(16);
+        break;
+    case 32:
+        LAUNCH(32);
+        break;
+    case 64:
+        LAUNCH(64);
+        break;
+    case 72:
+        LAUNCH(72);
+        break;
+    case 96:
+        LAUNCH(96);
+        break;
+    case 128:
+        LAUNCH(128);
+        break;
+    case 256:
+        LAUNCH(256);
+        break;
+    case 512:
+        LAUNCH(512);
+        break;
+    default:
+        fprintf(stderr, "[ERROR] flash_attn_gqa: unsupported head_dim=%d\n", head_dim);
+        break;
     }
 #undef LAUNCH
 }
 
 void launch_flash_attention_gqa_vectorized(const float* Q, const float* K, const float* V, float* O,
-                                            int q_len, int kv_len, int num_heads, int num_kv_heads,
-                                            int head_dim, const float* mask, bool causal,
-                                            cudaStream_t stream, const float* sinks) {
+                                           int q_len, int kv_len, int num_heads, int num_kv_heads,
+                                           int head_dim, const float* mask, bool causal,
+                                           cudaStream_t stream, const float* sinks) {
     dim3 grid(q_len, num_heads);
     int threads = 128;
-#define LAUNCH(HD) flash_attn_gqa_kernel_vectorized<HD, 128><<<grid, threads, 0, stream>>>(Q, K, V, O, q_len, kv_len, num_heads, num_kv_heads, mask, causal, sinks)
+#define LAUNCH(HD)                                                           \
+    flash_attn_gqa_kernel_vectorized<HD, 128><<<grid, threads, 0, stream>>>( \
+        Q, K, V, O, q_len, kv_len, num_heads, num_kv_heads, mask, causal, sinks)
     switch (head_dim) {
-    case 16:  LAUNCH(16);  break;
-    case 32:  LAUNCH(32);  break;
-    case 64:  LAUNCH(64);  break;
-    case 72:  LAUNCH(72);  break;
-    case 96:  LAUNCH(96);  break;
-    case 128: LAUNCH(128); break;
-    case 256: LAUNCH(256); break;
-    case 512: LAUNCH(512); break;
-    default:  fprintf(stderr, "[ERROR] flash_attn_gqa_vectorized: unsupported head_dim=%d\n", head_dim); break;
+    case 16:
+        LAUNCH(16);
+        break;
+    case 32:
+        LAUNCH(32);
+        break;
+    case 64:
+        LAUNCH(64);
+        break;
+    case 72:
+        LAUNCH(72);
+        break;
+    case 96:
+        LAUNCH(96);
+        break;
+    case 128:
+        LAUNCH(128);
+        break;
+    case 256:
+        LAUNCH(256);
+        break;
+    case 512:
+        LAUNCH(512);
+        break;
+    default:
+        fprintf(stderr, "[ERROR] flash_attn_gqa_vectorized: unsupported head_dim=%d\n", head_dim);
+        break;
     }
 #undef LAUNCH
 }
@@ -378,9 +471,11 @@ __global__ void flash_attn_gqa_decode_kernel(const float* __restrict__ Q,
     // CUDA Graph capture: when dev_kvlen is set the true length is loaded from
     // the device-side dynamic param buffer so replay tracks KV growth without
     // re-issuing kernel params (the baked kv_len would be stale).
-    if (dev_kvlen) kv_len = static_cast<int>(*dev_kvlen);
+    if (dev_kvlen)
+        kv_len = static_cast<int>(*dev_kvlen);
     int h = blockIdx.x;
-    if (h >= num_heads) return;
+    if (h >= num_heads)
+        return;
 
     int kv_groups = num_heads / num_kv_heads;
     int kv_h = h / kv_groups;
@@ -390,7 +485,8 @@ __global__ void flash_attn_gqa_decode_kernel(const float* __restrict__ Q,
     int block_size = blockDim.x;
 
     __shared__ float s_q[HEAD_DIM];
-    for (int d = tid; d < HEAD_DIM; d += block_size) s_q[d] = Q[h * HEAD_DIM + d];
+    for (int d = tid; d < HEAD_DIM; d += block_size)
+        s_q[d] = Q[h * HEAD_DIM + d];
     __syncthreads();
 
     const float scale = 1.0f / sqrtf(static_cast<float>(HEAD_DIM));
@@ -402,10 +498,12 @@ __global__ void flash_attn_gqa_decode_kernel(const float* __restrict__ Q,
     float local_sum = sinks ? 1.0f : 0.0f;
     float local_acc[HEAD_DIM];
 #pragma unroll
-    for (int d = 0; d < HEAD_DIM; ++d) local_acc[d] = 0.0f;
+    for (int d = 0; d < HEAD_DIM; ++d)
+        local_acc[d] = 0.0f;
 
     for (int j = tid; j < kv_len; j += block_size) {
-        if (mask_row != nullptr && mask_row[j] < -1e20f) continue;
+        if (mask_row != nullptr && mask_row[j] < -1e20f)
+            continue;
 
         const float* k_row = K + (size_t)j * num_kv_heads * HEAD_DIM + kv_h * HEAD_DIM;
         const float* v_row = V + (size_t)j * num_kv_heads * HEAD_DIM + kv_h * HEAD_DIM;
@@ -418,7 +516,8 @@ __global__ void flash_attn_gqa_decode_kernel(const float* __restrict__ Q,
             dot += kv.x * qv.x + kv.y * qv.y + kv.z * qv.z + kv.w * qv.w;
         }
         dot *= scale;
-        if (mask_row != nullptr) dot += mask_row[j];
+        if (mask_row != nullptr)
+            dot += mask_row[j];
 
         float new_max = fmaxf(local_max, dot);
         float correction = expf(local_max - new_max);
@@ -441,19 +540,24 @@ __global__ void flash_attn_gqa_decode_kernel(const float* __restrict__ Q,
     float w_sum = warp_reduce_sum(local_sum * rescale);
     float w_acc[HEAD_DIM];
 #pragma unroll
-    for (int d = 0; d < HEAD_DIM; ++d) w_acc[d] = local_acc[d] * rescale;
+    for (int d = 0; d < HEAD_DIM; ++d)
+        w_acc[d] = local_acc[d] * rescale;
 #pragma unroll
-    for (int d = 0; d < HEAD_DIM; ++d) w_acc[d] = warp_reduce_sum(w_acc[d]);
+    for (int d = 0; d < HEAD_DIM; ++d)
+        w_acc[d] = warp_reduce_sum(w_acc[d]);
 
     __shared__ float s_warp_max[NUM_WARPS];
     __shared__ float s_warp_sum[NUM_WARPS];
     __shared__ float s_warp_acc[NUM_WARPS * HEAD_DIM];
-    if (lane == 0) { s_warp_max[warp_id] = w_max; s_warp_sum[warp_id] = w_sum; }
-    for (int d = lane; d < HEAD_DIM; d += 32) s_warp_acc[warp_id * HEAD_DIM + d] = w_acc[d];
+    if (lane == 0) {
+        s_warp_max[warp_id] = w_max;
+        s_warp_sum[warp_id] = w_sum;
+    }
+    for (int d = lane; d < HEAD_DIM; d += 32)
+        s_warp_acc[warp_id * HEAD_DIM + d] = w_acc[d];
     __syncthreads();
 
-    cross_warp_merge_and_write<HEAD_DIM, NUM_WARPS>(
-        s_warp_max, s_warp_sum, s_warp_acc, O, h, lane);
+    cross_warp_merge_and_write<HEAD_DIM, NUM_WARPS>(s_warp_max, s_warp_sum, s_warp_acc, O, h, lane);
 }
 
 // =========================================================================
@@ -465,16 +569,14 @@ __global__ void flash_attn_gqa_decode_kernel(const float* __restrict__ Q,
 
 template <int HEAD_DIM, int NUM_WARPS>
 __global__ void flash_attn_gqa_decode_large_online_kernel(
-    const float* __restrict__ Q,
-    const float* __restrict__ K,
-    const float* __restrict__ V,
-    float* __restrict__ O,
-    int kv_len, int num_heads, int num_kv_heads,
-    const float* __restrict__ mask_row,
-    const int64_t* __restrict__ dev_kvlen = nullptr) {
-    if (dev_kvlen) kv_len = static_cast<int>(*dev_kvlen);
+    const float* __restrict__ Q, const float* __restrict__ K, const float* __restrict__ V,
+    float* __restrict__ O, int kv_len, int num_heads, int num_kv_heads,
+    const float* __restrict__ mask_row, const int64_t* __restrict__ dev_kvlen = nullptr) {
+    if (dev_kvlen)
+        kv_len = static_cast<int>(*dev_kvlen);
     int h = blockIdx.x;
-    if (h >= num_heads) return;
+    if (h >= num_heads)
+        return;
 
     int kv_groups = num_heads / num_kv_heads;
     int kv_h = h / kv_groups;
@@ -484,7 +586,8 @@ __global__ void flash_attn_gqa_decode_large_online_kernel(
     int block_size = blockDim.x;
 
     __shared__ float s_q[HEAD_DIM];
-    for (int d = tid; d < HEAD_DIM; d += block_size) s_q[d] = Q[h * HEAD_DIM + d];
+    for (int d = tid; d < HEAD_DIM; d += block_size)
+        s_q[d] = Q[h * HEAD_DIM + d];
     __syncthreads();
 
     const float scale = 1.0f / sqrtf(static_cast<float>(HEAD_DIM));
@@ -493,19 +596,23 @@ __global__ void flash_attn_gqa_decode_large_online_kernel(
     float local_sum = 0.0f;
     float local_acc[HEAD_DIM];
 #pragma unroll
-    for (int d = 0; d < HEAD_DIM; ++d) local_acc[d] = 0.0f;
+    for (int d = 0; d < HEAD_DIM; ++d)
+        local_acc[d] = 0.0f;
 
     for (int j = tid; j < kv_len; j += block_size) {
-        if (mask_row != nullptr && mask_row[j] < -1e20f) continue;
+        if (mask_row != nullptr && mask_row[j] < -1e20f)
+            continue;
 
         const float* k_row = K + (size_t)j * num_kv_heads * HEAD_DIM + kv_h * HEAD_DIM;
         const float* v_row = V + (size_t)j * num_kv_heads * HEAD_DIM + kv_h * HEAD_DIM;
 
         float dot = 0.0f;
 #pragma unroll
-        for (int d = 0; d < HEAD_DIM; ++d) dot += s_q[d] * k_row[d];
+        for (int d = 0; d < HEAD_DIM; ++d)
+            dot += s_q[d] * k_row[d];
         dot *= scale;
-        if (mask_row != nullptr) dot += mask_row[j];
+        if (mask_row != nullptr)
+            dot += mask_row[j];
 
         float new_max = fmaxf(local_max, dot);
         float correction = expf(local_max - new_max);
@@ -523,19 +630,24 @@ __global__ void flash_attn_gqa_decode_large_online_kernel(
     float w_sum = warp_reduce_sum(local_sum * rescale);
     float w_acc[HEAD_DIM];
 #pragma unroll
-    for (int d = 0; d < HEAD_DIM; ++d) w_acc[d] = local_acc[d] * rescale;
+    for (int d = 0; d < HEAD_DIM; ++d)
+        w_acc[d] = local_acc[d] * rescale;
 #pragma unroll
-    for (int d = 0; d < HEAD_DIM; ++d) w_acc[d] = warp_reduce_sum(w_acc[d]);
+    for (int d = 0; d < HEAD_DIM; ++d)
+        w_acc[d] = warp_reduce_sum(w_acc[d]);
 
     __shared__ float s_warp_max[NUM_WARPS];
     __shared__ float s_warp_sum[NUM_WARPS];
     __shared__ float s_warp_acc[NUM_WARPS * HEAD_DIM];
-    if (lane == 0) { s_warp_max[warp_id] = w_max; s_warp_sum[warp_id] = w_sum; }
-    for (int d = lane; d < HEAD_DIM; d += 32) s_warp_acc[warp_id * HEAD_DIM + d] = w_acc[d];
+    if (lane == 0) {
+        s_warp_max[warp_id] = w_max;
+        s_warp_sum[warp_id] = w_sum;
+    }
+    for (int d = lane; d < HEAD_DIM; d += 32)
+        s_warp_acc[warp_id * HEAD_DIM + d] = w_acc[d];
     __syncthreads();
 
-    cross_warp_merge_and_write<HEAD_DIM, NUM_WARPS>(
-        s_warp_max, s_warp_sum, s_warp_acc, O, h, lane);
+    cross_warp_merge_and_write<HEAD_DIM, NUM_WARPS>(s_warp_max, s_warp_sum, s_warp_acc, O, h, lane);
 }
 
 // =========================================================================
@@ -548,26 +660,44 @@ void launch_flash_attention_gqa_decode(const float* Q, const float* K, const flo
                                        const float* sinks) {
     int blocks = num_heads;
 
-#define LAUNCH_SMALL(HD, NW)              \
-    flash_attn_gqa_decode_kernel<HD, NW>  \
+#define LAUNCH_SMALL(HD, NW)             \
+    flash_attn_gqa_decode_kernel<HD, NW> \
         <<<blocks, 128, 0, stream>>>(Q, K, V, O, kv_len, num_heads, num_kv_heads, mask_row, sinks)
 
-#define LAUNCH_LARGE(HD, NW)                                              \
-    if (sinks) fprintf(stderr,                                            \
-        "[ERROR] attention sinks unsupported for head_dim=%d "            \
-        "(FP32 decode with sinks covers <= 128)\n", HD);                  \
-    flash_attn_gqa_decode_large_online_kernel<HD, NW>                     \
-        <<<blocks, (NW)*32, 0, stream>>>(Q, K, V, O, kv_len, num_heads, num_kv_heads, mask_row)
+#define LAUNCH_LARGE(HD, NW)                                           \
+    if (sinks)                                                         \
+        fprintf(stderr,                                                \
+                "[ERROR] attention sinks unsupported for head_dim=%d " \
+                "(FP32 decode with sinks covers <= 128)\n",            \
+                HD);                                                   \
+    flash_attn_gqa_decode_large_online_kernel<HD, NW>                  \
+        <<<blocks, (NW) * 32, 0, stream>>>(Q, K, V, O, kv_len, num_heads, num_kv_heads, mask_row)
 
     switch (head_dim) {
-    case 16:  LAUNCH_SMALL(16, 4);   break;
-    case 32:  LAUNCH_SMALL(32, 4);   break;
-    case 64:  LAUNCH_SMALL(64, 4);   break;
-    case 96:  LAUNCH_SMALL(96, 4);   break;
-    case 128: LAUNCH_SMALL(128, 4);  break;
-    case 256: LAUNCH_LARGE(256, 4);  break;
-    case 512: LAUNCH_LARGE(512, 4);  break;
-    default:  fprintf(stderr, "[ERROR] flash_attn_gqa_decode: unsupported head_dim=%d\n", head_dim); break;
+    case 16:
+        LAUNCH_SMALL(16, 4);
+        break;
+    case 32:
+        LAUNCH_SMALL(32, 4);
+        break;
+    case 64:
+        LAUNCH_SMALL(64, 4);
+        break;
+    case 96:
+        LAUNCH_SMALL(96, 4);
+        break;
+    case 128:
+        LAUNCH_SMALL(128, 4);
+        break;
+    case 256:
+        LAUNCH_LARGE(256, 4);
+        break;
+    case 512:
+        LAUNCH_LARGE(512, 4);
+        break;
+    default:
+        fprintf(stderr, "[ERROR] flash_attn_gqa_decode: unsupported head_dim=%d\n", head_dim);
+        break;
     }
 #undef LAUNCH_SMALL
 #undef LAUNCH_LARGE
@@ -582,23 +712,39 @@ void launch_flash_attention_gqa_decode(const float* Q, const float* K, const flo
                                        const int64_t* dev_kvlen) {
     int blocks = num_heads;
 
-#define LAUNCH_SMALL_DYN(HD, NW)          \
-    flash_attn_gqa_decode_kernel<HD, NW>  \
-        <<<blocks, 128, 0, stream>>>(Q, K, V, O, kv_len, num_heads, num_kv_heads, mask_row, nullptr, dev_kvlen)
+#define LAUNCH_SMALL_DYN(HD, NW)                                      \
+    flash_attn_gqa_decode_kernel<HD, NW><<<blocks, 128, 0, stream>>>( \
+        Q, K, V, O, kv_len, num_heads, num_kv_heads, mask_row, nullptr, dev_kvlen)
 
-#define LAUNCH_LARGE_DYN(HD, NW)                       \
-    flash_attn_gqa_decode_large_online_kernel<HD, NW>  \
-        <<<blocks, (NW)*32, 0, stream>>>(Q, K, V, O, kv_len, num_heads, num_kv_heads, mask_row, dev_kvlen)
+#define LAUNCH_LARGE_DYN(HD, NW)                                                         \
+    flash_attn_gqa_decode_large_online_kernel<HD, NW><<<blocks, (NW) * 32, 0, stream>>>( \
+        Q, K, V, O, kv_len, num_heads, num_kv_heads, mask_row, dev_kvlen)
 
     switch (head_dim) {
-    case 16:  LAUNCH_SMALL_DYN(16, 4);   break;
-    case 32:  LAUNCH_SMALL_DYN(32, 4);   break;
-    case 64:  LAUNCH_SMALL_DYN(64, 4);   break;
-    case 96:  LAUNCH_SMALL_DYN(96, 4);   break;
-    case 128: LAUNCH_SMALL_DYN(128, 4);  break;
-    case 256: LAUNCH_LARGE_DYN(256, 4);  break;
-    case 512: LAUNCH_LARGE_DYN(512, 4);  break;
-    default:  fprintf(stderr, "[ERROR] flash_attn_gqa_decode(dyn): unsupported head_dim=%d\n", head_dim); break;
+    case 16:
+        LAUNCH_SMALL_DYN(16, 4);
+        break;
+    case 32:
+        LAUNCH_SMALL_DYN(32, 4);
+        break;
+    case 64:
+        LAUNCH_SMALL_DYN(64, 4);
+        break;
+    case 96:
+        LAUNCH_SMALL_DYN(96, 4);
+        break;
+    case 128:
+        LAUNCH_SMALL_DYN(128, 4);
+        break;
+    case 256:
+        LAUNCH_LARGE_DYN(256, 4);
+        break;
+    case 512:
+        LAUNCH_LARGE_DYN(512, 4);
+        break;
+    default:
+        fprintf(stderr, "[ERROR] flash_attn_gqa_decode(dyn): unsupported head_dim=%d\n", head_dim);
+        break;
     }
 #undef LAUNCH_SMALL_DYN
 #undef LAUNCH_LARGE_DYN
@@ -615,26 +761,45 @@ void launch_flash_attention_gqa_decode(const float* Q, const float* K, const flo
                                        const int64_t* dev_kvlen, const float* sinks) {
     int blocks = num_heads;
 
-#define LAUNCH_SMALL_DYN_SINKS(HD, NW)    \
-    flash_attn_gqa_decode_kernel<HD, NW>  \
-        <<<blocks, 128, 0, stream>>>(Q, K, V, O, kv_len, num_heads, num_kv_heads, mask_row, sinks, dev_kvlen)
+#define LAUNCH_SMALL_DYN_SINKS(HD, NW)                                \
+    flash_attn_gqa_decode_kernel<HD, NW><<<blocks, 128, 0, stream>>>( \
+        Q, K, V, O, kv_len, num_heads, num_kv_heads, mask_row, sinks, dev_kvlen)
 
-#define LAUNCH_LARGE_DYN_SINKS(HD, NW)                                    \
-    if (sinks) fprintf(stderr,                                            \
-        "[ERROR] attention sinks unsupported for head_dim=%d "            \
-        "(FP32 decode with sinks covers <= 128)\n", HD);                  \
-    flash_attn_gqa_decode_large_online_kernel<HD, NW>                     \
-        <<<blocks, (NW)*32, 0, stream>>>(Q, K, V, O, kv_len, num_heads, num_kv_heads, mask_row, dev_kvlen)
+#define LAUNCH_LARGE_DYN_SINKS(HD, NW)                                                   \
+    if (sinks)                                                                           \
+        fprintf(stderr,                                                                  \
+                "[ERROR] attention sinks unsupported for head_dim=%d "                   \
+                "(FP32 decode with sinks covers <= 128)\n",                              \
+                HD);                                                                     \
+    flash_attn_gqa_decode_large_online_kernel<HD, NW><<<blocks, (NW) * 32, 0, stream>>>( \
+        Q, K, V, O, kv_len, num_heads, num_kv_heads, mask_row, dev_kvlen)
 
     switch (head_dim) {
-    case 16:  LAUNCH_SMALL_DYN_SINKS(16, 4);   break;
-    case 32:  LAUNCH_SMALL_DYN_SINKS(32, 4);   break;
-    case 64:  LAUNCH_SMALL_DYN_SINKS(64, 4);   break;
-    case 96:  LAUNCH_SMALL_DYN_SINKS(96, 4);   break;
-    case 128: LAUNCH_SMALL_DYN_SINKS(128, 4);  break;
-    case 256: LAUNCH_LARGE_DYN_SINKS(256, 4);  break;
-    case 512: LAUNCH_LARGE_DYN_SINKS(512, 4);  break;
-    default:  fprintf(stderr, "[ERROR] flash_attn_gqa_decode(dyn+sinks): unsupported head_dim=%d\n", head_dim); break;
+    case 16:
+        LAUNCH_SMALL_DYN_SINKS(16, 4);
+        break;
+    case 32:
+        LAUNCH_SMALL_DYN_SINKS(32, 4);
+        break;
+    case 64:
+        LAUNCH_SMALL_DYN_SINKS(64, 4);
+        break;
+    case 96:
+        LAUNCH_SMALL_DYN_SINKS(96, 4);
+        break;
+    case 128:
+        LAUNCH_SMALL_DYN_SINKS(128, 4);
+        break;
+    case 256:
+        LAUNCH_LARGE_DYN_SINKS(256, 4);
+        break;
+    case 512:
+        LAUNCH_LARGE_DYN_SINKS(512, 4);
+        break;
+    default:
+        fprintf(stderr, "[ERROR] flash_attn_gqa_decode(dyn+sinks): unsupported head_dim=%d\n",
+                head_dim);
+        break;
     }
 #undef LAUNCH_SMALL_DYN_SINKS
 #undef LAUNCH_LARGE_DYN_SINKS
@@ -659,11 +824,12 @@ template <int HEAD_DIM, int NUM_WARPS>
 __global__ void flash_attn_gqa_decode_kernel_fp16(const __half* __restrict__ Q,
                                                   const __half* __restrict__ K,
                                                   const __half* __restrict__ V,
-                                                  __half* __restrict__ O, int kv_len,
-                                                  int num_heads, int num_kv_heads,
+                                                  __half* __restrict__ O, int kv_len, int num_heads,
+                                                  int num_kv_heads,
                                                   const __half* __restrict__ mask_row) {
     int h = blockIdx.x;
-    if (h >= num_heads) return;
+    if (h >= num_heads)
+        return;
 
     int kv_groups = num_heads / num_kv_heads;
     int kv_h = h / kv_groups;
@@ -686,13 +852,15 @@ __global__ void flash_attn_gqa_decode_kernel_fp16(const __half* __restrict__ Q,
     float local_sum = 0.0f;
     float local_acc[HEAD_DIM];
 #pragma unroll
-    for (int d = 0; d < HEAD_DIM; ++d) local_acc[d] = 0.0f;
+    for (int d = 0; d < HEAD_DIM; ++d)
+        local_acc[d] = 0.0f;
 
     for (int j = tid; j < kv_len; j += block_size) {
         float m_val = 0.0f;
         if (mask_row != nullptr) {
             m_val = __half2float(mask_row[j]);
-            if (m_val < -1e20f) continue;
+            if (m_val < -1e20f)
+                continue;
         }
 
         const __half* k_row = K + (size_t)j * num_kv_heads * HEAD_DIM + kv_h * HEAD_DIM;
@@ -721,14 +889,22 @@ __global__ void flash_attn_gqa_decode_kernel_fp16(const __half* __restrict__ Q,
         for (int vi = 0; vi < VEC_COUNT; ++vi) {
             float4 v8 = *reinterpret_cast<const float4*>(v_row + vi * 8);
             const __half* vh = reinterpret_cast<const __half*>(&v8);
-            local_acc[vi * 8 + 0] = local_acc[vi * 8 + 0] * correction + weight * __half2float(vh[0]);
-            local_acc[vi * 8 + 1] = local_acc[vi * 8 + 1] * correction + weight * __half2float(vh[1]);
-            local_acc[vi * 8 + 2] = local_acc[vi * 8 + 2] * correction + weight * __half2float(vh[2]);
-            local_acc[vi * 8 + 3] = local_acc[vi * 8 + 3] * correction + weight * __half2float(vh[3]);
-            local_acc[vi * 8 + 4] = local_acc[vi * 8 + 4] * correction + weight * __half2float(vh[4]);
-            local_acc[vi * 8 + 5] = local_acc[vi * 8 + 5] * correction + weight * __half2float(vh[5]);
-            local_acc[vi * 8 + 6] = local_acc[vi * 8 + 6] * correction + weight * __half2float(vh[6]);
-            local_acc[vi * 8 + 7] = local_acc[vi * 8 + 7] * correction + weight * __half2float(vh[7]);
+            local_acc[vi * 8 + 0] =
+                local_acc[vi * 8 + 0] * correction + weight * __half2float(vh[0]);
+            local_acc[vi * 8 + 1] =
+                local_acc[vi * 8 + 1] * correction + weight * __half2float(vh[1]);
+            local_acc[vi * 8 + 2] =
+                local_acc[vi * 8 + 2] * correction + weight * __half2float(vh[2]);
+            local_acc[vi * 8 + 3] =
+                local_acc[vi * 8 + 3] * correction + weight * __half2float(vh[3]);
+            local_acc[vi * 8 + 4] =
+                local_acc[vi * 8 + 4] * correction + weight * __half2float(vh[4]);
+            local_acc[vi * 8 + 5] =
+                local_acc[vi * 8 + 5] * correction + weight * __half2float(vh[5]);
+            local_acc[vi * 8 + 6] =
+                local_acc[vi * 8 + 6] * correction + weight * __half2float(vh[6]);
+            local_acc[vi * 8 + 7] =
+                local_acc[vi * 8 + 7] * correction + weight * __half2float(vh[7]);
         }
         local_max = new_max;
     }
@@ -738,19 +914,24 @@ __global__ void flash_attn_gqa_decode_kernel_fp16(const __half* __restrict__ Q,
     float w_sum = warp_reduce_sum(local_sum * rescale);
     float w_acc[HEAD_DIM];
 #pragma unroll
-    for (int d = 0; d < HEAD_DIM; ++d) w_acc[d] = local_acc[d] * rescale;
+    for (int d = 0; d < HEAD_DIM; ++d)
+        w_acc[d] = local_acc[d] * rescale;
 #pragma unroll
-    for (int d = 0; d < HEAD_DIM; ++d) w_acc[d] = warp_reduce_sum(w_acc[d]);
+    for (int d = 0; d < HEAD_DIM; ++d)
+        w_acc[d] = warp_reduce_sum(w_acc[d]);
 
     __shared__ float s_warp_max[NUM_WARPS];
     __shared__ float s_warp_sum[NUM_WARPS];
     __shared__ float s_warp_acc[NUM_WARPS * HEAD_DIM];
-    if (lane == 0) { s_warp_max[warp_id] = w_max; s_warp_sum[warp_id] = w_sum; }
-    for (int d = lane; d < HEAD_DIM; d += 32) s_warp_acc[warp_id * HEAD_DIM + d] = w_acc[d];
+    if (lane == 0) {
+        s_warp_max[warp_id] = w_max;
+        s_warp_sum[warp_id] = w_sum;
+    }
+    for (int d = lane; d < HEAD_DIM; d += 32)
+        s_warp_acc[warp_id * HEAD_DIM + d] = w_acc[d];
     __syncthreads();
 
-    cross_warp_merge_and_write<HEAD_DIM, NUM_WARPS>(
-        s_warp_max, s_warp_sum, s_warp_acc, O, h, lane);
+    cross_warp_merge_and_write<HEAD_DIM, NUM_WARPS>(s_warp_max, s_warp_sum, s_warp_acc, O, h, lane);
 }
 
 // =========================================================================
@@ -776,7 +957,8 @@ __global__ void flash_attn_gqa_decode_kernel_bf16q(const __nv_bfloat16* __restri
                                                    int num_heads, int num_kv_heads,
                                                    const float* __restrict__ mask_row) {
     int h = blockIdx.x;
-    if (h >= num_heads) return;
+    if (h >= num_heads)
+        return;
 
     int kv_groups = num_heads / num_kv_heads;
     int kv_h = h / kv_groups;
@@ -799,13 +981,15 @@ __global__ void flash_attn_gqa_decode_kernel_bf16q(const __nv_bfloat16* __restri
     float local_sum = 0.0f;
     float local_acc[HEAD_DIM];
 #pragma unroll
-    for (int d = 0; d < HEAD_DIM; ++d) local_acc[d] = 0.0f;
+    for (int d = 0; d < HEAD_DIM; ++d)
+        local_acc[d] = 0.0f;
 
     for (int j = tid; j < kv_len; j += block_size) {
         float m_val = 0.0f;
         if (mask_row != nullptr) {
             m_val = mask_row[j];
-            if (m_val < -1e20f) continue;
+            if (m_val < -1e20f)
+                continue;
         }
 
         const float* k_row = K + (size_t)j * num_kv_heads * HEAD_DIM + kv_h * HEAD_DIM;
@@ -842,19 +1026,24 @@ __global__ void flash_attn_gqa_decode_kernel_bf16q(const __nv_bfloat16* __restri
     float w_sum = warp_reduce_sum(local_sum * rescale);
     float w_acc[HEAD_DIM];
 #pragma unroll
-    for (int d = 0; d < HEAD_DIM; ++d) w_acc[d] = local_acc[d] * rescale;
+    for (int d = 0; d < HEAD_DIM; ++d)
+        w_acc[d] = local_acc[d] * rescale;
 #pragma unroll
-    for (int d = 0; d < HEAD_DIM; ++d) w_acc[d] = warp_reduce_sum(w_acc[d]);
+    for (int d = 0; d < HEAD_DIM; ++d)
+        w_acc[d] = warp_reduce_sum(w_acc[d]);
 
     __shared__ float s_warp_max[NUM_WARPS];
     __shared__ float s_warp_sum[NUM_WARPS];
     __shared__ float s_warp_acc[NUM_WARPS * HEAD_DIM];
-    if (lane == 0) { s_warp_max[warp_id] = w_max; s_warp_sum[warp_id] = w_sum; }
-    for (int d = lane; d < HEAD_DIM; d += 32) s_warp_acc[warp_id * HEAD_DIM + d] = w_acc[d];
+    if (lane == 0) {
+        s_warp_max[warp_id] = w_max;
+        s_warp_sum[warp_id] = w_sum;
+    }
+    for (int d = lane; d < HEAD_DIM; d += 32)
+        s_warp_acc[warp_id * HEAD_DIM + d] = w_acc[d];
     __syncthreads();
 
-    cross_warp_merge_and_write<HEAD_DIM, NUM_WARPS>(
-        s_warp_max, s_warp_sum, s_warp_acc, O, h, lane);
+    cross_warp_merge_and_write<HEAD_DIM, NUM_WARPS>(s_warp_max, s_warp_sum, s_warp_acc, O, h, lane);
 }
 
 // =========================================================================
@@ -887,7 +1076,8 @@ __global__ void flash_attn_gqa_decode_kernel_fp16_h2(const __half* __restrict__ 
                                                      int num_heads, int num_kv_heads,
                                                      const __half* __restrict__ mask_row) {
     int h = blockIdx.x;
-    if (h >= num_heads) return;
+    if (h >= num_heads)
+        return;
 
     int kv_groups = num_heads / num_kv_heads;
     int kv_h = h / kv_groups;
@@ -908,13 +1098,15 @@ __global__ void flash_attn_gqa_decode_kernel_fp16_h2(const __half* __restrict__ 
     float local_sum = 0.0f;
     float local_acc[HEAD_DIM];
 #pragma unroll
-    for (int d = 0; d < HEAD_DIM; ++d) local_acc[d] = 0.0f;
+    for (int d = 0; d < HEAD_DIM; ++d)
+        local_acc[d] = 0.0f;
 
     for (int j = tid; j < kv_len; j += block_size) {
         float m_val = 0.0f;
         if (mask_row != nullptr) {
             m_val = __half2float(mask_row[j]);
-            if (m_val < -1e20f) continue;
+            if (m_val < -1e20f)
+                continue;
         }
 
         const __half* k_row = K + (size_t)j * num_kv_heads * HEAD_DIM + kv_h * HEAD_DIM;
@@ -940,8 +1132,8 @@ __global__ void flash_attn_gqa_decode_kernel_fp16_h2(const __half* __restrict__ 
             float2 k67 = __half22float2(k2[3]);
             const float* qf = s_q + vi * 8;
             // Same term order as the baseline: t0+t1+...+t7, then += dot.
-            dot += k01.x * qf[0] + k01.y * qf[1] + k23.x * qf[2] + k23.y * qf[3] +
-                   k45.x * qf[4] + k45.y * qf[5] + k67.x * qf[6] + k67.y * qf[7];
+            dot += k01.x * qf[0] + k01.y * qf[1] + k23.x * qf[2] + k23.y * qf[3] + k45.x * qf[4] +
+                   k45.y * qf[5] + k67.x * qf[6] + k67.y * qf[7];
         }
         dot *= scale;
         dot += m_val;
@@ -975,19 +1167,24 @@ __global__ void flash_attn_gqa_decode_kernel_fp16_h2(const __half* __restrict__ 
     float w_sum = warp_reduce_sum(local_sum * rescale);
     float w_acc[HEAD_DIM];
 #pragma unroll
-    for (int d = 0; d < HEAD_DIM; ++d) w_acc[d] = local_acc[d] * rescale;
+    for (int d = 0; d < HEAD_DIM; ++d)
+        w_acc[d] = local_acc[d] * rescale;
 #pragma unroll
-    for (int d = 0; d < HEAD_DIM; ++d) w_acc[d] = warp_reduce_sum(w_acc[d]);
+    for (int d = 0; d < HEAD_DIM; ++d)
+        w_acc[d] = warp_reduce_sum(w_acc[d]);
 
     __shared__ float s_warp_max[NUM_WARPS];
     __shared__ float s_warp_sum[NUM_WARPS];
     __shared__ float s_warp_acc[NUM_WARPS * HEAD_DIM];
-    if (lane == 0) { s_warp_max[warp_id] = w_max; s_warp_sum[warp_id] = w_sum; }
-    for (int d = lane; d < HEAD_DIM; d += 32) s_warp_acc[warp_id * HEAD_DIM + d] = w_acc[d];
+    if (lane == 0) {
+        s_warp_max[warp_id] = w_max;
+        s_warp_sum[warp_id] = w_sum;
+    }
+    for (int d = lane; d < HEAD_DIM; d += 32)
+        s_warp_acc[warp_id * HEAD_DIM + d] = w_acc[d];
     __syncthreads();
 
-    cross_warp_merge_and_write<HEAD_DIM, NUM_WARPS>(
-        s_warp_max, s_warp_sum, s_warp_acc, O, h, lane);
+    cross_warp_merge_and_write<HEAD_DIM, NUM_WARPS>(s_warp_max, s_warp_sum, s_warp_acc, O, h, lane);
 }
 
 // =========================================================================
@@ -1007,7 +1204,8 @@ __global__ void flash_attn_gqa_kernel_vectorized_fp16(const __half* Q, const __h
                                                       const __half* mask, bool causal) {
     int h = blockIdx.y;
     int qi = blockIdx.x;
-    if (h >= num_heads || qi >= q_len) return;
+    if (h >= num_heads || qi >= q_len)
+        return;
 
     int q_pos = kv_len - q_len + qi;
     int kv_groups = num_heads / num_kv_heads;
@@ -1025,19 +1223,23 @@ __global__ void flash_attn_gqa_kernel_vectorized_fp16(const __half* Q, const __h
 
     // Q tile in shared memory — loaded cooperatively once, reused per KV position.
     __shared__ float s_q[HEAD_DIM];
-    for (int d = tid; d < HEAD_DIM; d += BLOCK_SIZE) s_q[d] = __half2float(q_row[d]);
+    for (int d = tid; d < HEAD_DIM; d += BLOCK_SIZE)
+        s_q[d] = __half2float(q_row[d]);
     __syncthreads();
 
     float local_max = -1e30f;
     float local_sum = 0.0f;
     float local_acc[HEAD_DIM];
 #pragma unroll
-    for (int d = 0; d < HEAD_DIM; ++d) local_acc[d] = 0.0f;
+    for (int d = 0; d < HEAD_DIM; ++d)
+        local_acc[d] = 0.0f;
 
     for (int j = tid; j < kv_len; j += BLOCK_SIZE) {
         float m_val = (mask != nullptr) ? __half2float(mask[(size_t)qi * kv_len + j]) : 0.0f;
-        if (m_val < -1e20f) continue;
-        if (mask == nullptr && causal && j > q_pos) continue;
+        if (m_val < -1e20f)
+            continue;
+        if (mask == nullptr && causal && j > q_pos)
+            continue;
 
         const __half* k_row = K + (size_t)j * num_kv_heads * HEAD_DIM + kv_h * HEAD_DIM;
         const __half* v_row = V + (size_t)j * num_kv_heads * HEAD_DIM + kv_h * HEAD_DIM;
@@ -1065,14 +1267,22 @@ __global__ void flash_attn_gqa_kernel_vectorized_fp16(const __half* Q, const __h
         for (int vi = 0; vi < VEC_COUNT; ++vi) {
             float4 v8 = *reinterpret_cast<const float4*>(v_row + vi * 8);
             const __half* vh = reinterpret_cast<const __half*>(&v8);
-            local_acc[vi * 8 + 0] = local_acc[vi * 8 + 0] * correction + weight * __half2float(vh[0]);
-            local_acc[vi * 8 + 1] = local_acc[vi * 8 + 1] * correction + weight * __half2float(vh[1]);
-            local_acc[vi * 8 + 2] = local_acc[vi * 8 + 2] * correction + weight * __half2float(vh[2]);
-            local_acc[vi * 8 + 3] = local_acc[vi * 8 + 3] * correction + weight * __half2float(vh[3]);
-            local_acc[vi * 8 + 4] = local_acc[vi * 8 + 4] * correction + weight * __half2float(vh[4]);
-            local_acc[vi * 8 + 5] = local_acc[vi * 8 + 5] * correction + weight * __half2float(vh[5]);
-            local_acc[vi * 8 + 6] = local_acc[vi * 8 + 6] * correction + weight * __half2float(vh[6]);
-            local_acc[vi * 8 + 7] = local_acc[vi * 8 + 7] * correction + weight * __half2float(vh[7]);
+            local_acc[vi * 8 + 0] =
+                local_acc[vi * 8 + 0] * correction + weight * __half2float(vh[0]);
+            local_acc[vi * 8 + 1] =
+                local_acc[vi * 8 + 1] * correction + weight * __half2float(vh[1]);
+            local_acc[vi * 8 + 2] =
+                local_acc[vi * 8 + 2] * correction + weight * __half2float(vh[2]);
+            local_acc[vi * 8 + 3] =
+                local_acc[vi * 8 + 3] * correction + weight * __half2float(vh[3]);
+            local_acc[vi * 8 + 4] =
+                local_acc[vi * 8 + 4] * correction + weight * __half2float(vh[4]);
+            local_acc[vi * 8 + 5] =
+                local_acc[vi * 8 + 5] * correction + weight * __half2float(vh[5]);
+            local_acc[vi * 8 + 6] =
+                local_acc[vi * 8 + 6] * correction + weight * __half2float(vh[6]);
+            local_acc[vi * 8 + 7] =
+                local_acc[vi * 8 + 7] * correction + weight * __half2float(vh[7]);
         }
         local_max = new_max;
     }
@@ -1082,21 +1292,27 @@ __global__ void flash_attn_gqa_kernel_vectorized_fp16(const __half* Q, const __h
     float w_sum = warp_reduce_sum(local_sum * rescale);
     float w_acc[HEAD_DIM];
 #pragma unroll
-    for (int d = 0; d < HEAD_DIM; ++d) w_acc[d] = local_acc[d] * rescale;
+    for (int d = 0; d < HEAD_DIM; ++d)
+        w_acc[d] = local_acc[d] * rescale;
 #pragma unroll
-    for (int d = 0; d < HEAD_DIM; ++d) w_acc[d] = warp_reduce_sum(w_acc[d]);
+    for (int d = 0; d < HEAD_DIM; ++d)
+        w_acc[d] = warp_reduce_sum(w_acc[d]);
 
     __shared__ float s_warp_max[NUM_WARPS];
     __shared__ float s_warp_sum[NUM_WARPS];
     __shared__ float s_warp_acc[NUM_WARPS * HEAD_DIM];
-    if (lane == 0) { s_warp_max[warp_id] = w_max; s_warp_sum[warp_id] = w_sum; }
-    for (int d = lane; d < HEAD_DIM; d += 32) s_warp_acc[warp_id * HEAD_DIM + d] = w_acc[d];
+    if (lane == 0) {
+        s_warp_max[warp_id] = w_max;
+        s_warp_sum[warp_id] = w_sum;
+    }
+    for (int d = lane; d < HEAD_DIM; d += 32)
+        s_warp_acc[warp_id * HEAD_DIM + d] = w_acc[d];
     __syncthreads();
 
     // o_row points at this (qi,h) row: merge helper writes O[0*HD+d] relative
     // to the row pointer (same convention as the FP32 vectorized kernel).
-    cross_warp_merge_and_write<HEAD_DIM, NUM_WARPS>(
-        s_warp_max, s_warp_sum, s_warp_acc, o_row, 0, lane);
+    cross_warp_merge_and_write<HEAD_DIM, NUM_WARPS>(s_warp_max, s_warp_sum, s_warp_acc, o_row, 0,
+                                                    lane);
 }
 
 // =========================================================================
@@ -1113,13 +1329,14 @@ __global__ void flash_attn_gqa_kernel_vectorized_fp16(const __half* Q, const __h
 template <int HEAD_DIM, int BLOCK_SIZE>
 __global__ void flash_attn_gqa_kernel_vectorized_bf16(const __nv_bfloat16* Q,
                                                       const __nv_bfloat16* K,
-                                                      const __nv_bfloat16* V,
-                                                      __nv_bfloat16* O, int q_len, int kv_len,
-                                                      int num_heads, int num_kv_heads,
-                                                      const __nv_bfloat16* mask, bool causal) {
+                                                      const __nv_bfloat16* V, __nv_bfloat16* O,
+                                                      int q_len, int kv_len, int num_heads,
+                                                      int num_kv_heads, const __nv_bfloat16* mask,
+                                                      bool causal) {
     int h = blockIdx.y;
     int qi = blockIdx.x;
-    if (h >= num_heads || qi >= q_len) return;
+    if (h >= num_heads || qi >= q_len)
+        return;
 
     int q_pos = kv_len - q_len + qi;
     int kv_groups = num_heads / num_kv_heads;
@@ -1137,19 +1354,23 @@ __global__ void flash_attn_gqa_kernel_vectorized_bf16(const __nv_bfloat16* Q,
 
     // Q tile in shared memory -- loaded cooperatively once, reused per KV position.
     __shared__ float s_q[HEAD_DIM];
-    for (int d = tid; d < HEAD_DIM; d += BLOCK_SIZE) s_q[d] = __bfloat162float(q_row[d]);
+    for (int d = tid; d < HEAD_DIM; d += BLOCK_SIZE)
+        s_q[d] = __bfloat162float(q_row[d]);
     __syncthreads();
 
     float local_max = -1e30f;
     float local_sum = 0.0f;
     float local_acc[HEAD_DIM];
 #pragma unroll
-    for (int d = 0; d < HEAD_DIM; ++d) local_acc[d] = 0.0f;
+    for (int d = 0; d < HEAD_DIM; ++d)
+        local_acc[d] = 0.0f;
 
     for (int j = tid; j < kv_len; j += BLOCK_SIZE) {
         float m_val = (mask != nullptr) ? __bfloat162float(mask[(size_t)qi * kv_len + j]) : 0.0f;
-        if (m_val < -1e20f) continue;
-        if (mask == nullptr && causal && j > q_pos) continue;
+        if (m_val < -1e20f)
+            continue;
+        if (mask == nullptr && causal && j > q_pos)
+            continue;
 
         const __nv_bfloat16* k_row = K + (size_t)j * num_kv_heads * HEAD_DIM + kv_h * HEAD_DIM;
         const __nv_bfloat16* v_row = V + (size_t)j * num_kv_heads * HEAD_DIM + kv_h * HEAD_DIM;
@@ -1202,21 +1423,27 @@ __global__ void flash_attn_gqa_kernel_vectorized_bf16(const __nv_bfloat16* Q,
     float w_sum = warp_reduce_sum(local_sum * rescale);
     float w_acc[HEAD_DIM];
 #pragma unroll
-    for (int d = 0; d < HEAD_DIM; ++d) w_acc[d] = local_acc[d] * rescale;
+    for (int d = 0; d < HEAD_DIM; ++d)
+        w_acc[d] = local_acc[d] * rescale;
 #pragma unroll
-    for (int d = 0; d < HEAD_DIM; ++d) w_acc[d] = warp_reduce_sum(w_acc[d]);
+    for (int d = 0; d < HEAD_DIM; ++d)
+        w_acc[d] = warp_reduce_sum(w_acc[d]);
 
     __shared__ float s_warp_max[NUM_WARPS];
     __shared__ float s_warp_sum[NUM_WARPS];
     __shared__ float s_warp_acc[NUM_WARPS * HEAD_DIM];
-    if (lane == 0) { s_warp_max[warp_id] = w_max; s_warp_sum[warp_id] = w_sum; }
-    for (int d = lane; d < HEAD_DIM; d += 32) s_warp_acc[warp_id * HEAD_DIM + d] = w_acc[d];
+    if (lane == 0) {
+        s_warp_max[warp_id] = w_max;
+        s_warp_sum[warp_id] = w_sum;
+    }
+    for (int d = lane; d < HEAD_DIM; d += 32)
+        s_warp_acc[warp_id * HEAD_DIM + d] = w_acc[d];
     __syncthreads();
 
     // o_row points at this (qi,h) row: merge helper writes O[0*HD+d] relative
     // to the row pointer (same convention as the FP16 vectorized kernel).
-    cross_warp_merge_and_write<HEAD_DIM, NUM_WARPS>(
-        s_warp_max, s_warp_sum, s_warp_acc, o_row, 0, lane);
+    cross_warp_merge_and_write<HEAD_DIM, NUM_WARPS>(s_warp_max, s_warp_sum, s_warp_acc, o_row, 0,
+                                                    lane);
 }
 
 // =========================================================================
@@ -1317,7 +1544,7 @@ __device__ __forceinline__ void mma_prefill_body(const __half* __restrict__ Q,
     constexpr int TPR_Q = NUM_WARPS * 32 / BR;      // threads per Q row (staging/store)
     constexpr int TPR_K = NUM_WARPS * 32 / BC;      // threads per K/V row (staging)
     constexpr int HD_CHUNKS = HEAD_DIM / 16;
-    constexpr int SOFT_I = BC / 2;                  // score cols per softmax lane
+    constexpr int SOFT_I = BC / 2;  // score cols per softmax lane
     static_assert(HEAD_DIM % 16 == 0, "mma candidate requires HEAD_DIM % 16 == 0");
     static_assert(BR % (NUM_WARPS * 16) == 0, "each warp must own whole 16-row fragments");
     static_assert(BC % 16 == 0 && BC >= 16, "BC must be a multiple of 16");
@@ -1325,7 +1552,8 @@ __device__ __forceinline__ void mma_prefill_body(const __half* __restrict__ Q,
                   "staging assumes at least one thread per tile row");
 
     const int h = blockIdx.y;
-    if (h >= num_heads) return;
+    if (h >= num_heads)
+        return;
     const int q0 = blockIdx.x * BR;
     const int kv_groups = num_heads / num_kv_heads;
     const int kv_h = h / kv_groups;
@@ -1348,11 +1576,13 @@ __device__ __forceinline__ void mma_prefill_body(const __half* __restrict__ Q,
         const int r = tid / TPR_Q;
         const int dc = (tid % TPR_Q) * (HEAD_DIM / TPR_Q);
         const __half* src = nullptr;
-        if (q0 + r < q_len) src = Q + (size_t)(q0 + r) * num_heads * HEAD_DIM + h * HEAD_DIM;
+        if (q0 + r < q_len)
+            src = Q + (size_t)(q0 + r) * num_heads * HEAD_DIM + h * HEAD_DIM;
         for (int i = 0; i < HEAD_DIM / TPR_Q; ++i)
             sm.q[r * HEAD_DIM + dc + i] = src ? src[dc + i] : __float2half(0.0f);
     }
-    for (int i = tid; i < BR * HEAD_DIM; i += blockDim.x) sm.o[i] = 0.0f;
+    for (int i = tid; i < BR * HEAD_DIM; i += blockDim.x)
+        sm.o[i] = 0.0f;
     if (tid < BR) {
         sm.rmax[tid] = -1e30f;
         sm.rsum[tid] = 0.0f;
@@ -1365,9 +1595,8 @@ __device__ __forceinline__ void mma_prefill_body(const __half* __restrict__ Q,
     for (int m = 0; m < M_FRAGS; ++m)
 #pragma unroll
         for (int c = 0; c < HD_CHUNKS; ++c)
-            wmma::load_matrix_sync(q_frag[m][c],
-                                   sm.q + (warp * M_FRAGS * 16 + m * 16) * HEAD_DIM + c * 16,
-                                   HEAD_DIM);
+            wmma::load_matrix_sync(
+                q_frag[m][c], sm.q + (warp * M_FRAGS * 16 + m * 16) * HEAD_DIM + c * 16, HEAD_DIM);
 
     const int num_tiles = (kv_len + BC - 1) / BC;
     for (int t = 0; t < num_tiles; ++t) {
@@ -1396,7 +1625,8 @@ __device__ __forceinline__ void mma_prefill_body(const __half* __restrict__ Q,
         for (int m = 0; m < M_FRAGS; ++m) {
             wmma::fragment<wmma::accumulator, 16, 16, 16, float> s_frag[BC / 16];
 #pragma unroll
-            for (int t2 = 0; t2 < BC / 16; ++t2) wmma::fill_fragment(s_frag[t2], 0.0f);
+            for (int t2 = 0; t2 < BC / 16; ++t2)
+                wmma::fill_fragment(s_frag[t2], 0.0f);
 #pragma unroll
             for (int t2 = 0; t2 < BC / 16; ++t2) {
 #pragma unroll
@@ -1433,7 +1663,8 @@ __device__ __forceinline__ void mma_prefill_body(const __half* __restrict__ Q,
                     const int col = half * SOFT_I + i;
                     const int j = j0 + col;
                     bool valid = j < kv_len;
-                    if (causal && j > q_pos) valid = false;
+                    if (causal && j > q_pos)
+                        valid = false;
                     // Keep the running max in the SAME domain as `sc` used for
                     // p=exp(sc-new_max) below. The original code tracked the
                     // UNSCALED QK^T max, so p ~= exp(-M) where M ~ sqrt(HD):
@@ -1444,7 +1675,8 @@ __device__ __forceinline__ void mma_prefill_body(const __half* __restrict__ Q,
                     // hd=64 production path stays BITWISE unchanged (roadmap
                     // principle 1); widening is env-gated anyway.
                     const float mx = (HEAD_DIM > 64) ? s_row[col] * scale : s_row[col];
-                    if (valid) part_max = fmaxf(part_max, mx);
+                    if (valid)
+                        part_max = fmaxf(part_max, mx);
                 }
                 const float tile_max_pair =
                     fmaxf(part_max, __shfl_xor_sync(0xFFFFFFFF, part_max, 1));
@@ -1458,7 +1690,8 @@ __device__ __forceinline__ void mma_prefill_body(const __half* __restrict__ Q,
                     const int col = half * SOFT_I + i;
                     const int j = j0 + col;
                     bool valid = j < kv_len;
-                    if (causal && j > q_pos) valid = false;
+                    if (causal && j > q_pos)
+                        valid = false;
                     float p = 0.0f;
                     if (valid) {
                         const float sc = s_row[col] * scale;
@@ -1536,9 +1769,9 @@ __device__ __forceinline__ void mma_prefill_body(const __half* __restrict__ Q,
 template <int HEAD_DIM, int BR, int BC, int NUM_WARPS>
 __global__ void flash_attn_gqa_kernel_mma_fp16(const __half* __restrict__ Q,
                                                const __half* __restrict__ K,
-                                               const __half* __restrict__ V,
-                                               __half* __restrict__ O, int q_len, int kv_len,
-                                               int num_heads, int num_kv_heads, bool causal) {
+                                               const __half* __restrict__ V, __half* __restrict__ O,
+                                               int q_len, int kv_len, int num_heads,
+                                               int num_kv_heads, bool causal) {
     static_assert(mma_smem_bytes<HEAD_DIM, BR, BC, NUM_WARPS>() <= 48 * 1024,
                   "static-smem wrapper requires <= 48KB (use the dyn wrapper)");
     __shared__ __align__(16) __half s_q[BR * HEAD_DIM];
@@ -1550,8 +1783,8 @@ __global__ void flash_attn_gqa_kernel_mma_fp16(const __half* __restrict__ Q,
     __shared__ __align__(16) float s_osc[NUM_WARPS * 256];
     __shared__ float s_rmax[BR];
     __shared__ float s_rsum[BR];
-    const MmaSmem<HEAD_DIM, BR, BC, NUM_WARPS> sm = {s_q, s_k, s_v, s_p,
-                                                     s_s, s_o, s_osc, s_rmax, s_rsum};
+    const MmaSmem<HEAD_DIM, BR, BC, NUM_WARPS> sm = {s_q, s_k,   s_v,    s_p,   s_s,
+                                                     s_o, s_osc, s_rmax, s_rsum};
     mma_prefill_body<HEAD_DIM, BR, BC, NUM_WARPS>(Q, K, V, O, q_len, kv_len, num_heads,
                                                   num_kv_heads, causal, sm);
 }
@@ -1601,8 +1834,9 @@ bool launch_mma_prefill_cfg_impl(const __half* Q, const __half* K, const __half*
         }
     }();
     if (!smem_attr_ok) {
-        fprintf(stderr, "[WARN] mma prefill hd=%d cfg(%d,%d,%d): dynamic smem unavailable, "
-                        "falling back to vectorized\n",
+        fprintf(stderr,
+                "[WARN] mma prefill hd=%d cfg(%d,%d,%d): dynamic smem unavailable, "
+                "falling back to vectorized\n",
                 HEAD_DIM, BR, BC, NUM_WARPS);
         return false;
     }
@@ -1644,11 +1878,10 @@ static bool mma_prefill_hd_supported(int head_dim) {
 
 // Compile-time HEAD_DIM dispatch for the round-4 winner config (64,16,4).
 // Template args cannot be runtime values, hence the explicit switch.
-#define FORGE_MMA_WINNER_HD(HD_)                                                              \
-    case HD_:                                                                                \
-        return launch_mma_prefill_cfg_impl<HD_, 64, 16, 4>(Q, K, V, O, q_len, kv_len,        \
-                                                            num_heads, num_kv_heads, causal,  \
-                                                            stream)
+#define FORGE_MMA_WINNER_HD(HD_)                                                                 \
+    case HD_:                                                                                    \
+        return launch_mma_prefill_cfg_impl<HD_, 64, 16, 4>(Q, K, V, O, q_len, kv_len, num_heads, \
+                                                           num_kv_heads, causal, stream)
 
 static bool launch_mma_prefill_winner(const __half* Q, const __half* K, const __half* V, __half* O,
                                       int q_len, int kv_len, int num_heads, int num_kv_heads,
@@ -1668,14 +1901,14 @@ static bool launch_mma_prefill_winner(const __half* Q, const __half* K, const __
 // entry launch_flash_attention_gqa_prefill_fp16 with the round-4 winning
 // config; this entry remains for the round-3/4 measurement history.
 // head_dim 64/96/128 (HEAD_DIM % 16 == 0); arbitrary masks unsupported.
-void launch_flash_attention_gqa_prefill_mma_fp16(const __half* Q, const __half* K,
-                                                 const __half* V, __half* O, int q_len,
-                                                 int kv_len, int num_heads, int num_kv_heads,
-                                                 int head_dim, bool causal, cudaStream_t stream) {
-#define FORGE_MMA_R3_HD(HD_)                                                                  \
-    case HD_:                                                                                \
-        launch_mma_prefill_cfg_impl<HD_, 32, 32, 2>(Q, K, V, O, q_len, kv_len, num_heads,     \
-                                                    num_kv_heads, causal, stream);            \
+void launch_flash_attention_gqa_prefill_mma_fp16(const __half* Q, const __half* K, const __half* V,
+                                                 __half* O, int q_len, int kv_len, int num_heads,
+                                                 int num_kv_heads, int head_dim, bool causal,
+                                                 cudaStream_t stream) {
+#define FORGE_MMA_R3_HD(HD_)                                                              \
+    case HD_:                                                                             \
+        launch_mma_prefill_cfg_impl<HD_, 32, 32, 2>(Q, K, V, O, q_len, kv_len, num_heads, \
+                                                    num_kv_heads, causal, stream);        \
         return
     switch (head_dim) {
         FORGE_MMA_R3_HD(64);
@@ -1697,9 +1930,8 @@ void launch_flash_attention_gqa_prefill_mma_fp16(const __half* Q, const __half* 
 // entry launch_flash_attention_gqa_prefill_fp16 since round 5.
 void launch_flash_attention_gqa_prefill_mma_cfg(const __half* Q, const __half* K, const __half* V,
                                                 __half* O, int q_len, int kv_len, int num_heads,
-                                                int num_kv_heads, int head_dim, bool causal,
-                                                int br, int bc, int warps,
-                                                cudaStream_t stream) {
+                                                int num_kv_heads, int head_dim, bool causal, int br,
+                                                int bc, int warps, cudaStream_t stream) {
     if (!mma_prefill_hd_supported(head_dim)) {
         fprintf(stderr,
                 "[ERROR] flash_attn_gqa_prefill_mma_cfg: supports head_dim 64/96/128 only "
@@ -1717,28 +1949,34 @@ void launch_flash_attention_gqa_prefill_mma_cfg(const __half* Q, const __half* K
                 bc);
         return;
     }
-#define FORGE_MMA_CFG(HD_, BR_, BC_, NW_)                                                 \
-    if (br == BR_ && bc == BC_ && warps == NW_) {                                        \
-        launch_mma_prefill_cfg_impl<HD_, BR_, BC_, NW_>(Q, K, V, O, q_len, kv_len,        \
-                                                        num_heads, num_kv_heads, causal,  \
-                                                        stream);                          \
-        return;                                                                          \
+#define FORGE_MMA_CFG(HD_, BR_, BC_, NW_)                                                     \
+    if (br == BR_ && bc == BC_ && warps == NW_) {                                             \
+        launch_mma_prefill_cfg_impl<HD_, BR_, BC_, NW_>(Q, K, V, O, q_len, kv_len, num_heads, \
+                                                        num_kv_heads, causal, stream);        \
+        return;                                                                               \
     }
-#define FORGE_MMA_CFG_SET(HD_)                                                            \
-    FORGE_MMA_CFG(HD_, 32, 16, 2)                                                        \
-    FORGE_MMA_CFG(HD_, 32, 32, 2)                                                        \
-    FORGE_MMA_CFG(HD_, 32, 64, 2)                                                        \
-    FORGE_MMA_CFG(HD_, 64, 16, 2)                                                        \
-    FORGE_MMA_CFG(HD_, 64, 32, 2)                                                        \
-    FORGE_MMA_CFG(HD_, 64, 64, 2)                                                        \
-    FORGE_MMA_CFG(HD_, 64, 16, 4)                                                        \
-    FORGE_MMA_CFG(HD_, 64, 32, 4)                                                        \
+#define FORGE_MMA_CFG_SET(HD_)    \
+    FORGE_MMA_CFG(HD_, 32, 16, 2) \
+    FORGE_MMA_CFG(HD_, 32, 32, 2) \
+    FORGE_MMA_CFG(HD_, 32, 64, 2) \
+    FORGE_MMA_CFG(HD_, 64, 16, 2) \
+    FORGE_MMA_CFG(HD_, 64, 32, 2) \
+    FORGE_MMA_CFG(HD_, 64, 64, 2) \
+    FORGE_MMA_CFG(HD_, 64, 16, 4) \
+    FORGE_MMA_CFG(HD_, 64, 32, 4) \
     FORGE_MMA_CFG(HD_, 64, 64, 4)
     switch (head_dim) {
-    case 64:  FORGE_MMA_CFG_SET(64);  break;
-    case 96:  FORGE_MMA_CFG_SET(96);  break;
-    case 128: FORGE_MMA_CFG_SET(128); break;
-    default:  break;
+    case 64:
+        FORGE_MMA_CFG_SET(64);
+        break;
+    case 96:
+        FORGE_MMA_CFG_SET(96);
+        break;
+    case 128:
+        FORGE_MMA_CFG_SET(128);
+        break;
+    default:
+        break;
     }
 #undef FORGE_MMA_CFG_SET
 #undef FORGE_MMA_CFG
@@ -1755,22 +1993,37 @@ void launch_flash_attention_gqa_prefill_mma_cfg(const __half* Q, const __half* K
 // as the fallback for every shape/mask combination outside that scope.
 void launch_flash_attention_gqa_prefill_fp16_vectorized(const __half* Q, const __half* K,
                                                         const __half* V, __half* O, int q_len,
-                                                        int kv_len, int num_heads,
-                                                        int num_kv_heads, int head_dim,
-                                                        const __half* mask, bool causal,
-                                                        cudaStream_t stream) {
+                                                        int kv_len, int num_heads, int num_kv_heads,
+                                                        int head_dim, const __half* mask,
+                                                        bool causal, cudaStream_t stream) {
     dim3 grid(q_len, num_heads);
     int threads = 128;
-#define LAUNCH_FP16_PREFILL(HD) flash_attn_gqa_kernel_vectorized_fp16<HD, 128> \
-    <<<grid, threads, 0, stream>>>(Q, K, V, O, q_len, kv_len, num_heads, num_kv_heads, mask, causal)
+#define LAUNCH_FP16_PREFILL(HD)                                                   \
+    flash_attn_gqa_kernel_vectorized_fp16<HD, 128><<<grid, threads, 0, stream>>>( \
+        Q, K, V, O, q_len, kv_len, num_heads, num_kv_heads, mask, causal)
     switch (head_dim) {
-    case 16:  LAUNCH_FP16_PREFILL(16);  break;
-    case 32:  LAUNCH_FP16_PREFILL(32);  break;
-    case 64:  LAUNCH_FP16_PREFILL(64);  break;
-    case 96:  LAUNCH_FP16_PREFILL(96);  break;
-    case 128: LAUNCH_FP16_PREFILL(128); break;
+    case 16:
+        LAUNCH_FP16_PREFILL(16);
+        break;
+    case 32:
+        LAUNCH_FP16_PREFILL(32);
+        break;
+    case 64:
+        LAUNCH_FP16_PREFILL(64);
+        break;
+    case 96:
+        LAUNCH_FP16_PREFILL(96);
+        break;
+    case 128:
+        LAUNCH_FP16_PREFILL(128);
+        break;
     // 6-A-7 scope: larger dims rejected host-side, never silently reinterpreted.
-    default:  fprintf(stderr, "[ERROR] flash_attn_gqa_prefill_fp16: unsupported head_dim=%d (6-A-7: 16/32/64/96/128 only)\n", head_dim); break;
+    default:
+        fprintf(stderr,
+                "[ERROR] flash_attn_gqa_prefill_fp16: unsupported head_dim=%d (6-A-7: "
+                "16/32/64/96/128 only)\n",
+                head_dim);
+        break;
     }
 #undef LAUNCH_FP16_PREFILL
 }
@@ -1786,16 +2039,32 @@ void launch_flash_attention_gqa_prefill_bf16(const __nv_bfloat16* Q, const __nv_
                                              cudaStream_t stream) {
     dim3 grid(q_len, num_heads);
     int threads = 128;
-#define LAUNCH_BF16_PREFILL(HD) flash_attn_gqa_kernel_vectorized_bf16<HD, 128> \
-    <<<grid, threads, 0, stream>>>(Q, K, V, O, q_len, kv_len, num_heads, num_kv_heads, mask, causal)
+#define LAUNCH_BF16_PREFILL(HD)                                                   \
+    flash_attn_gqa_kernel_vectorized_bf16<HD, 128><<<grid, threads, 0, stream>>>( \
+        Q, K, V, O, q_len, kv_len, num_heads, num_kv_heads, mask, causal)
     switch (head_dim) {
-    case 16:  LAUNCH_BF16_PREFILL(16);  break;
-    case 32:  LAUNCH_BF16_PREFILL(32);  break;
-    case 64:  LAUNCH_BF16_PREFILL(64);  break;
-    case 96:  LAUNCH_BF16_PREFILL(96);  break;
-    case 128: LAUNCH_BF16_PREFILL(128); break;
+    case 16:
+        LAUNCH_BF16_PREFILL(16);
+        break;
+    case 32:
+        LAUNCH_BF16_PREFILL(32);
+        break;
+    case 64:
+        LAUNCH_BF16_PREFILL(64);
+        break;
+    case 96:
+        LAUNCH_BF16_PREFILL(96);
+        break;
+    case 128:
+        LAUNCH_BF16_PREFILL(128);
+        break;
     // 6-B-7 scope: larger dims rejected host-side, never silently reinterpreted.
-    default:  fprintf(stderr, "[ERROR] flash_attn_gqa_prefill_bf16: unsupported head_dim=%d (6-B-7: 16/32/64/96/128 only)\n", head_dim); break;
+    default:
+        fprintf(stderr,
+                "[ERROR] flash_attn_gqa_prefill_bf16: unsupported head_dim=%d (6-B-7: "
+                "16/32/64/96/128 only)\n",
+                head_dim);
+        break;
     }
 #undef LAUNCH_BF16_PREFILL
 }
@@ -1816,40 +2085,53 @@ void launch_flash_attention_gqa_prefill_fp16(const __half* Q, const __half* K, c
                                              __half* O, int q_len, int kv_len, int num_heads,
                                              int num_kv_heads, int head_dim, const __half* mask,
                                              bool causal, cudaStream_t stream) {
-    const bool hd_ok = mma_prefill_hd_supported(head_dim) &&
-                       (head_dim == 64 || mma_prefill_hd_widening_enabled());
+    const bool hd_ok =
+        mma_prefill_hd_supported(head_dim) && (head_dim == 64 || mma_prefill_hd_widening_enabled());
     if (hd_ok && causal && mask == nullptr) {
-        if (launch_mma_prefill_winner(Q, K, V, O, q_len, kv_len, num_heads, num_kv_heads,
-                                      head_dim, causal, stream))
+        if (launch_mma_prefill_winner(Q, K, V, O, q_len, kv_len, num_heads, num_kv_heads, head_dim,
+                                      causal, stream))
             return;
         // dynamic-smem opt-in refused -> vectorized fallback below (never leave
         // O unwritten, which would surface as a sticky error on a later kernel)
     }
-    launch_flash_attention_gqa_prefill_fp16_vectorized(Q, K, V, O, q_len, kv_len, num_heads,
-                                                       num_kv_heads, head_dim, mask, causal,
-                                                       stream);
+    launch_flash_attention_gqa_prefill_fp16_vectorized(
+        Q, K, V, O, q_len, kv_len, num_heads, num_kv_heads, head_dim, mask, causal, stream);
 }
 
 void launch_flash_attention_gqa_decode_fp16(const __half* Q, const __half* K, const __half* V,
-                                            __half* O, int kv_len, int num_heads,
-                                            int num_kv_heads, int head_dim,
-                                            const __half* mask_row_or_null,
+                                            __half* O, int kv_len, int num_heads, int num_kv_heads,
+                                            int head_dim, const __half* mask_row_or_null,
                                             cudaStream_t stream) {
     int blocks = num_heads;
 
-#define LAUNCH_FP16(HD, NW)              \
-    flash_attn_gqa_decode_kernel_fp16<HD, NW>  \
-        <<<blocks, 128, 0, stream>>>(Q, K, V, O, kv_len, num_heads, num_kv_heads, mask_row_or_null)
+#define LAUNCH_FP16(HD, NW)                                                \
+    flash_attn_gqa_decode_kernel_fp16<HD, NW><<<blocks, 128, 0, stream>>>( \
+        Q, K, V, O, kv_len, num_heads, num_kv_heads, mask_row_or_null)
 
     switch (head_dim) {
-    case 16:  LAUNCH_FP16(16, 4);   break;
-    case 32:  LAUNCH_FP16(32, 4);   break;
-    case 64:  LAUNCH_FP16(64, 4);   break;
-    case 96:  LAUNCH_FP16(96, 4);   break;
-    case 128: LAUNCH_FP16(128, 4);  break;
+    case 16:
+        LAUNCH_FP16(16, 4);
+        break;
+    case 32:
+        LAUNCH_FP16(32, 4);
+        break;
+    case 64:
+        LAUNCH_FP16(64, 4);
+        break;
+    case 96:
+        LAUNCH_FP16(96, 4);
+        break;
+    case 128:
+        LAUNCH_FP16(128, 4);
+        break;
     // 6-A-7 scope: 256/512 loudly rejected host-side (op_kernels / executor),
     // never silently reinterpreted. This fprintf is unreachable defense-in-depth.
-    default:  fprintf(stderr, "[ERROR] flash_attn_gqa_decode_fp16: unsupported head_dim=%d (6-A-7: 16/32/64/96/128 only)\n", head_dim); break;
+    default:
+        fprintf(stderr,
+                "[ERROR] flash_attn_gqa_decode_fp16: unsupported head_dim=%d (6-A-7: "
+                "16/32/64/96/128 only)\n",
+                head_dim);
+        break;
     }
 #undef LAUNCH_FP16
 }
@@ -1874,7 +2156,8 @@ __global__ void flash_attn_gqa_decode_kernel_bf16(const __nv_bfloat16* __restric
                                                   int num_heads, int num_kv_heads,
                                                   const __nv_bfloat16* __restrict__ mask_row) {
     int h = blockIdx.x;
-    if (h >= num_heads) return;
+    if (h >= num_heads)
+        return;
 
     int kv_groups = num_heads / num_kv_heads;
     int kv_h = h / kv_groups;
@@ -1896,13 +2179,15 @@ __global__ void flash_attn_gqa_decode_kernel_bf16(const __nv_bfloat16* __restric
     float local_sum = 0.0f;
     float local_acc[HEAD_DIM];
 #pragma unroll
-    for (int d = 0; d < HEAD_DIM; ++d) local_acc[d] = 0.0f;
+    for (int d = 0; d < HEAD_DIM; ++d)
+        local_acc[d] = 0.0f;
 
     for (int j = tid; j < kv_len; j += block_size) {
         float m_val = 0.0f;
         if (mask_row != nullptr) {
             m_val = __bfloat162float(mask_row[j]);
-            if (m_val < -1e20f) continue;
+            if (m_val < -1e20f)
+                continue;
         }
 
         const __nv_bfloat16* k_row = K + (size_t)j * num_kv_heads * HEAD_DIM + kv_h * HEAD_DIM;
@@ -1956,19 +2241,24 @@ __global__ void flash_attn_gqa_decode_kernel_bf16(const __nv_bfloat16* __restric
     float w_sum = warp_reduce_sum(local_sum * rescale);
     float w_acc[HEAD_DIM];
 #pragma unroll
-    for (int d = 0; d < HEAD_DIM; ++d) w_acc[d] = local_acc[d] * rescale;
+    for (int d = 0; d < HEAD_DIM; ++d)
+        w_acc[d] = local_acc[d] * rescale;
 #pragma unroll
-    for (int d = 0; d < HEAD_DIM; ++d) w_acc[d] = warp_reduce_sum(w_acc[d]);
+    for (int d = 0; d < HEAD_DIM; ++d)
+        w_acc[d] = warp_reduce_sum(w_acc[d]);
 
     __shared__ float s_warp_max[NUM_WARPS];
     __shared__ float s_warp_sum[NUM_WARPS];
     __shared__ float s_warp_acc[NUM_WARPS * HEAD_DIM];
-    if (lane == 0) { s_warp_max[warp_id] = w_max; s_warp_sum[warp_id] = w_sum; }
-    for (int d = lane; d < HEAD_DIM; d += 32) s_warp_acc[warp_id * HEAD_DIM + d] = w_acc[d];
+    if (lane == 0) {
+        s_warp_max[warp_id] = w_max;
+        s_warp_sum[warp_id] = w_sum;
+    }
+    for (int d = lane; d < HEAD_DIM; d += 32)
+        s_warp_acc[warp_id * HEAD_DIM + d] = w_acc[d];
     __syncthreads();
 
-    cross_warp_merge_and_write<HEAD_DIM, NUM_WARPS>(
-        s_warp_max, s_warp_sum, s_warp_acc, O, h, lane);
+    cross_warp_merge_and_write<HEAD_DIM, NUM_WARPS>(s_warp_max, s_warp_sum, s_warp_acc, O, h, lane);
 }
 
 // Phase 6-B-6.7: all-BF16 decode launch (BF16 KV extension; decode-only).
@@ -1981,19 +2271,34 @@ void launch_flash_attention_gqa_decode_bf16(const __nv_bfloat16* Q, const __nv_b
                                             cudaStream_t stream) {
     int blocks = num_heads;
 
-#define LAUNCH_BF16(HD, NW)              \
-    flash_attn_gqa_decode_kernel_bf16<HD, NW>  \
-        <<<blocks, 128, 0, stream>>>(Q, K, V, O, kv_len, num_heads, num_kv_heads, mask_row_or_null)
+#define LAUNCH_BF16(HD, NW)                                                \
+    flash_attn_gqa_decode_kernel_bf16<HD, NW><<<blocks, 128, 0, stream>>>( \
+        Q, K, V, O, kv_len, num_heads, num_kv_heads, mask_row_or_null)
 
     switch (head_dim) {
-    case 16:  LAUNCH_BF16(16, 4);   break;
-    case 32:  LAUNCH_BF16(32, 4);   break;
-    case 64:  LAUNCH_BF16(64, 4);   break;
-    case 96:  LAUNCH_BF16(96, 4);   break;
-    case 128: LAUNCH_BF16(128, 4);  break;
+    case 16:
+        LAUNCH_BF16(16, 4);
+        break;
+    case 32:
+        LAUNCH_BF16(32, 4);
+        break;
+    case 64:
+        LAUNCH_BF16(64, 4);
+        break;
+    case 96:
+        LAUNCH_BF16(96, 4);
+        break;
+    case 128:
+        LAUNCH_BF16(128, 4);
+        break;
     // Same scope as the BF16-Q launch: 256/512 loudly rejected host-side.
     // This fprintf is unreachable defense-in-depth.
-    default:  fprintf(stderr, "[ERROR] flash_attn_gqa_decode_bf16: unsupported head_dim=%d (6-B-6.7: 16/32/64/96/128 only)\n", head_dim); break;
+    default:
+        fprintf(stderr,
+                "[ERROR] flash_attn_gqa_decode_bf16: unsupported head_dim=%d (6-B-6.7: "
+                "16/32/64/96/128 only)\n",
+                head_dim);
+        break;
     }
 #undef LAUNCH_BF16
 }
@@ -2004,23 +2309,37 @@ void launch_flash_attention_gqa_decode_bf16(const __nv_bfloat16* Q, const __nv_b
 void launch_flash_attention_gqa_decode_bf16q(const __nv_bfloat16* Q, const float* K, const float* V,
                                              __nv_bfloat16* O, int kv_len, int num_heads,
                                              int num_kv_heads, int head_dim,
-                                             const float* mask_row_or_null,
-                                             cudaStream_t stream) {
+                                             const float* mask_row_or_null, cudaStream_t stream) {
     int blocks = num_heads;
 
-#define LAUNCH_BF16Q(HD, NW)              \
-    flash_attn_gqa_decode_kernel_bf16q<HD, NW>  \
-        <<<blocks, 128, 0, stream>>>(Q, K, V, O, kv_len, num_heads, num_kv_heads, mask_row_or_null)
+#define LAUNCH_BF16Q(HD, NW)                                                \
+    flash_attn_gqa_decode_kernel_bf16q<HD, NW><<<blocks, 128, 0, stream>>>( \
+        Q, K, V, O, kv_len, num_heads, num_kv_heads, mask_row_or_null)
 
     switch (head_dim) {
-    case 16:  LAUNCH_BF16Q(16, 4);   break;
-    case 32:  LAUNCH_BF16Q(32, 4);   break;
-    case 64:  LAUNCH_BF16Q(64, 4);   break;
-    case 96:  LAUNCH_BF16Q(96, 4);   break;
-    case 128: LAUNCH_BF16Q(128, 4);  break;
+    case 16:
+        LAUNCH_BF16Q(16, 4);
+        break;
+    case 32:
+        LAUNCH_BF16Q(32, 4);
+        break;
+    case 64:
+        LAUNCH_BF16Q(64, 4);
+        break;
+    case 96:
+        LAUNCH_BF16Q(96, 4);
+        break;
+    case 128:
+        LAUNCH_BF16Q(128, 4);
+        break;
     // 6-B-6 scope mirrors 6-A-7: 256/512 loudly rejected host-side, never
     // silently reinterpreted. This fprintf is unreachable defense-in-depth.
-    default:  fprintf(stderr, "[ERROR] flash_attn_gqa_decode_bf16q: unsupported head_dim=%d (6-B-6: 16/32/64/96/128 only)\n", head_dim); break;
+    default:
+        fprintf(stderr,
+                "[ERROR] flash_attn_gqa_decode_bf16q: unsupported head_dim=%d (6-B-6: "
+                "16/32/64/96/128 only)\n",
+                head_dim);
+        break;
     }
 #undef LAUNCH_BF16Q
 }
@@ -2028,24 +2347,39 @@ void launch_flash_attention_gqa_decode_bf16q(const __nv_bfloat16* Q, const float
 // Phase 2 round 2: __half2 decode candidate launch. Bench/test-only entry --
 // NOT wired into the selector or dispatch; the frozen 6-A-7 baseline stays
 // the production path until this candidate wins a measured A/B.
-void launch_flash_attention_gqa_decode_fp16_h2(const __half* Q, const __half* K,
-                                               const __half* V, __half* O, int kv_len,
-                                               int num_heads, int num_kv_heads, int head_dim,
+void launch_flash_attention_gqa_decode_fp16_h2(const __half* Q, const __half* K, const __half* V,
+                                               __half* O, int kv_len, int num_heads,
+                                               int num_kv_heads, int head_dim,
                                                const __half* mask_row_or_null,
                                                cudaStream_t stream) {
     int blocks = num_heads;
 
-#define LAUNCH_FP16_H2(HD, NW)              \
-    flash_attn_gqa_decode_kernel_fp16_h2<HD, NW>  \
-        <<<blocks, 128, 0, stream>>>(Q, K, V, O, kv_len, num_heads, num_kv_heads, mask_row_or_null)
+#define LAUNCH_FP16_H2(HD, NW)                                                \
+    flash_attn_gqa_decode_kernel_fp16_h2<HD, NW><<<blocks, 128, 0, stream>>>( \
+        Q, K, V, O, kv_len, num_heads, num_kv_heads, mask_row_or_null)
 
     switch (head_dim) {
-    case 16:  LAUNCH_FP16_H2(16, 4);   break;
-    case 32:  LAUNCH_FP16_H2(32, 4);   break;
-    case 64:  LAUNCH_FP16_H2(64, 4);   break;
-    case 96:  LAUNCH_FP16_H2(96, 4);   break;
-    case 128: LAUNCH_FP16_H2(128, 4);  break;
-    default:  fprintf(stderr, "[ERROR] flash_attn_gqa_decode_fp16_h2: unsupported head_dim=%d (candidate mirrors 6-A-7: 16/32/64/96/128 only)\n", head_dim); break;
+    case 16:
+        LAUNCH_FP16_H2(16, 4);
+        break;
+    case 32:
+        LAUNCH_FP16_H2(32, 4);
+        break;
+    case 64:
+        LAUNCH_FP16_H2(64, 4);
+        break;
+    case 96:
+        LAUNCH_FP16_H2(96, 4);
+        break;
+    case 128:
+        LAUNCH_FP16_H2(128, 4);
+        break;
+    default:
+        fprintf(stderr,
+                "[ERROR] flash_attn_gqa_decode_fp16_h2: unsupported head_dim=%d (candidate mirrors "
+                "6-A-7: 16/32/64/96/128 only)\n",
+                head_dim);
+        break;
     }
 #undef LAUNCH_FP16_H2
 }

@@ -76,7 +76,8 @@ struct Qwen3TtsEngine::Impl {
         if (!backbone.forward_embeddings(rows, n_rows, start_pos, &lg, h_state_out, err)) {
             return false;
         }
-        if (logits_out) *logits_out = lg;
+        if (logits_out)
+            *logits_out = lg;
 
         // Honour the checkpoint's suppress list (everything outside the codec
         // range plus the control tokens): without it the sampler can land on a
@@ -86,12 +87,14 @@ struct Qwen3TtsEngine::Impl {
             codec_allow.assign(lg.size(), 1);
             for (int32_t id : backbone.model().config().suppress_tokens) {
                 int rel = id - codec_base;
-                if (rel >= 0 && rel < (int)lg.size()) codec_allow[rel] = 0;
+                if (rel >= 0 && rel < (int)lg.size())
+                    codec_allow[rel] = 0;
             }
         }
         const int v = (int)lg.size();
         for (int i = 0; i < v; ++i) {
-            if (!codec_allow[i]) lg[i] = -INFINITY;
+            if (!codec_allow[i])
+                lg[i] = -INFINITY;
         }
 
         const int tok = sampler.sample_ptr(lg.data(), v);
@@ -132,16 +135,20 @@ TtsRunConfig Qwen3TtsEngine::default_config() const {
 
 bool Qwen3TtsEngine::load(const TtsPaths& paths, const TtsRunConfig& cfg, std::string* err) {
     auto fail = [&](const std::string& m) {
-        if (err) *err = m;
+        if (err)
+            *err = m;
         LOG_ERROR(m);
         return false;
     };
 
     impl_->cfg = cfg;
-    if (impl_->cfg.max_frames <= 0) impl_->cfg.max_frames = kDefaultMaxFrames;
-    if (impl_->cfg.language.empty()) impl_->cfg.language = "chinese";
+    if (impl_->cfg.max_frames <= 0)
+        impl_->cfg.max_frames = kDefaultMaxFrames;
+    if (impl_->cfg.language.empty())
+        impl_->cfg.language = "chinese";
 
-    if (paths.model.empty()) return fail("qwen3tts: --model (backbone GGUF) is required");
+    if (paths.model.empty())
+        return fail("qwen3tts: --model (backbone GGUF) is required");
     if (paths.mmproj.empty()) {
         return fail("qwen3tts: --mmproj (codec GGUF) is required (or pass --snac for Orpheus)");
     }
@@ -155,13 +162,16 @@ bool Qwen3TtsEngine::load(const TtsPaths& paths, const TtsRunConfig& cfg, std::s
     // Token embedding table (shared with the model's own tensor when not
     // quantized; dequantized lazily here when it is).
     TensorPtr emb = impl_->backbone.model().weights().get("token_embedding");
-    if (!emb) return fail("qwen3tts: backbone has no token_embedding");
+    if (!emb)
+        return fail("qwen3tts: backbone has no token_embedding");
     if (emb->dtype() != DataType::FP32 && emb->dtype() != DataType::BF16 &&
         emb->dtype() != DataType::FP16) {
         emb = ops::dequantize_weight(emb);
-        if (!emb) return fail("qwen3tts: cannot dequantize token embedding");
+        if (!emb)
+            return fail("qwen3tts: cannot dequantize token embedding");
     }
-    if (emb->shape().size() != 2) return fail("qwen3tts: token_embedding is not 2D");
+    if (emb->shape().size() != 2)
+        return fail("qwen3tts: token_embedding is not 2D");
     impl_->embd_table = emb;
 
     {
@@ -171,8 +181,7 @@ bool Qwen3TtsEngine::load(const TtsPaths& paths, const TtsRunConfig& cfg, std::s
             (out_w && out_w->shape().size() == 2) ? (int)out_w->shape()[0] : impl_->vocab;
         impl_->codec_base = impl_->vocab - head_rows;
         LOG_INFO("qwen3tts: vocab=" + std::to_string(impl_->vocab) + " head_rows=" +
-                 std::to_string(head_rows) + " codec_base=" +
-                 std::to_string(impl_->codec_base));
+                 std::to_string(head_rows) + " codec_base=" + std::to_string(impl_->codec_base));
     }
 
     // Codec from the mmproj GGUF (all weights copied to host FP32 buffers, so
@@ -194,21 +203,23 @@ bool Qwen3TtsEngine::load(const TtsPaths& paths, const TtsRunConfig& cfg, std::s
 
 bool Qwen3TtsEngine::synthesize(const std::string& text, TtsResult* out, std::string* err) {
     auto fail = [&](const std::string& m) {
-        if (err) *err = m;
+        if (err)
+            *err = m;
         LOG_ERROR(m);
         return false;
     };
-    if (!impl_->loaded) return fail("qwen3tts: not loaded");
-    if (out) *out = TtsResult{};
+    if (!impl_->loaded)
+        return fail("qwen3tts: not loaded");
+    if (out)
+        *out = TtsResult{};
 
     const int H = impl_->hidden;
     const auto& ccodec = impl_->codec.config();
 
     // ---- Resolve special ids ------------------------------------------------
-    const int32_t lang_id =
-        impl_->resolve_special("<|codec_language_" + impl_->cfg.language + "|>",
-                               impl_->cfg.language == "english" ? kCodecBase + 2050
-                                                                : kCodecBase + 2055);
+    const int32_t lang_id = impl_->resolve_special(
+        "<|codec_language_" + impl_->cfg.language + "|>",
+        impl_->cfg.language == "english" ? kCodecBase + 2050 : kCodecBase + 2055);
     int32_t spk_id = -1;
     if (!impl_->cfg.speaker.empty()) {
         spk_id = impl_->backbone.tokenizer().token_to_id("<|spk_" + impl_->cfg.speaker + "|>");
@@ -232,7 +243,8 @@ bool Qwen3TtsEngine::synthesize(const std::string& text, TtsResult* out, std::st
     // ids layout: [0..2] role, [3..n-5] body, [n-5..n) trailing template.
     if (getenv("FORGE_TTS_DEBUG_IDS")) {
         std::string s = "qwen3tts ids:";
-        for (int32_t id : ids) s += " " + std::to_string(id);
+        for (int32_t id : ids)
+            s += " " + std::to_string(id);
         fprintf(stderr, "%s\n", s.c_str());
     }
     const int32_t* body = ids.data() + 3;
@@ -248,18 +260,22 @@ bool Qwen3TtsEngine::synthesize(const std::string& text, TtsResult* out, std::st
         if (b >= 0) {
             std::vector<float> tmp(H);
             TtsBackbone::read_row(impl_->embd_table, b, H, tmp.data());
-            for (int i = 0; i < H; ++i) dst[i] += tmp[i];
+            for (int i = 0; i < H; ++i)
+                dst[i] += tmp[i];
         }
     };
 
-    for (int k = 0; k < 3; ++k) add_row(ids[k], -1);
+    for (int k = 0; k < 3; ++k)
+        add_row(ids[k], -1);
     add_row(kTtsPad, kCodecThink);
     add_row(kTtsPad, kCodecThinkBos);
     add_row(kTtsPad, lang_id);
     add_row(kTtsPad, kCodecThinkEos);
-    if (spk_id >= 0) add_row(kTtsPad, spk_id);
+    if (spk_id >= 0)
+        add_row(kTtsPad, spk_id);
     add_row(kTtsTextBos, kCodecPad);
-    for (int k = 0; k < n_body; ++k) add_row(body[k], kCodecPad);
+    for (int k = 0; k < n_body; ++k)
+        add_row(body[k], kCodecPad);
     add_row(kTtsTextEod, kCodecPad);
     add_row(kTtsPad, kCodecBos);
 
@@ -284,8 +300,8 @@ bool Qwen3TtsEngine::synthesize(const std::string& text, TtsResult* out, std::st
     int c0 = -1;
     std::vector<float> h_state;
     std::vector<float> last_logits;
-    if (!impl_->forward_and_sample(emb_flat.data(), n_rows, /*start_pos=*/0, sampler, &c0,
-                                   &h_state, &last_logits, err)) {
+    if (!impl_->forward_and_sample(emb_flat.data(), n_rows, /*start_pos=*/0, sampler, &c0, &h_state,
+                                   &last_logits, err)) {
         return false;
     }
     if (getenv("FORGE_TTS_DUMP_H")) {
@@ -331,7 +347,8 @@ bool Qwen3TtsEngine::synthesize(const std::string& text, TtsResult* out, std::st
         if ((int)res.frames < 12 || res.frames % 50 == 0) {
             LOG_DEBUG("frame " + std::to_string(res.frames) + " c0=" + std::to_string(c0));
         }
-        if (c0 == rel_eos || c0 == impl_->backbone.tokenizer().eos_token_id() - kCodecBase) break;
+        if (c0 == rel_eos || c0 == impl_->backbone.tokenizer().eos_token_id() - kCodecBase)
+            break;
         if (c0 < 0 || c0 >= ccodec.codebook_size) {
             LOG_WARN("qwen3tts: sampled control/non-code token " + std::to_string(c0) +
                      "; stopping early");
@@ -343,7 +360,8 @@ bool Qwen3TtsEngine::synthesize(const std::string& text, TtsResult* out, std::st
 
         // Feed back: text channel stays at tts_pad, codec channel is the
         // frame's sum-of-codebook-embeddings.
-        for (int i = 0; i < H; ++i) next_row[i] = pad_row[i] + out_embd[i];
+        for (int i = 0; i < H; ++i)
+            next_row[i] = pad_row[i] + out_embd[i];
 
         if (!impl_->forward_and_sample(next_row.data(), 1, pos, sampler, &c0, &h_state,
                                        &last_logits, err)) {
@@ -361,27 +379,31 @@ bool Qwen3TtsEngine::synthesize(const std::string& text, TtsResult* out, std::st
     res.samples = std::move(wav);
     tts_finalize_result(&res);
 
-    if (out) *out = std::move(res);
+    if (out)
+        *out = std::move(res);
     return true;
 }
 
-bool Qwen3TtsEngine::decode_codes_file(const std::string& path, TtsResult* out,
-                                       std::string* err) {
+bool Qwen3TtsEngine::decode_codes_file(const std::string& path, TtsResult* out, std::string* err) {
     if (!impl_->loaded) {
-        if (err) *err = "qwen3tts: not loaded";
+        if (err)
+            *err = "qwen3tts: not loaded";
         return false;
     }
     FILE* f = fopen(path.c_str(), "rb");
     if (!f) {
-        if (err) *err = "qwen3tts: cannot open codes file " + path;
+        if (err)
+            *err = "qwen3tts: cannot open codes file " + path;
         return false;
     }
     std::vector<int32_t> all;
     int32_t tmp;
-    while (fread(&tmp, 4, 1, f) == 1) all.push_back(tmp);
+    while (fread(&tmp, 4, 1, f) == 1)
+        all.push_back(tmp);
     fclose(f);
     if (all.empty() || all.size() % 16 != 0) {
-        if (err) *err = "qwen3tts: codes file must hold 16 int32 per frame: " + path;
+        if (err)
+            *err = "qwen3tts: codes file must hold 16 int32 per frame: " + path;
         return false;
     }
 
@@ -401,7 +423,8 @@ bool Qwen3TtsEngine::decode_codes_file(const std::string& path, TtsResult* out,
     res.tokens = (int)n_frames;
     res.codec_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     tts_finalize_result(&res);
-    if (out) *out = std::move(res);
+    if (out)
+        *out = std::move(res);
     LOG_INFO("qwen3tts: codec replay of " + std::to_string(n_frames) + " frames");
     return true;
 }

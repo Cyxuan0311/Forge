@@ -229,13 +229,12 @@ void register_multimodal(py::module_& m) {
     py::class_<PyMultimodalModel>(m, "MultimodalModel")
         .def(py::init<>())
         .def("load",
-             (void(PyMultimodalModel::*)(const std::string&, const std::string&)) &
-                 PyMultimodalModel::load,
+             (void (PyMultimodalModel::*)(const std::string&,
+                                          const std::string&))&PyMultimodalModel::load,
              py::arg("model_path"), py::arg("device") = "cuda")
         .def("load_with_mmproj",
-             (void(PyMultimodalModel::*)(const std::string&, const std::string&,
-                                         const std::string&)) &
-                 PyMultimodalModel::load,
+             (void (PyMultimodalModel::*)(const std::string&, const std::string&,
+                                          const std::string&))&PyMultimodalModel::load,
              py::arg("model_path"), py::arg("mmproj_path"), py::arg("device") = "cuda")
         .def("encode_image", &PyMultimodalModel::encode_image, py::arg("image"))
         .def("generate", &PyMultimodalModel::generate, py::arg("prompt_ids"),

@@ -94,8 +94,7 @@ public:
     //
     // Assign which experts of a MoE layer live on the GPU. Default (never
     // called) = every expert inherits the layer's device (current behavior).
-    void set_expert_placement(int layer, const std::vector<int>& gpu_experts,
-                              int n_expert);
+    void set_expert_placement(int layer, const std::vector<int>& gpu_experts, int n_expert);
     // Where a specific (layer, expert) currently resides. Falls back to the
     // layer device when no explicit placement was configured.
     DeviceTarget expert_device(int layer, int expert) const;
@@ -105,8 +104,7 @@ public:
     // router picks the top-k experts for a token, before any expert GEMV runs.
     // P1: records the routed experts in ExpertPageCache (and, when paging is
     // enabled, moves each per-expert weight view onto its target device).
-    virtual void sync_experts_resident(int layer,
-                                       const std::vector<int>& active_experts) const;
+    virtual void sync_experts_resident(int layer, const std::vector<int>& active_experts) const;
 
     // Enable per-expert movement (ExpertPageCache::record_active paging_enabled).
     // Off by default: P1 only collects router statistics, behavior unchanged.
@@ -191,8 +189,7 @@ public:
 
 protected:
     // 单层前向。所有运行时状态由 LayerExecutionContext 携带, 不再使用位置参数。
-    virtual TensorPtr forward_layer(const TensorPtr& hidden,
-                                    const LayerExecutionContext& lctx) = 0;
+    virtual TensorPtr forward_layer(const TensorPtr& hidden, const LayerExecutionContext& lctx) = 0;
     virtual bool init_weights() = 0;
 
     virtual void init_kv_cache(const ModelConfig& cfg);
@@ -237,8 +234,9 @@ protected:
     InferenceMemory& memory_;
     KVCache& kv_cache_;
     TensorPtr last_hidden_;  // post-final-norm hidden from last forward_request
-    std::vector<TensorPtr> layer_hiddens_;  // per-layer hidden [seq,H] from the last forward (when capturing)
-    bool capture_layer_hiddens_ = false;    // opt-in flag flipped on by a draft provider
+    std::vector<TensorPtr>
+        layer_hiddens_;  // per-layer hidden [seq,H] from the last forward (when capturing)
+    bool capture_layer_hiddens_ = false;  // opt-in flag flipped on by a draft provider
     std::unique_ptr<KVMemory> kv_memory_;
     ModelWeights weights_;
     KVCacheDType kv_cache_dtype_ = KVCacheDType::Q8_0;
@@ -256,8 +254,8 @@ protected:
 
     // Build the (src3d, slots, expert_dim) triple describing a layer's expert
     // weights, used for lazy materialisation. Returns false if not a MoE layer.
-    bool expert_source(int layer, std::vector<TensorPtr>& src3d,
-                       std::vector<ExpertSlot>& slots, int& expert_dim) const;
+    bool expert_source(int layer, std::vector<TensorPtr>& src3d, std::vector<ExpertSlot>& slots,
+                       int& expert_dim) const;
 
     // Phase P1: per-expert residency + router stats for partial activation.
     mutable ExpertPageCache expert_page_cache_;
@@ -295,8 +293,7 @@ protected:
     // layer 输出 → logits: 设备对齐 + 输出 norm + lm_head(+ bias/后处理)。
     // set_last_hidden=true(flat 路径)时回填 last_hidden_; 与解耦前各引擎的
     // flat/region 行为一致(generic/gemma4 两路都回填, 在各自 override 内)。
-    virtual TensorPtr batch_graph_head(TensorPtr h, const ModelConfig& cfg,
-                                       bool set_last_hidden);
+    virtual TensorPtr batch_graph_head(TensorPtr h, const ModelConfig& cfg, bool set_last_hidden);
     // 共享 KV 布局: 本层是否有自有 KV(写账/写页表过滤; gemma4 部分 KV 布局)。
     virtual bool batch_graph_layer_has_kv(int layer) const;
     // 本层 attention 实际读取 KV 的层(共享-KV 层读别的层; 默认 = 自身)。
@@ -304,7 +301,7 @@ protected:
 
 #ifdef USE_CUDA
     // 批式图状态: 共享钩子 + runner(档位/稳定缓冲/捕获协议/重放)。
-    std::unique_ptr<BatchGraphHooks> batch_graph_hooks_;    // CommonBatchGraphHooks
+    std::unique_ptr<BatchGraphHooks> batch_graph_hooks_;  // CommonBatchGraphHooks
     std::unique_ptr<BatchGraphRunner> batch_graph_runner_;
     int batch_graph_rows_reserve_ = 0;  // M3: set by RequestScheduler
 #else

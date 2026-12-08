@@ -3,14 +3,14 @@
 #include "forge/inference/graph/bailingmoe3_graph_builder.h"
 #include "forge/inference/graph/deepseek_graph_builder.h"
 #include "forge/inference/graph/gemma4_graph_builder.h"
-#include "forge/inference/graph/llama_graph_builder.h"
 #include "forge/inference/graph/lfm_graph_builder.h"
+#include "forge/inference/graph/llama_graph_builder.h"
 #include "forge/inference/graph/muse_spark_graph_builder.h"
 #include "forge/inference/graph/phimoe_graph_builder.h"
 #include "forge/inference/graph/qwen35_graph_builder.h"
 #include "forge/inference/graph/qwen3vl_graph_builder.h"
-#include "forge/inference/graph/spark25_graph_builder.h"
 #include "forge/inference/graph/sensenova_loop_graph_builder.h"
+#include "forge/inference/graph/spark25_graph_builder.h"
 
 namespace forge {
 
@@ -21,8 +21,8 @@ std::shared_ptr<LayerGraphBuilder> create_graph_builder(const std::string& arch)
     // 注意: lfm2 执行计划虽与 llama 同构 (generic+gqa+silu_gated+neox+kv),
     // 但实测其 output_weight 为 null 且未走 tie_embeddings, 直接复用会让
     // output_proj 节点拿到空输入并抛 "needs a and b"。需要专用 builder。
-    if (arch == "llama" || arch == "mistral" || arch == "qwen" ||
-        arch == "qwen2" || arch == "yi" || arch == "k2-horizon") {
+    if (arch == "llama" || arch == "mistral" || arch == "qwen" || arch == "qwen2" || arch == "yi" ||
+        arch == "k2-horizon") {
         return std::make_shared<LlamaGraphBuilder>();
     }
 

@@ -11,9 +11,9 @@
 #include <cmath>
 #include <cstring>
 
+#include "cpu/common/thread_pool.h"
 #include "forge/logger.h"
 #include "forge/operators.h"
-#include "cpu/common/thread_pool.h"
 
 namespace forge {
 
@@ -75,8 +75,8 @@ TensorPtr vit_forward_block(const TensorPtr& hidden, const ViTLayerWeights& lw,
     auto v = ops::matmul_transB(normed, lw.attn_v_weight, lw.attn_v_bias);
 
     // Self-attention (non-causal for ViT)
-    auto attn_out = ops::scaled_dot_product_attention_2d(q, k, v, num_patches, num_heads,
-                                                         head_dim, nullptr, false);
+    auto attn_out = ops::scaled_dot_product_attention_2d(q, k, v, num_patches, num_heads, head_dim,
+                                                         nullptr, false);
 
     // Output projection
     auto attn_proj = ops::matmul_transB(attn_out, lw.attn_out_weight, lw.attn_out_bias);

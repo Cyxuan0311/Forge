@@ -7,20 +7,21 @@
 #    include <altivec.h>
 #endif
 
-#include "elementwise_kernels.h"
-#include "norm_kernels.h"
 #include "attn_kernels.h"
-#include "sampling_kernels.h"
+#include "elementwise_kernels.h"
+#include "gemm.h"
+#include "gemv.h"
 #include "kv_kernels.h"
-
+#include "norm_kernels.h"
+#include "quants.h"
+#include "sampling_kernels.h"
 #include "vec.h"
 #include "vec_dot.h"
-#include "gemv.h"
-#include "gemm.h"
-#include "quants.h"
 
 namespace forge {
 namespace cpu {
-inline bool cached_has_avx512_vnni() { return false; }
+inline bool cached_has_avx512_vnni() {
+    return false;
+}
 }  // namespace cpu
 }  // namespace forge

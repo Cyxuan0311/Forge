@@ -21,6 +21,8 @@
 //   /tmp/bench_moe                (hot: same experts, threads 1 & 16)
 //   OMP_NUM_THREADS=14 /tmp/bench_moe --rotate
 
+#include <omp.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -29,8 +31,6 @@
 #include <cstring>
 #include <random>
 #include <vector>
-
-#include <omp.h>
 
 #include "operators/cpu/common/quant_helpers.h"
 #include "operators/cpu/common/quant_tables.h"
@@ -52,7 +52,8 @@ static void fill_iq2xs(std::vector<uint8_t>& w, uint64_t seed) {
             uint16_t v = (uint16_t)(rng() % 65536);
             std::memcpy(w.data() + bi + 2 + 2 * j, &v, 2);
         }
-        for (int j = 0; j < 8; ++j) w[bi + 66 + j] = (uint8_t)(rng() % 256);
+        for (int j = 0; j < 8; ++j)
+            w[bi + 66 + j] = (uint8_t)(rng() % 256);
     }
 }
 
@@ -60,25 +61,25 @@ static void fill_iq2xs(std::vector<uint8_t>& w, uint64_t seed) {
 
 struct Cfg {
     const char* name;
-    int n_mat;    // n_w for shared_input / n_pairs for batched_pairs
-    int N;        // rows per matrix
-    int K;        // cols per matrix
+    int n_mat;  // n_w for shared_input / n_pairs for batched_pairs
+    int N;      // rows per matrix
+    int K;      // cols per matrix
     int nb;
     size_t row_stride;
-    bool pairs;   // batched_pairs-style (M inputs, quantize region) vs shared
+    bool pairs;  // batched_pairs-style (M inputs, quantize region) vs shared
 };
 
 template <typename DotFn>
 static double run_dots(const Cfg& cfg, const std::vector<const uint8_t*>& wptrs,
-                       const std::vector<block_q8_K>& q8, const block_q8_K* q8s,
-                       float* out, DotFn dot, int variant, int iters) {
+                       const std::vector<block_q8_K>& q8, const block_q8_K* q8s, float* out,
+                       DotFn dot, int variant, int iters) {
     const int total_N = cfg.n_mat * cfg.N;
     double best = 1e30;
     std::vector<float> sink(total_N, 0.0f);
     for (int rep = 0; rep < iters; ++rep) {
         double t0 = omp_get_wtime();
-        if (variant == 0) {         // flat idx + div/mod
-            #pragma omp parallel for schedule(static)
+        if (variant == 0) {  // flat idx + div/mod
+#pragma omp parallel for schedule(static)
             for (int idx = 0; idx < total_N; ++idx) {
                 int m = idx / cfg.N;
                 int n = idx % cfg.N;
@@ -86,14 +87,14 @@ static double run_dots(const Cfg& cfg, const std::vector<const uint8_t*>& wptrs,
                 out[m * cfg.N + n] = dot(row, q8s + (size_t)m * cfg.nb, cfg.nb);
             }
         } else if (variant == 1) {  // collapse(2), no div/mod
-            #pragma omp parallel for schedule(static) collapse(2)
+#pragma omp parallel for schedule(static) collapse(2)
             for (int m = 0; m < cfg.n_mat; ++m)
                 for (int n = 0; n < cfg.N; ++n) {
                     const uint8_t* row = wptrs[m] + (size_t)n * cfg.row_stride;
                     out[m * cfg.N + n] = dot(row, q8s + (size_t)m * cfg.nb, cfg.nb);
                 }
         } else if (variant == 2) {  // collapse(2) + prefetch next row
-            #pragma omp parallel for schedule(static) collapse(2)
+#pragma omp parallel for schedule(static) collapse(2)
             for (int m = 0; m < cfg.n_mat; ++m)
                 for (int n = 0; n < cfg.N; ++n) {
                     const uint8_t* row = wptrs[m] + (size_t)n * cfg.row_stride;
@@ -105,13 +106,13 @@ static double run_dots(const Cfg& cfg, const std::vector<const uint8_t*>& wptrs,
                     out[m * cfg.N + n] = dot(row, q8s + (size_t)m * cfg.nb, cfg.nb);
                 }
         } else if (variant == 3) {  // empty region overhead
-            #pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(static)
             for (int idx = 0; idx < total_N; ++idx) {
                 sink[idx] = 0.0f;
             }
         } else if (variant == 4) {  // flat idx + prefetch ALL cache lines of next row
             const size_t row_lines = (cfg.row_stride + 63) / 64;
-            #pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(static)
             for (int idx = 0; idx < total_N; ++idx) {
                 int m = idx / cfg.N;
                 int n = idx - m * cfg.N;
@@ -124,18 +125,20 @@ static double run_dots(const Cfg& cfg, const std::vector<const uint8_t*>& wptrs,
                 out[m * cfg.N + n] = dot(row, q8s + (size_t)m * cfg.nb, cfg.nb);
             }
         } else if (variant == 5) {  // pure streaming bandwidth: read rows, no dot
-            #pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(static)
             for (int idx = 0; idx < total_N; ++idx) {
                 int m = idx / cfg.N;
                 int n = idx - m * cfg.N;
                 const uint8_t* row = wptrs[m] + (size_t)n * cfg.row_stride;
                 uint32_t acc = 0;
-                for (size_t k = 0; k < cfg.row_stride; ++k) acc += row[k];
+                for (size_t k = 0; k < cfg.row_stride; ++k)
+                    acc += row[k];
                 out[m * cfg.N + n] = (float)acc;
             }
         }
         double dt = omp_get_wtime() - t0;
-        if (dt < best) best = dt;
+        if (dt < best)
+            best = dt;
         out[0] = sink[0];
     }
     return best * 1e3;  // ms
@@ -147,22 +150,22 @@ static double run_full_pairs(const Cfg& cfg, const std::vector<const uint8_t*>& 
     double best = 1e30;
     for (int rep = 0; rep < iters; ++rep) {
         double t0 = omp_get_wtime();
-        std::vector<std::vector<block_q8_K>> q8_bufs(cfg.n_mat,
-            std::vector<block_q8_K>(cfg.nb));
-        #pragma omp parallel for schedule(static)
+        std::vector<std::vector<block_q8_K>> q8_bufs(cfg.n_mat, std::vector<block_q8_K>(cfg.nb));
+#pragma omp parallel for schedule(static)
         for (int p = 0; p < cfg.n_mat; ++p)
             forge::cpu::quantize_row_q8_K(in_data + (size_t)p * cfg.K, q8_bufs[p].data(), cfg.K);
         int total_N = cfg.n_mat * cfg.N;
-        #pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(static)
         for (int idx = 0; idx < total_N; ++idx) {
             int p = idx / cfg.N;
             int n = idx % cfg.N;
             const uint8_t* row = wptrs[p] + (size_t)n * cfg.row_stride;
-            out[p * cfg.N + n] = forge::ops::get_dot_q8k_fn(forge::DataType::IQ2_XS)(
-                row, q8_bufs[p].data(), cfg.nb);
+            out[p * cfg.N + n] =
+                forge::ops::get_dot_q8k_fn(forge::DataType::IQ2_XS)(row, q8_bufs[p].data(), cfg.nb);
         }
         double dt = omp_get_wtime() - t0;
-        if (dt < best) best = dt;
+        if (dt < best)
+            best = dt;
     }
     return best * 1e3;
 }
@@ -176,16 +179,17 @@ static double run_full_shared(const Cfg& cfg, const std::vector<const uint8_t*>&
         std::vector<block_q8_K> q8_buf(cfg.nb);
         forge::cpu::quantize_row_q8_K(in_data, q8_buf.data(), cfg.K);
         int total_N = cfg.n_mat * cfg.N;
-        #pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(static)
         for (int idx = 0; idx < total_N; ++idx) {
             int w = idx / cfg.N;
             int n = idx % cfg.N;
             const uint8_t* row = wptrs[w] + (size_t)n * cfg.row_stride;
-            out[w * cfg.N + n] = forge::ops::get_dot_q8k_fn(forge::DataType::IQ2_XS)(
-                row, q8_buf.data(), cfg.nb);
+            out[w * cfg.N + n] =
+                forge::ops::get_dot_q8k_fn(forge::DataType::IQ2_XS)(row, q8_buf.data(), cfg.nb);
         }
         double dt = omp_get_wtime() - t0;
-        if (dt < best) best = dt;
+        if (dt < best)
+            best = dt;
     }
     return best * 1e3;
 }
@@ -195,7 +199,8 @@ static double run_full_shared(const Cfg& cfg, const std::vector<const uint8_t*>&
 int main(int argc, char** argv) {
     bool rotate = false;
     for (int i = 1; i < argc; ++i)
-        if (std::string(argv[i]) == "--rotate") rotate = true;
+        if (std::string(argv[i]) == "--rotate")
+            rotate = true;
 
     const int iters = 120;
 
@@ -227,8 +232,10 @@ int main(int argc, char** argv) {
     std::vector<float> in_s(K_s);
     std::vector<float> in_p(2 * K_p);
     std::mt19937 rng(42);
-    for (auto& v : in_s) v = (float)((int)(rng() % 2000) - 1000) / 100.0f;
-    for (auto& v : in_p) v = (float)((int)(rng() % 2000) - 1000) / 100.0f;
+    for (auto& v : in_s)
+        v = (float)((int)(rng() % 2000) - 1000) / 100.0f;
+    for (auto& v : in_p)
+        v = (float)((int)(rng() % 2000) - 1000) / 100.0f;
 
     std::vector<block_q8_K> q8_s(nb_s);
     forge::cpu::quantize_row_q8_K(in_s.data(), q8_s.data(), K_s);
@@ -242,8 +249,8 @@ int main(int argc, char** argv) {
     auto dot = forge::ops::get_dot_q8k_fn(forge::DataType::IQ2_XS);
     auto dot_inline = forge::ops::dot_iq2_xs_q8_K_avx2;
 
-    auto run = [&](const char* label, const std::vector<const uint8_t*>& wptrs,
-                   const Cfg& cfg, const block_q8_K* q8s, float* out, int iters) {
+    auto run = [&](const char* label, const std::vector<const uint8_t*>& wptrs, const Cfg& cfg,
+                   const block_q8_K* q8s, float* out, int iters) {
         // warm
         run_dots(cfg, wptrs, std::vector<block_q8_K>{}, q8s, out, dot, 0, 4);
         double full = cfg.pairs ? run_full_pairs(cfg, wptrs, in_p.data(), out, iters)
@@ -255,9 +262,10 @@ int main(int argc, char** argv) {
         double bw = run_dots(cfg, wptrs, std::vector<block_q8_K>{}, q8s, out, dot, 5, iters);
         double di = run_dots(cfg, wptrs, std::vector<block_q8_K>{}, q8s, out, dot_inline, 1, iters);
         double em = run_dots(cfg, wptrs, std::vector<block_q8_K>{}, q8s, out, dot, 3, iters);
-        printf("  %-22s full=%8.3f  dots_divmod=%7.3f  nested=%7.3f  nested_pf=%7.3f  "
-               "pf_rowfull=%6.3f  bw=%6.3f  inline=%7.3f  omp_empty=%7.3f  ms\n",
-               label, full, ds, dn, dp, dr, di, em);
+        printf(
+            "  %-22s full=%8.3f  dots_divmod=%7.3f  nested=%7.3f  nested_pf=%7.3f  "
+            "pf_rowfull=%6.3f  bw=%6.3f  inline=%7.3f  omp_empty=%7.3f  ms\n",
+            label, full, ds, dn, dp, dr, di, em);
     };
 
     for (int nt : {1, 16}) {
@@ -273,10 +281,11 @@ int main(int argc, char** argv) {
                 forge::cpu::quantize_row_q8_K(in_p.data(), q8_p.data(), K_p);
                 forge::cpu::quantize_row_q8_K(in_p.data() + K_p, q8_p.data() + nb_p, K_p);
                 double dt = omp_get_wtime() - t0;
-                if (dt < best) best = dt;
+                if (dt < best)
+                    best = dt;
             }
-            printf("  quantize_row_q8_K: K=4096=%.3fms  (2xK=960=%.3fms)\n",
-                   best * 0.5e3, best * 0.5e3);
+            printf("  quantize_row_q8_K: K=4096=%.3fms  (2xK=960=%.3fms)\n", best * 0.5e3,
+                   best * 0.5e3);
         }
 
         Cfg cfg_s{"shared_input 4x[960,4096]", 4, N_s, K_s, nb_s, stride_s, false};
@@ -284,12 +293,11 @@ int main(int argc, char** argv) {
 
         // Hot: same 2 experts every iteration (L3-resident)
         {
-            std::vector<const uint8_t*> wptrs_s = {wptr(gate_pool, 0, stride_s),
-                                                    wptr(up_pool, 0, stride_s),
-                                                    wptr(gate_pool, 1, stride_s),
-                                                    wptr(up_pool, 1, stride_s)};
+            std::vector<const uint8_t*> wptrs_s = {
+                wptr(gate_pool, 0, stride_s), wptr(up_pool, 0, stride_s),
+                wptr(gate_pool, 1, stride_s), wptr(up_pool, 1, stride_s)};
             std::vector<const uint8_t*> wptrs_p = {wptr_p(down_pool, 0, stride_p),
-                                                    wptr_p(down_pool, 1, stride_p)};
+                                                   wptr_p(down_pool, 1, stride_p)};
             printf("\n  [hot: same 2 experts]\n");
             run("shared_input", wptrs_s, cfg_s, q8_s.data(), out_s.data(), iters);
             run("batched_pairs", wptrs_p, cfg_p, q8_p.data(), out_p.data(), iters);
@@ -302,7 +310,8 @@ int main(int argc, char** argv) {
             for (int rep = 0; rep < iters; ++rep) {
                 int e0 = (int)(rng() % n_exp);
                 int e1 = (int)(rng() % n_exp);
-                if (e1 == e0) e1 = (e1 + 1) % n_exp;
+                if (e1 == e0)
+                    e1 = (e1 + 1) % n_exp;
                 wptrs_s[0] = wptr(gate_pool, e0, stride_s);
                 wptrs_s[1] = wptr(up_pool, e0, stride_s);
                 wptrs_s[2] = wptr(gate_pool, e1, stride_s);
@@ -312,15 +321,17 @@ int main(int argc, char** argv) {
                 double t0 = omp_get_wtime();
                 run_full_shared(cfg_s, wptrs_s, in_s.data(), out_s.data(), 1);
                 double dt = omp_get_wtime() - t0;
-                if (dt < best_s) best_s = dt;
+                if (dt < best_s)
+                    best_s = dt;
                 t0 = omp_get_wtime();
                 run_full_pairs(cfg_p, wptrs_p, in_p.data(), out_p.data(), 1);
                 dt = omp_get_wtime() - t0;
-                if (dt < best_p) best_p = dt;
+                if (dt < best_p)
+                    best_p = dt;
             }
             printf("\n  [rotating: random 2 of 16 experts, full replica]\n");
-            printf("  shared_input full=%8.3f ms   batched_pairs full=%8.3f ms\n",
-                   best_s * 1e3, best_p * 1e3);
+            printf("  shared_input full=%8.3f ms   batched_pairs full=%8.3f ms\n", best_s * 1e3,
+                   best_p * 1e3);
         }
     }
 

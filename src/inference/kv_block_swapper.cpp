@@ -76,8 +76,7 @@ KVBlockSwapper::~KVBlockSwapper() {
 namespace {
 
 // Destination is the page's own (device) buffer: host blob -> device.
-bool copy_host_to_dst(void* dst, const void* src, size_t bytes,
-                      KVBlockSwapper::CopyKind dst_kind) {
+bool copy_host_to_dst(void* dst, const void* src, size_t bytes, KVBlockSwapper::CopyKind dst_kind) {
 #ifdef USE_CUDA
     if (dst_kind == KVBlockSwapper::CopyKind::Device)
         return cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice) == cudaSuccess;

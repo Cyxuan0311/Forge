@@ -251,18 +251,17 @@ void launch_rope_gemma4_q_only_rows(const float* q, float* q_out, int num_heads,
 // LFM3 RoPE: Gemma4 math without the sqrt(head_dim) Q pre-scale (attn_factor 1.0;
 // attention scale = 1/sqrt(head_dim) is applied by the SDPA).
 void launch_rope_lfm3_gqa(const float* q, const float* k, float* q_out, float* k_out,
-                          int num_q_heads, int num_kv_heads, int head_dim, int seq_len,
-                          int64_t pos, float theta, const float* freq_factors,
-                          cudaStream_t stream = 0);
+                          int num_q_heads, int num_kv_heads, int head_dim, int seq_len, int64_t pos,
+                          float theta, const float* freq_factors, cudaStream_t stream = 0);
 
 // LFM3 RoPE, single-sided (graph node processes one of Q/K). Same math as
 // launch_rope_lfm3_gqa's per-side launch: Gemma4 kernel with q_scale 1.0 and an
 // optional freq-factor divisor (nullptr => full rotation, used by SWA layers).
 // dev_pos (device int64) drives the per-step position under CUDA-graph capture
 // replay (nullptr => use host `pos`).
-void launch_rope_lfm3(const float* x, float* x_out, int num_heads, int head_dim,
-                      int seq_len, int64_t pos, float theta, const float* freq_factors,
-                      cudaStream_t stream = 0, const int64_t* dev_pos = nullptr);
+void launch_rope_lfm3(const float* x, float* x_out, int num_heads, int head_dim, int seq_len,
+                      int64_t pos, float theta, const float* freq_factors, cudaStream_t stream = 0,
+                      const int64_t* dev_pos = nullptr);
 
 // Gemma4 RoPE, single-sided with an EXPLICIT scale: sqrt(head_dim) for the Q
 // side, 1.0 for K (LFM3 uses 1.0 on both sides and folds the attention scale
@@ -331,8 +330,8 @@ void launch_gemv(const float* x, const float* W, float* out, int K, int N, cudaS
 // PTQ1_0 ternary GEMV/MMQ (shared activation WHT + Q8_1 quantization).
 void launch_gemv_ptq1_0(const float* x, const void* q_weight, float* out, int K, int N,
                         cudaStream_t stream);
-void launch_gemv_ptq1_0_batch(const float* x, const void* q_weight, float* out, int M, int K,
-                              int N, cudaStream_t stream);
+void launch_gemv_ptq1_0_batch(const float* x, const void* q_weight, float* out, int M, int K, int N,
+                              cudaStream_t stream);
 void launch_mmq_ptq1_0(const float* x, const void* q_weight, float* out, int M, int K, int N,
                        cudaStream_t stream);
 
@@ -410,8 +409,8 @@ void launch_ffn_up_fused_q4_k(const float* x, const void* q_w1, const void* q_w3
 void launch_ffn_up_fused_q4_k_q8_1(const float* x, const void* q_w1, const void* q_w3, float* out,
                                    int K, int intermediate_dim, cudaStream_t stream = 0);
 
-void launch_ffn_up_fused_q8_0(const float* x, const void* q_w1, const void* q_w3, float* out,
-                              int K, int intermediate_dim, cudaStream_t stream = 0);
+void launch_ffn_up_fused_q8_0(const float* x, const void* q_w1, const void* q_w3, float* out, int K,
+                              int intermediate_dim, cudaStream_t stream = 0);
 
 void launch_ffn_up_fused_iq4_xs_q8_1(const float* x, const void* q_w1, const void* q_w3, float* out,
                                      int K, int intermediate_dim, cudaStream_t stream = 0);
@@ -623,22 +622,20 @@ void launch_scale_accumulate(const float* src, float* dst, float s, int n, cudaS
 // shared operator library so both inference and TTS maintain one copy.
 void launch_add_inplace(float* dst, const float* src, int n, cudaStream_t stream = 0);
 // dst[i] += src[i] * (scale ? scale[i % cols] : 1.f) for [rows, cols] tensors.
-void launch_add_scaled_rows(float* dst, const float* src, const float* scale,
-                            int rows, int cols, cudaStream_t stream = 0);
+void launch_add_scaled_rows(float* dst, const float* src, const float* scale, int rows, int cols,
+                            cudaStream_t stream = 0);
 void launch_add_bias_rows_inplace(float* data, const float* bias, int rows, int cols,
                                   cudaStream_t stream = 0);
-void launch_clamp(const float* src, float* dst, int n, float lo, float hi,
-                  cudaStream_t stream = 0);
+void launch_clamp(const float* src, float* dst, int n, float lo, float hi, cudaStream_t stream = 0);
 void launch_tanh_inplace(float* x, int n, cudaStream_t stream = 0);
 
 // Shared NN-shaped CUDA helpers used by TTS codecs.
 // im2col for causal conv1d: cols[t, i*K+kk] = x[t*stride+kk*dilation-pad, i].
-void launch_im2col_conv1d(const float* x, float* cols, int seq, int C, int K,
-                          int out_len, int stride, int dilation, int pad,
-                          cudaStream_t stream = 0);
+void launch_im2col_conv1d(const float* x, float* cols, int seq, int C, int K, int out_len,
+                          int stride, int dilation, int pad, cudaStream_t stream = 0);
 // Accumulate one convolution tap into an output pre-zeroed by the caller.
-void launch_convt_scatter(const float* contrib, float* out, int seq, int Cout,
-                          int stride, int kk, int out_len, cudaStream_t stream = 0);
+void launch_convt_scatter(const float* contrib, float* out, int seq, int Cout, int stride, int kk,
+                          int out_len, cudaStream_t stream = 0);
 // out[s, c] = x[s, c] * gamma[c] (per-channel scale).
 void launch_mul_channels(const float* x, const float* gamma, float* out, int seq, int C,
                          cudaStream_t stream = 0);
@@ -649,25 +646,23 @@ void launch_snake(const float* x, const float* alpha, float* out, int seq, int C
 void launch_snake_beta_inplace(float* x, const float* a, const float* b, int n, int channels,
                                cudaStream_t stream = 0);
 // Depthwise Conv1d with symmetric zero padding and dilation.
-void launch_dwconv_same(const float* x, const float* w, const float* b, float* out,
-                        int T, int C, int K, int dilation, cudaStream_t stream = 0);
+void launch_dwconv_same(const float* x, const float* w, const float* b, float* out, int T, int C,
+                        int K, int dilation, cudaStream_t stream = 0);
 // Causal depthwise Conv1d over an already padded/full input:
 // out[t,c] = sum_k xfull[(t+k)*C+c]*w[c*K+k] + b[c].
-void launch_dwconv_causal(const float* xfull, const float* w, const float* b, float* out,
-                          int T_out, int C, int K, cudaStream_t stream = 0);
+void launch_dwconv_causal(const float* xfull, const float* w, const float* b, float* out, int T_out,
+                          int C, int K, cudaStream_t stream = 0);
 // Single-token GQA decode attention (q [n_head,d_head], k/v [kv_len,n_head_kv,d_head]).
 void launch_gqa_decode_attention(const float* q, const float* kc, const float* vc, float* out,
                                  int kv_len, int n_head, int n_head_kv, int d_head, float scale,
                                  cudaStream_t stream = 0);
 // Banded sliding-window attention over [prefix || N] keys.
 void launch_window_attention(const float* q, const float* kwin, const float* vwin, float* out,
-                             int N, int nkeys, int prefix, int n_head, int n_head_kv,
-                             int d_head, int window, int tfm_pos, float scale,
-                             cudaStream_t stream = 0);
+                             int N, int nkeys, int prefix, int n_head, int n_head_kv, int d_head,
+                             int window, int tfm_pos, float scale, cudaStream_t stream = 0);
 
 // More shared helpers used by IndexTTS GPU stages.
-void launch_add_arrays(const float* a, const float* b, float* out, int n,
-                       cudaStream_t stream = 0);
+void launch_add_arrays(const float* a, const float* b, float* out, int n, cudaStream_t stream = 0);
 // data [C,T] channels-first, bias[c] broadcast over T.
 void launch_add_bias_channels_inplace(float* data, const float* bias, int C, int T,
                                       cudaStream_t stream = 0);
@@ -675,13 +670,13 @@ void launch_add_bias_channels_inplace(float* data, const float* bias, int C, int
 void launch_transpose(const float* x, float* out, int rows, int cols, cudaStream_t stream = 0);
 // Channels-first im2col: x [C,seq] -> cols [(C*K+k)*out_len+t]. `reflect`
 // selects DiT's padded-reflect indexing instead of zero padding.
-void launch_im2col_conv1d_cf(const float* x, float* cols, int seq, int C, int K,
-                             int out_len, int stride, int dilation, int pad, bool reflect,
+void launch_im2col_conv1d_cf(const float* x, float* cols, int seq, int C, int K, int out_len,
+                             int stride, int dilation, int pad, bool reflect,
                              cudaStream_t stream = 0);
 // Channels-first ConvTranspose scatter: contrib [(Cout*K+k)*T+t] ->
 // out[co*(T*stride) + (t*stride+k-pad)], accumulating. Caller pre-zeroes out.
-void launch_convt_scatter_cf(const float* contrib, float* out, int Cout, int T,
-                             int K, int stride, int pad, cudaStream_t stream = 0);
+void launch_convt_scatter_cf(const float* contrib, float* out, int Cout, int T, int K, int stride,
+                             int pad, cudaStream_t stream = 0);
 // v[C] -> out[c*T+t] = v[c].
 void launch_replicate_rows(const float* v, float* out, int C, int T, cudaStream_t stream = 0);
 // BigVGAN SnakeBeta: a=exp(alpha[c]), b=exp(beta[c]),
@@ -698,9 +693,8 @@ void launch_silu_multiply(const float* gate, const float* up, float* out, int n,
 void launch_silu_multiply_clamped(const float* gate, const float* up, float* out, int n,
                                   float limit, cudaStream_t stream = 0);
 
-void launch_situ_multiply(const float* gate, const float* up, float* out,
-                          float situ_beta, float situ_linear_beta, int n,
-                          cudaStream_t stream = 0);
+void launch_situ_multiply(const float* gate, const float* up, float* out, float situ_beta,
+                          float situ_linear_beta, int n, cudaStream_t stream = 0);
 
 void launch_split_q_gate(const float* q_full, float* q, float* gate, int seq_len, int num_heads,
                          int head_dim, cudaStream_t stream = 0);
@@ -1018,10 +1012,12 @@ void launch_fused_flash_attention_gqa_decode_q4_0(const float* Q, const void* q_
 // device-side dynamic param buffer, so graph replay tracks KV growth. Reads the
 // same contiguous Q4_0 store as the imperative decode path, keeping the graph
 // bit-identical to it.
-void launch_fused_flash_attention_gqa_decode_q4_0_dyn(
-    const float* Q, const void* q_K, const void* q_V, float* O, int kv_len, int num_heads,
-    int num_kv_heads, int head_dim, size_t q_row_size, const float* mask_row,
-    cudaStream_t stream, const int64_t* dev_kvlen);
+void launch_fused_flash_attention_gqa_decode_q4_0_dyn(const float* Q, const void* q_K,
+                                                      const void* q_V, float* O, int kv_len,
+                                                      int num_heads, int num_kv_heads, int head_dim,
+                                                      size_t q_row_size, const float* mask_row,
+                                                      cudaStream_t stream,
+                                                      const int64_t* dev_kvlen);
 
 void launch_fused_flash_attention_gqa_decode_f16(const float* Q, const void* q_K, const void* q_V,
                                                  float* O, int kv_len, int num_heads,
@@ -1036,8 +1032,7 @@ void launch_fused_flash_attention_gqa_decode_f16_dyn(const float* Q, const void*
                                                      const void* q_V, float* O, int kv_len,
                                                      int num_heads, int num_kv_heads, int head_dim,
                                                      size_t q_row_size, const float* mask_row,
-                                                     cudaStream_t stream,
-                                                     const int64_t* dev_kvlen);
+                                                     cudaStream_t stream, const int64_t* dev_kvlen);
 
 void launch_fused_flash_attention_gqa_decode_q8_0(const float* Q, const void* q_K, const void* q_V,
                                                   float* O, int kv_len, int num_heads,
@@ -1188,41 +1183,56 @@ void launch_kv_scatter_rows(const float* k_src, const float* v_src, void* const*
 // page-table slot resolution (j/page_size)%ring_pages; 0 = legacy absolute
 // page indexing. Must be passed by the host for any SWA ring layer, otherwise
 // j >= window reads past the end of the ring-sized table (illegal access).
-void launch_paged_flash_attention_gqa_decode_q4_0(
-    const float* Q, void* const* k_page_ptrs, void* const* v_page_ptrs, const int32_t* page_ids,
-    float* O, int kv_len, int num_heads, int num_kv_heads, int head_dim, int page_size,
-    size_t q_row_size, const float* mask_row = nullptr, int kv_start = 0, cudaStream_t stream = 0, int ring_pages = 0);
+void launch_paged_flash_attention_gqa_decode_q4_0(const float* Q, void* const* k_page_ptrs,
+                                                  void* const* v_page_ptrs, const int32_t* page_ids,
+                                                  float* O, int kv_len, int num_heads,
+                                                  int num_kv_heads, int head_dim, int page_size,
+                                                  size_t q_row_size,
+                                                  const float* mask_row = nullptr, int kv_start = 0,
+                                                  cudaStream_t stream = 0, int ring_pages = 0);
 
 void launch_paged_flash_attention_gqa_decode_f16(const float* Q, void* const* k_page_ptrs,
                                                  void* const* v_page_ptrs, const int32_t* page_ids,
                                                  float* O, int kv_len, int num_heads,
                                                  int num_kv_heads, int head_dim, int page_size,
                                                  size_t q_row_size, const float* mask_row = nullptr,
-                                                 int kv_start = 0, cudaStream_t stream = 0, int ring_pages = 0);
+                                                 int kv_start = 0, cudaStream_t stream = 0,
+                                                 int ring_pages = 0);
 
-void launch_paged_flash_attention_gqa_decode_q8_0(
-    const float* Q, void* const* k_page_ptrs, void* const* v_page_ptrs, const int32_t* page_ids,
-    float* O, int kv_len, int num_heads, int num_kv_heads, int head_dim, int page_size,
-    size_t q_row_size, const float* mask_row = nullptr, int kv_start = 0, cudaStream_t stream = 0, int ring_pages = 0);
+void launch_paged_flash_attention_gqa_decode_q8_0(const float* Q, void* const* k_page_ptrs,
+                                                  void* const* v_page_ptrs, const int32_t* page_ids,
+                                                  float* O, int kv_len, int num_heads,
+                                                  int num_kv_heads, int head_dim, int page_size,
+                                                  size_t q_row_size,
+                                                  const float* mask_row = nullptr, int kv_start = 0,
+                                                  cudaStream_t stream = 0, int ring_pages = 0);
 
-void launch_paged_flash_attention_gqa_decode_q4_k(
-    const float* Q, void* const* k_page_ptrs, void* const* v_page_ptrs, const int32_t* page_ids,
-    float* O, int kv_len, int num_heads, int num_kv_heads, int head_dim, int page_size,
-    size_t q_row_size, const float* mask_row = nullptr, int kv_start = 0, cudaStream_t stream = 0, int ring_pages = 0);
+void launch_paged_flash_attention_gqa_decode_q4_k(const float* Q, void* const* k_page_ptrs,
+                                                  void* const* v_page_ptrs, const int32_t* page_ids,
+                                                  float* O, int kv_len, int num_heads,
+                                                  int num_kv_heads, int head_dim, int page_size,
+                                                  size_t q_row_size,
+                                                  const float* mask_row = nullptr, int kv_start = 0,
+                                                  cudaStream_t stream = 0, int ring_pages = 0);
 
-void launch_paged_flash_attention_gqa_decode_fp32(
-    const float* Q, void* const* k_page_ptrs, void* const* v_page_ptrs, const int32_t* page_ids,
-    float* O, int kv_len, int num_heads, int num_kv_heads, int head_dim, int page_size,
-    size_t q_row_size, const float* mask_row = nullptr, int kv_start = 0, cudaStream_t stream = 0, int ring_pages = 0);
+void launch_paged_flash_attention_gqa_decode_fp32(const float* Q, void* const* k_page_ptrs,
+                                                  void* const* v_page_ptrs, const int32_t* page_ids,
+                                                  float* O, int kv_len, int num_heads,
+                                                  int num_kv_heads, int head_dim, int page_size,
+                                                  size_t q_row_size,
+                                                  const float* mask_row = nullptr, int kv_start = 0,
+                                                  cudaStream_t stream = 0, int ring_pages = 0);
 
 void launch_paged_flash_attention_gqa_decode_fp8_e4m3(
     const float* Q, void* const* k_page_ptrs, void* const* v_page_ptrs, const int32_t* page_ids,
     float* O, int kv_len, int num_heads, int num_kv_heads, int head_dim, int page_size,
-    size_t q_row_size, const float* mask_row = nullptr, int kv_start = 0, cudaStream_t stream = 0, int ring_pages = 0);
+    size_t q_row_size, const float* mask_row = nullptr, int kv_start = 0, cudaStream_t stream = 0,
+    int ring_pages = 0);
 void launch_paged_flash_attention_gqa_decode_fp8_e5m2(
     const float* Q, void* const* k_page_ptrs, void* const* v_page_ptrs, const int32_t* page_ids,
     float* O, int kv_len, int num_heads, int num_kv_heads, int head_dim, int page_size,
-    size_t q_row_size, const float* mask_row = nullptr, int kv_start = 0, cudaStream_t stream = 0, int ring_pages = 0);
+    size_t q_row_size, const float* mask_row = nullptr, int kv_start = 0, cudaStream_t stream = 0,
+    int ring_pages = 0);
 
 // ---- Row-batched paged decode ----
 // One launch for the whole batch: grid = rows * num_heads. Q/O are flat
@@ -1232,10 +1242,10 @@ void launch_paged_flash_attention_gqa_decode_fp8_e5m2(
 // are step-independent (a precondition for graph capture).
 // max_kv_len is used only to size the FP32 kernel's shared-memory page-base
 // stage. mask_row is not supported (SWA decode uses per-row kv_start).
-#define FORGE_DECL_PAGED_DECODE_ROWS(NAME)                                                        \
-    void NAME(const float* Q, void* const* k_page_ptrs, void* const* v_page_ptrs,                 \
-              const int32_t* const* page_ids_by_row, float* O, int rows, const int* d_kv_len,       \
-              const int* d_kv_start, int num_heads, int num_kv_heads, int head_dim, int page_size,  \
+#define FORGE_DECL_PAGED_DECODE_ROWS(NAME)                                                         \
+    void NAME(const float* Q, void* const* k_page_ptrs, void* const* v_page_ptrs,                  \
+              const int32_t* const* page_ids_by_row, float* O, int rows, const int* d_kv_len,      \
+              const int* d_kv_start, int num_heads, int num_kv_heads, int head_dim, int page_size, \
               size_t q_row_size, int max_kv_len, int ring_pages = 0, cudaStream_t stream = 0)
 
 FORGE_DECL_PAGED_DECODE_ROWS(launch_paged_flash_attention_gqa_decode_rows_fp32);
@@ -1247,14 +1257,12 @@ void launch_paged_flash_attention_gqa_decode_rows_fp32_sinks(
     const float* Q, void* const* k_page_ptrs, void* const* v_page_ptrs,
     const int32_t* const* page_ids_by_row, float* O, int rows, const int* d_kv_len,
     const int* d_kv_start, int num_heads, int num_kv_heads, int head_dim, int page_size,
-    size_t q_row_size, int max_kv_len, cudaStream_t stream, const float* sinks,
-    int ring_pages = 0);
+    size_t q_row_size, int max_kv_len, cudaStream_t stream, const float* sinks, int ring_pages = 0);
 void launch_paged_flash_attention_gqa_decode_rows_q8_0_sinks(
     const float* Q, void* const* k_page_ptrs, void* const* v_page_ptrs,
     const int32_t* const* page_ids_by_row, float* O, int rows, const int* d_kv_len,
     const int* d_kv_start, int num_heads, int num_kv_heads, int head_dim, int page_size,
-    size_t q_row_size, int max_kv_len, cudaStream_t stream, const float* sinks,
-    int ring_pages = 0);
+    size_t q_row_size, int max_kv_len, cudaStream_t stream, const float* sinks, int ring_pages = 0);
 FORGE_DECL_PAGED_DECODE_ROWS(launch_paged_flash_attention_gqa_decode_rows_f16);
 FORGE_DECL_PAGED_DECODE_ROWS(launch_paged_flash_attention_gqa_decode_rows_q8_0);
 FORGE_DECL_PAGED_DECODE_ROWS(launch_paged_flash_attention_gqa_decode_rows_q4_0);
@@ -1325,9 +1333,9 @@ void launch_moe_expert_down_slots_v3(const float* x, const void* q_down, float* 
 // generic slot kernel when the K direction has more than 8 blocks.
 template <DataType DT>
 void launch_moe_expert_gateup_slots_rp(const float* x, const void* q_gate, const void* q_up,
-                                       float* out_gate, float* out_up,
-                                       const int* expert_indices, int K, int N, int n_expert,
-                                       int n_expert_used, int n_tokens, cudaStream_t stream = 0);
+                                       float* out_gate, float* out_up, const int* expert_indices,
+                                       int K, int N, int n_expert, int n_expert_used, int n_tokens,
+                                       cudaStream_t stream = 0);
 
 // ---- GeGLU Split ----
 void launch_gelu_tanh_multiply_split(const float* gate_up, float* out, int half_dim, int n_tokens,
@@ -1459,17 +1467,14 @@ FORGE_DECLARE_PAGED_MIXED_PREFILL(launch_paged_flash_attention_gqa_prefill_f16_q
 #undef FORGE_DECLARE_PAGED_MIXED_PREFILL
 
 // ---- Inkling2 device-resident forward kernels ----
-void launch_l2_clip_rows(const float* x, const float* scale, float* y,
-                         int n_heads, int head_dim, float threshold,
-                         cudaStream_t stream = 0);
-void launch_shortconv(float* x, const float* weight, float* state,
-                      int n_chans, int lcache, float inv_scale,
-                      const float* dyn_w, int head_dim, cudaStream_t stream = 0);
-void launch_depth_mix(const float* states, const float* query, float* out,
-                      int n_states, int n_q, int n_embd, cudaStream_t stream = 0);
-void launch_attention_rel(const float* Q, const float* K, const float* V,
-                          const float* table, const float* sink, float* out,
-                          int n_head, int n_kv, int hd, int n_cached,
+void launch_l2_clip_rows(const float* x, const float* scale, float* y, int n_heads, int head_dim,
+                         float threshold, cudaStream_t stream = 0);
+void launch_shortconv(float* x, const float* weight, float* state, int n_chans, int lcache,
+                      float inv_scale, const float* dyn_w, int head_dim, cudaStream_t stream = 0);
+void launch_depth_mix(const float* states, const float* query, float* out, int n_states, int n_q,
+                      int n_embd, cudaStream_t stream = 0);
+void launch_attention_rel(const float* Q, const float* K, const float* V, const float* table,
+                          const float* sink, float* out, int n_head, int n_kv, int hd, int n_cached,
                           int rel_extent, int pos, int swa_start, cudaStream_t stream = 0);
 
 }  // namespace cuda

@@ -5,24 +5,31 @@
 #include <cstdlib>
 
 #ifdef _WIN32
-#define NOMINMAX
-#include <windows.h>
-#undef NOMINMAX
+#    define NOMINMAX
+#    include <windows.h>
+#    undef NOMINMAX
 #else
-#include <sys/ioctl.h>
-#include <unistd.h>
+#    include <sys/ioctl.h>
+#    include <unistd.h>
 #endif
 
 namespace forge::inspect {
 
 bool format_from_name(const std::string& name, Format& out) {
-    if (name == "text") out = Format::Text;
-    else if (name == "table") out = Format::Table;
-    else if (name == "json") out = Format::Json;
-    else if (name == "yaml") out = Format::Yaml;
-    else if (name == "markdown" || name == "md") out = Format::Markdown;
-    else if (name == "csv") out = Format::Csv;
-    else if (name == "ini") out = Format::Ini;
+    if (name == "text")
+        out = Format::Text;
+    else if (name == "table")
+        out = Format::Table;
+    else if (name == "json")
+        out = Format::Json;
+    else if (name == "yaml")
+        out = Format::Yaml;
+    else if (name == "markdown" || name == "md")
+        out = Format::Markdown;
+    else if (name == "csv")
+        out = Format::Csv;
+    else if (name == "ini")
+        out = Format::Ini;
     else
         return false;
     return true;
@@ -30,26 +37,32 @@ bool format_from_name(const std::string& name, Format& out) {
 
 const char* format_name(Format f) {
     switch (f) {
-        case Format::Text: return "text";
-        case Format::Table: return "table";
-        case Format::Json: return "json";
-        case Format::Yaml: return "yaml";
-        case Format::Markdown: return "markdown";
-        case Format::Csv: return "csv";
-        case Format::Ini: return "ini";
+    case Format::Text:
+        return "text";
+    case Format::Table:
+        return "table";
+    case Format::Json:
+        return "json";
+    case Format::Yaml:
+        return "yaml";
+    case Format::Markdown:
+        return "markdown";
+    case Format::Csv:
+        return "csv";
+    case Format::Ini:
+        return "ini";
     }
     return "text";
 }
 
 bool is_plain(Format f) {
-    return f == Format::Json || f == Format::Yaml || f == Format::Csv ||
-           f == Format::Ini;
+    return f == Format::Json || f == Format::Yaml || f == Format::Csv || f == Format::Ini;
 }
 
 std::string fmt_int(int64_t v) {
     const bool neg = v < 0;
-    const unsigned long long a = neg ? static_cast<unsigned long long>(-(v + 1)) + 1
-                                     : static_cast<unsigned long long>(v);
+    const unsigned long long a =
+        neg ? static_cast<unsigned long long>(-(v + 1)) + 1 : static_cast<unsigned long long>(v);
     std::string s = std::to_string(a);
     std::string out;
     int cnt = 0;
@@ -104,11 +117,15 @@ int cell_width(const std::string& s) {
     for (size_t i = 0; i < s.size();) {
         const unsigned char c = static_cast<unsigned char>(s[i]);
         int len = 1;
-        if (c >= 0xF0) len = 4;
-        else if (c >= 0xE0) len = 3;
-        else if (c >= 0xC0) len = 2;
+        if (c >= 0xF0)
+            len = 4;
+        else if (c >= 0xE0)
+            len = 3;
+        else if (c >= 0xC0)
+            len = 2;
         const int seq = (len == 1) ? 2 : len;  // CJK sets {F0,E0} wide
-        const bool wide = (len == 3) || (len == 4) || (c == 0xC2 && i + 1 < s.size() && s[i+1] >= 0x80);
+        const bool wide =
+            (len == 3) || (len == 4) || (c == 0xC2 && i + 1 < s.size() && s[i + 1] >= 0x80);
         (void)seq;
         if (i + len > s.size())
             len = static_cast<int>(s.size()) - static_cast<int>(i);
@@ -129,7 +146,10 @@ bool is_numeric(const std::string& s) {
             continue;
         bool ok = false;
         for (const char* p = allow; *p; ++p)
-            if (c == *p) { ok = true; break; }
+            if (c == *p) {
+                ok = true;
+                break;
+            }
         if (!ok)
             return false;
     }
@@ -144,9 +164,8 @@ std::string pad_cell(const std::string& s, int width, bool right) {
                  : s + std::string(static_cast<size_t>(pad), ' ');
 }
 
-std::string border(const std::string& left, const std::string& connector,
-                   const std::string& right, const std::string& fill,
-                   const std::vector<int>& widths) {
+std::string border(const std::string& left, const std::string& connector, const std::string& right,
+                   const std::string& fill, const std::vector<int>& widths) {
     std::string out = left;
     for (size_t c = 0; c < widths.size(); ++c) {
         for (int i = 0; i < widths[c] + 2; ++i)
@@ -156,10 +175,8 @@ std::string border(const std::string& left, const std::string& connector,
     return out + "\n";
 }
 
-std::string data_row(const std::string& sep, const char* edge,
-                     const std::vector<int>& widths,
-                     const std::vector<std::string>& cells,
-                     bool header = false) {
+std::string data_row(const std::string& sep, const char* edge, const std::vector<int>& widths,
+                     const std::vector<std::string>& cells, bool header = false) {
     std::string out = edge;
     for (size_t c = 0; c < widths.size(); ++c) {
         const std::string cell = c < cells.size() ? cells[c] : "";

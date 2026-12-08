@@ -13,7 +13,8 @@ namespace forge {
 
 // 若张量在 CUDA 上, 拷贝到 CPU 后返回副本; 否则原样返回。
 inline TensorPtr ensure_cpu(const TensorPtr& t) {
-    if (!t || t->device() == DeviceType::CPU) return t;
+    if (!t || t->device() == DeviceType::CPU)
+        return t;
     auto cpu = std::make_shared<Tensor>(t->dtype(), t->shape(), DeviceType::CPU);
     cpu->copy_from(*t);
     return cpu;
@@ -21,7 +22,8 @@ inline TensorPtr ensure_cpu(const TensorPtr& t) {
 
 // 把张量搬回目标 device。已在目标 device 上时原样返回。
 inline TensorPtr restore_device(const TensorPtr& t, DeviceType target) {
-    if (!t || t->device() == target) return t;
+    if (!t || t->device() == target)
+        return t;
     auto on_dev = std::make_shared<Tensor>(t->dtype(), t->shape(), target);
     on_dev->copy_from(*t);
     return on_dev;

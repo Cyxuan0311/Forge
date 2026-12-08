@@ -95,7 +95,8 @@ struct TtsResult {
 
 // Fills the derived fields (seconds / rtf) so every engine reports the same way.
 inline void tts_finalize_result(TtsResult* r) {
-    if (!r) return;
+    if (!r)
+        return;
     r->sample_rate = r->sample_rate > 0 ? r->sample_rate : 24000;
     r->audio_sec = (double)r->samples.size() / (double)r->sample_rate;
     const double total_ms = r->decode_ms + r->codec_ms;

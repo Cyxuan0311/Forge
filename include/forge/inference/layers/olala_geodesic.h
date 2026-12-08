@@ -11,7 +11,7 @@
 namespace forge {
 
 // In-place-ish: returns a new FP32 tensor [rows, dim]. scale/bias are scalar tensors.
-TensorPtr olala_geodesic(const TensorPtr& x, const TensorPtr& g,
-                         const TensorPtr& scale, const TensorPtr& bias, int il);
+TensorPtr olala_geodesic(const TensorPtr& x, const TensorPtr& g, const TensorPtr& scale,
+                         const TensorPtr& bias, int il);
 
 }  // namespace forge

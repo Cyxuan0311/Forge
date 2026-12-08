@@ -21,9 +21,9 @@ struct MemoryCounters {
     std::atomic<uint64_t> cuda_free_count{0};
 
     // Cross-device copy counters
-    std::atomic<uint64_t> h2d_copy_count{0};   // Host → Device
-    std::atomic<uint64_t> d2h_copy_count{0};   // Device → Host
-    std::atomic<uint64_t> d2d_copy_count{0};   // Device → Device
+    std::atomic<uint64_t> h2d_copy_count{0};  // Host → Device
+    std::atomic<uint64_t> d2h_copy_count{0};  // Device → Host
+    std::atomic<uint64_t> d2d_copy_count{0};  // Device → Device
 
     // Total bytes transferred cross-device
     std::atomic<uint64_t> h2d_bytes{0};
@@ -65,15 +65,9 @@ struct MemoryCounters {
 
     Snapshot snapshot() const {
         return {
-            cpu_malloc_count.load(),
-            cpu_free_count.load(),
-            cuda_malloc_count.load(),
-            cuda_free_count.load(),
-            h2d_copy_count.load(),
-            d2h_copy_count.load(),
-            d2d_copy_count.load(),
-            h2d_bytes.load(),
-            d2h_bytes.load(),
+            cpu_malloc_count.load(), cpu_free_count.load(), cuda_malloc_count.load(),
+            cuda_free_count.load(),  h2d_copy_count.load(), d2h_copy_count.load(),
+            d2d_copy_count.load(),   h2d_bytes.load(),      d2h_bytes.load(),
             d2d_bytes.load(),
         };
     }
