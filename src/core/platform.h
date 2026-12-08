@@ -115,9 +115,16 @@ static inline int forge_munlock(const void* addr, size_t length) {
 static inline void forge_release_pages(void* addr, size_t length, int fd, long long file_offset) {
     if (addr && length > 0)
         madvise(addr, length, MADV_DONTNEED);
+#    ifdef POSIX_FADV_DONTNEED
     if (fd >= 0 && length > 0)
         posix_fadvise(fd, static_cast<off_t>(file_offset), static_cast<off_t>(length),
                       POSIX_FADV_DONTNEED);
+#    else
+    // macOS has no POSIX_FADV_DONTNEED; madvise above already drops the mapping's
+    // resident pages, which is the part that matters for host-memory pressure.
+    (void)fd;
+    (void)file_offset;
+#    endif
 }
 #    define FORGE_MAP_FAILED MAP_FAILED
 static inline int forge_open(const char* path, int flags) {
