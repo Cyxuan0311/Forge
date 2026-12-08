@@ -7,16 +7,21 @@
 #    include <altivec.h>
 #endif
 
-#include "attn_kernels.h"
+// clang-format off
+// Include order is load-bearing: vec/vec_dot must precede gemv, which must
+// precede gemm (gemm uses gemv_fp32_transB_vsx without including gemv.h).
 #include "elementwise_kernels.h"
-#include "gemm.h"
-#include "gemv.h"
-#include "kv_kernels.h"
 #include "norm_kernels.h"
-#include "quants.h"
+#include "attn_kernels.h"
 #include "sampling_kernels.h"
+#include "kv_kernels.h"
+
 #include "vec.h"
 #include "vec_dot.h"
+#include "gemv.h"
+#include "gemm.h"
+#include "quants.h"
+// clang-format on
 
 namespace forge {
 namespace cpu {
