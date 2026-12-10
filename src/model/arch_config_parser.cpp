@@ -256,6 +256,50 @@ ModelConfig parse_qwen2_config(ModelLoader& loader, const std::string& arch) {
     return cfg;
 }
 
+// Nanbeige4.3: llama.cpp-style dense GQA stack (RMSNorm + llama RoPE +
+// SiLU-gated FFN) with a looped block: the 22 stored decoder blocks are visited
+// twice. Its GGUF metadata omits attention.key_length and feed_forward_length,
+// and its head_dim (128) is not hidden_dim/num_heads (64), so derive geometry
+// from tensor shapes / rope.dimension_count.
+ModelConfig parse_nanbeige_config(ModelLoader& loader, const std::string& arch) {
+    auto cfg = parse_common_gguf_config(loader, arch);
+
+    const int rope_dim = static_cast<int>(loader.get_metadata_int(arch + ".rope.dimension_count", 0));
+    auto q_shape = loader.get_tensor_shape("blk.0.attn_q.weight");
+    if (q_shape.size() >= 2 && cfg.num_heads > 0)
+        cfg.head_dim = static_cast<int>(q_shape[0]) / cfg.num_heads;
+    else if (rope_dim > 0)
+        cfg.head_dim = rope_dim;
+    if (cfg.head_dim <= 0 && rope_dim > 0)
+        cfg.head_dim = rope_dim;
+
+    auto gate_shape = loader.get_tensor_shape("blk.0.ffn_gate.weight");
+    if (gate_shape.size() >= 2)
+        cfg.intermediate_dim = static_cast<int>(gate_shape[0]);
+
+    // Nanbeige 3B re-enters its whole stored block stack. The presence of
+    // skip_loop_final_norm identifies the looped GGUF variant.
+    const int skip_final_norm =
+        static_cast<int>(loader.get_metadata_int(arch + ".skip_loop_final_norm", -1));
+    if (skip_final_norm >= 0 && cfg.num_layers > 0) {
+        int loops = static_cast<int>(loader.get_metadata_int(arch + ".num_loops", 2));
+        if (loops < 2)
+            loops = 2;
+        cfg.loop_start = 0;
+        cfg.loop_end = cfg.num_layers;
+        cfg.loop_count = loops;
+        cfg.loop_shift = cfg.num_layers;
+        cfg.loop_final_norm = (skip_final_norm == 0);
+        cfg.num_layers *= loops;
+    }
+
+    cfg.tie_embeddings = false;  // output.weight is present and independent.
+    cfg.use_neox_rope = false;   // llama.cpp-style Standard (interleaved) RoPE.
+    cfg.rope_type = RopeType::Standard;
+    cfg.ffn_type = FFNType::SiLUGated;
+    return cfg;
+}
+
 ModelConfig parse_qwen3vl_config(ModelLoader& loader, const std::string& arch) {
     auto cfg = parse_common_gguf_config(loader, arch);
     cfg.tie_embeddings = true;

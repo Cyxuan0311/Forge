@@ -832,11 +832,12 @@ bool Model::load_from_loader(ModelLoader& loader, const std::vector<DeviceType>&
         const bool is_sensenova = (config_.arch_type == "sensenova_loop");
         const bool is_qwen4exp = (config_.arch_type == "qwen4exp");
         for (int i = 0; i < config_.num_layers; ++i) {
-            // SenseNova-Loop: execution layers 28..51 re-enter stored blocks 4..27
-            // (shift=24). Map execution index -> stored block index for GGUF reads.
+            // Looped architectures (SenseNova-Loop, Nanbeige) map execution
+            // visits back to the stored GGUF blocks. E.g. SenseNova layers
+            // 28..51 re-enter stored blocks 4..27 (shift=24); Nanbeige's 22
+            // stored blocks are visited twice (shift=22).
             int stored = i;
-            if (is_sensenova && config_.loop_shift > 0 &&
-                i >= config_.loop_start + config_.loop_shift &&
+            if (config_.loop_shift > 0 && i >= config_.loop_start + config_.loop_shift &&
                 i < config_.loop_start + config_.loop_count * config_.loop_shift)
                 stored = i - config_.loop_shift;
             // Inkling2: 48 execution visits share 24 physical layers; core

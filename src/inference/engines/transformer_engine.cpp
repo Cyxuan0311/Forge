@@ -1932,6 +1932,15 @@ TensorPtr TransformerEngine::forward_layers(const TensorPtr& hidden, const Forwa
                 fflush(stderr);
                 return nullptr;
             }
+            // Nanbeige loop: apply the final RMSNorm at each loop boundary
+            // except the last, matching llama.cpp's `loop_norm`.
+            if (cfg.loop_shift > 0 && cfg.loop_final_norm && weights_.output_norm &&
+                (layer + 1) % cfg.loop_shift == 0 && layer + 1 < cfg.num_layers) {
+                PERF_SCOPE("forward/loop_norm");
+                if (c_hidden->device() != weights_.output_norm->device())
+                    c_hidden = transfer_hidden(c_hidden, DeviceTarget(weights_.output_norm->device()));
+                c_hidden = ops::rms_norm(c_hidden, weights_.output_norm, cfg.rms_norm_eps);
+            }
             if (captures_layer_hiddens()) {
                 // Index layer+1 is this layer's OUTPUT. That is what a DFlash/DSpark
                 // `target_layers = [k, ...]` entry denotes upstream: vLLM calls

@@ -109,6 +109,12 @@ static ConfigParserAutoRegister _cfg_qwen2("qwen2", parse_qwen2_config);
 static WeightInitAutoRegister _winit_qwen2("qwen2", init_gqa_layer_weights);
 static ArchCapabilityAutoRegister _cap_qwen2("qwen2", ArchCapability{.use_gqa = true});
 
+// --- Nanbeige4.3 (dense GQA, standard RoPE, untied embeddings) ---
+static EngineAutoRegister _eng_nanbeige("nanbeige", make_generic);
+static ConfigParserAutoRegister _cfg_nanbeige("nanbeige", parse_nanbeige_config);
+static WeightInitAutoRegister _winit_nanbeige("nanbeige", init_gqa_layer_weights);
+static ArchCapabilityAutoRegister _cap_nanbeige("nanbeige", ArchCapability{.use_gqa = true});
+
 // --- Yi ---
 static EngineAutoRegister _eng_yi("yi", make_generic);
 static ConfigParserAutoRegister _cfg_yi("yi", parse_yi_config);

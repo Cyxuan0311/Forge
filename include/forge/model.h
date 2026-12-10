@@ -286,6 +286,8 @@ struct ModelConfig {
     // Offset between the first and second visit of the looped block (stored
     // blocks are aliased). 0 when no loop.
     int loop_shift = 0;
+    // Nanbeige: apply output_norm at the end of every loop except the last.
+    bool loop_final_norm = false;
 
     // ---- Inkling2: relative-position attention + looped core ----
     float qk_clip = 0.0f;          // attention.qk_clip (L2 clip on Q/K)
