@@ -107,6 +107,7 @@ bool common_arg_takes_value(const std::string& arg) {
     static const char* kValued[] = {
         "-m",
         "--model",
+        "--chat-template-file",
         "-ngl",
         "--n-gpu-layers",
         "-c",
@@ -141,6 +142,7 @@ bool common_arg_takes_value(const std::string& arg) {
 
 std::vector<std::string> common_arg_names() {
     return {"-m/--model",
+            "--chat-template-file",
             "-ngl/--n-gpu-layers",
             "-c/--ctx-size",
             "-t/--threads",
@@ -184,6 +186,10 @@ ParseResult parse_common_arg(const std::string& arg, int argc, char** argv, int&
     if (arg == "-m" || arg == "--model") {
         const char* v = need_value();
         return v ? (out.model_path = v, ParseResult::Ok) : ParseResult::Error;
+    }
+    if (arg == "--chat-template-file") {
+        const char* v = need_value();
+        return v ? (out.chat_template_file = v, ParseResult::Ok) : ParseResult::Error;
     }
     if (arg == "-ngl" || arg == "--n-gpu-layers") {
         const char* v = need_value();

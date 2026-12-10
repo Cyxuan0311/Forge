@@ -427,8 +427,14 @@ bool ServerState::load(const ServerOptions& opt, std::string& error) {
               << " ms\n";
 
     // ---- Chat template (jinja + fallback) ----
-    chat_template_ =
-        std::make_unique<ChatTemplateEngine>(ChatTemplateEngine::from_tokenizer(*tokenizer_));
+    if (!opt.common.chat_template_file.empty()) {
+        LOG_INFO("Using chat template file: " + opt.common.chat_template_file);
+        chat_template_ = std::make_unique<ChatTemplateEngine>(
+            ChatTemplateEngine::from_file(*tokenizer_, opt.common.chat_template_file));
+    } else {
+        chat_template_ =
+            std::make_unique<ChatTemplateEngine>(ChatTemplateEngine::from_tokenizer(*tokenizer_));
+    }
     // Native tool templates (MiniCPM/Qwen/GLM jinja chat templates with a
     // tools branch) render the catalogue and replay tool calls themselves;
     // the forge_text catalogue injection would teach a competing format.

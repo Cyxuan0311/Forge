@@ -32,6 +32,18 @@ void interactive_chat(InferenceContext& ctx, Model& model, Tokenizer& tokenizer,
             std::cout << "  [Note: Jinja disabled by --no-jinja, using fallback templates]\n";
             return ChatTemplateEngine();
         }
+        if (!args.common.chat_template_file.empty()) {
+            try {
+                auto overridden =
+                    ChatTemplateEngine::from_file(tokenizer, args.common.chat_template_file);
+                std::cout << "  [Note: Using chat template file: "
+                          << args.common.chat_template_file << "]\n";
+                return overridden;
+            } catch (const std::exception& e) {
+                std::cerr << "  [Warning: chat template file failed: " << e.what()
+                          << "; using GGUF template]\n";
+            }
+        }
         auto eng = ChatTemplateEngine::from_tokenizer(tokenizer);
         if (!eng.uses_jinja()) {
             std::cout << "  [Note: Using fallback chat template (no GGUF chat_template found)]\n";

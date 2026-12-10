@@ -69,6 +69,13 @@ public:
     /// via the jinja engine, and sets up the fallback path.
     static ChatTemplateEngine from_tokenizer(const Tokenizer& tok);
 
+    /// Build from an explicit Jinja source string (CLI --chat-template-file).
+    static ChatTemplateEngine from_source(const Tokenizer& tok, const std::string& source);
+
+    /// Read a Jinja chat template from disk and build the engine.
+    /// Throws std::runtime_error when the file cannot be opened.
+    static ChatTemplateEngine from_file(const Tokenizer& tok, const std::string& path);
+
     /// Whether the engine is using the jinja path (vs. fallback).
     bool uses_jinja() const;
 

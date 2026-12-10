@@ -1,6 +1,9 @@
 #include "forge/chat_template.h"
 
 #include <nlohmann/json.hpp>
+
+#include <fstream>
+#include <sstream>
 #include <stdexcept>
 
 #include "caps.h"
@@ -27,9 +30,14 @@ ChatTemplateEngine& ChatTemplateEngine::operator=(ChatTemplateEngine&&) noexcept
 // ========================================================================
 
 ChatTemplateEngine ChatTemplateEngine::from_tokenizer(const Tokenizer& tok) {
+    return from_source(tok, tok.chat_template());
+}
+
+ChatTemplateEngine ChatTemplateEngine::from_source(const Tokenizer& tok,
+                                                   const std::string& source) {
     ChatTemplateEngine engine;
     engine.tok_ = &tok;
-    engine.tmpl_source_ = tok.chat_template();
+    engine.tmpl_source_ = source;
 
     if (!engine.tmpl_source_.empty()) {
         try {
@@ -48,7 +56,7 @@ ChatTemplateEngine ChatTemplateEngine::from_tokenizer(const Tokenizer& tok) {
 
             engine.jinja_supports_system_ = engine.jinja_prog_->caps.supports_system_role;
             engine.jinja_supports_tools_ = engine.jinja_prog_->caps.supports_tools;
-        } catch (const std::exception& e) {
+        } catch (const std::exception&) {
             // Jinja compilation failed — fall back to hardcoded templates
             engine.jinja_prog_.reset();
         }
@@ -69,6 +77,15 @@ ChatTemplateEngine ChatTemplateEngine::from_tokenizer(const Tokenizer& tok) {
     }
 
     return engine;
+}
+
+ChatTemplateEngine ChatTemplateEngine::from_file(const Tokenizer& tok, const std::string& path) {
+    std::ifstream in(path);
+    if (!in)
+        throw std::runtime_error("Cannot open chat template file: " + path);
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return from_source(tok, ss.str());
 }
 
 // ========================================================================

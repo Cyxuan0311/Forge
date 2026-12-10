@@ -20,6 +20,7 @@ static void print_usage(const char* prog) {
            "\n"
            "Basic:\n"
            "  -m,  --model PATH          Model file path (.gguf / .ninf)\n"
+           "       --chat-template-file PATH  Override GGUF chat template with a Jinja file\n"
            "  -p,  --prompt TEXT         Prompt (for non-interactive mode)\n"
            "  -n,  --n-predict N         Number of tokens to predict (default: 256, -1=unlimited)\n"
            "       --mmproj PATH         Multimodal vision encoder path (mmproj-model.gguf)\n"
