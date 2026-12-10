@@ -332,6 +332,9 @@ add_library(
   src/inference/layers/qwen35_full_attention.cpp
   src/inference/layers/qwen35_linear_attention.cpp
   src/inference/layers/qwen3vl_full_attention.cpp
+  src/inference/layers/qwen4exp_hc.cpp
+  src/inference/layers/qwen4exp_moe.cpp
+  src/inference/layers/qwen4exp_ple.cpp
   src/inference/layers/xing4_mhc.cpp
   src/inference/graph/batch_graph_runner.cpp
   src/inference/graph/batch_graph_hooks.cpp
