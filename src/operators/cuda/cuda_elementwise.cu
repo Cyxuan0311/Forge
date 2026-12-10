@@ -397,6 +397,27 @@ void launch_add_scaled_rows(float* dst, const float* src, const float* scale, in
         dst, src, scale, n, cols);
 }
 
+__global__ void add_scaled_rows_scalar_kernel(float* dst, const float* src, const float* scale,
+                                              long long n, int cols) {
+    long long idx = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= n)
+        return;
+    const int row = static_cast<int>(idx / cols);
+    dst[idx] += src[idx] * scale[row];
+}
+
+void launch_add_scaled_rows_scalar(float* dst, const float* src, const float* scale, int rows,
+                                   int cols, cudaStream_t stream) {
+    if (rows <= 0 || cols <= 0)
+        return;
+    stream = ::forge::cuda::route(stream);
+    const long long n = static_cast<long long>(rows) * cols;
+    const int threads = 256;
+    const long long blocks = (n + threads - 1) / threads;
+    add_scaled_rows_scalar_kernel<<<static_cast<unsigned int>(blocks), threads, 0, stream>>>(
+        dst, src, scale, n, cols);
+}
+
 __global__ void add_bias_rows_inplace_kernel(float* data, const float* bias, long long n,
                                              int cols) {
     long long idx = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;

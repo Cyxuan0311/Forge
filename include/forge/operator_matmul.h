@@ -165,6 +165,43 @@ TensorPtr matmul_transB_fused_ffn_up_iq2_xs(const TensorPtr& input, const Tensor
 TensorPtr matmul_transB_fused_ffn_up_iq2_xxs(const TensorPtr& input, const TensorPtr& w_gate,
                                              const TensorPtr& w_up);
 
+// CPU M=1 expert down GEMV with direct weighted accumulation: out += scale * (x @ W^T).
+// Returns false when the AVX2 kernel is unavailable, so callers can fall back.
+bool matmul_transB_add_scaled_iq2_s(const float* x, const uint8_t* w, float* out, int K, int N,
+                                    float scale);
+bool matmul_transB_add_scaled_iq2_xs(const float* x, const uint8_t* w, float* out, int K, int N,
+                                     float scale);
+bool matmul_transB_add_scaled_iq2_xxs(const float* x, const uint8_t* w, float* out, int K, int N,
+                                      float scale);
+bool matmul_transB_add_scaled_iq3_s(const float* x, const uint8_t* w, float* out, int K, int N,
+                                    float scale);
+
+// Batched MoE gate+up: quantize x once and compute E experts in one parallel region.
+// gate_ws/up_ws each contain E contiguous [N,K] weight pointers; out is [E,N].
+bool matmul_transB_fused_ffn_up_batch_iq2_s(const float* x, int K,
+                                            const uint8_t* const* gate_ws,
+                                            const uint8_t* const* up_ws, float* out, int E, int N);
+bool matmul_transB_fused_ffn_up_batch_iq2_xs(const float* x, int K,
+                                             const uint8_t* const* gate_ws,
+                                             const uint8_t* const* up_ws, float* out, int E, int N);
+bool matmul_transB_fused_ffn_up_batch_iq2_xxs(const float* x, int K,
+                                              const uint8_t* const* gate_ws,
+                                              const uint8_t* const* up_ws, float* out, int E, int N);
+bool matmul_transB_fused_ffn_up_batch_iq3_s(const float* x, int K,
+                                            const uint8_t* const* gate_ws,
+                                            const uint8_t* const* up_ws, float* out, int E, int N);
+
+// Batched MoE down: partial[E,N] = scale[e] * (xs[e] @ ws[e]^T). The caller
+// reduces partial in the original expert order.
+bool matmul_transB_add_scaled_batch_iq2_s(const float* const* xs, const uint8_t* const* ws,
+                                          const float* scales, float* partial, int E, int K, int N);
+bool matmul_transB_add_scaled_batch_iq2_xs(const float* const* xs, const uint8_t* const* ws,
+                                           const float* scales, float* partial, int E, int K, int N);
+bool matmul_transB_add_scaled_batch_iq2_xxs(const float* const* xs, const uint8_t* const* ws,
+                                            const float* scales, float* partial, int E, int K, int N);
+bool matmul_transB_add_scaled_batch_iq3_s(const float* const* xs, const uint8_t* const* ws,
+                                          const float* scales, float* partial, int E, int K, int N);
+
 // Q5_K fused FFN gate+up: reads input once, quantizes to Q8_K one time,
 // then computes gate and up dot products in parallel, producing SiLU(gate)*up.
 // Both weight tensors must be Q5_K with the same K and N.

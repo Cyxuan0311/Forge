@@ -22,7 +22,7 @@ __global__ void moe_router_kernel(
     int* __restrict__ expert_indices,    // [seq_len, n_expert_used] (output)
     float* __restrict__ expert_weights,  // [seq_len, n_expert_used] (output)
     float* __restrict__ softmax_buf,     // [seq_len * n_expert] temporary
-    int n_expert, int n_expert_used, int seq_len) {
+    int n_expert, int n_expert_used, int seq_len, float softmax_eps, float topk_eps) {
     // Process one token per block
     int s = blockIdx.x;
     int tid = threadIdx.x;
@@ -62,7 +62,7 @@ __global__ void moe_router_kernel(
         my_exp += __shfl_down_sync(0xFFFFFFFF, my_exp, offset);
     }
     if (tid == 0)
-        s_inv_sum = 1.0f / (my_exp + 1e-8f);
+        s_inv_sum = 1.0f / (my_exp + softmax_eps);
     __syncthreads();
 
     if (tid < n) {
@@ -130,7 +130,7 @@ __global__ void moe_router_kernel(
             s_weights[k] = fb;
             s_used[fi] = 1;
             topk_sum += fb;
-            s_inv_topk = 1.0f / (topk_sum + 1e-8f);
+            s_inv_topk = 1.0f / (topk_sum + topk_eps);
         }
         __syncthreads();
     }
@@ -142,14 +142,43 @@ __global__ void moe_router_kernel(
 
 void launch_moe_router(const float* logits, int* expert_indices, float* expert_weights,
                        float* softmax_buf, int n_expert, int n_expert_used, int seq_len,
-                       cudaStream_t stream) {
+                       cudaStream_t stream, float softmax_eps, float topk_eps) {
     stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
     // Whole warps only: the top-K block reduction shuffles full masks, so a
     // partial last warp would shuffle lanes that never launched.
     const int threads = min(((max(n_expert, 32) + 31) / 32) * 32, 256);
     const size_t smem = (size_t)n_expert * (sizeof(float) + 1);
     moe_router_kernel<<<seq_len, threads, smem, stream>>>(
-        logits, expert_indices, expert_weights, softmax_buf, n_expert, n_expert_used, seq_len);
+        logits, expert_indices, expert_weights, softmax_buf, n_expert, n_expert_used, seq_len,
+        softmax_eps, topk_eps);
+}
+
+__global__ void moe_shared_gate_add_kernel(const float* __restrict__ x,
+                                           const float* __restrict__ gate,
+                                           const float* __restrict__ shared, float* __restrict__ acc,
+                                           int hidden_dim, int seq_len) {
+    const int s = blockIdx.x;
+    if (s >= seq_len)
+        return;
+
+    const float* xr = x + (size_t)s * hidden_dim;
+    double dot = 0.0;
+    for (int i = 0; i < hidden_dim; ++i)
+        dot += static_cast<double>(xr[i]) * static_cast<double>(gate[i]);
+    const float scale = 1.0f / (1.0f + expf(-static_cast<float>(dot)));
+
+    float* ar = acc + (size_t)s * hidden_dim;
+    const float* sr = shared + (size_t)s * hidden_dim;
+    for (int i = 0; i < hidden_dim; ++i)
+        ar[i] += scale * sr[i];
+}
+
+void launch_moe_shared_gate_add(const float* x, const float* gate, const float* shared, float* acc,
+                                int hidden_dim, int seq_len, cudaStream_t stream) {
+    if (seq_len <= 0 || hidden_dim <= 0)
+        return;
+    stream = ::forge::cuda::route(stream);
+    moe_shared_gate_add_kernel<<<seq_len, 1, 0, stream>>>(x, gate, shared, acc, hidden_dim, seq_len);
 }
 
 // ============================================================================

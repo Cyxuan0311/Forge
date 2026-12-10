@@ -2583,6 +2583,92 @@ TensorPtr matmul_transB_fused_ffn_up_iq2_xxs(const TensorPtr& input, const Tenso
     return out;
 }
 
+#ifdef USE_AVX2
+#    define DEFINE_ADD_SCALED_GEMV(API, KERNEL)                                 \
+        bool API(const float* x, const uint8_t* w, float* out, int K, int N,    \
+                 float scale) {                                                \
+            PERF_SCOPE("matmul_transB/add_scaled_iq");                         \
+            cpu::KERNEL(x, w, out, K, N, scale);                                \
+            return true;                                                       \
+        }
+#else
+#    define DEFINE_ADD_SCALED_GEMV(API, KERNEL)                                 \
+        bool API(const float* x, const uint8_t* w, float* out, int K, int N,    \
+                 float scale) {                                                \
+            (void)x; (void)w; (void)out; (void)K; (void)N; (void)scale;          \
+            return false;                                                      \
+        }
+#endif
+
+DEFINE_ADD_SCALED_GEMV(matmul_transB_add_scaled_iq2_s,
+                       gemv_iq2_s_add_scaled_avx2)
+DEFINE_ADD_SCALED_GEMV(matmul_transB_add_scaled_iq2_xs,
+                       gemv_iq2_xs_add_scaled_avx2)
+DEFINE_ADD_SCALED_GEMV(matmul_transB_add_scaled_iq2_xxs,
+                       gemv_iq2_xxs_add_scaled_avx2)
+DEFINE_ADD_SCALED_GEMV(matmul_transB_add_scaled_iq3_s,
+                       gemv_iq3_s_add_scaled_avx2)
+
+#undef DEFINE_ADD_SCALED_GEMV
+
+#ifdef USE_AVX2
+#    define DEFINE_BATCH_GATE_UP(API, KERNEL)                                   \
+        bool API(const float* x, int K, const uint8_t* const* gate_ws,          \
+                 const uint8_t* const* up_ws, float* out, int E, int N) {        \
+            PERF_SCOPE("matmul_transB/fused_ffn_up_batch_iq");                  \
+            cpu::KERNEL(x, gate_ws, up_ws, out, E, K, N);                        \
+            return true;                                                        \
+        }
+#else
+#    define DEFINE_BATCH_GATE_UP(API, KERNEL)                                   \
+        bool API(const float* x, int K, const uint8_t* const* gate_ws,          \
+                 const uint8_t* const* up_ws, float* out, int E, int N) {        \
+            (void)x; (void)K; (void)gate_ws; (void)up_ws; (void)out;             \
+            (void)E; (void)N;                                                   \
+            return false;                                                       \
+        }
+#endif
+
+DEFINE_BATCH_GATE_UP(matmul_transB_fused_ffn_up_batch_iq2_s,
+                     gemv_iq2_s_batch_gate_up_avx2)
+DEFINE_BATCH_GATE_UP(matmul_transB_fused_ffn_up_batch_iq2_xs,
+                     gemv_iq2_xs_batch_gate_up_avx2)
+DEFINE_BATCH_GATE_UP(matmul_transB_fused_ffn_up_batch_iq2_xxs,
+                     gemv_iq2_xxs_batch_gate_up_avx2)
+DEFINE_BATCH_GATE_UP(matmul_transB_fused_ffn_up_batch_iq3_s,
+                     gemv_iq3_s_batch_gate_up_avx2)
+
+#undef DEFINE_BATCH_GATE_UP
+
+#ifdef USE_AVX2
+#    define DEFINE_ADD_SCALED_BATCH(API, KERNEL)                                \
+        bool API(const float* const* xs, const uint8_t* const* ws,              \
+                 const float* scales, float* partial, int E, int K, int N) {     \
+            PERF_SCOPE("matmul_transB/add_scaled_batch_iq");                    \
+            cpu::KERNEL(xs, ws, scales, partial, E, K, N);                       \
+            return true;                                                        \
+        }
+#else
+#    define DEFINE_ADD_SCALED_BATCH(API, KERNEL)                                \
+        bool API(const float* const* xs, const uint8_t* const* ws,              \
+                 const float* scales, float* partial, int E, int K, int N) {     \
+            (void)xs; (void)ws; (void)scales; (void)partial;                    \
+            (void)E; (void)K; (void)N;                                          \
+            return false;                                                       \
+        }
+#endif
+
+DEFINE_ADD_SCALED_BATCH(matmul_transB_add_scaled_batch_iq2_s,
+                        gemv_iq2_s_add_scaled_batch_avx2)
+DEFINE_ADD_SCALED_BATCH(matmul_transB_add_scaled_batch_iq2_xs,
+                        gemv_iq2_xs_add_scaled_batch_avx2)
+DEFINE_ADD_SCALED_BATCH(matmul_transB_add_scaled_batch_iq2_xxs,
+                        gemv_iq2_xxs_add_scaled_batch_avx2)
+DEFINE_ADD_SCALED_BATCH(matmul_transB_add_scaled_batch_iq3_s,
+                        gemv_iq3_s_add_scaled_batch_avx2)
+
+#undef DEFINE_ADD_SCALED_BATCH
+
 TensorPtr matmul_transB_fused_ffn_up_iq4_xs(const TensorPtr& input, const TensorPtr& w_gate,
                                             const TensorPtr& w_up) {
     if (input->ndim() != 2 || w_gate->ndim() != 2 || w_up->ndim() != 2)

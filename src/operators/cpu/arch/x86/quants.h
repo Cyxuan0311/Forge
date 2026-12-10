@@ -1204,6 +1204,141 @@ static void gemv_iq2_xxs_fused_ffn_up_avx2(const float* a, const uint8_t* w_gate
     cpu::silu_mul_f32_vec(gate_buf.data(), up_buf.data(), out, N);
 }
 
+// Expert down GEMV with direct weighted accumulation into the caller's output
+// row. Avoids allocating a temporary [1,N] Tensor and copying it back for every
+// routed expert. The dot arithmetic and accumulation order are unchanged.
+#define DEFINE_IQ_GEMV_ADD_SCALED(NAME, DOT, BLOCK_SIZE, DYNAMIC_CHUNKS)      \
+    static void NAME(const float* a, const uint8_t* w, float* out, int K,     \
+                     int N, float scale) {                                    \
+        constexpr int QK_K = 256;                                             \
+        constexpr int BLOCK = BLOCK_SIZE;                                     \
+        const int nb = (K + QK_K - 1) / QK_K;                                  \
+        scratch_vec<block_q8_K> q8_buf(nb);                                    \
+        quantize_row_q8_K(a, q8_buf.data(), K);                                \
+        auto body = [&](int n0, int n1) {                                      \
+            for (int n = n0; n < n1; ++n) {                                    \
+                const uint8_t* row = w + (size_t)n * nb * BLOCK;               \
+                out[n] += scale * DOT(row, q8_buf.data(), nb);                 \
+            }                                                                  \
+        };                                                                     \
+        if (DYNAMIC_CHUNKS)                                                    \
+            parallel_for_chunks_dynamic(N, 32, body);                          \
+        else                                                                   \
+            parallel_for_chunks(N, 1, body);                                   \
+    }
+
+DEFINE_IQ_GEMV_ADD_SCALED(gemv_iq2_s_add_scaled_avx2,
+                          ops::dot_iq2_s_q8_K_avx2, 82, false)
+DEFINE_IQ_GEMV_ADD_SCALED(gemv_iq2_xs_add_scaled_avx2,
+                          ops::dot_iq2_xs_q8_K_avx2, 74, true)
+DEFINE_IQ_GEMV_ADD_SCALED(gemv_iq2_xxs_add_scaled_avx2,
+                          ops::dot_iq2_xxs_q8_K_avx2, 66, false)
+DEFINE_IQ_GEMV_ADD_SCALED(gemv_iq3_s_add_scaled_avx2,
+                          ops::dot_iq3_s_q8_K_avx2, 110, false)
+
+#undef DEFINE_IQ_GEMV_ADD_SCALED
+
+// Batched MoE down: quantize each expert's gated row into one scratch block,
+// then compute all routed experts in one parallel region. The kernel writes
+// partial[E,N] = scale[e] * dot(...); the caller reduces in original expert
+// order so floating-point addition order is unchanged.
+#define DEFINE_IQ_ADD_SCALED_BATCH(NAME, DOT, BLOCK_SIZE, DYNAMIC_CHUNKS)        \
+    static void NAME(const float* const* xs, const uint8_t* const* ws,          \
+                     const float* scales, float* partial, int E, int K, int N) { \
+        constexpr int QK_K = 256;                                                \
+        constexpr int BLOCK = BLOCK_SIZE;                                        \
+        const int nb = (K + QK_K - 1) / QK_K;                                     \
+        scratch_vec<block_q8_K> q8_all(static_cast<size_t>(E) * nb);              \
+        for (int e = 0; e < E; ++e)                                              \
+            quantize_row_q8_K(xs[e], q8_all.data() + static_cast<size_t>(e) * nb, K); \
+        const size_t total = static_cast<size_t>(E) * static_cast<size_t>(N);     \
+        auto body = [&](size_t i0, size_t i1) {                                   \
+            for (size_t i = i0; i < i1; ++i) {                                    \
+                const int e = static_cast<int>(i / static_cast<size_t>(N));       \
+                const int n = static_cast<int>(i % static_cast<size_t>(N));       \
+                const uint8_t* row = ws[e] + (size_t)n * nb * BLOCK;              \
+                partial[i] = scales[e] * DOT(row, q8_all.data() + (size_t)e * nb, nb); \
+            }                                                                     \
+        };                                                                        \
+        if (DYNAMIC_CHUNKS)                                                       \
+            parallel_for_chunks_dynamic(static_cast<int>(total), 32,              \
+                                        [&](int i0, int i1) {                     \
+                                            body(static_cast<size_t>(i0),          \
+                                                 static_cast<size_t>(i1));        \
+                                        });                                       \
+        else                                                                      \
+            parallel_for_chunks(static_cast<int>(total), 1,                       \
+                                [&](int i0, int i1) {                             \
+                                    body(static_cast<size_t>(i0),                 \
+                                         static_cast<size_t>(i1));                \
+                                });                                               \
+    }
+
+DEFINE_IQ_ADD_SCALED_BATCH(gemv_iq2_s_add_scaled_batch_avx2,
+                           ops::dot_iq2_s_q8_K_avx2, 82, false)
+DEFINE_IQ_ADD_SCALED_BATCH(gemv_iq2_xs_add_scaled_batch_avx2,
+                           ops::dot_iq2_xs_q8_K_avx2, 74, true)
+DEFINE_IQ_ADD_SCALED_BATCH(gemv_iq2_xxs_add_scaled_batch_avx2,
+                           ops::dot_iq2_xxs_q8_K_avx2, 66, false)
+DEFINE_IQ_ADD_SCALED_BATCH(gemv_iq3_s_add_scaled_batch_avx2,
+                           ops::dot_iq3_s_q8_K_avx2, 110, false)
+
+#undef DEFINE_IQ_ADD_SCALED_BATCH
+
+// Batched MoE gate+up: quantize the shared token ONCE, then compute all routed
+// experts in one parallel region. Outputs are [E,N]; the per-expert SiLU gate
+// uses the same silu_mul_f32_vec approximation as the non-batched path.
+#define DEFINE_IQ_BATCH_GATE_UP(NAME, DOT, BLOCK_SIZE, DYNAMIC_CHUNKS)          \
+    static void NAME(const float* a, const uint8_t* const* gate_w,             \
+                     const uint8_t* const* up_w, float* out, int E, int K,      \
+                     int N) {                                                   \
+        constexpr int QK_K = 256;                                               \
+        constexpr int BLOCK = BLOCK_SIZE;                                       \
+        const int nb = (K + QK_K - 1) / QK_K;                                    \
+        scratch_vec<block_q8_K> q8_buf(nb);                                      \
+        quantize_row_q8_K(a, q8_buf.data(), K);                                  \
+        const size_t total = static_cast<size_t>(E) * static_cast<size_t>(N);    \
+        scratch_vec<float> gate_buf(total), up_buf(total);                       \
+        auto body = [&](size_t i0, size_t i1) {                                  \
+            for (size_t i = i0; i < i1; ++i) {                                   \
+                const int e = static_cast<int>(i / static_cast<size_t>(N));      \
+                const int n = static_cast<int>(i % static_cast<size_t>(N));      \
+                const uint8_t* grow = gate_w[e] + (size_t)n * nb * BLOCK;        \
+                const uint8_t* urow = up_w[e] + (size_t)n * nb * BLOCK;          \
+                gate_buf[i] = DOT(grow, q8_buf.data(), nb);                       \
+                up_buf[i] = DOT(urow, q8_buf.data(), nb);                         \
+            }                                                                    \
+        };                                                                       \
+        if (DYNAMIC_CHUNKS)                                                      \
+            parallel_for_chunks_dynamic(static_cast<int>(total), 32,             \
+                                        [&](int i0, int i1) {                    \
+                                            body(static_cast<size_t>(i0),         \
+                                                 static_cast<size_t>(i1));       \
+                                        });                                      \
+        else                                                                     \
+            parallel_for_chunks(static_cast<int>(total), 1,                      \
+                                [&](int i0, int i1) {                            \
+                                    body(static_cast<size_t>(i0),                \
+                                         static_cast<size_t>(i1));               \
+                                });                                              \
+        for (int e = 0; e < E; ++e) {                                            \
+            const size_t off = static_cast<size_t>(e) * static_cast<size_t>(N); \
+            cpu::silu_mul_f32_vec(gate_buf.data() + off, up_buf.data() + off,     \
+                                  out + off, N);                                 \
+        }                                                                        \
+    }
+
+DEFINE_IQ_BATCH_GATE_UP(gemv_iq2_s_batch_gate_up_avx2,
+                        ops::dot_iq2_s_q8_K_avx2, 82, false)
+DEFINE_IQ_BATCH_GATE_UP(gemv_iq2_xs_batch_gate_up_avx2,
+                        ops::dot_iq2_xs_q8_K_avx2, 74, true)
+DEFINE_IQ_BATCH_GATE_UP(gemv_iq2_xxs_batch_gate_up_avx2,
+                        ops::dot_iq2_xxs_q8_K_avx2, 66, false)
+DEFINE_IQ_BATCH_GATE_UP(gemv_iq3_s_batch_gate_up_avx2,
+                        ops::dot_iq3_s_q8_K_avx2, 110, false)
+
+#undef DEFINE_IQ_BATCH_GATE_UP
+
 // IQ2_XXS attention Q + output-gate projections in one parallel region: the
 // Q8_K activation is quantized once and both weight stacks share the same
 // thread partition. Output layout is [q(Nq), gate(Ng)] per row.

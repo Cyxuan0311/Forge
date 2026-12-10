@@ -318,6 +318,7 @@ add_library(
   src/inference/layers/gemma4_attention.cpp
   src/inference/layers/paged_decode_batch.cpp
   src/inference/layers/gemma4_moe.cpp
+  src/inference/layers/moe_cpu_fused_dispatch.cpp
   src/inference/layers/mellum_moe.cpp
   src/inference/layers/qwen35_recurrent_memory.cpp
   src/inference/layers/bailingmoe3_recurrent_memory.cpp

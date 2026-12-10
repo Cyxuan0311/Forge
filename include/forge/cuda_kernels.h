@@ -624,6 +624,9 @@ void launch_add_inplace(float* dst, const float* src, int n, cudaStream_t stream
 // dst[i] += src[i] * (scale ? scale[i % cols] : 1.f) for [rows, cols] tensors.
 void launch_add_scaled_rows(float* dst, const float* src, const float* scale, int rows, int cols,
                             cudaStream_t stream = 0);
+// dst[r,c] += src[r,c] * scale[r], with one scalar per row.
+void launch_add_scaled_rows_scalar(float* dst, const float* src, const float* scale, int rows,
+                                   int cols, cudaStream_t stream = 0);
 void launch_add_bias_rows_inplace(float* data, const float* bias, int rows, int cols,
                                   cudaStream_t stream = 0);
 void launch_clamp(const float* src, float* dst, int n, float lo, float hi, cudaStream_t stream = 0);
@@ -1275,7 +1278,13 @@ FORGE_DECL_PAGED_DECODE_ROWS(launch_paged_flash_attention_gqa_decode_rows_fp8_e5
 // ---- MoE Router ----
 void launch_moe_router(const float* logits, int* expert_indices, float* expert_weights,
                        float* softmax_buf, int n_expert, int n_expert_used, int seq_len,
-                       cudaStream_t stream = 0);
+                       cudaStream_t stream = 0, float softmax_eps = 1e-8f,
+                       float topk_eps = 1e-8f);
+
+// Shared-expert gate: acc[t,i] += sigmoid(dot(x[t], gate)) * shared[t,i].
+// The dot uses double accumulation to match the CPU reference order.
+void launch_moe_shared_gate_add(const float* x, const float* gate, const float* shared, float* acc,
+                                int hidden_dim, int seq_len, cudaStream_t stream = 0);
 
 // bailingmoe3 语义路由 (sigmoid + bias + 分组 top-k + renorm), 全程设备端。
 // bias 为 nullptr 时不加偏置; norm_w 非 0 时权重除以 max(topk_sum, 6.1e-5)。

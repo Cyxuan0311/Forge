@@ -23,6 +23,8 @@ void launch_multiply(const float* a, const float* b, float* out, int n, cudaStre
 void launch_add_inplace(float* dst, const float* src, int n, cudaStream_t stream);
 void launch_add_scaled_rows(float* dst, const float* src, const float* scale, int rows, int cols,
                             cudaStream_t stream);
+void launch_add_scaled_rows_scalar(float* dst, const float* src, const float* scale, int rows,
+                                   int cols, cudaStream_t stream);
 void launch_add_bias_rows_inplace(float* data, const float* bias, int rows, int cols,
                                   cudaStream_t stream);
 void launch_clamp(const float* src, float* dst, int n, float lo, float hi, cudaStream_t stream);
