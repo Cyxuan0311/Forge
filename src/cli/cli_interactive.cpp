@@ -36,8 +36,8 @@ void interactive_chat(InferenceContext& ctx, Model& model, Tokenizer& tokenizer,
             try {
                 auto overridden =
                     ChatTemplateEngine::from_file(tokenizer, args.common.chat_template_file);
-                std::cout << "  [Note: Using chat template file: "
-                          << args.common.chat_template_file << "]\n";
+                std::cout << "  [Note: Using chat template file: " << args.common.chat_template_file
+                          << "]\n";
                 return overridden;
             } catch (const std::exception& e) {
                 std::cerr << "  [Warning: chat template file failed: " << e.what()

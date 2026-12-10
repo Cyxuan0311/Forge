@@ -1278,8 +1278,7 @@ FORGE_DECL_PAGED_DECODE_ROWS(launch_paged_flash_attention_gqa_decode_rows_fp8_e5
 // ---- MoE Router ----
 void launch_moe_router(const float* logits, int* expert_indices, float* expert_weights,
                        float* softmax_buf, int n_expert, int n_expert_used, int seq_len,
-                       cudaStream_t stream = 0, float softmax_eps = 1e-8f,
-                       float topk_eps = 1e-8f);
+                       cudaStream_t stream = 0, float softmax_eps = 1e-8f, float topk_eps = 1e-8f);
 
 // Shared-expert gate: acc[t,i] += sigmoid(dot(x[t], gate)) * shared[t,i].
 // The dot uses double accumulation to match the CPU reference order.

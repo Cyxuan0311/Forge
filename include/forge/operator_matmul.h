@@ -178,17 +178,14 @@ bool matmul_transB_add_scaled_iq3_s(const float* x, const uint8_t* w, float* out
 
 // Batched MoE gate+up: quantize x once and compute E experts in one parallel region.
 // gate_ws/up_ws each contain E contiguous [N,K] weight pointers; out is [E,N].
-bool matmul_transB_fused_ffn_up_batch_iq2_s(const float* x, int K,
-                                            const uint8_t* const* gate_ws,
+bool matmul_transB_fused_ffn_up_batch_iq2_s(const float* x, int K, const uint8_t* const* gate_ws,
                                             const uint8_t* const* up_ws, float* out, int E, int N);
-bool matmul_transB_fused_ffn_up_batch_iq2_xs(const float* x, int K,
-                                             const uint8_t* const* gate_ws,
+bool matmul_transB_fused_ffn_up_batch_iq2_xs(const float* x, int K, const uint8_t* const* gate_ws,
                                              const uint8_t* const* up_ws, float* out, int E, int N);
-bool matmul_transB_fused_ffn_up_batch_iq2_xxs(const float* x, int K,
-                                              const uint8_t* const* gate_ws,
-                                              const uint8_t* const* up_ws, float* out, int E, int N);
-bool matmul_transB_fused_ffn_up_batch_iq3_s(const float* x, int K,
-                                            const uint8_t* const* gate_ws,
+bool matmul_transB_fused_ffn_up_batch_iq2_xxs(const float* x, int K, const uint8_t* const* gate_ws,
+                                              const uint8_t* const* up_ws, float* out, int E,
+                                              int N);
+bool matmul_transB_fused_ffn_up_batch_iq3_s(const float* x, int K, const uint8_t* const* gate_ws,
                                             const uint8_t* const* up_ws, float* out, int E, int N);
 
 // Batched MoE down: partial[E,N] = scale[e] * (xs[e] @ ws[e]^T). The caller
@@ -196,9 +193,11 @@ bool matmul_transB_fused_ffn_up_batch_iq3_s(const float* x, int K,
 bool matmul_transB_add_scaled_batch_iq2_s(const float* const* xs, const uint8_t* const* ws,
                                           const float* scales, float* partial, int E, int K, int N);
 bool matmul_transB_add_scaled_batch_iq2_xs(const float* const* xs, const uint8_t* const* ws,
-                                           const float* scales, float* partial, int E, int K, int N);
+                                           const float* scales, float* partial, int E, int K,
+                                           int N);
 bool matmul_transB_add_scaled_batch_iq2_xxs(const float* const* xs, const uint8_t* const* ws,
-                                            const float* scales, float* partial, int E, int K, int N);
+                                            const float* scales, float* partial, int E, int K,
+                                            int N);
 bool matmul_transB_add_scaled_batch_iq3_s(const float* const* xs, const uint8_t* const* ws,
                                           const float* scales, float* partial, int E, int K, int N);
 

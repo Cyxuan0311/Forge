@@ -148,15 +148,15 @@ void launch_moe_router(const float* logits, int* expert_indices, float* expert_w
     // partial last warp would shuffle lanes that never launched.
     const int threads = min(((max(n_expert, 32) + 31) / 32) * 32, 256);
     const size_t smem = (size_t)n_expert * (sizeof(float) + 1);
-    moe_router_kernel<<<seq_len, threads, smem, stream>>>(
-        logits, expert_indices, expert_weights, softmax_buf, n_expert, n_expert_used, seq_len,
-        softmax_eps, topk_eps);
+    moe_router_kernel<<<seq_len, threads, smem, stream>>>(logits, expert_indices, expert_weights,
+                                                          softmax_buf, n_expert, n_expert_used,
+                                                          seq_len, softmax_eps, topk_eps);
 }
 
 __global__ void moe_shared_gate_add_kernel(const float* __restrict__ x,
                                            const float* __restrict__ gate,
-                                           const float* __restrict__ shared, float* __restrict__ acc,
-                                           int hidden_dim, int seq_len) {
+                                           const float* __restrict__ shared,
+                                           float* __restrict__ acc, int hidden_dim, int seq_len) {
     const int s = blockIdx.x;
     if (s >= seq_len)
         return;
@@ -178,7 +178,8 @@ void launch_moe_shared_gate_add(const float* x, const float* gate, const float* 
     if (seq_len <= 0 || hidden_dim <= 0)
         return;
     stream = ::forge::cuda::route(stream);
-    moe_shared_gate_add_kernel<<<seq_len, 1, 0, stream>>>(x, gate, shared, acc, hidden_dim, seq_len);
+    moe_shared_gate_add_kernel<<<seq_len, 1, 0, stream>>>(x, gate, shared, acc, hidden_dim,
+                                                          seq_len);
 }
 
 // ============================================================================

@@ -1938,7 +1938,8 @@ TensorPtr TransformerEngine::forward_layers(const TensorPtr& hidden, const Forwa
                 (layer + 1) % cfg.loop_shift == 0 && layer + 1 < cfg.num_layers) {
                 PERF_SCOPE("forward/loop_norm");
                 if (c_hidden->device() != weights_.output_norm->device())
-                    c_hidden = transfer_hidden(c_hidden, DeviceTarget(weights_.output_norm->device()));
+                    c_hidden =
+                        transfer_hidden(c_hidden, DeviceTarget(weights_.output_norm->device()));
                 c_hidden = ops::rms_norm(c_hidden, weights_.output_norm, cfg.rms_norm_eps);
             }
             if (captures_layer_hiddens()) {

@@ -43,7 +43,7 @@ enum class CommonArgsProfile {
 struct CommonArgs {
     // ---- model / placement ----
     std::string model_path;
-    std::string chat_template_file;  // "" = use GGUF tokenizer template
+    std::string chat_template_file;       // "" = use GGUF tokenizer template
     int n_gpu_layers = -1;                // -1 auto, -2 all
     std::vector<int> gpu_layers_per_dev;  // -ngl N:M[:K] multi-GPU split
     int threads = -1;                     // -1 = auto-tune

@@ -264,7 +264,8 @@ ModelConfig parse_qwen2_config(ModelLoader& loader, const std::string& arch) {
 ModelConfig parse_nanbeige_config(ModelLoader& loader, const std::string& arch) {
     auto cfg = parse_common_gguf_config(loader, arch);
 
-    const int rope_dim = static_cast<int>(loader.get_metadata_int(arch + ".rope.dimension_count", 0));
+    const int rope_dim =
+        static_cast<int>(loader.get_metadata_int(arch + ".rope.dimension_count", 0));
     auto q_shape = loader.get_tensor_shape("blk.0.attn_q.weight");
     if (q_shape.size() >= 2 && cfg.num_heads > 0)
         cfg.head_dim = static_cast<int>(q_shape[0]) / cfg.num_heads;
