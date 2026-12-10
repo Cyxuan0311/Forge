@@ -1905,7 +1905,9 @@ std::string Tokenizer::decode(const std::vector<int32_t>& ids, bool skip_special
 std::string Tokenizer::decode_token(int32_t id) const {
     if (!loaded_ || id < 0 || id >= static_cast<int32_t>(vocab_.tokens.size()))
         return "";
-    return decode({id}, false);
+    // Streaming decodes one token at a time; an SPM token's leading ▁ is a real
+    // word separator here, not the dummy-prefix artifact of a full sequence.
+    return decode({id}, /*skip_special=*/false, /*strip_leading_space=*/false);
 }
 
 // ===== Accessors =====
