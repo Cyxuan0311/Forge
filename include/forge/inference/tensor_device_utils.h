@@ -6,6 +6,8 @@
 // gemma4_engine.cpp 里以 file-local static 形式存在。拆分为多个 executor 之后
 // 需要共享, 因此提取为 inline helper。
 
+#include <memory>
+
 #include "forge/tensor.h"
 #include "forge/types.h"
 
@@ -33,5 +35,9 @@ inline TensorPtr restore_device(const TensorPtr& t, DeviceType target) {
 inline TensorPtr restore_device(const TensorPtr& t, DeviceTarget target) {
     return restore_device(t, target.type);
 }
+
+// Materialize any tensor as FP32 on CPU. BF16/FP16 use bit-exact scalar
+// conversion; quantized dtypes use the shared row dequantizer.
+TensorPtr to_fp32_cpu(const TensorPtr& t);
 
 }  // namespace forge

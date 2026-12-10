@@ -304,6 +304,7 @@ add_library(
   src/inference/engines/flint_engine.cpp
   src/inference/engines/muse_spark_engine.cpp
   src/inference/engines/generic_engine.cpp
+  src/inference/tensor_device_utils.cpp
   src/inference/layers/norm_executor.cpp
   src/inference/layers/rope_executor.cpp
   src/inference/layers/attn_rot_executor.cpp

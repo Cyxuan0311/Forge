@@ -10,6 +10,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <memory>
 #include <vector>
 
 #include "cpu/common/thread_pool.h"
@@ -53,6 +54,36 @@ inline void per_head_rms_norm_cpu(float* data, const std::vector<float>& weight,
                                   int num_heads, int head_dim, float eps) {
     per_head_rms_norm_cpu(data, weight.empty() ? nullptr : weight.data(), seq_len, num_heads,
                           head_dim, eps);
+}
+
+// Out-of-place grouped RMSNorm for [seq_len, groups, dim] buffers, using a
+// flattened [groups*dim] gamma. nullptr gamma degenerates to plain RMSNorm.
+inline TensorPtr grouped_rms_norm_cpu(const TensorPtr& streams, const TensorPtr& gamma, int H,
+                                      int S, float eps) {
+    auto x = ensure_cpu(streams);
+    const int seq = static_cast<int>(x->shape()[0]);
+    auto out =
+        std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{seq, S * H}, DeviceType::CPU);
+    const float* xp = static_cast<const float*>(x->data());
+    float* yp = static_cast<float*>(out->data());
+    const float* gp = nullptr;
+    if (gamma)
+        gp = static_cast<const float*>(ensure_cpu(gamma)->data());
+
+    for (int r = 0; r < seq; ++r) {
+        for (int s = 0; s < S; ++s) {
+            const size_t xo = static_cast<size_t>(r) * S * H + static_cast<size_t>(s) * H;
+            double ss = 0.0;
+            for (int i = 0; i < H; ++i)
+                ss += static_cast<double>(xp[xo + i]) * xp[xo + i];
+            const float scale = 1.0f / std::sqrt(static_cast<float>(ss / H) + eps);
+            for (int i = 0; i < H; ++i) {
+                const float g = gp ? gp[static_cast<size_t>(s) * H + i] : 1.0f;
+                yp[xo + i] = xp[xo + i] * scale * g;
+            }
+        }
+    }
+    return out;
 }
 
 }  // namespace forge
