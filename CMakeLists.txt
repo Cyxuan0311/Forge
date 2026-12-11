@@ -283,8 +283,10 @@ add_library(
   forge_infer STATIC
   src/inference/execution_plan.cpp
   src/inference/chat_template.cpp
+  src/inference/fit_args.cpp
   src/inference/engines/transformer_engine.cpp
   src/inference/engines/expert_page_cache.cpp
+  src/inference/engines/expert_slot_bank.cpp
   src/inference/engines/deepseek_engine.cpp
   src/inference/engines/dflash_engine.cpp
   src/inference/dflash_draft_provider.cpp

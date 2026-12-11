@@ -3,6 +3,7 @@
 #include "forge/context.h"
 #include "forge/engine.h"
 #include "forge/engines/expert_page_cache.h"
+#include "forge/engines/expert_slot_bank.h"
 #include "forge/inference/execution_plan.h"
 #include "forge/inference/graph/batch_graph_runner.h"
 #include "forge/inference/graph/graph_runtime.h"
@@ -95,6 +96,10 @@ public:
     // Assign which experts of a MoE layer live on the GPU. Default (never
     // called) = every expert inherits the layer's device (current behavior).
     void set_expert_placement(int layer, const std::vector<int>& gpu_experts, int n_expert);
+    // Same, but with an explicit fallback device for experts not listed in
+    // `gpu_experts`. Used by --cpu-moe to pin whole layers' experts to CPU.
+    void set_expert_placement(int layer, const std::vector<int>& gpu_experts, int n_expert,
+                              DeviceTarget fallback);
     // Where a specific (layer, expert) currently resides. Falls back to the
     // layer device when no explicit placement was configured.
     DeviceTarget expert_device(int layer, int expert) const;
@@ -108,16 +113,29 @@ public:
 
     // Enable per-expert movement (ExpertPageCache::record_active paging_enabled).
     // Off by default: P1 only collects router statistics, behavior unchanged.
-    void set_expert_paging(bool on) { expert_paging_enabled_ = on; }
+    void set_expert_paging(bool on);
     bool expert_paging_enabled() const { return expert_paging_enabled_; }
     // Print the accumulated router-distribution report (--expert-stats).
-    std::string expert_stats_report() const { return expert_page_cache_.format_report(); }
+    std::string expert_stats_report() const;
 
     // ---- P2: per-expert residency control ------------------------------------
     // VRAM budget for resident (non-CPU) experts. 0 = unbounded.
-    void set_expert_budget_bytes(int64_t b) { expert_page_cache_.set_budget_bytes(b); }
+    void set_expert_budget_bytes(int64_t b);
     int64_t expert_budget_bytes() const { return expert_page_cache_.budget_bytes(); }
     int64_t expert_resident_bytes() const { return expert_page_cache_.resident_bytes(); }
+
+    // Generic GPU expert slot bank (opt-in via --expert-slot-bank).
+    void set_expert_slot_bank(bool on, int64_t budget_bytes);
+    bool expert_slot_bank_enabled() const { return expert_slot_bank_.enabled(); }
+    TensorPtr expert_slot_weight(int layer, int expert, ExpertSlot slot) const {
+        return expert_slot_bank_.weight(layer, expert, slot);
+    }
+
+    // Preferred expert lookup for MoE compute paths: slot bank -> page cache ->
+    // caller-provided fallback view. `want` decides which residency is usable.
+    TensorPtr expert_weight_for_compute(int layer, int expert, ExpertSlot slot,
+                                        const TensorPtr& fallback, DeviceTarget want) const;
+    DeviceTarget layer_target(int layer_idx) const { return layer_device_target(layer_idx); }
 
     // Per-expert weight lookup for compute paths. Returns nullptr when paging is
     // off or the expert has not been materialised yet, so callers fall back to
@@ -257,8 +275,13 @@ protected:
     bool expert_source(int layer, std::vector<TensorPtr>& src3d, std::vector<ExpertSlot>& slots,
                        int& expert_dim) const;
 
+    // Move a layer's monolithic 3D expert tensors to `dev`. Used when a whole
+    // layer's experts are pinned to CPU so the GPU copy is released.
+    void move_expert_3d_to_device(int layer, DeviceType dev, bool include_dense = true);
+
     // Phase P1: per-expert residency + router stats for partial activation.
     mutable ExpertPageCache expert_page_cache_;
+    mutable ExpertSlotBank expert_slot_bank_;
     bool expert_paging_enabled_ = false;
     mutable int64_t expert_step_ = 0;  // generation step counter for LRU
     bool use_graph_ = false;

@@ -185,7 +185,8 @@ bool ExpertPageCache::ensure_resident_locked(int layer, int expert, DeviceTarget
 void ExpertPageCache::record_active(int layer, const std::vector<int>& active_experts, int64_t step,
                                     bool paging_enabled, const std::vector<TensorPtr>& src3d,
                                     const std::vector<ExpertSlot>& slots, int expert_dim,
-                                    DeviceTarget target) {
+                                    DeviceTarget target,
+                                    const std::vector<DeviceTarget>* per_expert_targets) {
     if (layer < 0 || layer >= layers_)
         return;
     std::lock_guard<std::mutex> lk(mu_);
@@ -201,7 +202,12 @@ void ExpertPageCache::record_active(int layer, const std::vector<int>& active_ex
     }
 
     auto& row = info_[layer];
+    size_t idx = 0;
     for (int e : active_experts) {
+        DeviceTarget want = target;
+        if (per_expert_targets && idx < per_expert_targets->size())
+            want = (*per_expert_targets)[idx];
+        ++idx;
         if (e < 0)
             continue;
         if (e >= static_cast<int>(row.size()))
@@ -210,7 +216,7 @@ void ExpertPageCache::record_active(int layer, const std::vector<int>& active_ex
         ++p.activation_count;
         if (!paging_enabled)
             continue;
-        ensure_resident_locked(layer, e, target, step);
+        ensure_resident_locked(layer, e, want, step);
     }
 
     if (paging_enabled)

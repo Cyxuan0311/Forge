@@ -394,19 +394,60 @@ DeviceTarget TransformerEngine::layer_device_target(int layer_idx) const {
 
 void TransformerEngine::set_expert_placement(int layer, const std::vector<int>& gpu_experts,
                                              int n_expert) {
+    set_expert_placement(layer, gpu_experts, n_expert, layer_device_target(layer));
+}
+
+void TransformerEngine::set_expert_placement(int layer, const std::vector<int>& gpu_experts,
+                                             int n_expert, DeviceTarget fallback) {
     if (layer < 0 || layer >= static_cast<int>(weights_.layers.size()))
         return;
     if (expert_devices_.size() < weights_.layers.size())
         expert_devices_.resize(weights_.layers.size());
     auto& vec = expert_devices_[layer];
-    vec.assign(n_expert, layer_device_target(layer));  // default: inherit layer device
+    vec.assign(n_expert, fallback);
     for (int e : gpu_experts) {
         if (e >= 0 && e < n_expert)
             vec[e] = DeviceTarget::cuda(0);
     }
+
+    // Whole-layer CPU pinning: release the monolithic 3D expert weights from
+    // VRAM. Partial per-expert pinning still needs ExpertPageCache to
+    // materialise individual experts, so it only changes routing/residency.
+    if (n_expert > 0 && fallback.type == DeviceType::CPU &&
+        std::all_of(vec.begin(), vec.end(),
+                    [](const DeviceTarget& d) { return d.type == DeviceType::CPU; }))
+        move_expert_3d_to_device(layer, DeviceType::CPU);
+
+    int n_gpu = static_cast<int>(std::count_if(vec.begin(), vec.end(), [](const DeviceTarget& d) {
+        return d.type == DeviceType::CUDA;
+    }));
     LOG_INFO("set_expert_placement: layer " + std::to_string(layer) + " -> " +
-             std::to_string(gpu_experts.size()) + "/" + std::to_string(n_expert) +
-             " experts on GPU");
+             std::to_string(n_gpu) + "/" + std::to_string(n_expert) + " experts on GPU");
+}
+
+void TransformerEngine::move_expert_3d_to_device(int layer, DeviceType dev, bool include_dense) {
+    if (layer < 0 || layer >= static_cast<int>(weights_.layers.size()))
+        return;
+    auto& lw = weights_.layers[layer];
+    for (auto& [name, t] : lw.weights) {
+        if (!t)
+            continue;
+        const bool is_3d_expert =
+            t->shape().size() == 3 &&
+            (name == "ffn_gate_exps" || name == "ffn_up_exps" || name == "ffn_down_exps" ||
+             name == "ffn_gate_up_exps");
+        const bool is_moe_dense =
+            name == "ffn_gate_inp" || name == "ffn_gate_inp_shexp" ||
+            name == "ffn_gate_shexp" || name == "ffn_up_shexp" || name == "ffn_down_shexp";
+        // Router and shared expert must follow the CPU MoE path, otherwise
+        // Qwen4ExpMoe would mix a CPU token with CUDA weights.
+        if (!is_3d_expert && !(include_dense && dev == DeviceType::CPU && is_moe_dense))
+            continue;
+        if (t->device() == dev)
+            continue;
+        LOG_INFO("CPU-MoE: moving " + name + " of layer " + std::to_string(layer) + " to CPU");
+        t->to_device(dev);
+    }
 }
 
 DeviceTarget TransformerEngine::expert_device(int layer, int expert) const {
@@ -460,6 +501,80 @@ bool TransformerEngine::expert_source(int layer, std::vector<TensorPtr>& src3d,
     return expert_dim >= 0;
 }
 
+void TransformerEngine::set_expert_paging(bool on) { expert_paging_enabled_ = on; }
+
+void TransformerEngine::set_expert_budget_bytes(int64_t b) {
+    expert_page_cache_.set_budget_bytes(b);
+}
+
+void TransformerEngine::set_expert_slot_bank(bool on, int64_t budget_bytes) {
+    if (!on) {
+        expert_slot_bank_.configure(false, 0);
+        return;
+    }
+    // These families store experts as raw slabs / squeezed 2-D tensors and do
+    // not expose a 2-D per-expert view. Moving their pools would break the
+    // specialised kernels without giving the bank any consumer.
+    const std::string arch = model_.config().arch_type;
+    if (arch == "olala" || arch == "inkling2" || arch == "muse-glimmer" || arch == "flint") {
+        LOG_WARN("expert slot bank: unsupported expert layout for arch '" + arch + "'; disabled");
+        expert_slot_bank_.configure(false, 0);
+        return;
+    }
+    int moe_layers = 0;
+    for (int l = 0; l < static_cast<int>(weights_.layers.size()); ++l) {
+        std::vector<TensorPtr> src;
+        std::vector<ExpertSlot> sl;
+        int dim = 0;
+        if (!expert_source(l, src, sl, dim))
+            continue;
+        // Monolithic pools stay host-resident; only routed slots occupy VRAM.
+        move_expert_3d_to_device(l, DeviceType::CPU, /*include_dense=*/false);
+        ++moe_layers;
+    }
+    if (moe_layers == 0) {
+        LOG_WARN("expert slot bank: model has no usable 3-D expert tensors; disabled");
+        expert_slot_bank_.configure(false, 0);
+        return;
+    }
+    expert_slot_bank_.configure(true, budget_bytes);
+    LOG_INFO("expert slot bank enabled: " + std::to_string(moe_layers) + " MoE layers, budget=" +
+             std::to_string(budget_bytes) + " B");
+}
+
+TensorPtr TransformerEngine::expert_weight_for_compute(int layer, int expert, ExpertSlot slot,
+                                                       const TensorPtr& fallback,
+                                                       DeviceTarget want) const {
+    if (expert_slot_bank_.enabled() && want.is_cuda()) {
+        auto w = expert_slot_weight(layer, expert, slot);
+        if (!w) {
+            // Prefill can route more experts than the bank has slots. Upload the
+            // single expert at point of use instead of trusting the bulk sync,
+            // so each GEMV sees a CUDA view and LRU evicts only after use.
+            std::vector<TensorPtr> src;
+            std::vector<ExpertSlot> sl;
+            int dim = 0;
+            if (expert_source(layer, src, sl, dim)) {
+                (void)expert_slot_bank_.ensure(layer, {expert}, src, sl, dim,
+                                               model_.config().n_expert, want);
+                w = expert_slot_weight(layer, expert, slot);
+            }
+        }
+        if (w && w->device() == want.type)
+            return w;
+    }
+    if (expert_paging_enabled()) {
+        auto w = expert_weight(layer, expert, slot);
+        if (w && (want.type == DeviceType::CPU || w->device() == want.type))
+            return w;
+    }
+    return fallback;
+}
+
+std::string TransformerEngine::expert_stats_report() const {
+    return expert_page_cache_.format_report() + expert_slot_bank_.format_report();
+}
+
 void TransformerEngine::sync_experts_resident(int layer,
                                               const std::vector<int>& active_experts) const {
     // P2: record the routed experts and, when paging is enabled, materialise +
@@ -474,10 +589,25 @@ void TransformerEngine::sync_experts_resident(int layer,
     if (!expert_source(layer, src3d, slots, expert_dim))
         return;
 
+    const int n_expert = model_.config().n_expert;
     const DeviceTarget target = layer_device_target(layer);
+    if (expert_slot_bank_.enabled() && target.is_cuda())
+        (void)expert_slot_bank_.ensure(layer, active_experts, src3d, slots, expert_dim, n_expert,
+                                       target);
+
     const int64_t step = ++expert_step_;  // mutable, LRU ordering
-    expert_page_cache_.record_active(layer, active_experts, step, expert_paging_enabled_, src3d,
-                                     slots, expert_dim, target);
+    std::vector<DeviceTarget> targets;
+    const bool use_placement = has_expert_placement();
+    if (use_placement) {
+        targets.reserve(active_experts.size());
+        for (int e : active_experts)
+            targets.push_back(expert_device(layer, e));
+    }
+    // The slot bank already owns the GPU working set; running the per-expert
+    // page cache as well would duplicate every expert and defeat the budget.
+    const bool page_cache_paging = expert_paging_enabled_ && !expert_slot_bank_.enabled();
+    expert_page_cache_.record_active(layer, active_experts, step, page_cache_paging, src3d, slots,
+                                     expert_dim, target, use_placement ? &targets : nullptr);
 }
 
 TensorPtr TransformerEngine::transfer_hidden(const TensorPtr& hidden, DeviceTarget target) const {

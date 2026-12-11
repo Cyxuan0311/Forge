@@ -33,6 +33,7 @@
 #include "forge/context.h"
 #include "forge/dashboard.h"
 #include "forge/engine.h"
+#include "forge/fit_args.h"
 #include "forge/inference/forward_request.h"
 #include "forge/inference/tensor_device_utils.h"
 #include "forge/kv_cache.h"
@@ -509,7 +510,7 @@ static void hold_for_dashboard() {
 // KVOverflowError is raised deep in the attention layer, and without a handler
 // here it reached an uncaught boundary and took the process down via
 // std::terminate with a core dump.
-int run_cli(const CliArgs& args) {
+int run_cli(CliArgs& args) {
     if (args.common.model_path.empty()) {
         std::cerr << "Error: Please specify a model path (-m, --model)\n";
         std::cerr << "Use --help for usage information\n";
@@ -526,6 +527,16 @@ int run_cli(const CliArgs& args) {
 
     ensure_engines_registered();
     ensure_loaders_registered();
+
+    // --fit must resolve n_gpu_layers/ctx_size before Model::load() places
+    // weights; apply_common_args() runs later and only propagates the result.
+    if (!args.info_only && (args.common.fit || args.common.fit_print)) {
+        std::string err;
+        if (!forge::apply_fit_args(args.common, &err)) {
+            std::cerr << err << "\n";
+            return 1;
+        }
+    }
 
     // ---- Load tokenizer ----
     auto t0 = std::chrono::high_resolution_clock::now();
@@ -686,17 +697,8 @@ int run_cli(const CliArgs& args) {
             tfm_eng->set_expert_paging(args.expert_paging);
             if (args.expert_paging) {
                 std::cerr
-                    << "Warning: --expert-paging is EXPERIMENTAL and currently only pays off when\n"
-                       "         the MoE expert weights do NOT fit in VRAM. If the model already\n"
-                       "         fits, paging adds host<->device transfer cost and is SLOWER, and\n"
-                       "         VRAM does not shrink because freed expert blocks stay in the "
-                       "CUDA\n"
-                       "         pool. Measured (RTX 4050 6GB, Phi-mini-MoE 2.75GB, -ngl 99):\n"
-                       "           baseline            20.5 tok/s, 4245 MiB\n"
-                       "           paging budget 1GB   10.5 tok/s, 5816 MiB\n"
-                       "         Output stays correct in both cases. Use only for MoE models that\n"
-                       "         exceed VRAM, and prefer --expert-stats alone for router "
-                       "analysis.\n";
+                    << "Warning: --expert-paging uses per-expert copies (EXPERIMENTAL). For a\n"
+                       "         fixed GPU expert working set use --expert-slot-bank instead.\n";
             }
             if (args.expert_budget_mb > 0) {
                 tfm_eng->set_expert_budget_bytes(static_cast<int64_t>(args.expert_budget_mb) *

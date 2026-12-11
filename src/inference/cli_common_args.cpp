@@ -142,6 +142,9 @@ bool common_arg_takes_value(const std::string& arg) {
 
 std::vector<std::string> common_arg_names() {
     return {"-m/--model",          "--chat-template-file", "-ngl/--n-gpu-layers",
+            "--cpu-moe",           "--n-cpu-moe",          "--expert-slot-bank",
+            "--expert-slot-bank-mb", "-fit/--fit/--no-fit", "-fitp/--fit-print",
+            "-fitt/--fit-target",  "-fitc/--fit-ctx",
             "-c/--ctx-size",       "-t/--threads",         "--kv-cache-dtype",
             "-ctk/--cache-type-k", "-ctv/--cache-type-v",  "--kvo/--no-kv-offload",
             "--paged-kv",          "--cuda-graph",         "--kvmem",
@@ -176,6 +179,98 @@ ParseResult parse_common_arg(const std::string& arg, int argc, char** argv, int&
         const char* v = need_value();
         return v ? parse_gpu_layers(v, out.n_gpu_layers, out.gpu_layers_per_dev, err)
                  : ParseResult::Error;
+    }
+    if (arg == "--cpu-moe") {
+        out.cpu_moe = true;
+        return ParseResult::Ok;
+    }
+    if (arg == "--n-cpu-moe") {
+        const char* v = need_value();
+        if (!v)
+            return ParseResult::Error;
+        try {
+            out.n_cpu_moe = std::stoi(v);
+        } catch (const std::exception&) {
+            if (err)
+                *err = std::string("Error: --n-cpu-moe '") + v + "' is not a number";
+            return ParseResult::Error;
+        }
+        if (out.n_cpu_moe < 0) {
+            if (err)
+                *err = "Error: --n-cpu-moe must be >= 0";
+            return ParseResult::Error;
+        }
+        return ParseResult::Ok;
+    }
+    if (arg == "--expert-slot-bank") {
+        out.expert_slot_bank = true;
+        return ParseResult::Ok;
+    }
+    if (arg == "--expert-slot-bank-mb") {
+        const char* v = need_value();
+        if (!v)
+            return ParseResult::Error;
+        try {
+            out.expert_slot_bank_mb = std::stoi(v);
+        } catch (const std::exception&) {
+            if (err)
+                *err = std::string("Error: --expert-slot-bank-mb '") + v + "' is not a number";
+            return ParseResult::Error;
+        }
+        if (out.expert_slot_bank_mb < 0) {
+            if (err)
+                *err = "Error: --expert-slot-bank-mb must be >= 0";
+            return ParseResult::Error;
+        }
+        return ParseResult::Ok;
+    }
+    if (arg == "-fit" || arg == "--fit") {
+        out.fit = true;
+        return ParseResult::Ok;
+    }
+    if (arg == "--no-fit") {
+        out.fit = false;
+        return ParseResult::Ok;
+    }
+    if (arg == "-fitp" || arg == "--fit-print") {
+        out.fit_print = true;
+        return ParseResult::Ok;
+    }
+    if (arg == "-fitt" || arg == "--fit-target") {
+        const char* v = need_value();
+        if (!v)
+            return ParseResult::Error;
+        try {
+            out.fit_target_mb = std::stoi(v);
+        } catch (const std::exception&) {
+            if (err)
+                *err = std::string("Error: --fit-target '") + v + "' is not a number";
+            return ParseResult::Error;
+        }
+        if (out.fit_target_mb < 0) {
+            if (err)
+                *err = "Error: --fit-target must be >= 0";
+            return ParseResult::Error;
+        }
+        return ParseResult::Ok;
+    }
+    if (arg == "-fitc" || arg == "--fit-ctx") {
+        const char* v = need_value();
+        if (!v)
+            return ParseResult::Error;
+        try {
+            out.fit_ctx_min = std::stoi(v);
+        } catch (const std::exception&) {
+            if (err)
+                *err = std::string("Error: --fit-ctx '") + v + "' is not a number";
+            return ParseResult::Error;
+        }
+        if (out.fit_ctx_min < 64) {
+            if (err)
+                *err = "Error: --fit-ctx must be >= 64";
+            return ParseResult::Error;
+        }
+        return ParseResult::Ok;
     }
     if (arg == "-c" || arg == "--ctx-size" || arg == "--n-ctx") {
         const char* v = need_value();
@@ -457,6 +552,30 @@ bool apply_common_args(const CommonArgs& a, Model* model, InferenceContext& ctx,
         // for execution while the weights were loaded on CPU.
         engine->set_gpu_layers(a.n_gpu_layers);
     }
+
+    // ---- MoE expert placement ----
+    // --cpu-moe pins every layer's experts to CPU; --n-cpu-moe N pins the first
+    // N layers. Forge offloads layers from index 0, so N should normally cover
+    // the same prefix as -ngl to keep expert weights out of VRAM.
+    if (a.cpu_moe || a.n_cpu_moe >= 0) {
+        const int n_expert = mcfg.n_expert;
+        if (mcfg.arch_type != "qwen4exp") {
+            LOG_WARN("CPU-MoE flags are currently supported only by qwen4exp; ignored");
+        } else if (n_expert <= 0) {
+            LOG_WARN("CPU-MoE flags ignored: model has no MoE experts");
+        } else {
+            const int cpu_layers = a.cpu_moe ? mcfg.num_layers
+                                               : std::min(a.n_cpu_moe, mcfg.num_layers);
+            for (int l = 0; l < cpu_layers; ++l)
+                engine->set_expert_placement(l, {}, n_expert, DeviceTarget::cpu());
+            LOG_INFO("CPU-MoE: experts pinned to CPU for " + std::to_string(cpu_layers) + "/" +
+                     std::to_string(mcfg.num_layers) + " layers");
+        }
+    }
+
+    // ---- GPU expert slot bank (opt-in, generic MoE) ----
+    if (a.expert_slot_bank)
+        engine->set_expert_slot_bank(true, static_cast<int64_t>(a.expert_slot_bank_mb) * 1024 * 1024);
 
     // ---- threads ----
     // The auto-tune gate has to consider hybrid offload: the old form keyed on

@@ -46,6 +46,17 @@ struct CommonArgs {
     std::string chat_template_file;       // "" = use GGUF tokenizer template
     int n_gpu_layers = -1;                // -1 auto, -2 all
     std::vector<int> gpu_layers_per_dev;  // -ngl N:M[:K] multi-GPU split
+    // MoE expert placement. --cpu-moe pins every layer's experts to CPU;
+    // --n-cpu-moe N pins the first N layers (Forge offloads layers from 0).
+    bool cpu_moe = false;
+    int n_cpu_moe = -1;                   // -1 = flag absent
+    // GPU expert slot bank (opt-in, all MoE models with 3D expert tensors).
+    bool expert_slot_bank = false;
+    int expert_slot_bank_mb = 0;          // 0 = built-in 256 MiB default
+    bool fit = false;
+    bool fit_print = false;
+    int fit_target_mb = 1024;             // VRAM headroom kept free
+    int fit_ctx_min = 4096;               // smallest context fit may choose
     int threads = -1;                     // -1 = auto-tune
     int ctx_size = 0;                     // 0 = auto
 

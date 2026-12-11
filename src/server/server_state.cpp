@@ -24,6 +24,7 @@
 #include "forge/batch_request_lifecycle.h"
 #include "forge/chat_tools_tail.h"
 #include "forge/engines/transformer_engine.h"
+#include "forge/fit_args.h"
 #include "forge/gguf_model.h"
 #include "forge/kv_memory.h"
 #include "forge/logger.h"
@@ -144,7 +145,12 @@ static size_t utf8_complete_len(const std::string& s) {
 // ServerState
 // ============================================================================
 
-bool ServerState::load(const ServerOptions& opt, std::string& error) {
+bool ServerState::load(ServerOptions& opt, std::string& error) {
+    // --fit resolves n_gpu_layers/ctx_size before Model::load() places weights.
+    if (opt.common.fit || opt.common.fit_print) {
+        if (!apply_fit_args(opt.common, &error))
+            return false;
+    }
     opt_ = opt;
     // Base admission cap (serial / non-batch path): identical to the historical
     // behaviour of rejecting overflow with 429. start_batch_driver() overrides
@@ -192,8 +198,8 @@ bool ServerState::load(const ServerOptions& opt, std::string& error) {
     if (!opt.common.load_mode.empty()) {
         model_->set_load_mode(opt.common.load_mode);
     }
-    model_->set_offload_embedding(true);
-    model_->set_prefetch(true);
+    model_->set_offload_embedding(opt.common.offload_embedding);
+    model_->set_prefetch(opt.common.prefetch);
     if (!model_->load(opt.common.model_path, opt.common.n_gpu_layers)) {
         error = "Failed to load model: " + opt.common.model_path;
         return false;

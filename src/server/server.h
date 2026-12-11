@@ -231,7 +231,7 @@ class ServerState {
 public:
     /// Load tokenizer + model + engine + KV cache (blocking, called once at
     /// startup). Returns false and fills `error` on failure.
-    bool load(const ServerOptions& opt, std::string& error);
+    bool load(ServerOptions& opt, std::string& error);
 
     /// Defined out-of-line so the vision encoder (forward-declared here) is a
     /// complete type when destroyed.
