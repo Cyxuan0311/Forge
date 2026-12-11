@@ -38,6 +38,7 @@ struct MoeStats {
     std::atomic<uint64_t> down_add_experts{0};
     std::atomic<uint64_t> down_matmul_experts{0};
     std::atomic<uint64_t> gpu_experts{0};
+    std::atomic<uint64_t> slot_views{0};
     std::atomic<uint64_t> gpu_d2h{0};
     std::atomic<uint64_t> shared_calls{0};
     std::atomic<uint64_t> shared_d2h{0};
@@ -66,7 +67,7 @@ struct MoeStatsReport {
                      "[Qwen4ExpMoE] calls=%llu tokens(cpu=%llu gpu=%llu) dtype{%s}"
                      " gate_batch=%llu/%llu gate_fallback=%llu fused=%llu matmul=%llu"
                      " down_batch=%llu/%llu down_add=%llu down_matmul=%llu"
-                     " gpu_experts=%llu gpu_d2h=%llu shared=%llu shared_d2h=%llu\n",
+                     " gpu_experts=%llu slot_views=%llu gpu_d2h=%llu shared=%llu shared_d2h=%llu\n",
                      (unsigned long long)g_moe_stats.calls.load(),
                      (unsigned long long)g_moe_stats.cpu_tokens.load(),
                      (unsigned long long)g_moe_stats.gpu_tokens.load(), dtypes.c_str(),
@@ -80,6 +81,7 @@ struct MoeStatsReport {
                      (unsigned long long)g_moe_stats.down_add_experts.load(),
                      (unsigned long long)g_moe_stats.down_matmul_experts.load(),
                      (unsigned long long)g_moe_stats.gpu_experts.load(),
+                     (unsigned long long)g_moe_stats.slot_views.load(),
                      (unsigned long long)g_moe_stats.gpu_d2h.load(),
                      (unsigned long long)g_moe_stats.shared_calls.load(),
                      (unsigned long long)g_moe_stats.shared_d2h.load());
@@ -204,9 +206,19 @@ TensorPtr apply_gpu_native(const TensorPtr& x, const TensorPtr& logits, const Te
         for (int j = 0; j < k; ++j) {
             const int slot = s * k + j;
             const int e = host_indices[slot];
-            auto gate_w = moe_cpu_dispatch::expert_view_2d(gate_exps, e);
-            auto up_w = moe_cpu_dispatch::expert_view_2d(up_exps, e);
-            auto down_w = moe_cpu_dispatch::expert_view_2d(down_exps, e);
+            auto pick = [&](const TensorPtr& fallback, ExpertSlot kind) {
+                TensorPtr w = fallback;
+                if (engine) {
+                    w = engine->expert_weight_for_compute(lctx.layer_idx, e, kind, fallback,
+                                                          engine->layer_target(lctx.layer_idx));
+                    if (w != fallback)
+                        ++g_moe_stats.slot_views;
+                }
+                return w;
+            };
+            auto gate_w = pick(moe_cpu_dispatch::expert_view_2d(gate_exps, e), ExpertSlot::Gate);
+            auto up_w = pick(moe_cpu_dispatch::expert_view_2d(up_exps, e), ExpertSlot::Up);
+            auto down_w = pick(moe_cpu_dispatch::expert_view_2d(down_exps, e), ExpertSlot::Down);
 
             const DataType edt = gate_w ? gate_w->dtype() : gate_exps->dtype();
             if (static_cast<size_t>(edt) < 32)
@@ -277,22 +289,35 @@ TensorPtr Qwen4ExpMoe::apply(const TensorPtr& x, const ModelConfig& cfg, const L
     const int k = cfg.n_expert_used > 0 ? cfg.n_expert_used : 1;
     const DeviceType dev = x->device();
 
+    // --cpu-moe can pin a GPU layer's experts to host memory. In that case run
+    // the whole MoE (router, experts and shared expert) on CPU and move only the
+    // final [seq,H] result back to the layer device.
+    TensorPtr x_compute = x;
+    DeviceType compute_dev = dev;
+    const bool slot_bank_active = engine && engine->expert_slot_bank_enabled();
+    if (!slot_bank_active &&
+        (gate_exps->device() == DeviceType::CPU || up_exps->device() == DeviceType::CPU ||
+         down_exps->device() == DeviceType::CPU)) {
+        x_compute = ensure_cpu(x);
+        compute_dev = DeviceType::CPU;
+    }
+
     ++g_moe_stats.calls;
     if (dev == DeviceType::CPU)
         g_moe_stats.cpu_tokens += seq;
     else
         g_moe_stats.gpu_tokens += seq;
 
-    auto logits = ops::matmul_transB(x, gate_inp);  // [seq, n_expert]
+    auto logits = ops::matmul_transB(x_compute, gate_inp);  // [seq, n_expert]
     if (!logits)
         return nullptr;
 
 #ifdef USE_CUDA
-    if (dev == DeviceType::CUDA && logits->device() == DeviceType::CUDA) {
-        auto routed_gpu = apply_gpu_native(x, logits, gate_exps, up_exps, down_exps, cfg, n_expert,
-                                           k, lctx, engine);
+    if (compute_dev == DeviceType::CUDA && logits->device() == DeviceType::CUDA) {
+        auto routed_gpu = apply_gpu_native(x_compute, logits, gate_exps, up_exps, down_exps, cfg,
+                                           n_expert, k, lctx, engine);
         if (routed_gpu) {
-            add_shared_expert_gpu(x, lw, H, seq, static_cast<float*>(routed_gpu->data()));
+            add_shared_expert_gpu(x_compute, lw, H, seq, static_cast<float*>(routed_gpu->data()));
             ++g_moe_stats.gpu_d2h;
             auto acc_cpu = ensure_cpu(routed_gpu);
             auto out = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{seq, H},
@@ -346,9 +371,15 @@ TensorPtr Qwen4ExpMoe::apply(const TensorPtr& x, const ModelConfig& cfg, const L
         int ff = 0;
         for (int j = 0; j < k; ++j) {
             const int e = indices[j];
-            gate_ws[j] = moe_cpu_dispatch::expert_view_2d(gate_exps, e);
-            up_ws[j] = moe_cpu_dispatch::expert_view_2d(up_exps, e);
-            down_ws[j] = moe_cpu_dispatch::expert_view_2d(down_exps, e);
+            auto pick_cpu = [&](const TensorPtr& fallback, ExpertSlot kind) {
+                return engine ? engine->expert_weight_for_compute(
+                                    lctx.layer_idx, e, kind, fallback, DeviceTarget::cpu())
+                              : fallback;
+            };
+            gate_ws[j] = pick_cpu(moe_cpu_dispatch::expert_view_2d(gate_exps, e), ExpertSlot::Gate);
+            up_ws[j] = pick_cpu(moe_cpu_dispatch::expert_view_2d(up_exps, e), ExpertSlot::Up);
+            down_ws[j] =
+                pick_cpu(moe_cpu_dispatch::expert_view_2d(down_exps, e), ExpertSlot::Down);
             const DataType edt = gate_ws[j] ? gate_ws[j]->dtype() : gate_exps->dtype();
             if (static_cast<size_t>(edt) < 32)
                 ++g_moe_stats.dtype[static_cast<size_t>(edt)];
@@ -358,7 +389,7 @@ TensorPtr Qwen4ExpMoe::apply(const TensorPtr& x, const ModelConfig& cfg, const L
         std::vector<float> gu_all(static_cast<size_t>(k) * static_cast<size_t>(ff), 0.0f);
         std::vector<char> ready(static_cast<size_t>(k), 0);
 
-        if (dev == DeviceType::CPU && ff > 0) {
+        if (compute_dev == DeviceType::CPU && ff > 0) {
             PERF_SCOPE("qwen4exp/moe_batch");
             struct Group {
                 DataType dt;
@@ -387,7 +418,7 @@ TensorPtr Qwen4ExpMoe::apply(const TensorPtr& x, const ModelConfig& cfg, const L
                     uptrs[i] = static_cast<const uint8_t*>(up_ws[g.slots[i]]->data());
                 }
                 std::vector<float> batch_out(static_cast<size_t>(E) * static_cast<size_t>(ff));
-                const float* token_data = static_cast<const float*>(x->data()) + s * H;
+                const float* token_data = static_cast<const float*>(x_compute->data()) + s * H;
                 ++g_moe_stats.gate_batch_try;
                 if (moe_cpu_dispatch::batch_fused_gate_up(g.dt, token_data, H, gptrs.data(),
                                                           uptrs.data(), batch_out.data(), E, ff)) {
@@ -404,12 +435,12 @@ TensorPtr Qwen4ExpMoe::apply(const TensorPtr& x, const ModelConfig& cfg, const L
 
         // [1, H] zero-copy view of this token's row for the fallback path.
         auto token = std::make_shared<Tensor>(Tensor::from_buffer(
-            static_cast<uint8_t*>(x->data()) + static_cast<size_t>(s) * H * sizeof(float),
-            DataType::FP32, std::vector<int64_t>{1, H}, dev, /*own=*/false));
+            static_cast<uint8_t*>(x_compute->data()) + static_cast<size_t>(s) * H * sizeof(float),
+            DataType::FP32, std::vector<int64_t>{1, H}, compute_dev, /*own=*/false));
 
         float* out_row = acc.data() + static_cast<size_t>(s) * H;
         std::vector<char> down_done(static_cast<size_t>(k), 0);
-        if (dev == DeviceType::CPU && ff > 0) {
+        if (compute_dev == DeviceType::CPU && ff > 0) {
             PERF_SCOPE("qwen4exp/moe_down_batch");
             struct DGroup {
                 DataType dt;
@@ -472,7 +503,7 @@ TensorPtr Qwen4ExpMoe::apply(const TensorPtr& x, const ModelConfig& cfg, const L
             PERF_SCOPE("qwen4exp/moe_expert");
             const int e = indices[j];
             const float w = probs[e] * norm;
-            if (dev != DeviceType::CPU) {
+            if (compute_dev != DeviceType::CPU) {
                 // Keep the device path entirely on-device; batching is CPU-only.
                 ++g_moe_stats.gpu_experts;
                 TensorPtr gu = moe_cpu_dispatch::fused_expert_gate_up(token, gate_ws[j], up_ws[j]);
@@ -515,7 +546,7 @@ TensorPtr Qwen4ExpMoe::apply(const TensorPtr& x, const ModelConfig& cfg, const L
             if (down_done[j])
                 continue;
             auto down_w = down_ws[j];
-            if (dev == DeviceType::CPU && down_w && down_w->device() == DeviceType::CPU &&
+            if (compute_dev == DeviceType::CPU && down_w && down_w->device() == DeviceType::CPU &&
                 moe_cpu_dispatch::add_scaled_expert_down(
                     down_w->dtype(), gu_row, static_cast<const uint8_t*>(down_w->data()), out_row,
                     ff, static_cast<int>(down_w->shape()[0]), w)) {
@@ -537,7 +568,7 @@ TensorPtr Qwen4ExpMoe::apply(const TensorPtr& x, const ModelConfig& cfg, const L
     }
 
     // Shared expert (SiLU FFN) with its per-token sigmoid input gate.
-    add_shared_expert_cpu(x, lw, H, seq, acc.data());
+    add_shared_expert_cpu(x_compute, lw, H, seq, acc.data());
 
     auto out =
         std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{seq, H}, DeviceType::CPU);

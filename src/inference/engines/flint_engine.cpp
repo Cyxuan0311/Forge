@@ -667,7 +667,8 @@ TensorPtr FlintEngine::apply_moe_ffn(const TensorPtr& x, const LayerExecutionCon
     static const bool gateup_rp = (std::getenv("FORGE_MOE_GATEUP_RP") != nullptr);
     const bool use_rp = kq_slot_ok && gateup_rp;
     const bool fused = on_cuda && gu_fusable && down_fusable &&
-                       (moe_dt_supported(gate3d->dtype()) || kq_slot_ok) && !moe_fuse_disabled();
+                       (moe_dt_supported(gate3d->dtype()) || kq_slot_ok) && !moe_fuse_disabled() &&
+                       !expert_slot_bank_enabled();
 
 #ifdef USE_CUDA
     // 混合 offload (-ngl 部分) 时首个层可能是 CPU: host scratch 已建, CUDA scratch
@@ -911,6 +912,10 @@ TensorPtr FlintEngine::apply_moe_ffn(const TensorPtr& x, const LayerExecutionCon
             }
         }
     } else {
+        {
+            std::vector<int> active(h_idx, h_idx + static_cast<size_t>(seq_len) * n_expert_used);
+            sync_experts_resident(lctx.layer_idx, active);
+        }
         for (int s = 0; s < seq_len; ++s) {
             float* orow = eo + s * hidden_dim;
             for (int k = 0; k < n_expert_used; ++k) {
@@ -922,9 +927,15 @@ TensorPtr FlintEngine::apply_moe_ffn(const TensorPtr& x, const LayerExecutionCon
                 // extract_expert() can no longer recover the per-expert sub-shape.
                 // Borrowed quantized views feed matmul_transB's fused dot kernels
                 // directly (zero dequant per token; llama.cpp mul_mat semantics).
-                auto gw = ops::expert_quant_view(gate3d, e, n_expert);
-                auto uw = ops::expert_quant_view(up3d, e, n_expert);
-                auto dw = ops::expert_quant_view(down3d, e, n_expert);
+                const DeviceTarget want = on_cuda ? DeviceTarget::cuda() : DeviceTarget::cpu();
+                auto gw = expert_weight_for_compute(
+                    lctx.layer_idx, e, ExpertSlot::Gate, ops::expert_quant_view(gate3d, e, n_expert),
+                    want);
+                auto uw = expert_weight_for_compute(
+                    lctx.layer_idx, e, ExpertSlot::Up, ops::expert_quant_view(up3d, e, n_expert), want);
+                auto dw = expert_weight_for_compute(
+                    lctx.layer_idx, e, ExpertSlot::Down, ops::expert_quant_view(down3d, e, n_expert),
+                    want);
                 if (!gw || !uw || !dw)
                     continue;
 

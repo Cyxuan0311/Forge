@@ -199,6 +199,7 @@ TensorPtr MellumMoe::apply(const TensorPtr& attn_residual, const LayerExecutionC
                               widths_equal && expert_axis_outermost(lw.ffn_gate_exps(), n_expert) &&
                               expert_axis_outermost(lw.ffn_up_exps(), n_expert) &&
                               expert_axis_outermost(lw.ffn_down_exps(), n_expert) &&
+                              !(engine && engine->expert_slot_bank_enabled()) &&
                               std::getenv("FORGE_FORCE_MOE_FALLBACK") == nullptr;
 
         if (fused_ok) {
@@ -279,9 +280,17 @@ TensorPtr MellumMoe::apply(const TensorPtr& attn_residual, const LayerExecutionC
             float* out_row = expert_out_data + s * cfg.hidden_dim;
             for (int k = 0; k < n_expert_used; ++k) {
                 const int e = idx[k];
-                auto gate_w = extract_expert_2d(lw.ffn_gate_exps(), e, n_expert);
-                auto up_w = extract_expert_2d(lw.ffn_up_exps(), e, n_expert);
-                auto down_w = extract_expert_2d(lw.ffn_down_exps(), e, n_expert);
+                auto pick = [&](const TensorPtr& fallback, ExpertSlot kind) {
+                    return engine ? engine->expert_weight_for_compute(
+                                        lctx.layer_idx, e, kind, fallback, DeviceTarget::cuda())
+                                  : fallback;
+                };
+                auto gate_w = pick(extract_expert_2d(lw.ffn_gate_exps(), e, n_expert),
+                                   ExpertSlot::Gate);
+                auto up_w =
+                    pick(extract_expert_2d(lw.ffn_up_exps(), e, n_expert), ExpertSlot::Up);
+                auto down_w =
+                    pick(extract_expert_2d(lw.ffn_down_exps(), e, n_expert), ExpertSlot::Down);
                 auto gate_t = ops::matmul_transB(token_hidden, gate_w);
                 auto up_t = ops::matmul_transB(token_hidden, up_w);
                 auto gated = moe_gated(gate_t, up_t, cfg.swiglu_clamp_exp);

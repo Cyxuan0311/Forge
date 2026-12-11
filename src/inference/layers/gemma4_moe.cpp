@@ -219,7 +219,8 @@ TensorPtr Gemma4Moe::apply(const TensorPtr& attn_residual, const LayerExecutionC
           expert_axis_outermost(lw.ffn_gate_exps(), n_expert) &&
           expert_axis_outermost(lw.ffn_up_exps(), n_expert) &&
           expert_axis_outermost(lw.ffn_down_exps(), n_expert)));
-    const bool gpu_fused = fused_ok && std::getenv("FORGE_FORCE_MOE_FALLBACK") == nullptr;
+    const bool gpu_fused = fused_ok && std::getenv("FORGE_FORCE_MOE_FALLBACK") == nullptr &&
+                           !(engine && engine->expert_slot_bank_enabled());
 #else
     const bool gpu_fused = false;
 #endif

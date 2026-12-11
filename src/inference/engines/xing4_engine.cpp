@@ -682,7 +682,8 @@ TensorPtr Xing4_0Engine::apply_moe_ffn(const TensorPtr& normed, const LayerExecu
         on_cuda && gate3d && up3d && down3d && gate3d->device() == DeviceType::CUDA &&
         up3d->device() == DeviceType::CUDA && down3d->device() == DeviceType::CUDA &&
         up3d->dtype() == moe_dt && down3d->dtype() == moe_dt &&
-        (moe_dt == DataType::IQ3_XXS || moe_dt == DataType::IQ1_M);
+        (moe_dt == DataType::IQ3_XXS || moe_dt == DataType::IQ1_M) &&
+        !expert_slot_bank_enabled();
 
     if (grouped) {
 #ifdef USE_CUDA
@@ -831,6 +832,11 @@ TensorPtr Xing4_0Engine::apply_moe_ffn(const TensorPtr& normed, const LayerExecu
         std::fill_n(eo, static_cast<size_t>(seq_len) * hidden_dim, 0.0f);
     }
 
+    {
+        std::vector<int> active(h_idx, h_idx + static_cast<size_t>(seq_len) * n_expert_used);
+        sync_experts_resident(lctx.layer_idx, active);
+    }
+
     for (int s = 0; s < seq_len; ++s) {
         float* orow = eo + static_cast<int64_t>(s) * hidden_dim;
         for (int k = 0; k < n_expert_used; ++k) {
@@ -839,9 +845,16 @@ TensorPtr Xing4_0Engine::apply_moe_ffn(const TensorPtr& normed, const LayerExecu
 
             // Expert stacks are [n_expert, rows, cols] contiguous; borrowed
             // quantized views feed matmul_transB's fused dot kernels directly.
-            auto gw = ops::expert_quant_view(lw.ffn_gate_exps(), e, n_expert);
-            auto uw = ops::expert_quant_view(lw.ffn_up_exps(), e, n_expert);
-            auto dw = ops::expert_quant_view(lw.ffn_down_exps(), e, n_expert);
+            const DeviceTarget want = on_cuda ? DeviceTarget::cuda() : DeviceTarget::cpu();
+            auto gw = expert_weight_for_compute(
+                lctx.layer_idx, e, ExpertSlot::Gate, ops::expert_quant_view(lw.ffn_gate_exps(), e, n_expert),
+                want);
+            auto uw = expert_weight_for_compute(
+                lctx.layer_idx, e, ExpertSlot::Up, ops::expert_quant_view(lw.ffn_up_exps(), e, n_expert),
+                want);
+            auto dw = expert_weight_for_compute(
+                lctx.layer_idx, e, ExpertSlot::Down,
+                ops::expert_quant_view(lw.ffn_down_exps(), e, n_expert), want);
             if (!gw || !uw || !dw)
                 continue;
 

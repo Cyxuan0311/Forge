@@ -416,6 +416,7 @@ TensorPtr PhimoeEngine::moe_ffn_cuda(const TensorPtr& ffn_normed, const LayerWei
                              down3d->dtype() == DataType::IQ4_NL;
     const bool grouped_ok = gate3d && up3d && down3d && gate3d->device() == DeviceType::CUDA &&
                             (all_iq2s || iq2xs_iq4nl) && !expert_paging_enabled() &&
+                            !expert_slot_bank_enabled() &&
                             std::getenv("FORGE_FORCE_MOE_FALLBACK") == nullptr;
 
     if (grouped_ok) {
@@ -507,11 +508,10 @@ TensorPtr PhimoeEngine::moe_ffn_cuda(const TensorPtr& ffn_normed, const LayerWei
         // actually resident on the compute device; an evicted (CPU) expert would
         // make the CUDA GEMV see a host tensor, so fall back to the 3D slice
         // (which stays fully on device) in that case.
-        if (expert_paging_enabled()) {
-            auto paged = expert_weight(layer_idx, expert_idx, slot);
-            if (paged && paged->device() == DeviceType::CUDA)
-                return paged;
-        }
+        auto preferred = expert_weight_for_compute(layer_idx, expert_idx, slot, nullptr,
+                                                    DeviceTarget::cuda());
+        if (preferred && preferred->device() == DeviceType::CUDA)
+            return preferred;
         if (!w3d)
             return nullptr;
         auto& shp = w3d->shape();
