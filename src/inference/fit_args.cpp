@@ -31,6 +31,14 @@ std::string mib(int64_t bytes) {
     return buf;
 }
 
+bool is_ptq1_model(const GgufModel& gguf) {
+    for (const auto& t : gguf.tensors()) {
+        if (t.orig_dtype == GgmlDType::PTQ1_0 || t.dtype == DataType::PTQ1_0)
+            return true;
+    }
+    return false;
+}
+
 int layer_index(const std::string& name) {
     size_t pos = std::string::npos;
     if (name.rfind("blk.", 0) == 0) {
@@ -155,8 +163,52 @@ bool apply_fit_args(CommonArgs& args, std::string* err) {
         return true;
     }
 
+    // PTQ1_0 models are tiny on disk but the generic estimator is far too
+    // conservative for them. When the whole weight set fits device memory,
+    // full offload is dramatically faster than any partial-offload split.
+    if (is_ptq1_model(*gguf) && args.n_gpu_layers == -1) {
+        int64_t total_weight_bytes = 0;
+        for (const auto& t : gguf->tensors())
+            total_weight_bytes += static_cast<int64_t>(t.data_size);
+        auto cuda_backend = BackendManager::instance().get_cuda_backend();
+        const int64_t device_total =
+            cuda_backend ? static_cast<int64_t>(cuda_backend->device_memory_total()) : 0;
+        if (device_total > 0 && total_weight_bytes <= device_total * 98 / 100) {
+            args.n_gpu_layers = cfg.num_layers;
+            if (args.ctx_size == 0) {
+                args.ctx_size = std::min(cfg.max_seq_len > 0 ? cfg.max_seq_len : 4096, kFitMaxCtx);
+            }
+            LOG_WARN("[fit] PTQ1_0 model fits VRAM (" + mib(total_weight_bytes) + " / " +
+                     mib(device_total) + "); selecting full offload n_gpu_layers=" +
+                     std::to_string(args.n_gpu_layers));
+            return true;
+        }
+        LOG_WARN("[fit] PTQ1_0 model does not fit VRAM; using conservative layer estimate");
+    }
+
     const int cpu_layers = args.cpu_moe ? cfg.num_layers : std::max(0, args.n_cpu_moe);
     const WeightEstimate we = estimate_weights(*gguf, cfg, cpu_layers);
+
+    // --offload-output-head keeps lm_head on CUDA even when the base is CPU.
+    // With --no-offload-embedding the head is excluded from `we.base`, so add
+    // its bytes back when estimating a candidate layer count.
+    int64_t output_head_bytes = 0;
+    bool has_untied_head = false;
+    for (const auto& t : gguf->tensors()) {
+        if (t.name == "output.weight") {
+            output_head_bytes = static_cast<int64_t>(t.data_size);
+            has_untied_head = true;
+        }
+    }
+    if (!has_untied_head) {
+        for (const auto& t : gguf->tensors()) {
+            if (t.name == "token_embd.weight" || t.name == "token_embedding.weight")
+                output_head_bytes = static_cast<int64_t>(t.data_size);
+        }
+    }
+    const bool head_offload =
+        args.offload_output_head && cfg.arch_type == "muse-glimmer" && output_head_bytes > 0;
+
     std::vector<int64_t> prefix(static_cast<size_t>(cfg.num_layers) + 1, 0);
     for (int l = 0; l < cfg.num_layers; ++l)
         prefix[static_cast<size_t>(l) + 1] = prefix[static_cast<size_t>(l)] + we.per_layer[l];
@@ -178,7 +230,8 @@ bool apply_fit_args(CommonArgs& args, std::string* err) {
         const bool partial = ngl < cfg.num_layers;
         const bool base_on_gpu = !partial || args.offload_embedding;
         return prefix[static_cast<size_t>(std::max(0, std::min(ngl, cfg.num_layers)))] +
-               (base_on_gpu ? we.base : 0);
+               (base_on_gpu ? we.base : 0) +
+               (!base_on_gpu && head_offload ? output_head_bytes : 0);
     };
     auto compute_for = [&](int64_t weights) {
         return std::max<int64_t>(kComputeReserveFloor, weights * 15 / 100);

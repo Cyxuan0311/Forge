@@ -335,6 +335,31 @@ void TransformerEngine::set_gpu_layers(int gpu_layers, const std::vector<int>& g
 
     weights_.move_output_weights(last_dev);
 
+    // Optional lm_head offload for partial-offload dense models with a CUDA
+    // quantized-head kernel. output_norm stays on the layer device; forward()
+    // already transfers the normalized hidden to output_weight->device().
+    if (ctx_.params().offload_output_head && model_.config().arch_type == "muse-glimmer") {
+        auto& head = weights_.output_weight;
+        const bool head_kernel_ok =
+            head && (head->dtype() == DataType::Q4_0 || head->dtype() == DataType::Q4_K ||
+                     head->dtype() == DataType::Q5_K || head->dtype() == DataType::Q6_K);
+        if (!head_kernel_ok) {
+            LOG_WARN("output head offload ignored: unsupported head dtype for muse-glimmer");
+        } else if (head->device() != DeviceType::CUDA) {
+            // Tied heads share token_embedding; copying keeps the embedding on CPU.
+            if (head == weights_.token_embedding) {
+                auto detached = std::make_shared<Tensor>(head->dtype(), head->shape(),
+                                                         DeviceType::CPU);
+                detached->copy_from(*head);
+                head = detached;
+            }
+            head->to_device(DeviceType::CUDA);
+            if (weights_.output_bias && weights_.output_bias->device() != DeviceType::CUDA)
+                weights_.output_bias->to_device(DeviceType::CUDA);
+            LOG_INFO("output head offloaded to CUDA");
+        }
+    }
+
     // Update KV cache per-layer devices (if already initialized)
     if (kv_cache_initialized()) {
         kv_cache_.set_layer_devices(layer_devices_);

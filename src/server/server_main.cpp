@@ -169,6 +169,7 @@ fsrv::ServerOptions parse_args(int argc, char** argv) {
                 << "      --dequant-cache-mb MB  Per-weight FP16 dequant cache budget in MB\n"
                 << "      --load-mode MODE    mmap | mlock | mmap_mlock (default: mmap)\n"
                 << "      --cpu-moe           Keep all MoE expert weights on CPU (qwen4exp)\n"
+                << "      --offload-output-head  Keep lm_head on CUDA in partial offload\n"
                 << "      --n-cpu-moe N       Keep the first N layers' experts on CPU (qwen4exp)\n"
                 << "      --expert-slot-bank  GPU expert slot bank for MoE models (opt-in)\n"
                 << "      --expert-slot-bank-mb N  Slot bank budget in MiB (default: 256)\n"

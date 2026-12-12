@@ -91,6 +91,10 @@ ParseResult parse_bool_flag(const std::string& arg, bool& out) {
         out = true;
     } else if (arg == "--no-offload-embedding") {
         out = false;
+    } else if (arg == "--offload-output-head") {
+        out = true;
+    } else if (arg == "--no-offload-output-head") {
+        out = false;
     } else if (arg == "--prefetch") {
         out = true;
     } else if (arg == "--no-prefetch") {
@@ -150,7 +154,8 @@ std::vector<std::string> common_arg_names() {
             "--paged-kv",          "--cuda-graph",         "--kvmem",
             "--kvmem-budget",      "-rkq/--rope-k-quant",  "-nrkq/--no-rope-k-quant",
             "--kvmem-sink",        "--kvmem-gen-reserve",  "--kvmem-retrieval",
-            "--load-mode",         "--offload-embedding",  "--no-prefetch",
+            "--load-mode",         "--offload-embedding",  "--no-offload-embedding",
+            "--offload-output-head", "--no-offload-output-head", "--no-prefetch",
             "--kv-write-policy",   "--kv-host-pool-bytes", "--kv-async-backup",
             "--kv-prefetch",       "--kv-l3-backend",      "--kv-l3-dir",
             "--kv-l3-bytes",       "--kv-l3-segment-bytes"};
@@ -472,6 +477,8 @@ ParseResult parse_common_arg(const std::string& arg, int argc, char** argv, int&
         b = &out.rope_k_quant;
     else if (arg == "--offload-embedding" || arg == "--no-offload-embedding")
         b = &out.offload_embedding;
+    else if (arg == "--offload-output-head" || arg == "--no-offload-output-head")
+        b = &out.offload_output_head;
     else if (arg == "--prefetch" || arg == "--no-prefetch")
         b = &out.prefetch;
     if (b)
@@ -511,6 +518,8 @@ bool apply_common_args(const CommonArgs& a, Model* model, InferenceContext& ctx,
 
     params.offload_kqv = a.offload_kqv;
     params.offload_embedding = a.offload_embedding;
+    params.offload_output_head =
+        a.offload_output_head || std::getenv("FORGE_OFFLOAD_OUTPUT_HEAD") != nullptr;
     // --kvmem implies --paged-kv, exactly as the help text states: the tiered
     // working set caps the page pool and lets the logical context exceed it.
     // forge-cli set this in its own parser, but forge-server only comes through

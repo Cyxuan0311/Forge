@@ -87,6 +87,7 @@ struct CommonArgs {
     // ---- load / memory ----
     std::string load_mode;  // "" default, else mmap | mlock | mmap_mlock
     bool offload_embedding = true;
+    bool offload_output_head = false;  // false = lm_head follows output_norm/last layer
     bool prefetch = true;
 
     // ---- KVMem tiered KV working set (arXiv:2609.04852) ----
