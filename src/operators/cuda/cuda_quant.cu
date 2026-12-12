@@ -3804,54 +3804,83 @@ __global__ void ffn_up_fused_ptq1_0_kernel(const block_q8_1_gemv* __restrict__ x
         out[warp_id] = (sg / (1.0f + expf(-sg))) * su;
 }
 
-// Fused PTQ1_0 FFN down + residual add for decode. Two output rows per warp:
+// Fused PTQ1_0 FFN down + residual add for decode. RPW output rows per warp:
 // a single dependent weight stream only reaches ~54 GB/s at DRAM scale on the
-// 4050, while two independent streams reach ~114 GB/s. Rows n0 and n0+1 are
+// 4050, while more independent streams reach >100 GB/s. Rows n0..n0+RPW-1 are
 // contiguous in the transposed weight, and each row keeps its own accumulation
 // order, so outputs stay bit-identical to the one-row form.
+//
+// RPW/WPB are runtime-tunable (FORGE_PTQ1_DOWN_RPW / FORGE_PTQ1_DOWN_WPB) and
+// swept by tools/cuda_op_bench.cu. On the 4050 the fused kernel is flat across
+// RPW 1-8 (~70-77 GB/s): extra rows per warp add pressure without raising the
+// dependent-weight-stream bandwidth. The real lever is the generic direct GEMV
+// fast path in the launcher below, so these knobs stay for A/B only.
+template <int RPW, int WPB>
 __global__ void ffn_down_fused_ptq1_0_kernel(const block_q8_1_gemv* __restrict__ x_q8,
                                              const uint8_t* __restrict__ w_down,
                                              const float* __restrict__ residual,
                                              float* __restrict__ out, int K, int N) {
     constexpr int BLK_E = 128, BLK_B = 28, Q8S = 4;
-    constexpr int RPW = 2;
-    constexpr int WARPS_PER_BLOCK = 8;
     const int num_wblocks = K / BLK_E;
     const int warp = threadIdx.x / 32;
     const int lane = threadIdx.x & 31;
-    const int n0 = (blockIdx.x * WARPS_PER_BLOCK + warp) * RPW;
+    const int n0 = (blockIdx.x * WPB + warp) * RPW;
     if (n0 >= N)
         return;
     const int nr = (N - n0 < RPW) ? (N - n0) : RPW;
-    const uint8_t* row0 = w_down + (size_t)n0 * num_wblocks * BLK_B;
-    const uint8_t* row1 = row0 + (size_t)num_wblocks * BLK_B;
-    float s0 = 0.0f, s1 = 0.0f;
-    const int blocks_per_thread = (num_wblocks + 31) / 32;
-    for (int b = 0; b < blocks_per_thread; ++b) {
-        const int bi = b * 32 + lane;
-        if (bi >= num_wblocks)
-            break;
+    const int row_stride = num_wblocks * BLK_B;
+    const uint8_t* row0 = w_down + (size_t)n0 * row_stride;
+    // Hoist the per-row base addresses: the generic direct GEMV uses the same
+    // `bi += 32` loop and is ~35% faster than the old blocks_per_thread form.
+    // `__restrict__` on every element keeps the read-only (__ldg) load path:
+    // without it an indexed pointer array loses the constant qualifier and
+    // falls back to plain LDG.E.U8 (~70 GB/s instead of ~105 GB/s).
+    const uint8_t* __restrict__ rows[RPW];
+#pragma unroll
+    for (int r = 0; r < RPW; ++r)
+        rows[r] = row0 + (size_t)r * row_stride;
+    float s[RPW];
+#pragma unroll
+    for (int r = 0; r < RPW; ++r)
+        s[r] = 0.0f;
+    for (int bi = lane; bi < num_wblocks; bi += 32) {
         const block_q8_1_gemv* xb = x_q8 + (size_t)bi * Q8S;
-        s0 += vec_dot_ptq1_0_q8_1(row0 + bi * BLK_B, xb);
-        if (nr > 1)
-            s1 += vec_dot_ptq1_0_q8_1(row1 + bi * BLK_B, xb);
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) {
+            if (r < nr)
+                s[r] += vec_dot_ptq1_0_q8_1(rows[r] + bi * BLK_B, xb);
+        }
     }
-    s0 += __shfl_down_sync(0xFFFFFFFFu, s0, 16);
-    s0 += __shfl_down_sync(0xFFFFFFFFu, s0, 8);
-    s0 += __shfl_down_sync(0xFFFFFFFFu, s0, 4);
-    s0 += __shfl_down_sync(0xFFFFFFFFu, s0, 2);
-    s0 += __shfl_down_sync(0xFFFFFFFFu, s0, 1);
-    if (lane == 0)
-        out[n0] = s0 + residual[n0];
-    if (nr > 1) {
-        s1 += __shfl_down_sync(0xFFFFFFFFu, s1, 16);
-        s1 += __shfl_down_sync(0xFFFFFFFFu, s1, 8);
-        s1 += __shfl_down_sync(0xFFFFFFFFu, s1, 4);
-        s1 += __shfl_down_sync(0xFFFFFFFFu, s1, 2);
-        s1 += __shfl_down_sync(0xFFFFFFFFu, s1, 1);
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+        if (r >= nr)
+            break;
+        float v = s[r];
+        v += __shfl_down_sync(0xFFFFFFFFu, v, 16);
+        v += __shfl_down_sync(0xFFFFFFFFu, v, 8);
+        v += __shfl_down_sync(0xFFFFFFFFu, v, 4);
+        v += __shfl_down_sync(0xFFFFFFFFu, v, 2);
+        v += __shfl_down_sync(0xFFFFFFFFu, v, 1);
         if (lane == 0)
-            out[n0 + 1] = s1 + residual[n0 + 1];
+            out[n0 + r] = v + residual[n0 + r];
     }
+}
+
+template <int RPW, int WPB>
+static inline void launch_ffn_down_tuned(const block_q8_1_gemv* x_q8, const uint8_t* w_down,
+                                         const float* residual, float* out, int K, int N,
+                                         cudaStream_t stream) {
+    const int grid_blocks = (N + WPB * RPW - 1) / (WPB * RPW);
+    ffn_down_fused_ptq1_0_kernel<RPW, WPB><<<grid_blocks, WPB * 32, 0, stream>>>(
+        x_q8, w_down, residual, out, K, N);
+}
+
+static int ptq1_down_env_int(const char* name, int def, int lo, int hi) {
+    const char* v = std::getenv(name);
+    if (!v || !v[0])
+        return def;
+    const int n = std::atoi(v);
+    return (n >= lo && n <= hi) ? n : def;
 }
 
 void launch_ffn_down_fused_ptq1_0(const float* x, const void* w_down, const float* residual,
@@ -3859,6 +3888,15 @@ void launch_ffn_down_fused_ptq1_0(const float* x, const void* w_down, const floa
     stream = ::forge::cuda::route(stream);
     if (K % 1024 != 0)
         return;
+    // Fast path: the generic direct GEMV keeps the read-only load path and two
+    // rows per warp, which measures 0.190 ms vs 0.253 ms for the fused kernel at
+    // the qwen3.5 shape (N=5120, K=17408); the extra residual pass is a few
+    // microseconds. Opt out to A/B the tuned fused kernel below.
+    if (std::getenv("FORGE_NO_PTQ1_DOWN_GENERIC") == nullptr) {
+        ptq1_launch_gemv(x, w_down, out, 1, K, N, stream);
+        launch_add_inplace(out, residual, N, stream);
+        return;
+    }
     const int32_t* d_signs = ptq1_device_signs();
     const int off = forge::ops::ptq1_0_hadamard_offset(K);
     const int32_t* signs_dev = (d_signs && off >= 0) ? d_signs + off : nullptr;
@@ -3874,12 +3912,29 @@ void launch_ffn_down_fused_ptq1_0(const float* x, const void* w_down, const floa
     block_q8_1_gemv* x_q8 = gemv_take_x_q8(rx, K, 1, stream);
     if (!x_q8)
         return;
-    const int warps_per_block = 8;
-    const int rows_per_warp = 2;  // keep in sync with RPW in the kernel
-    const int grid_blocks =
-        (N + warps_per_block * rows_per_warp - 1) / (warps_per_block * rows_per_warp);
-    ffn_down_fused_ptq1_0_kernel<<<grid_blocks, warps_per_block * 32, 0, stream>>>(
-        x_q8, static_cast<const uint8_t*>(w_down), residual, out, K, N);
+    const uint8_t* wd = static_cast<const uint8_t*>(w_down);
+    const int rpw = ptq1_down_env_int("FORGE_PTQ1_DOWN_RPW", 1, 1, 8);
+    const int wpb = ptq1_down_env_int("FORGE_PTQ1_DOWN_WPB", 8, 4, 16);
+#define FORGE_FFN_DOWN_CASE(R, W)                                                     \
+    if (rpw == (R) && wpb == (W)) {                                                   \
+        launch_ffn_down_tuned<R, W>(x_q8, wd, residual, out, K, N, stream);           \
+        return;                                                                       \
+    }
+    FORGE_FFN_DOWN_CASE(1, 4)
+    FORGE_FFN_DOWN_CASE(1, 8)
+    FORGE_FFN_DOWN_CASE(1, 16)
+    FORGE_FFN_DOWN_CASE(2, 4)
+    FORGE_FFN_DOWN_CASE(2, 8)
+    FORGE_FFN_DOWN_CASE(2, 16)
+    FORGE_FFN_DOWN_CASE(4, 4)
+    FORGE_FFN_DOWN_CASE(4, 8)
+    FORGE_FFN_DOWN_CASE(4, 16)
+    FORGE_FFN_DOWN_CASE(8, 4)
+    FORGE_FFN_DOWN_CASE(8, 8)
+    FORGE_FFN_DOWN_CASE(8, 16)
+#undef FORGE_FFN_DOWN_CASE
+    // Out-of-range env values already collapse to the 1/8 default above.
+    launch_ffn_down_tuned<1, 8>(x_q8, wd, residual, out, K, N, stream);
 }
 
 // Pair GEMV: two PTQ1_0 projections from the same activation with one WHT/Q8_1

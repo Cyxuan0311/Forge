@@ -362,12 +362,122 @@ int main() {
     auto* resid = dev_floats(N_DOWN);
     auto* y_dn_fused = dev_floats(N_DOWN);
     time_launch(
-        "ffn_down_fused N=5120 K=17408", 20,
+        "ffn_down_fused N=5120 K=17408 (default)", 20,
         [&] {
             forge::cuda::launch_ffn_down_fused_ptq1_0(x_down, w_down, resid, y_dn_fused, K_DOWN,
                                                       N_DOWN, 0);
         },
         (double)N_DOWN * K_DOWN * 28 / 128);
+
+    auto* y_down2 = dev_floats(N_DOWN);
+    time_launch(
+        "ffn_down generic+add N=5120 K=17408", 20,
+        [&] {
+            forge::cuda::launch_gemv_ptq1_0(x_down, w_down, y_down2, K_DOWN, N_DOWN, 0);
+            forge::cuda::launch_add_inplace(y_down2, resid, N_DOWN, 0);
+        },
+        (double)N_DOWN * K_DOWN * 28 / 128);
+
+    // Correctness: generic GEMV + residual must match the fused kernel. If the
+    // generic path were skipping rows, its 2x bandwidth would be an illusion.
+    {
+        std::vector<float> h_gen(N_DOWN), h_fused(N_DOWN), h_res(N_DOWN);
+        cudaMemcpy(h_gen.data(), y_down, N_DOWN * sizeof(float), cudaMemcpyDeviceToHost);
+        cudaMemcpy(h_fused.data(), y_dn_fused, N_DOWN * sizeof(float), cudaMemcpyDeviceToHost);
+        cudaMemcpy(h_res.data(), resid, N_DOWN * sizeof(float), cudaMemcpyDeviceToHost);
+        double maxd = 0.0, maxa = 0.0, rel = 0.0;
+        for (int i = 0; i < N_DOWN; ++i) {
+            const double a = static_cast<double>(h_gen[i]) + h_res[i];
+            const double d = std::fabs(a - h_fused[i]);
+            if (d > maxd)
+                maxd = d;
+            maxa = std::max(maxa, std::fabs(a));
+            rel = std::max(rel, std::fabs(a) > 1e-9 ? d / std::fabs(a) : 0.0);
+        }
+        std::printf("[parity] ffn_down generic+residual vs fused: max|diff| = %.3e  max|val| = %.3e  "
+                    "max rel = %.3e\n",
+                    maxd, maxa, rel);
+    }
+
+    // RPW/WPB sweep: the launcher reads the env on every call, so setenv is
+    // enough to select a variant without restarting the process.
+    // Force the fused kernel so the sweep is not masked by the generic default.
+    ::setenv("FORGE_NO_PTQ1_DOWN_GENERIC", "1", 1);
+    std::printf("\n[ffn_down_fused RPW/WPB sweep, N=5120 K=17408]\n");
+    for (int rpw : {1, 2, 4, 8}) {
+        for (int wpb : {4, 8, 16}) {
+            char rp[8], wp[8], nm[64];
+            std::snprintf(rp, sizeof(rp), "%d", rpw);
+            std::snprintf(wp, sizeof(wp), "%d", wpb);
+            ::setenv("FORGE_PTQ1_DOWN_RPW", rp, 1);
+            ::setenv("FORGE_PTQ1_DOWN_WPB", wp, 1);
+            std::snprintf(nm, sizeof(nm), "ffn_down rpw=%d wpb=%d", rpw, wpb);
+            time_launch(
+                nm, 20,
+                [&] {
+                    forge::cuda::launch_ffn_down_fused_ptq1_0(x_down, w_down, resid, y_dn_fused,
+                                                              K_DOWN, N_DOWN, 0);
+                },
+                (double)N_DOWN * K_DOWN * 28 / 128);
+        }
+    }
+    // The 19.5 MB weight above partly lives in L2. At model scale the same
+    // kernel streams from DRAM, where the old comment measured ~26 GB/s. Sweep
+    // a 512 MB weight set so the recommendation reflects in-situ decode.
+    std::printf("\n[ffn_down_fused working-set sweep (rpw 1 vs 2, wpb=8)]\n");
+    {
+        const int row_bytes = K_DOWN / 128 * 28;  // 3808 B
+        for (size_t mb : {size_t{512}, size_t{1024}, size_t{2048}}) {
+            const size_t dram_bytes = mb << 20;
+            const int n_dram = static_cast<int>(dram_bytes / row_bytes);
+            uint8_t* w_dram = dev_bytes((size_t)n_dram * row_bytes);
+            auto* resid_dram = dev_floats(n_dram);
+            auto* y_dram = dev_floats(n_dram);
+            {
+                char nm[64];
+                std::snprintf(nm, sizeof(nm), "ffn_down ws=%zuMB generic", mb);
+                time_launch(
+                    nm, 3,
+                    [&] {
+                        forge::cuda::launch_gemv_ptq1_0(x_down, w_dram, y_dram, K_DOWN, n_dram,
+                                                         0);
+                    },
+                    (double)n_dram * row_bytes);
+            }
+            {
+                char nm[64];
+                std::snprintf(nm, sizeof(nm), "ffn_down ws=%zuMB generic+add", mb);
+                time_launch(
+                    nm, 3,
+                    [&] {
+                        forge::cuda::launch_gemv_ptq1_0(x_down, w_dram, y_dram, K_DOWN, n_dram,
+                                                         0);
+                        forge::cuda::launch_add_inplace(y_dram, resid_dram, n_dram, 0);
+                    },
+                    (double)n_dram * row_bytes + 2.0 * n_dram * sizeof(float));
+            }
+            for (int rpw : {1, 2}) {
+                char rp[8], nm[64];
+                std::snprintf(rp, sizeof(rp), "%d", rpw);
+                ::setenv("FORGE_PTQ1_DOWN_RPW", rp, 1);
+                ::setenv("FORGE_PTQ1_DOWN_WPB", "8", 1);
+                std::snprintf(nm, sizeof(nm), "ffn_down ws=%zuMB rpw=%d", mb, rpw);
+                time_launch(
+                    nm, 3,
+                    [&] {
+                        forge::cuda::launch_ffn_down_fused_ptq1_0(
+                            x_down, w_dram, resid_dram, y_dram, K_DOWN, n_dram, 0);
+                    },
+                    (double)n_dram * row_bytes);
+            }
+            cudaFree(w_dram);
+            cudaFree(resid_dram);
+            cudaFree(y_dram);
+        }
+    }
+    ::unsetenv("FORGE_PTQ1_DOWN_RPW");
+    ::unsetenv("FORGE_PTQ1_DOWN_WPB");
+    ::unsetenv("FORGE_NO_PTQ1_DOWN_GENERIC");
 
     std::printf("\n[SSM kernels, seq_len=1]\n");
     auto* alpha = dev_floats(num_v_heads);
