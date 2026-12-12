@@ -351,6 +351,13 @@ bool Tokenizer::load_from_gguf(const std::string& path) {
         pre_type_ = "gemma4";
     }
 
+    // glm4: llama.cpp forces special_bos_id = LLAMA_TOKEN_NULL for this
+    // pre-tokenizer, i.e. no BOS is ever prepended. GLM's bos id is
+    // <|endoftext|> and its chat prompt opens with [gMASK]<sop> itself.
+    if (pre_type_ == "glm4") {
+        add_bos_token_ = false;
+    }
+
     // Build vocab
     vocab_.tokens = std::move(tok_tokens);
     vocab_.scores = std::move(tok_scores);
@@ -1044,6 +1051,14 @@ std::vector<std::string> Tokenizer::bpe_pre_tokenize(const std::string& text) co
         return bpe_pre_tokenize_hunyuan(text);
     }
 
+    // glm4 (GLM-4.5/4.6): llama.cpp LLAMA_VOCAB_PRE_TYPE_CHATGLM4 — English
+    // contractions, one optional non-letter/digit prefix on letter runs,
+    // 1-3 digit groups, punctuation runs with trailing newlines, and
+    // newline-terminated whitespace runs.
+    if (pre_type_ == "glm4") {
+        return bpe_pre_tokenize_glm4(text);
+    }
+
     // raon (Raon-1 mini): llama.cpp LLAMA_VOCAB_PRE_TYPE_RAON — NFC-normalized
     // CJK runs, letters+marks with single-space separators, and right-aligned
     // groups of up to 3 digits.
@@ -1228,19 +1243,24 @@ std::vector<std::string> Tokenizer::bpe_pre_tokenize_spark25(const std::string& 
     return chunks;
 }
 
-// Mirrors llama.cpp's LLAMA_VOCAB_PRE_TYPE_HUNYUAN regex (grouped with
-// QWEN2 / STABLELM2 / SOLAR_OPEN):
+// Shared implementation of llama.cpp's CHATGLM4 / HUNYUAN pre-tokenizer regex
+// family (the two differ only in the word charset and the digit grouping):
 //   (?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])
 //   | [^\r\n\p{L}\p{N}]?\p{L}+
-//   | \p{N}
+//   | \p{N}{1,N}
 //   |  ?[^\s\p{L}\p{N}]+[\r\n]*
 //   | \s*[\r\n]+
 //   | \s+(?!\S)
 //   | \s+
 // CJK, Hangul, Hiragana and Katakana all classify as letters (\p{L}) here, so
-// alt2 covers CJK runs exactly as the regex engine does. \p{N} is a single
-// digit, NOT a \p{N}{1,3} group (that is spark2_5 / hunyuan-dense).
-std::vector<std::string> Tokenizer::bpe_pre_tokenize_hunyuan(const std::string& text) const {
+// alt2 covers CJK runs exactly as the regex engine does.
+//   * HUNYUAN (Hy-MT2): \p{N} single digit, combining marks are letters
+//     ([\p{L}\p{M}] word class, excluded from the punctuation class).
+//   * CHATGLM4 (glm4, GLM-4.5/4.6): \p{N}{1,3} digit groups, word class is
+//     \p{L} only, so combining marks fall into the punctuation class.
+std::vector<std::string> Tokenizer::bpe_pre_tokenize_chatglm(const std::string& text,
+                                                            size_t max_digit_group,
+                                                            bool marks_are_letters) const {
     std::vector<std::string> chunks;
 
     // Decode to codepoints with their byte offsets.
@@ -1261,7 +1281,9 @@ std::vector<std::string> Tokenizer::bpe_pre_tokenize_hunyuan(const std::string& 
         chunks.push_back(text.substr(a, b - a));
     };
 
-    auto letterish = [](UC c) { return c == UC::LETTER || c == UC::ACCENT || c == UC::CJK; };
+    auto letterish = [marks_are_letters](UC c) {
+        return c == UC::LETTER || c == UC::CJK || (marks_are_letters && c == UC::ACCENT);
+    };
     auto punctish = [&letterish](uint32_t cp, UC c) {
         // [^\s\p{L}\p{N}]: not whitespace, not a letter, not a digit.
         if (c == UC::WS)
@@ -1316,9 +1338,12 @@ std::vector<std::string> Tokenizer::bpe_pre_tokenize_hunyuan(const std::string& 
                 }
             }
         }
-        // alt3: \p{N}  — a single digit
+        // alt3: \p{N}{1,max_digit_group}
         if (!matched && u_is_digit(cp)) {
-            consume = 1;
+            size_t j = i;
+            while (j < n && u_is_digit(cpts[j]) && (j - i) < max_digit_group)
+                ++j;
+            consume = j - i;
             matched = true;
         }
         // alt4:  ?[^\s\p{L}\p{N}]+[\r\n]*  (optional literal space, then a run
@@ -1387,6 +1412,14 @@ std::vector<std::string> Tokenizer::bpe_pre_tokenize_hunyuan(const std::string& 
         i += consume;
     }
     return chunks;
+}
+
+std::vector<std::string> Tokenizer::bpe_pre_tokenize_hunyuan(const std::string& text) const {
+    return bpe_pre_tokenize_chatglm(text, 1, /*marks_are_letters=*/true);
+}
+
+std::vector<std::string> Tokenizer::bpe_pre_tokenize_glm4(const std::string& text) const {
+    return bpe_pre_tokenize_chatglm(text, 3, /*marks_are_letters=*/false);
 }
 
 // Mirrors llama.cpp's LLAMA_VOCAB_PRE_TYPE_RAON (used by Raon-1 mini):

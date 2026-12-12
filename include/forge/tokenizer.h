@@ -108,6 +108,20 @@ private:
     // "hunyuan". The GGUF for Hy-MT2-7B carries pre="hunyuan".
     std::vector<std::string> bpe_pre_tokenize_hunyuan(const std::string& text) const;
 
+    // Shared CHATGLM4 / HUNYUAN pre-tokenizer regex implementation
+    // (max_digit_group: 1 for hunyuan, 3 for glm4; marks_are_letters: whether
+    // combining marks belong to the \p{L} word class).
+    std::vector<std::string> bpe_pre_tokenize_chatglm(const std::string& text,
+                                                      size_t max_digit_group,
+                                                      bool marks_are_letters) const;
+
+    // glm4 pre-tokenization (llama.cpp LLAMA_VOCAB_PRE_TYPE_CHATGLM4):
+    //   (?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])
+    //   | [^\r\n\p{L}\p{N}]?\p{L}+ | \p{N}{1,3}
+    //   |  ?[^\s\p{L}\p{N}]+[\r\n]* | \s*[\r\n]+ | \s+(?!\S) | \s+
+    // Used when tokenizer.ggml.pre == "glm4" (GLM-4.5/4.6).
+    std::vector<std::string> bpe_pre_tokenize_glm4(const std::string& text) const;
+
     // raon pre-tokenization (llama.cpp LLAMA_VOCAB_PRE_TYPE_RAON, used by
     // Raon-1 mini): optional leading space, CJK runs in the three CJK ranges
     // only (U+4E00-9FA5 / U+3040-309F / U+30A0-30FF), non-CJK letters with
