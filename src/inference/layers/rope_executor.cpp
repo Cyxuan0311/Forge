@@ -44,6 +44,45 @@ static void apply_rope_standard_cpu(const float* q_data, const float* k_data, fl
     }
 }
 
+// llama.cpp GGML_ROPE_TYPE_NORMAL: rotate pairs of consecutive head values
+// (x[2j], x[2j+1]), unlike NeoX which pairs (x[j], x[j + n_rot/2]).
+static void apply_rope_interleaved_cpu(const float* q_data, const float* k_data, float* q_out,
+                                       float* k_out, int seq_len, int num_heads,
+                                       int num_kv_heads, int head_dim, int64_t start_pos,
+                                       float theta) {
+    int q_stride = num_heads * head_dim;
+    int k_stride = num_kv_heads * head_dim;
+    for (int s = 0; s < seq_len; ++s) {
+        const int64_t pos = start_pos + s;
+        for (int h = 0; h < num_heads; ++h) {
+            const int base = s * q_stride + h * head_dim;
+            for (int i = 0; i + 1 < head_dim; i += 2) {
+                const float freq = std::pow(theta, -static_cast<float>(i) / head_dim);
+                const float angle = static_cast<float>(pos) * freq;
+                const float c = std::cos(angle);
+                const float sn = std::sin(angle);
+                const float a = q_data[base + i];
+                const float b = q_data[base + i + 1];
+                q_out[base + i] = a * c - b * sn;
+                q_out[base + i + 1] = a * sn + b * c;
+            }
+        }
+        for (int h = 0; h < num_kv_heads; ++h) {
+            const int base = s * k_stride + h * head_dim;
+            for (int i = 0; i + 1 < head_dim; i += 2) {
+                const float freq = std::pow(theta, -static_cast<float>(i) / head_dim);
+                const float angle = static_cast<float>(pos) * freq;
+                const float c = std::cos(angle);
+                const float sn = std::sin(angle);
+                const float a = k_data[base + i];
+                const float b = k_data[base + i + 1];
+                k_out[base + i] = a * c - b * sn;
+                k_out[base + i + 1] = a * sn + b * c;
+            }
+        }
+    }
+}
+
 static void apply_rope_neox_cpu(const float* q_data, const float* k_data, float* q_out,
                                 float* k_out, int seq_len, int num_heads, int num_kv_heads,
                                 int head_dim, int64_t start_pos, float theta) {
@@ -192,6 +231,12 @@ RopeExecutor::Result RopeExecutor::apply(const TensorPtr& q, const TensorPtr& k,
     RopeType rope_type = cfg.rope_type;
     if (cfg.use_mrope) {
         rope_type = RopeType::MRoPE;
+    } else if (cfg.rope_type == RopeType::Proportional) {
+        // Proportional = NeoX half-split pairing + per-dim YaRN factors.
+        // use_neox_rope stays true for the load-time half-split permutation of
+        // the GGUF Q/K rows (Mistral3 keeps llama's NORMAL layout), but it must
+        // not downgrade the kernel to plain NeoX and drop the factors.
+        rope_type = RopeType::Proportional;
     } else if (cfg.use_neox_rope) {
         rope_type = RopeType::NeoX;
     }
@@ -258,6 +303,43 @@ RopeExecutor::Result RopeExecutor::apply(const TensorPtr& q, const TensorPtr& k,
             }
             q_rope->copy_from(*q_rope_cpu);
             k_rope->copy_from(*k_rope_cpu);
+        } else if (rope_type == RopeType::Proportional) {
+            const float* div = freq_factors_cpu();
+            if (!div) {
+                cuda::launch_rope_gqa(
+                    static_cast<const float*>(q->data()), static_cast<const float*>(k->data()),
+                    static_cast<float*>(q_rope->data()), static_cast<float*>(k_rope->data()),
+                    num_heads, num_kv_heads, head_dim, seq_len, start_pos, cfg.rope_theta);
+            } else {
+                // YaRN: kernel pairs theta = pos*inv_freq*pair_scale and scales
+                // cos/sin by mscale. rope_freqs_ is a divisor, so invert once.
+                // mscale is folded into rope_q_scale by the parser, hence 1.0f
+                // here (keeps CPU/CUDA attention identical).
+                const int half = head_dim / 2;
+                if (!yarn_pair_dev_) {
+                    std::vector<float> inv(static_cast<size_t>(half), 1.0f);
+                    for (int i = 0; i < half; ++i)
+                        inv[static_cast<size_t>(i)] = div[i] != 0.0f ? 1.0f / div[i] : 1.0f;
+                    auto host = std::make_shared<Tensor>(
+                        DataType::FP32, std::vector<int64_t>{half}, DeviceType::CPU);
+                    std::memcpy(host->data(), inv.data(), sizeof(float) * static_cast<size_t>(half));
+                    auto dev_t = std::make_shared<Tensor>(
+                        DataType::FP32, std::vector<int64_t>{half}, DeviceType::CUDA);
+                    dev_t->copy_from(*host);
+                    yarn_pair_dev_ = dev_t;
+                }
+                cuda::launch_rope_gqa_yarn(
+                    static_cast<const float*>(q->data()), static_cast<const float*>(k->data()),
+                    static_cast<float*>(q_rope->data()), static_cast<float*>(k_rope->data()),
+                    num_heads, num_kv_heads, head_dim, seq_len, start_pos, cfg.rope_theta,
+                    static_cast<const float*>(yarn_pair_dev_->data()), 1.0f);
+            }
+        } else if (cfg.arch_type == "nanbeige") {
+            // GGML_ROPE_TYPE_NORMAL: consecutive pairs, not split-half.
+            cuda::launch_rope_gqa_interleaved(
+                static_cast<const float*>(q->data()), static_cast<const float*>(k->data()),
+                static_cast<float*>(q_rope->data()), static_cast<float*>(k_rope->data()), num_heads,
+                num_kv_heads, head_dim, seq_len, start_pos, cfg.rope_theta);
         } else {
             // CUDA kernel path (standard/NeoX — same kernel handles both)
             cuda::launch_rope_gqa(
@@ -267,14 +349,29 @@ RopeExecutor::Result RopeExecutor::apply(const TensorPtr& q, const TensorPtr& k,
         }
 #else
         // CUDA not compiled — use CPU fallback
-        apply_rope_standard_cpu(
-            static_cast<const float*>(q->data()), static_cast<const float*>(k->data()),
-            static_cast<float*>(q_rope->data()), static_cast<float*>(k_rope->data()), seq_len,
-            num_heads, num_kv_heads, head_dim, start_pos, cfg.rope_theta);
+        if (cfg.arch_type == "nanbeige") {
+            apply_rope_interleaved_cpu(
+                static_cast<const float*>(q->data()), static_cast<const float*>(k->data()),
+                static_cast<float*>(q_rope->data()), static_cast<float*>(k_rope->data()), seq_len,
+                num_heads, num_kv_heads, head_dim, start_pos, cfg.rope_theta);
+        } else {
+            apply_rope_standard_cpu(
+                static_cast<const float*>(q->data()), static_cast<const float*>(k->data()),
+                static_cast<float*>(q_rope->data()), static_cast<float*>(k_rope->data()), seq_len,
+                num_heads, num_kv_heads, head_dim, start_pos, cfg.rope_theta);
+        }
 #endif
     } else {
         // CPU path
-        switch (rope_type) {
+        // Nanbeige (like llama) uses llama.cpp's GGML_ROPE_TYPE_NORMAL, which
+        // rotates consecutive pairs (x[2j], x[2j+1]). The Standard/NeoX kernels
+        // below both implement the split-half pairing (x[j], x[j+n/2]).
+        if (cfg.arch_type == "nanbeige") {
+            apply_rope_interleaved_cpu(
+                static_cast<const float*>(q->data()), static_cast<const float*>(k->data()),
+                static_cast<float*>(q_rope->data()), static_cast<float*>(k_rope->data()), seq_len,
+                num_heads, num_kv_heads, head_dim, start_pos, cfg.rope_theta);
+        } else switch (rope_type) {
         case RopeType::None:
             q_rope->copy_from(*q);
             k_rope->copy_from(*k);

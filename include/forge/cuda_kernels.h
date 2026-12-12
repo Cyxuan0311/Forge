@@ -200,6 +200,14 @@ void launch_rope_gqa(const float* q, const float* k, float* q_out, float* k_out,
                      int num_kv_heads, int head_dim, int seq_len, int64_t pos, float theta,
                      cudaStream_t stream = 0, const int64_t* dev_pos = nullptr);
 
+// Interleaved (llama.cpp GGML_ROPE_TYPE_NORMAL) GQA rope: rotates pairs of
+// consecutive head values (x[2j], x[2j+1]), unlike launch_rope_gqa which pairs
+// (x[j], x[j + head_dim/2]).
+void launch_rope_gqa_interleaved(const float* q, const float* k, float* q_out, float* k_out,
+                                 int num_q_heads, int num_kv_heads, int head_dim, int seq_len,
+                                 int64_t pos, float theta, cudaStream_t stream = 0,
+                                 const int64_t* dev_pos = nullptr);
+
 // Partial-rotary GQA rope (Qwen3.5 partial-rot / text MRoPE): only the first
 // n_rot dims rotate (rotate-half pairs within n_rot, freq theta^(-2d/n_rot));
 // dims [n_rot, head_dim) pass through unchanged. n_rot == head_dim is

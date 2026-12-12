@@ -96,6 +96,57 @@ void launch_rope_gqa(const float* q, const float* k, float* q_out, float* k_out,
     }
 }
 
+// Interleaved variant (llama.cpp GGML_ROPE_TYPE_NORMAL, e.g. nanbeige):
+// rotate consecutive pairs (x[2j], x[2j+1]) with freq theta^(-2j/head_dim).
+__global__ void rope_q_interleaved_kernel(const float* x, float* x_out, int seq_len,
+                                          int num_heads, int head_dim, int64_t pos, float theta,
+                                          const int64_t* dev_pos = nullptr) {
+    if (dev_pos)
+        pos = *dev_pos;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = seq_len * num_heads * head_dim;
+    if (idx >= total)
+        return;
+
+    int d = idx % head_dim;
+    if (d & 1)
+        return;  // one thread per pair (even element)
+    int h = (idx / head_dim) % num_heads;
+    int s = idx / (num_heads * head_dim);
+
+    float freq = powf(theta, -static_cast<float>(d) / head_dim);
+    float angle = (pos + s) * freq;
+    float c = cosf(angle);
+    float sn = sinf(angle);
+
+    int i0 = s * num_heads * head_dim + h * head_dim + d;
+    int i1 = i0 + 1;
+    float x0 = x[i0], x1 = x[i1];
+    x_out[i0] = x0 * c - x1 * sn;
+    x_out[i1] = x0 * sn + x1 * c;
+}
+
+void launch_rope_gqa_interleaved(const float* q, const float* k, float* q_out, float* k_out,
+                                 int num_q_heads, int num_kv_heads, int head_dim, int seq_len,
+                                 int64_t pos, float theta, cudaStream_t stream,
+                                 const int64_t* dev_pos) {
+    int threads = 256;
+
+    int q_total = seq_len * num_q_heads * head_dim;
+    if (q_total > 0) {
+        int q_blocks = (q_total + threads - 1) / threads;
+        rope_q_interleaved_kernel<<<q_blocks, threads, 0, stream>>>(q, q_out, seq_len, num_q_heads,
+                                                                   head_dim, pos, theta, dev_pos);
+    }
+
+    int k_total = seq_len * num_kv_heads * head_dim;
+    if (k_total > 0) {
+        int k_blocks = (k_total + threads - 1) / threads;
+        rope_q_interleaved_kernel<<<k_blocks, threads, 0, stream>>>(k, k_out, seq_len, num_kv_heads,
+                                                                   head_dim, pos, theta, dev_pos);
+    }
+}
+
 // Partial-rotary variant (Qwen3.5 / partial-rot MRoPE): only the first n_rot
 // dims rotate (rotate-half pairs within n_rot), dims [n_rot, head_dim) pass
 // through. n_rot == head_dim degenerates to the full kernel above. The thread

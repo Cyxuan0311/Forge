@@ -614,11 +614,26 @@ void rope_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst, const 
     int n_rot = params[12];
     if (n_rot <= 0 || n_rot > head_dim)
         n_rot = head_dim;
+    // [15]: llama.cpp GGML_ROPE_TYPE_NORMAL (consecutive pairs) instead of the
+    // split-half layout used by the Standard/NeoX kernels.
+    const int interleaved = params[15];
 
     if (dev == DeviceType::CUDA) {
 #ifdef USE_CUDA
         const int64_t* dev_pos = dev_dyn;  // dev_dyn[0] = start_pos
-        if (is_q) {
+        if (interleaved && n_rot == head_dim) {
+            if (is_q) {
+                cuda::launch_rope_gqa_interleaved(
+                    static_cast<const float*>(x->data()), nullptr,
+                    static_cast<float*>(dst->data()), nullptr, num_h, 0, head_dim, seq_len,
+                    start_pos, rope_theta, stream, dev_pos);
+            } else {
+                cuda::launch_rope_gqa_interleaved(
+                    nullptr, static_cast<const float*>(x->data()), nullptr,
+                    static_cast<float*>(dst->data()), 0, num_h, head_dim, seq_len, start_pos,
+                    rope_theta, stream, dev_pos);
+            }
+        } else if (is_q) {
             // 6-A-fix: q-path must write to dst (q_out=dst, k_out=nullptr). The
             // previous (x, nullptr, nullptr, dst, ...) passed q_out=nullptr, so the
             // q kernel wrote through a null pointer -> cudaErrorIllegalAddress.
@@ -646,10 +661,31 @@ void rope_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst, const 
         }
 #endif
     } else {
-        const int n_half = n_rot / 2;
         int stride = num_h * head_dim;
         const float* x_data = static_cast<const float*>(x->data());
         float* o_data = static_cast<float*>(dst->data());
+        if (interleaved) {
+            // GGML_ROPE_TYPE_NORMAL: rotate consecutive pairs (i, i+1).
+            for (int s = 0; s < seq_len; ++s) {
+                for (int h = 0; h < num_h; ++h) {
+                    for (int i = 0; i + 1 < n_rot; i += 2) {
+                        float freq = std::pow(rope_theta, -static_cast<float>(i) / head_dim);
+                        float angle = (start_pos + s) * freq;
+                        float cos_a = std::cos(angle);
+                        float sin_a = std::sin(angle);
+                        int idx0 = s * stride + h * head_dim + i;
+                        int idx1 = idx0 + 1;
+                        o_data[idx0] = x_data[idx0] * cos_a - x_data[idx1] * sin_a;
+                        o_data[idx1] = x_data[idx0] * sin_a + x_data[idx1] * cos_a;
+                    }
+                    for (int d = n_rot; d < head_dim; ++d)
+                        o_data[s * stride + h * head_dim + d] =
+                            x_data[s * stride + h * head_dim + d];
+                }
+            }
+            return;
+        }
+        const int n_half = n_rot / 2;
         for (int s = 0; s < seq_len; ++s) {
             for (int h = 0; h < num_h; ++h) {
                 // Rotate the first n_rot dims (rotate-half pairs within n_rot);

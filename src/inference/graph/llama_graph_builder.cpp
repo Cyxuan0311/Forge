@@ -38,6 +38,7 @@ int LlamaGraphBuilder::build_layer(const GraphBuildContext& bctx) {
     kcfg.head_dim = cfg.head_dim;
     kcfg.rope_theta = cfg.rope_theta;
     kcfg.use_neox_rope = cfg.use_neox_rope;
+    kcfg.rope_interleaved = (cfg.arch_type == "nanbeige");
     if (std::getenv("FORGE_KIT_LAYER"))
         return emit_decode_layer(bctx, kcfg);
 

@@ -36,6 +36,10 @@ private:
 
     TensorPtr rope_freqs_;
     TensorPtr rope_freqs_cpu_;
+    // CUDA YaRN kernel wants the multiplier table (theta = pos*inv_freq*s) while
+    // rope_freqs_ stores the divisor convention used by the CPU Proportional
+    // kernel; cached after one inversion + H2D.
+    TensorPtr yarn_pair_dev_;
 };
 
 }  // namespace forge

@@ -78,6 +78,7 @@ int emit_rope_node(const GraphBuildContext& bctx, int src_idx, int is_q, int num
     // 复用捕获时的 start_pos（llama/qwen2 架构在 --cuda-graph 下输出退化的根因）。
     pack_rope_params(rope_params, is_q, num_h, kcfg.head_dim, bctx.seq_len, kcfg.rope_theta,
                      kcfg.use_neox_rope, bctx.device, kcfg.rope_rot_dim, bctx.dev_dyn_params);
+    rope_params[15] = kcfg.rope_interleaved ? 1 : 0;
     int idx = bctx.graph.add_node(is_q ? L + "q_rope" : L + "k_rope", OpType::ROPE, {ref(src_idx)},
                                   rope_params, bctx.device);
     bctx.record_start_pos_slot(idx, kRopeStartPosOffset);

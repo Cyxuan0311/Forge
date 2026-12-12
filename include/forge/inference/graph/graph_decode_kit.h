@@ -32,6 +32,9 @@ struct DecodeKitConfig {
     int head_dim = 0;
     float rope_theta = 10000.0f;
     bool use_neox_rope = false;
+    // true: llama.cpp GGML_ROPE_TYPE_NORMAL 的相邻配对 (x[2j], x[2j+1]),
+    // 而不是 Standard/NeoX 的 half-split (x[j], x[j+n/2])。nanbeige 等架构。
+    bool rope_interleaved = false;
     // 旋转维度（partial rotary / 文本 MRoPE）: 只旋转前 rope_rot_dim 维,
     // [rope_rot_dim, head_dim) 透传。0 = 整个 head_dim（默认）。
     int rope_rot_dim = 0;
@@ -67,7 +70,7 @@ struct KVNodes {
 //   [0] is_q  [1] num_heads  [2] head_dim  [3] seq_len
 //   [4..5] start_pos (int64, 由 GraphRuntime 每次执行前回填)
 //   [6] theta (float)  [7] (unused)  [8] use_neox  [9] is_cuda
-//   [10..11] dev_dyn 指针  [12] n_rot（0 = 整个 head_dim）
+//   [10..11] dev_dyn 指针  [12] n_rot（0 = 整个 head_dim）  [15] rope_interleaved
 constexpr int kRopeStartPosOffset = 4;
 
 // FLASH_ATTN_GQA op_params 布局（op_kernels.cpp flash_attn_gqa_kernel*）:
