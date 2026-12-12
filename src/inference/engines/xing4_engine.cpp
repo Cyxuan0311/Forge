@@ -837,8 +837,68 @@ TensorPtr Xing4_0Engine::apply_moe_ffn(const TensorPtr& normed, const LayerExecu
         sync_experts_resident(lctx.layer_idx, active);
     }
 
+    // CPU fallback: batch the routed top-k gate/up GEMVs so the shared token
+    // is quantized once and all experts share one parallel region.
+    const bool cpu_batch_ok =
+        !on_cuda && gate3d && up3d && down3d && n_expert_used > 1 &&
+        gate3d->dtype() == DataType::IQ3_XXS && up3d->dtype() == DataType::IQ3_XXS &&
+        std::getenv("FORGE_NO_XING4_CPU_MOE_BATCH") == nullptr;
+
     for (int s = 0; s < seq_len; ++s) {
         float* orow = eo + static_cast<int64_t>(s) * hidden_dim;
+        bool batch_handled = false;
+        if (cpu_batch_ok) {
+            const int n_ff = static_cast<int>(gate3d->shape()[1]);
+            std::vector<TensorPtr> gw(n_expert_used), uw(n_expert_used), dw(n_expert_used);
+            std::vector<const uint8_t*> gp(n_expert_used), up(n_expert_used);
+            bool all_ready = true;
+            for (int k = 0; k < n_expert_used; ++k) {
+                const int e = h_idx[static_cast<int64_t>(s) * n_expert_used + k];
+                gw[k] = expert_weight_for_compute(
+                    lctx.layer_idx, e, ExpertSlot::Gate,
+                    ops::expert_quant_view(gate3d, e, n_expert), DeviceTarget::cpu());
+                uw[k] = expert_weight_for_compute(
+                    lctx.layer_idx, e, ExpertSlot::Up,
+                    ops::expert_quant_view(up3d, e, n_expert), DeviceTarget::cpu());
+                dw[k] = expert_weight_for_compute(
+                    lctx.layer_idx, e, ExpertSlot::Down,
+                    ops::expert_quant_view(down3d, e, n_expert), DeviceTarget::cpu());
+                if (!gw[k] || !uw[k] || !dw[k]) {
+                    all_ready = false;
+                    break;
+                }
+                gp[k] = static_cast<const uint8_t*>(gw[k]->data());
+                up[k] = static_cast<const uint8_t*>(uw[k]->data());
+            }
+            if (all_ready) {
+                std::vector<float> gu(static_cast<size_t>(n_expert_used) * n_ff);
+                if (ops::matmul_transB_fused_ffn_up_batch_iq3_xxs(
+                        static_cast<const float*>(normed->data()) +
+                            static_cast<int64_t>(s) * hidden_dim,
+                        hidden_dim, gp.data(), up.data(), gu.data(), n_expert_used, n_ff)) {
+                    // Keep the original per-expert down path. The batched
+                    // IQ3_XXS down kernel changes the final logits, likely due
+                    // to a different Q8_K quantization order, so it is not
+                    // used for correctness-sensitive greedy decoding.
+                    for (int k = 0; k < n_expert_used; ++k) {
+                        const float w = h_w[static_cast<int64_t>(s) * n_expert_used + k];
+                        auto gu_t = std::make_shared<Tensor>(Tensor::from_buffer(
+                            gu.data() + static_cast<size_t>(k) * n_ff, DataType::FP32,
+                            std::vector<int64_t>{1, n_ff}, DeviceType::CPU, /*own=*/false));
+                        auto er = ops::matmul_transB(gu_t, dw[k]);
+                        if (!er)
+                            continue;
+                        const float* erd = static_cast<const float*>(er->data());
+                        for (int d = 0; d < hidden_dim; ++d)
+                            orow[d] += w * erd[d];
+                    }
+                    batch_handled = true;
+                }
+            }
+        }
+        if (batch_handled)
+            continue;
+
         for (int k = 0; k < n_expert_used; ++k) {
             int e = h_idx[static_cast<int64_t>(s) * n_expert_used + k];
             float w = h_w[static_cast<int64_t>(s) * n_expert_used + k];

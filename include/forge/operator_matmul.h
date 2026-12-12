@@ -187,6 +187,10 @@ bool matmul_transB_fused_ffn_up_batch_iq2_xxs(const float* x, int K, const uint8
                                               int N);
 bool matmul_transB_fused_ffn_up_batch_iq3_s(const float* x, int K, const uint8_t* const* gate_ws,
                                             const uint8_t* const* up_ws, float* out, int E, int N);
+bool matmul_transB_fused_ffn_up_batch_iq3_xxs(const float* x, int K,
+                                              const uint8_t* const* gate_ws,
+                                              const uint8_t* const* up_ws, float* out, int E,
+                                              int N);
 
 // Batched MoE down: partial[E,N] = scale[e] * (xs[e] @ ws[e]^T). The caller
 // reduces partial in the original expert order.

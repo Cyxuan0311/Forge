@@ -1109,7 +1109,25 @@ static void gemv_iq2_s_fused_ffn_up_avx2(const float* a, const uint8_t* w_gate, 
     // and a vectorized SiLU avoids one scalar libm exp per output row. Keep the
     // old static/scalar path as an A/B reference via env opt-out.
     static const bool use_dynamic = std::getenv("FORGE_IQ2S_FUSED_STATIC") == nullptr;
-    if (use_dynamic) {
+    static const bool inline_silu =
+        std::getenv("FORGE_IQ2S_FUSED_NO_INLINE_SILU") == nullptr;
+    if (use_dynamic && inline_silu) {
+        // Compute SiLU(gate)*up inside each dynamic chunk. This keeps the same
+        // vectorized exp approximation and the same per-element order, but
+        // removes two N-length scratch buffers and the second full-row pass.
+        constexpr int kIq2SChunk = 32;
+        parallel_for_chunks_dynamic(N, kIq2SChunk, [&](int n0, int n1) {
+            float gate_chunk[kIq2SChunk], up_chunk[kIq2SChunk];
+            const int len = n1 - n0;
+            for (int n = n0; n < n1; ++n) {
+                const uint8_t* gate_row = w_gate + (size_t)n * nb * IQ2_S_BLOCK_SIZE;
+                const uint8_t* up_row = w_up + (size_t)n * nb * IQ2_S_BLOCK_SIZE;
+                gate_chunk[n - n0] = ops::dot_iq2_s_q8_K_avx2(gate_row, q8_buf.data(), nb);
+                up_chunk[n - n0] = ops::dot_iq2_s_q8_K_avx2(up_row, q8_buf.data(), nb);
+            }
+            cpu::silu_mul_f32_vec(gate_chunk, up_chunk, out + n0, len);
+        });
+    } else if (use_dynamic) {
         constexpr int kIq2SChunk = 32;
         scratch_vec<float> gate_buf(N), up_buf(N);
         parallel_for_chunks_dynamic(N, kIq2SChunk, [&](int n0, int n1) {
@@ -1315,6 +1333,7 @@ DEFINE_IQ_BATCH_GATE_UP(gemv_iq2_s_batch_gate_up_avx2, ops::dot_iq2_s_q8_K_avx2,
 DEFINE_IQ_BATCH_GATE_UP(gemv_iq2_xs_batch_gate_up_avx2, ops::dot_iq2_xs_q8_K_avx2, 74, true)
 DEFINE_IQ_BATCH_GATE_UP(gemv_iq2_xxs_batch_gate_up_avx2, ops::dot_iq2_xxs_q8_K_avx2, 66, false)
 DEFINE_IQ_BATCH_GATE_UP(gemv_iq3_s_batch_gate_up_avx2, ops::dot_iq3_s_q8_K_avx2, 110, false)
+DEFINE_IQ_BATCH_GATE_UP(gemv_iq3_xxs_batch_gate_up_avx2, ops::dot_iq3_xxs_q8_K_avx2, 98, false)
 
 #    undef DEFINE_IQ_BATCH_GATE_UP
 
