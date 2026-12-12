@@ -2203,13 +2203,20 @@ __global__ void gemv_q5_0_q8_1_batch_kernel(const block_q8_1_gemv* __restrict__ 
                                             float* __restrict__ out, int M, int K, int N) {
     constexpr int BS = 22, BE = 32;
     int num_blocks_row = (K + BE - 1) / BE;
+    // quantize_q8_1_kernel writes rows with PADDED 256-element groups (8
+    // sub-blocks each), so the row stride is ceil(K/256)*8 blocks -- NOT the
+    // compact K/32. The two differ whenever K % 256 != 0 (e.g. GLM-4.6 FFN
+    // down: K = 13696), and using the compact count here shifted every row
+    // after the first, corrupting M>1 prefill while M=1 (single-row buffer)
+    // stayed correct.
+    int q8_row_stride = ((K + 255) / 256) * 8;
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     int lane = threadIdx.x % 32;
     int total_warps = M * N;
     if (warp_id >= total_warps)
         return;
     int m = warp_id / N, n = warp_id % N;
-    const block_q8_1_gemv* x_row = x_q8 + (size_t)m * num_blocks_row;
+    const block_q8_1_gemv* x_row = x_q8 + (size_t)m * q8_row_stride;
     const uint8_t* w_row = q_weight + (size_t)n * num_blocks_row * BS;
     float sum = 0.0f;
     int blocks_per_thread = (num_blocks_row + 31) / 32;
