@@ -55,6 +55,8 @@ static bool is_graph_safe_op(OpType op) {
     // Matrix multiply — safe (kernel launch only)
     case OpType::MUL_MAT:
     case OpType::MUL_MAT_TRANSB:
+    case OpType::GEMV_PAIR:
+    case OpType::SPLIT_PAIR_HALF:
     case OpType::MUL_MAT_ID:
     case OpType::OUT_PROD:
     // Attention — safe (kernel launch only)

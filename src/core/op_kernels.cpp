@@ -1570,6 +1570,9 @@ void ffn_down_fused_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr d
         case DataType::Q8_0:
             cuda::launch_ffn_down_fused_q8_0(mid_p, w2->data(), res_p, out_p, K, N, stream);
             break;
+        case DataType::PTQ1_0:
+            cuda::launch_ffn_down_fused_ptq1_0(mid_p, w2->data(), res_p, out_p, K, N, stream);
+            break;
         default:
             throw std::runtime_error("ffn_down_fused_kernel_dst: unsupported w2 dtype '" +
                                      dtype_name(w2->dtype()) + "'");
@@ -2327,6 +2330,11 @@ void moe_down_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst, co
 }
 #endif  // USE_CUDA
 
+void gemv_pair_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst,
+                          const int32_t* params, cudaStream_t stream);
+void split_pair_half_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst,
+                                const int32_t* params, cudaStream_t stream);
+
 // Auto-register all kernels at startup
 static bool register_all_kernels() {
     auto& d = OpDispatch::instance();
@@ -2373,6 +2381,8 @@ static bool register_all_kernels() {
     // ---- Phase 11: matmul / attention dst injection ----
     // Decode-step hot path: removes per-node output allocation + D2D copy.
     d.register_kernel_dst(OpType::MUL_MAT_TRANSB, DeviceType::CUDA, matmul_transB_kernel_dst);
+    d.register_kernel_dst(OpType::GEMV_PAIR, DeviceType::CUDA, gemv_pair_kernel_dst);
+    d.register_kernel_dst(OpType::SPLIT_PAIR_HALF, DeviceType::CUDA, split_pair_half_kernel_dst);
     d.register_kernel_dst(OpType::FLASH_ATTN_GQA, DeviceType::CUDA, flash_attn_gqa_kernel_dst);
 
     // ---- Phase 11-B4: shared-x quantization (CUDA only, effect-only node) ----
@@ -2466,6 +2476,45 @@ static bool register_all_kernels() {
     d.register_kernel(OpType::FLASH_ATTN_GQA, DeviceType::CUDA, flash_legacy);
 
     return true;
+}
+
+// ---- PTQ1_0 paired projections ----
+// One activation transform feeds two weight stacks; dst holds [out1 | out2].
+void gemv_pair_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst,
+                          const int32_t* params, cudaStream_t stream) {
+    if (inputs.size() < 3 || !inputs[0] || !inputs[1] || !inputs[2] || !dst || !params)
+        throw std::runtime_error("gemv_pair_kernel_dst: needs x, w1, w2 and params{N1}");
+    const int M = static_cast<int>(inputs[0]->shape()[0]);
+    const int K = static_cast<int>(inputs[0]->shape()[1]);
+    const int N1 = params[0] > 0 ? params[0] : static_cast<int>(inputs[1]->shape()[0]);
+    const int N2 = static_cast<int>(inputs[2]->shape()[0]);
+    if (M != 1 || K % 1024 != 0)
+        throw std::runtime_error("gemv_pair_kernel_dst: only M=1 and K%1024==0 supported");
+#ifdef USE_CUDA
+    float* out1 = static_cast<float*>(dst->data());
+    float* out2 = out1 + N1;
+    cuda::launch_gemv_ptq1_0_pair(static_cast<const float*>(inputs[0]->data()), inputs[1]->data(),
+                                 inputs[2]->data(), out1, out2, K, N1, N2, stream);
+#else
+    (void)stream;
+    throw std::runtime_error("gemv_pair_kernel_dst: CUDA build required");
+#endif
+}
+
+void split_pair_half_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst,
+                                const int32_t* params, cudaStream_t stream) {
+    if (inputs.empty() || !inputs[0] || !dst || !params || params[1] <= 0)
+        throw std::runtime_error("split_pair_half_kernel_dst: needs combined and params{offset,len}");
+    const size_t offset = static_cast<size_t>(params[0]);
+    const size_t len = static_cast<size_t>(params[1]);
+#ifdef USE_CUDA
+    cudaMemcpyAsync(dst->data(), static_cast<const char*>(inputs[0]->data()) + offset * sizeof(float),
+                    len * sizeof(float), cudaMemcpyDeviceToDevice, stream);
+#else
+    (void)stream;
+    std::memcpy(dst->data(), static_cast<const char*>(inputs[0]->data()) + offset * sizeof(float),
+                len * sizeof(float));
+#endif
 }
 static bool _kernels_registered = register_all_kernels();
 

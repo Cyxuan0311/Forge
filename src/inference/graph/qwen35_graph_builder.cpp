@@ -230,12 +230,41 @@ int Qwen35GraphBuilder::build_linear_attn_layer(const GraphBuildContext& bctx) {
             return gpu;
         };
 
-        int qkv_idx =
-            graph.add_node("ssm_qkv_proj", OpType::MUL_MAT_TRANSB,
-                           {ref(normed_idx), graph.add_input(lw.attn_qkv())}, nullptr, dev);
-        int z_idx =
-            graph.add_node("ssm_gate_proj", OpType::MUL_MAT_TRANSB,
-                           {ref(normed_idx), graph.add_input(lw.attn_gate())}, nullptr, dev);
+        const TensorPtr qkv_w = lw.attn_qkv();
+        const TensorPtr z_w = lw.attn_gate();
+        const bool ptq_qkvz_pair =
+            dev == DeviceType::CUDA && bctx.seq_len == 1 && qkv_w && z_w &&
+            qkv_w->dtype() == DataType::PTQ1_0 && z_w->dtype() == DataType::PTQ1_0 &&
+            qkv_w->shape()[1] % 1024 == 0 &&
+            std::getenv("FORGE_NO_FUSED_PTQ1_QKVZ") == nullptr;
+
+        int qkv_idx;
+        int z_idx;
+        if (ptq_qkvz_pair) {
+            const int n1 = static_cast<int>(qkv_w->shape()[0]);
+            const int n2 = static_cast<int>(z_w->shape()[0]);
+            int32_t pair_params[OP_PARAMS_MAX_SIZE / sizeof(int32_t)] = {};
+            pair_params[0] = n1;
+            int pair_idx = graph.add_node("ssm_qkvz_pair", OpType::GEMV_PAIR,
+                                          {ref(normed_idx), graph.add_input(qkv_w),
+                                           graph.add_input(z_w)},
+                                          pair_params, dev);
+            int32_t qkv_half[OP_PARAMS_MAX_SIZE / sizeof(int32_t)] = {};
+            qkv_half[0] = 0;
+            qkv_half[1] = n1;
+            qkv_idx = graph.add_node("ssm_qkv_proj", OpType::SPLIT_PAIR_HALF, {ref(pair_idx)},
+                                     qkv_half, dev);
+            int32_t z_half[OP_PARAMS_MAX_SIZE / sizeof(int32_t)] = {};
+            z_half[0] = n1;
+            z_half[1] = n2;
+            z_idx = graph.add_node("ssm_gate_proj", OpType::SPLIT_PAIR_HALF, {ref(pair_idx)},
+                                   z_half, dev);
+        } else {
+            qkv_idx = graph.add_node("ssm_qkv_proj", OpType::MUL_MAT_TRANSB,
+                                     {ref(normed_idx), graph.add_input(qkv_w)}, nullptr, dev);
+            z_idx = graph.add_node("ssm_gate_proj", OpType::MUL_MAT_TRANSB,
+                                   {ref(normed_idx), graph.add_input(z_w)}, nullptr, dev);
+        }
         int alpha_idx =
             graph.add_node("ssm_alpha_proj", OpType::MUL_MAT_TRANSB,
                            {ref(normed_idx), graph.add_input(lw.ssm_alpha())}, nullptr, dev);

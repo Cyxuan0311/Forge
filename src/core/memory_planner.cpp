@@ -71,6 +71,29 @@ size_t MemoryPlanner::estimate_output_size(const GraphNode& node,
         return 0;
     }
 
+    case OpType::GEMV_PAIR: {
+        if (node.input_indices.size() < 3 ||
+            node.input_indices[1] < 0 || node.input_indices[1] >= static_cast<int>(graph_inputs.size()) ||
+            node.input_indices[2] < 0 || node.input_indices[2] >= static_cast<int>(graph_inputs.size()))
+            return 0;
+        const TensorPtr w1 = graph_inputs[node.input_indices[1]];
+        const TensorPtr w2 = graph_inputs[node.input_indices[2]];
+        if (!w1 || !w2)
+            return 0;
+        const int64_t rows = first_input->shape()[0];
+        const int64_t cols = node.op_params[0] > 0 ? node.op_params[0] : w1->shape()[0];
+        const int64_t total = cols + w2->shape()[0];
+        size_t es = first_input->numel() ? first_input->nbytes() / first_input->numel() : sizeof(float);
+        return static_cast<size_t>(rows * total * es);
+    }
+
+    case OpType::SPLIT_PAIR_HALF: {
+        if (node.op_params[1] <= 0 || first_input->shape().size() < 2)
+            return 0;
+        size_t es = first_input->numel() ? first_input->nbytes() / first_input->numel() : sizeof(float);
+        return static_cast<size_t>(first_input->shape()[0] * node.op_params[1] * es);
+    }
+
     case OpType::RING_GATHER: {
         // Only the LINEAR tail-window mode (params[6] == 1) needs an explicit
         // size: there the input is the full [max_rows, kv_dim] mirror, so the
@@ -340,6 +363,18 @@ void MemoryPlanner::plan(const ComputeGraph& graph, bool release_intermediates) 
             if (ws && ws->size() >= 1)
                 out_shape = {(*s0)[0], (*ws)[0]};
         }
+        if (node.op_type == OpType::GEMV_PAIR && node.input_indices.size() >= 3) {
+            const std::vector<int64_t>* w1 = nullptr;
+            const std::vector<int64_t>* w2 = nullptr;
+            DataType ignored = DataType::FP32;
+            resolve(node.input_indices[1], w1, ignored);
+            resolve(node.input_indices[2], w2, ignored);
+            if (w1 && w2)
+                out_shape = {(*s0)[0], (*w1)[0] + (*w2)[0]};
+        }
+        if (node.op_type == OpType::SPLIT_PAIR_HALF && node.op_params[1] > 0)
+            out_shape = {out_shape[0], static_cast<int64_t>(node.op_params[1])};
+
         // SPLIT_Q / SPLIT_Q_GATE: q_full [M, 2*q_dim] -> one half [M, q_dim].
         if (node.op_type == OpType::SPLIT_Q || node.op_type == OpType::SPLIT_Q_GATE) {
             if (out_shape.size() == 2 && out_shape[1] % 2 == 0)

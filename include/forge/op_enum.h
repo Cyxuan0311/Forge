@@ -55,6 +55,8 @@ enum class OpType : uint32_t {
     // Matrix multiply
     MUL_MAT,
     MUL_MAT_TRANSB,
+    GEMV_PAIR,       // inputs{x, w1, w2} -> [M, N1+N2] (two projections, one quantization)
+    SPLIT_PAIR_HALF, // inputs{combined} -> one [M, len] half; params{offset, len}
     MUL_MAT_ID,
     OUT_PROD,
 
@@ -230,6 +232,10 @@ inline std::string op_type_name(OpType op) {
         return "mul_mat";
     case OpType::MUL_MAT_TRANSB:
         return "mul_mat_transB";
+    case OpType::GEMV_PAIR:
+        return "gemv_pair";
+    case OpType::SPLIT_PAIR_HALF:
+        return "split_pair_half";
     case OpType::MUL_MAT_ID:
         return "mul_mat_id";
     case OpType::OUT_PROD:

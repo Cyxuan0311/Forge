@@ -765,19 +765,45 @@ int emit_decode_layer(const GraphBuildContext& bctx, const DecodeKitConfig& kcfg
     const TensorPtr vw = h.use_attn_qkv_accessors ? lw.attn_v() : lw.wv();
     maybe_emit_shared_x_quant(bctx, normed_idx);
 
+    const bool ptq_qk_pair =
+        h.use_attn_qkv_accessors && dev == DeviceType::CUDA && bctx.seq_len == 1 && qw && kw &&
+        qw->dtype() == DataType::PTQ1_0 && kw->dtype() == DataType::PTQ1_0 &&
+        qw->shape()[1] % 1024 == 0 && std::getenv("FORGE_NO_FUSED_PTQ1_QKVZ") == nullptr;
+
     int q_full_idx;
-    {
-        std::vector<int> q_inputs = {ref(normed_idx), graph.add_input(qw)};
-        if (!h.use_attn_qkv_accessors && lw.bq())
-            q_inputs.push_back(graph.add_input(lw.bq()));
-        q_full_idx = graph.add_node(L + "q_proj", OpType::MUL_MAT_TRANSB, q_inputs, nullptr, dev);
-    }
     int k_idx;
-    {
-        std::vector<int> k_inputs = {ref(normed_idx), graph.add_input(kw)};
-        if (!h.use_attn_qkv_accessors && lw.bk())
-            k_inputs.push_back(graph.add_input(lw.bk()));
-        k_idx = graph.add_node(L + "k_proj", OpType::MUL_MAT_TRANSB, k_inputs, nullptr, dev);
+    if (ptq_qk_pair) {
+        const int n1 = static_cast<int>(qw->shape()[0]);
+        const int n2 = static_cast<int>(kw->shape()[0]);
+        int32_t pair_params[OP_PARAMS_MAX_SIZE / sizeof(int32_t)] = {};
+        pair_params[0] = n1;
+        int pair_idx = graph.add_node(L + "qk_pair", OpType::GEMV_PAIR,
+                                      {ref(normed_idx), graph.add_input(qw), graph.add_input(kw)},
+                                      pair_params, dev);
+        int32_t q_half[OP_PARAMS_MAX_SIZE / sizeof(int32_t)] = {};
+        q_half[0] = 0;
+        q_half[1] = n1;
+        q_full_idx =
+            graph.add_node(L + "qk_pair_q", OpType::SPLIT_PAIR_HALF, {ref(pair_idx)}, q_half, dev);
+        int32_t k_half[OP_PARAMS_MAX_SIZE / sizeof(int32_t)] = {};
+        k_half[0] = n1;
+        k_half[1] = n2;
+        k_idx =
+            graph.add_node(L + "qk_pair_k", OpType::SPLIT_PAIR_HALF, {ref(pair_idx)}, k_half, dev);
+    } else {
+        {
+            std::vector<int> q_inputs = {ref(normed_idx), graph.add_input(qw)};
+            if (!h.use_attn_qkv_accessors && lw.bq())
+                q_inputs.push_back(graph.add_input(lw.bq()));
+            q_full_idx =
+                graph.add_node(L + "q_proj", OpType::MUL_MAT_TRANSB, q_inputs, nullptr, dev);
+        }
+        {
+            std::vector<int> k_inputs = {ref(normed_idx), graph.add_input(kw)};
+            if (!h.use_attn_qkv_accessors && lw.bk())
+                k_inputs.push_back(graph.add_input(lw.bk()));
+            k_idx = graph.add_node(L + "k_proj", OpType::MUL_MAT_TRANSB, k_inputs, nullptr, dev);
+        }
     }
     int v_idx;
     {
@@ -937,8 +963,13 @@ int emit_ffn_qwen35_tail(const GraphBuildContext& bctx, int after_attn_idx) {
                                  lw.w1()->dtype() == DataType::IQ4_XS &&
                                  lw.w3()->dtype() == DataType::IQ4_XS &&
                                  !std::getenv("FORGE_NO_IQ4XS_FUSED_FFN_UP");
+    const bool ptq_ffn_up =
+        ffn_fused_enabled && dev == DeviceType::CUDA && seq_len == 1 && lw.w1() && lw.w3() &&
+        lw.w1()->dtype() == DataType::PTQ1_0 && lw.w3()->dtype() == DataType::PTQ1_0 &&
+        lw.w1()->shape()[1] % 1024 == 0 &&
+        std::getenv("FORGE_NO_FUSED_PTQ1_FFN_UP") == nullptr;
     bool use_ffn_up_fused =
-        cpu_iq4xs_fused ||
+        cpu_iq4xs_fused || ptq_ffn_up ||
         (ffn_fused_enabled && dev == DeviceType::CUDA && seq_len == 1 && lw.w1() && lw.w3() &&
          ((lw.w1()->dtype() == DataType::Q4_0 && lw.w3()->dtype() == DataType::Q4_0) ||
           (lw.w1()->dtype() == DataType::Q4_K && lw.w3()->dtype() == DataType::Q4_K) ||
@@ -967,7 +998,9 @@ int emit_ffn_qwen35_tail(const GraphBuildContext& bctx, int after_attn_idx) {
          lw.w2() &&
          (lw.w2()->dtype() == DataType::Q4_0 || lw.w2()->dtype() == DataType::Q4_K ||
           lw.w2()->dtype() == DataType::Q5_K || lw.w2()->dtype() == DataType::Q6_K ||
-          lw.w2()->dtype() == DataType::Q8_0));
+          lw.w2()->dtype() == DataType::Q8_0 ||
+          (lw.w2()->dtype() == DataType::PTQ1_0 && lw.w2()->shape()[1] % 1024 == 0 &&
+           std::getenv("FORGE_NO_FUSED_PTQ1_FFN_DOWN") == nullptr)));
     int w2_idx = graph.add_input(lw.w2());
     if (use_ffn_down_fused) {
         return graph.add_node("ffn_down_fused", OpType::FFN_DOWN_FUSED,
