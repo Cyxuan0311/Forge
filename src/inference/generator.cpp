@@ -182,6 +182,22 @@ GenerationResult Generator::generate(const std::vector<int32_t>& prompt_tokens,
     const int fwd_len =
         tiered ? static_cast<int>(ws_plan.new_to_compute.size()) : prompt_len - prefix_len;
 
+    // Tiered KVMem + speculation are not compatible once the window clips.
+    // The drafter mirrors the target's context by replaying deltas through the
+    // target (DFlashDraftProvider -> DflashEngine::append_context_kv), and that
+    // replay writes at *logical* positions. After a head-clip the surviving
+    // tokens are remapped into a bounded window, so replaying the dropped prefix
+    // allocates pages past the pool and aborts with
+    // "PagedKVStorage: page allocation failed". Demote this turn to plain decode
+    // instead of dying; speculation resumes when a prompt fits the window.
+    if (tiered && ws_plan.tail_base > 0 && spec_executor_) {
+        LOG_WARN("KVMem clipped " + std::to_string(ws_plan.tail_base) +
+                 " prompt token(s) -- speculative decoding disabled for this turn (the "
+                 "drafter cannot replay a remapped window; raise --kvmem-budget to keep "
+                 "speculation)");
+        spec_executor_.reset();
+    }
+
     // The KV write cursor is monotonic, so a previous request can leave rows
     // beyond prefix_len. Prefill masks them out (causal: j > q_pos), but decode
     // attends to everything below total_len with no mask, so rewind to the reuse

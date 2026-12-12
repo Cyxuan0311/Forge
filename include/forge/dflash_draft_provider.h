@@ -56,6 +56,8 @@ public:
     // already computed. Consuming it removes one full target forward per round.
     const std::vector<int>* capture_layers() const override;
     void set_verify_hiddens(std::shared_ptr<Tensor> hiddens) override;
+    int64_t handoff_hits() const override;
+    int64_t handoff_replays() const override;
 
     // Drop the stash. Called when a token that was NOT produced by the captured
     // verify forward may enter the next delta range.

@@ -314,10 +314,20 @@ SpeculativeExecutor::StepOutput SpeculativeExecutor::step(const StepInput& in) {
             ++stats_.n_fb_no_draft;
             return out;
         }
+        // DFlash/DSpark handoff accounting from the provider that actually drafted.
+        if (drafter_idx >= 0) {
+            auto& p = providers_[static_cast<size_t>(drafter_idx)];
+            stats_.n_handoff_hits = p->handoff_hits();
+            stats_.n_handoff_replays = p->handoff_replays();
+        }
     } else {
         {
             PERF_SCOPE("speculative/draft");
             drafts = provider_->draft(in.last_token, n_draft);
+        }
+        if (provider_) {
+            stats_.n_handoff_hits = provider_->handoff_hits();
+            stats_.n_handoff_replays = provider_->handoff_replays();
         }
         if (static_cast<int>(drafts.size()) < std::max(cfg_.n_min, 1)) {
             ++stats_.n_fallback_steps;

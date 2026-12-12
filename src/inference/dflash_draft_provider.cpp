@@ -46,6 +46,14 @@ std::unique_ptr<InferenceContext> make_context(Model& model, const ContextParams
                                                int gpu_layers) {
     ContextParams params = target;
     params.gpu_layers = gpu_layers;
+    // The drafter writes its context K/V through a small *contiguous* cache
+    // (DflashEngine::write_context_kv -> KVCache::update). Inheriting the
+    // target's paged mode -- implied by --paged-kv / --kvmem -- makes
+    // init_kv_cache take the paged branch and skip allocating kv_cache_, leaving
+    // it an empty shell (max_seq_len=0). The first context append then aborts
+    // with "KV cache overflow at layer 0". The drafter never needs paging: its
+    // context is bounded by the 8192-token cap below.
+    params.kv_storage_mode = KVStorageMode::Contiguous;
     params.speculative_config = SpeculativeConfig{};  // drafter must not recurse
 
     auto ctx = std::make_unique<InferenceContext>(model, params);
@@ -147,6 +155,9 @@ struct DFlashDraftProvider::Impl {
     // "handoff never landed" apart from "handoff is simply not available yet".
     bool saw_handoff_ = false;
     bool warned_replay_ = false;
+    // Cumulative handoff accounting surfaced through --spec-stats.
+    int64_t n_handoff_hits_ = 0;
+    int64_t n_handoff_replays_ = 0;
 
     bool handoff_covers(int64_t ctx_end) const {
         return verify_hiddens_ && verify_hiddens_pos_ == kv_filled &&
@@ -426,6 +437,14 @@ void DFlashDraftProvider::set_verify_hiddens(std::shared_ptr<Tensor> hiddens) {
     impl_->verify_hiddens_rows_ = impl_->verify_hiddens_->shape()[0];
 }
 
+int64_t DFlashDraftProvider::handoff_hits() const {
+    return impl_ ? impl_->n_handoff_hits_ : 0;
+}
+
+int64_t DFlashDraftProvider::handoff_replays() const {
+    return impl_ ? impl_->n_handoff_replays_ : 0;
+}
+
 void DFlashDraftProvider::clear_verify_hiddens() {
     if (impl_)
         impl_->clear_verify_hiddens();
@@ -501,6 +520,7 @@ std::vector<int32_t> DFlashDraftProvider::draft(int32_t last_token, int n_draft)
                 impl_->engine->append_context_kv_from_hiddens(rows, impl_->kv_filled);
             }
             impl_->saw_handoff_ = true;
+            ++impl_->n_handoff_hits_;
             impl_->clear_verify_hiddens();
         } else {
             // Fallback: replay the delta through the target. Costs one target
@@ -512,6 +532,7 @@ std::vector<int32_t> DFlashDraftProvider::draft(int32_t last_token, int n_draft)
                 PERF_SCOPE("dspark/append_kv");
                 impl_->engine->append_context_kv(delta, impl_->kv_filled);
             }
+            ++impl_->n_handoff_replays_;
             if (!impl_->saw_handoff_ && !impl_->warned_replay_) {
                 impl_->warned_replay_ = true;
                 LOG_WARN(

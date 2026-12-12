@@ -59,6 +59,13 @@ struct SpeculativeStats {
     int64_t n_fb_empty = 0;        // verification produced no tokens at all
     int64_t n_fb_guard = 0;        // no provider / no engine / max_tokens<=1
 
+    // DFlash/DSpark target-hidden handoff accounting: how many draft rounds
+    // built their context K/V from the target's captured verify hiddens versus
+    // falling back to replaying the delta through the target. A high replay
+    // count explains a speculation slowdown that acceptance rate alone does not.
+    int64_t n_handoff_hits = 0;
+    int64_t n_handoff_replays = 0;
+
     // Acceptance by draft position: the first proposed token is by far the most
     // likely to be accepted and the last the least, so a flat curve means the
     // tail is dead weight while a cliff at position 0 means the drafter's very
@@ -230,6 +237,11 @@ public:
     // verify and cleared whenever an uncaptured token can enter the delta range
     // (plain-decode confirmations, generation restarts, KV truncation).
     virtual void set_verify_hiddens(std::shared_ptr<Tensor> /*hiddens*/) {}
+
+    // Handoff accounting (DFlash/DSpark): cumulative number of draft rounds that
+    // consumed captured target hiddens vs. replayed the delta through the target.
+    virtual int64_t handoff_hits() const { return 0; }
+    virtual int64_t handoff_replays() const { return 0; }
 };
 
 using DraftProviderPtr = std::unique_ptr<IDraftProvider>;

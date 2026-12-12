@@ -992,6 +992,10 @@ int run_cli(CliArgs& args) {
             std::cout << std::fixed << std::setprecision(1);
             std::cout << "  Acceptance rate: " << (stats.spec.acceptance_rate() * 100.0) << "%\n";
             std::cout << "  Tokens/step:     " << stats.spec.tokens_per_step() << "\n";
+            if (stats.spec.n_handoff_hits + stats.spec.n_handoff_replays > 0) {
+                std::cout << "  Handoff hits:    " << stats.spec.n_handoff_hits << "\n";
+                std::cout << "  Handoff replays: " << stats.spec.n_handoff_replays << "\n";
+            }
             // Acceptance by proposed position. A steep falloff is normal and
             // expected; a low value at position 0 means the drafter's first guess
             // is wrong, which is a conditioning problem rather than a depth one.
