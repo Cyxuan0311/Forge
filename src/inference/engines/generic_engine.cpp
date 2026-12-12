@@ -18,6 +18,7 @@
 #include "forge/inference/graph/batch_graph_hooks.h"
 #include "forge/inference/layers/attn_rot_executor.h"
 #include "forge/inference/layers/paged_decode_batch.h"
+#include "forge/inference/layers/yarn_rope.h"
 #include "forge/inference/tensor_device_utils.h"
 #include "forge/inference_batch.h"
 #include "forge/kv_storage.h"
@@ -65,6 +66,29 @@ bool GenericEngine::init_weights() {
                 rope_freqs = weights_.layers[i].rope_freqs();
                 if (rope_freqs)
                     break;
+            }
+        }
+        if (!rope_freqs && cfg.rope_yarn_enabled) {
+            // Mistral3-style YaRN GGUFs carry only scalar scaling metadata (no
+            // rope_freqs tensor). build_yarn_freq_table returns the multiplier
+            // s (theta = pos * inv_freq * s); the Proportional kernel divides by
+            // the factor, so store the reciprocal.
+            const int dim =
+                cfg.rope_dimension_count > 0 ? cfg.rope_dimension_count : cfg.head_dim;
+            std::vector<float> s;
+            float mscale = 1.0f;
+            if (build_yarn_freq_table(cfg, dim, s, mscale)) {
+                auto pairs = yarn_pair_table(s);
+                for (float& v : pairs)
+                    v = (v != 0.0f) ? 1.0f / v : 1.0f;
+                rope_freqs = std::make_shared<Tensor>(
+                    DataType::FP32,
+                    std::vector<int64_t>{static_cast<int64_t>(pairs.size())},
+                    DeviceType::CPU);
+                std::memcpy(rope_freqs->data(), pairs.data(), pairs.size() * sizeof(float));
+                synth_rope_freqs_ = rope_freqs;  // shared with the batch rope path
+                LOG_INFO("proportional rope: synthesized YaRN factor table (dim " +
+                         std::to_string(dim) + ", pairs " + std::to_string(pairs.size()) + ")");
             }
         }
         if (rope_freqs && is_quantized_type(rope_freqs->dtype())) {
@@ -300,6 +324,8 @@ const float* GenericEngine::batch_rope_freq_factors(const ModelConfig& cfg) cons
                 break;
         }
     }
+    if (!rope_freqs)
+        rope_freqs = synth_rope_freqs_;  // YaRN table synthesized in init_weights
     if (!rope_freqs)
         return nullptr;
     if (is_quantized_type(rope_freqs->dtype()))
@@ -718,6 +744,10 @@ TensorPtr GenericEngine::forward_layer(const TensorPtr& hidden, const LayerExecu
     bool fused_attn_postnorm = false;
     {
         PERF_SCOPE("layer/attn_proj");
+        // Sandwich-norm models (GLM4/LFM3) apply the post-attention norm BEFORE
+        // the residual add. The fused residual kernels below add `hidden`
+        // directly and cannot express that ordering, so they are disabled.
+        const bool can_fuse_attn_residual = !cfg.has_post_attention_norm;
         if (dev == DeviceType::CPU && seq_len == 1 && lw.wo() &&
             lw.wo()->dtype() == DataType::IQ3_S && cfg.has_post_attention_norm &&
             std::getenv("FORGE_USE_FUSED_IQ3S_ATTN_PROJ")) {
@@ -732,22 +762,28 @@ TensorPtr GenericEngine::forward_layer(const TensorPtr& hidden, const LayerExecu
             } else {
                 attn_proj = ops::matmul_transB(attn_out, lw.wo());
             }
-        } else if (dev == DeviceType::CPU && seq_len == 1 && lw.wo()->dtype() == DataType::Q4_0) {
+        } else if (can_fuse_attn_residual && dev == DeviceType::CPU && seq_len == 1 &&
+                   lw.wo()->dtype() == DataType::Q4_0) {
             attn_proj = ops::matmul_transB_fused_attn_proj_residual_q4_0(attn_out, lw.wo(), hidden);
             fused_attn_residual = true;
-        } else if (dev == DeviceType::CPU && seq_len == 1 && lw.wo()->dtype() == DataType::Q4_K) {
+        } else if (can_fuse_attn_residual && dev == DeviceType::CPU && seq_len == 1 &&
+                   lw.wo()->dtype() == DataType::Q4_K) {
             attn_proj = ops::matmul_transB_fused_attn_proj_residual_q4_k(attn_out, lw.wo(), hidden);
             fused_attn_residual = true;
-        } else if (dev == DeviceType::CPU && seq_len == 1 && lw.wo()->dtype() == DataType::Q5_K) {
+        } else if (can_fuse_attn_residual && dev == DeviceType::CPU && seq_len == 1 &&
+                   lw.wo()->dtype() == DataType::Q5_K) {
             attn_proj = ops::matmul_transB_fused_attn_proj_residual_q5_k(attn_out, lw.wo(), hidden);
             fused_attn_residual = true;
-        } else if (dev == DeviceType::CPU && seq_len == 1 && lw.wo()->dtype() == DataType::Q6_K) {
+        } else if (can_fuse_attn_residual && dev == DeviceType::CPU && seq_len == 1 &&
+                   lw.wo()->dtype() == DataType::Q6_K) {
             attn_proj = ops::matmul_transB_fused_attn_proj_residual_q6_k(attn_out, lw.wo(), hidden);
             fused_attn_residual = true;
-        } else if (dev == DeviceType::CPU && seq_len == 1 && lw.wo()->dtype() == DataType::Q2_K) {
+        } else if (can_fuse_attn_residual && dev == DeviceType::CPU && seq_len == 1 &&
+                   lw.wo()->dtype() == DataType::Q2_K) {
             attn_proj = ops::matmul_transB_fused_attn_proj_residual_q2_k(attn_out, lw.wo(), hidden);
             fused_attn_residual = true;
-        } else if (dev == DeviceType::CPU && seq_len == 1 && lw.wo()->dtype() == DataType::Q3_K) {
+        } else if (can_fuse_attn_residual && dev == DeviceType::CPU && seq_len == 1 &&
+                   lw.wo()->dtype() == DataType::Q3_K) {
             attn_proj = ops::matmul_transB_fused_attn_proj_residual_q3_k(attn_out, lw.wo(), hidden);
             fused_attn_residual = true;
         } else if (dev == DeviceType::CUDA && seq_len == 1 && lw.wo()->dtype() == DataType::Q5_K) {

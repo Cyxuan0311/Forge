@@ -8,6 +8,7 @@
 namespace forge {
 
 void init_gqa_layer_weights(LayerWeightInitContext& ctx);
+void init_glm4_layer_weights(LayerWeightInitContext& ctx);
 void init_mla_layer_weights(LayerWeightInitContext& ctx);
 void init_qwen35_layer_weights(LayerWeightInitContext& ctx);
 void init_qwen4exp_layer_weights(LayerWeightInitContext& ctx);

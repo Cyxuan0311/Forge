@@ -242,6 +242,61 @@ ModelConfig parse_mistral_config(ModelLoader& loader, const std::string& arch) {
     return cfg;
 }
 
+// Ministral 3 (llama.cpp `mistral3` arch; text-only checkpoint): llama-shaped
+// dense GQA stack -- 26 layers, hidden 3072, 32 heads / 8 KV heads, head_dim 128
+// (Q/O are 4096-wide, so head_dim must come from attention.key_length), SwiGLU
+// FFN 9216, RMSNorm, tied lm_head (the GGUF carries no output.weight).
+//
+// YaRN: rope.scaling = {type: yarn, factor: 16, orig_ctx: 16384, beta_fast: 32,
+// beta_slow: 1, log_multiplier: 1}. llama.cpp blends the interpolated
+// frequencies at EVERY position, so the per-dim table has to be reproduced;
+// GenericEngine::init_weights synthesizes it into the Proportional rope path.
+// ggml folds mscale = 1 + 0.1*ln(factor) into cos/sin (i.e. both Q and K);
+// this path rotates with Q scaling only, so rope_q_scale carries mscale^2.
+//
+// attention.temperature_scale (0.1) is the long-context attention temperature
+// whose floor is original_context_length (16k) -- inactive for normal prompts.
+ModelConfig parse_mistral3_config(ModelLoader& loader, const std::string& arch) {
+    auto cfg = parse_common_gguf_config(loader, arch);
+    // GGUF stores Q/K in llama.cpp's NORMAL (interleaved) layout: keep the
+    // load-time half-split permutation that use_neox_rope triggers.
+    cfg.use_neox_rope = true;
+    cfg.rope_type = RopeType::NeoX;
+    cfg.ffn_type = FFNType::SiLUGated;
+    cfg.tie_embeddings = true;
+    cfg.rope_dimension_count =
+        static_cast<int>(loader.get_metadata_int(arch + ".rope.dimension_count", 0));
+
+    const std::string scaling_type = loader.get_metadata_str(arch + ".rope.scaling.type", "");
+    const double factor = loader.get_metadata_float(arch + ".rope.scaling.factor", 0.0);
+    if (scaling_type == "yarn" && factor > 1.0) {
+        const float f = static_cast<float>(factor);
+        cfg.rope_yarn_enabled = true;
+        cfg.rope_yarn_freq_scale = 1.0f / f;
+        cfg.rope_yarn_orig_ctx = static_cast<int>(
+            loader.get_metadata_int(arch + ".rope.scaling.original_context_length", 0));
+        cfg.rope_yarn_beta_fast = static_cast<float>(
+            loader.get_metadata_float(arch + ".rope.scaling.yarn_beta_fast", 32.0));
+        cfg.rope_yarn_beta_slow = static_cast<float>(
+            loader.get_metadata_float(arch + ".rope.scaling.yarn_beta_slow", 1.0));
+        cfg.rope_yarn_log_mul = static_cast<float>(
+            loader.get_metadata_float(arch + ".rope.scaling.yarn_log_multiplier", 1.0));
+        cfg.rope_yarn_ext_factor = 1.0f;
+        // llama-context.cpp: with rope_yarn_log_mul == 1 the two get_mscale()
+        // terms cancel, so yarn_attn_factor == 1; ggml's rope_yarn() then uses
+        // mscale = 1 + 0.1*ln(1/freq_scale) == 1 + 0.1*ln(factor).
+        cfg.rope_yarn_attn_factor = 1.0f;
+        const float mscale = 1.0f + 0.1f * std::log(f);
+        cfg.rope_q_scale = mscale * mscale;
+        cfg.rope_type = RopeType::Proportional;  // half-split + per-dim factors
+        LOG_INFO("mistral3: YaRN enabled (factor " + std::to_string(f) + ", freq_scale " +
+                 std::to_string(cfg.rope_yarn_freq_scale) + ", orig_ctx " +
+                 std::to_string(cfg.rope_yarn_orig_ctx) + ", mscale " +
+                 std::to_string(mscale) + ")");
+    }
+    return cfg;
+}
+
 ModelConfig parse_qwen_config(ModelLoader& loader, const std::string& arch) {
     auto cfg = parse_common_gguf_config(loader, arch);
     cfg.tie_embeddings = true;
@@ -356,6 +411,46 @@ ModelConfig parse_qwen3tts_config(ModelLoader& loader, const std::string& arch) 
     // Suppression list lives under the tokenizer key; ids are vocab-absolute
     // (the engine's full-vocab logits use the same space).
     cfg.suppress_tokens = loader.get_metadata_int_array("tokenizer.ggml.suppress_tokens", {});
+    return cfg;
+}
+
+// GLM-4.6V (llama.cpp `glm4` arch; text-only GGUF, no mmproj).
+//
+// Dense GQA stack with three deviations from a plain llama block
+// (llama.cpp src/models/glm4.cpp):
+//   1. Sandwich norms: an extra RMSNorm on the attention output
+//      (post_attention_norm) applied BEFORE the residual add, and one on the
+//      FFN output (post_ffw_norm) before its residual add.
+//   2. q/k/v biases (attn_q/k/v.bias) -- loaded by model.cpp into bq/bk/bv,
+//      consumed by AttentionExecutor::project_qkv.
+//   3. Fused FFN up projection: a single `ffn_up` tensor of [2*n_ff, n_embd]
+//      holding gate rows first and up rows second (llama.cpp feeds it to
+//      ggml_swiglu, which computes silu(first half) * second half). model.cpp
+//      splits it into the canonical gate_proj/up_proj pair.
+//
+// RoPE: MRoPE with partial rotation. The GGUF stores rope.dimension_count = 64
+// (half of head_dim) and dimension_sections = [8,12,12,0]; for text-only
+// inference all three axes share the token position, so the MRoPE kernel
+// degenerates to split-half rotation over the first 64 dims. The GLM converter
+// already permutes Q/K rows into that split-half (NeoX) layout for the rotary
+// part, so use_neox_rope must stay FALSE (no load-time permutation).
+ModelConfig parse_glm4_config(ModelLoader& loader, const std::string& arch) {
+    auto cfg = parse_common_gguf_config(loader, arch);
+    cfg.ffn_type = FFNType::SiLUGated;
+    cfg.tie_embeddings = false;  // output.weight is a real (untied) tensor
+    cfg.has_post_attention_norm = true;
+    cfg.has_post_ffn_norm = true;
+
+    cfg.use_mrope = true;
+    cfg.rope_type = RopeType::MRoPE;
+    cfg.rope_dimension_count =
+        static_cast<int>(loader.get_metadata_int(arch + ".rope.dimension_count", 0));
+    if (cfg.rope_dimension_count <= 0)
+        cfg.rope_dimension_count = cfg.head_dim;
+    auto sections = loader.get_metadata_int_array(arch + ".rope.dimension_sections", {});
+    for (size_t i = 0; i < sections.size() && i < 4; ++i) {
+        cfg.rope_dimension_sections[i] = sections[i];
+    }
     return cfg;
 }
 

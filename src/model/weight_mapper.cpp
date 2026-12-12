@@ -171,6 +171,7 @@ static const ArchWeightMapping lfm3_mapping = {
 static const std::unordered_map<std::string, const ArchWeightMapping*> arch_mappings = {
     {"llama", &llama_mapping},
     {"mistral", &mistral_mapping},
+    {"mistral3", &mistral_mapping},
     {"qwen", &qwen_mapping},
     {"qwen2", &qwen_mapping},
     {"qwen3vl", &qwen_mapping},

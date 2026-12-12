@@ -97,6 +97,24 @@ static WeightInitAutoRegister _winit_mistral("mistral", init_gqa_layer_weights);
 static ArchCapabilityAutoRegister _cap_mistral("mistral", ArchCapability{.use_gqa = true,
                                                                          .use_neox_rope = true});
 
+// --- Mistral3 / Ministral 3 (dense GQA + YaRN proportional rope) ---
+static EngineAutoRegister _eng_mistral3("mistral3", make_generic);
+static ConfigParserAutoRegister _cfg_mistral3("mistral3", parse_mistral3_config);
+static WeightInitAutoRegister _winit_mistral3("mistral3", init_gqa_layer_weights);
+static ArchCapabilityAutoRegister _cap_mistral3("mistral3", ArchCapability{.use_gqa = true,
+                                                                           .use_neox_rope = true});
+
+// --- GLM-4.6V (dense GQA + q/k/v biases + sandwich post norms + MRoPE(64)
+// + fused ffn_up split at load time) ---
+static EngineAutoRegister _eng_glm4("glm4", make_generic);
+static ConfigParserAutoRegister _cfg_glm4("glm4", parse_glm4_config);
+static WeightInitAutoRegister _winit_glm4("glm4", init_glm4_layer_weights);
+static ArchCapabilityAutoRegister _cap_glm4("glm4", ArchCapability{.use_gqa = true,
+                                                                   .use_mrope = true,
+                                                                   .has_qkv_bias = true,
+                                                                   .has_post_attention_norm = true,
+                                                                   .has_post_ffn_norm = true});
+
 // --- Qwen ---
 static EngineAutoRegister _eng_qwen("qwen", make_generic);
 static ConfigParserAutoRegister _cfg_qwen("qwen", parse_qwen_config);

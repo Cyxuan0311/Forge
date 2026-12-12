@@ -60,6 +60,7 @@ private:
     // 允许在 const 的 extra_gates gate 内预热)。
     const float* batch_rope_freq_factors(const ModelConfig& cfg) const;
     mutable TensorPtr batch_freq_gpu_;
+    TensorPtr synth_rope_freqs_;  // metadata-derived YaRN table (no rope_freqs tensor)
     TensorPtr suppress_tokens_gpu_;
 };
 

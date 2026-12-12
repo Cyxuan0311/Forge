@@ -85,6 +85,18 @@ void init_muse_glimmer_layer_weights(LayerWeightInitContext& ctx) {
     load_if_present(store, lw, "attn_gate", base + ".attn_gate");
 }
 
+// GLM-4.6V: llama-shaped GQA slots plus the two sandwich post norms
+// (post_attention_norm / post_ffw_norm). The fused ffn_up tensor is split into
+// gate_proj/up_proj by model.cpp, so the GQA loader stays untouched.
+void init_glm4_layer_weights(LayerWeightInitContext& ctx) {
+    init_gqa_layer_weights(ctx);
+    const auto& store = ctx.store;
+    auto& lw = ctx.lw;
+    std::string base = "layers." + std::to_string(ctx.layer_idx);
+    load_if_present(store, lw, "post_attention_norm", base + ".post_attention_norm");
+    load_if_present(store, lw, "post_ffn_norm", base + ".post_ffn_norm");
+}
+
 void init_mla_layer_weights(LayerWeightInitContext& ctx) {
     const auto& store = ctx.store;
     auto& lw = ctx.lw;

@@ -1447,6 +1447,38 @@ bool Model::load_from_loader(ModelLoader& loader, const std::vector<DeviceType>&
                 set_if(base + ".ffn_gate_exps", blk + ".ffn_gate_exps.weight");
                 set_if(base + ".ffn_up_exps", blk + ".ffn_up_exps.weight");
                 set_if(base + ".ffn_down_exps", blk + ".ffn_down_exps.weight");
+            } else if (config_.arch_type == "glm4") {
+                // GLM-4.6V: llama-shaped GQA + q/k/v biases (loaded below) +
+                // sandwich post norms. FFN up projection is fused:
+                // blk.N.ffn_up.weight is [2*n_ff, n_embd] with the gate rows
+                // first and the up rows second (ggml_swiglu semantics), so it is
+                // split into the canonical gate_proj/up_proj pair here. The
+                // common set_if above already stashed the fused tensor in
+                // up_proj; both halves overwrite it.
+                set_if(base + ".wq", blk + ".attn_q.weight");
+                set_if(base + ".wk", blk + ".attn_k.weight");
+                set_if(base + ".wv", blk + ".attn_v.weight");
+                set_if(base + ".wo", blk + ".attn_output.weight");
+                set_if(base + ".post_attention_norm", blk + ".post_attention_norm.weight");
+                set_if(base + ".post_ffn_norm", blk + ".post_ffw_norm.weight");
+                auto fused_up = weight_store_.get(base + ".up_proj");
+                TensorPtr gate_proj, up_proj;
+                if (fused_up && fused_up->ndim() == 2 &&
+                    split_fused_cols(fused_up, static_cast<int>(fused_up->shape()[0] / 2),
+                                     gate_proj, up_proj)) {
+                    if (layer_dev == DeviceType::CUDA) {
+                        // split_fused_cols produces host tensors; offload must
+                        // follow the layer's device or the CUDA GEMV sees a
+                        // host pointer.
+                        gate_proj->to_device(DeviceType::CUDA);
+                        up_proj->to_device(DeviceType::CUDA);
+                    }
+                    weight_store_.set(base + ".gate_proj", gate_proj);
+                    weight_store_.set(base + ".up_proj", up_proj);
+                } else {
+                    LOG_ERROR("glm4: failed to split fused ffn_up at layer " +
+                              std::to_string(i));
+                }
             } else {
                 // Standard GQA attention
                 set_if(base + ".wq", blk + ".attn_q.weight");
