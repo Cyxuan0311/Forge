@@ -358,6 +358,32 @@ void test_reasoning_filter() {
     CHECK(sv == "<");
     CHECK(sr == "secret");
 
+    // Mistral dialect: [THINK]...[/THINK] is the same reasoning channel.
+    ReasoningFilter::strip("Hi [THINK]deep thought[/THINK]there", &vis, &rea);
+    CHECK(vis == "Hi there");
+    CHECK(rea == "deep thought");
+
+    // Mistral dialect, streaming: both tags split across chunks.
+    f = ReasoningFilter();
+    sv.clear();
+    sr.clear();
+    f.feed("[TH", &sv, &sr);
+    f.feed("INK]re", &sv, &sr);
+    f.feed("ason[/TH", &sv, &sr);
+    f.feed("INK] done", &sv, &sr);
+    f.flush(&sv, &sr);
+    CHECK(sv == " done");
+    CHECK(sr == "reason");
+
+    // Literal '[' in prose is not mistaken for the Mistral tag.
+    f = ReasoningFilter();
+    sv.clear();
+    sr.clear();
+    f.feed("array[0] = [1", &sv, &sr);
+    f.flush(&sv, &sr);
+    CHECK(sv == "array[0] = [1");
+    CHECK(sr.empty());
+
     // Pre-filled think block (template opened `<think>` in the prompt): the
     // output begins mid-reasoning and only ever emits `</think>`. One-shot
     // strip (start_in_think) and streaming (begin_in_think) agree.

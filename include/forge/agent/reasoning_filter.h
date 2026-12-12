@@ -1,10 +1,11 @@
 /**
- * Agent module — streaming-safe <think> reasoning separator.
+ * Agent module — streaming-safe thinking separator.
  *
- * Thinking models (Qwen3.x, MiniCPM5, ...) open their reply with a
- * `<think>...</think>` block. The block must never reach the client-visible
- * content: it is separated into the OpenAI-compatible `reasoning_content`
- * channel instead.
+ * Thinking models open their reply with a reasoning block. Two dialects are
+ * recognized and moved into the OpenAI-compatible `reasoning_content` channel
+ * instead of the client-visible content:
+ *   <think>...</think>   Qwen3.x, MiniCPM5, ...
+ *   [THINK]...[/THINK]   Mistral / Ministral 3 Reasoning
  *
  * The filter is a small byte-oriented state machine so a tag split across
  * streaming chunks ("<th", "ink>", ...) is still recognized; bytes that only
@@ -57,6 +58,7 @@ private:
     void flush_hold(std::string* visible, std::string* reasoning);
 
     State state_ = State::Passthrough;
+    int tag_pair_ = 0;           // dialect that opened the current block
     bool implicit_open_ = true;  // only until the first definitive byte
     std::string hold_;           // bytes that may belong to a tag; resolved ASAP
 };
