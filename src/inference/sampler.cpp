@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 
@@ -177,10 +178,43 @@ Sampler::~Sampler() {
         cudaFree(cuda_argmax_buf_);
         cuda_argmax_buf_ = nullptr;
     }
+    if (h_argmax_pinned_) {
+        cudaFreeHost(h_argmax_pinned_);
+        h_argmax_pinned_ = nullptr;
+    }
     if (d_token_history_) {
         cudaFree(d_token_history_);
         d_token_history_ = nullptr;
     }
+#endif
+}
+
+int32_t Sampler::read_gpu_sample_result() {
+#ifdef USE_CUDA
+    // Pinned staging avoids the pageable D2H path, which serializes the whole
+    // device. The copy is issued on the default stream -- launch_argmax /
+    // launch_gumbel_sample write cuda_argmax_buf_ there -- and synchronized
+    // before reading. The env check runs per call so benchmarks can A/B with
+    // setenv; it is negligible next to the copy itself.
+    const bool use_pinned = std::getenv("FORGE_NO_PINNED_ARGMAX") == nullptr;
+    if (use_pinned) {
+        if (!h_argmax_pinned_ &&
+            cudaHostAlloc(&h_argmax_pinned_, sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
+            cudaGetLastError();          // clear a failed allocation
+            h_argmax_pinned_ = nullptr;  // fall back to pageable
+        }
+        if (h_argmax_pinned_) {
+            cudaMemcpyAsync(h_argmax_pinned_, cuda_argmax_buf_, sizeof(int32_t),
+                            cudaMemcpyDeviceToHost, 0);
+            cudaStreamSynchronize(0);
+            return *static_cast<int32_t*>(h_argmax_pinned_);
+        }
+    }
+    int32_t result = 0;
+    cudaMemcpy(&result, cuda_argmax_buf_, sizeof(int32_t), cudaMemcpyDeviceToHost);
+    return result;
+#else
+    return 0;
 #endif
 }
 
@@ -263,7 +297,7 @@ int Sampler::sample_greedy(const TensorPtr& logits) {
         int32_t result;
         {
             PERF_SCOPE("sampler/d2h_argmax");
-            cudaMemcpy(&result, cuda_argmax_buf_, sizeof(int32_t), cudaMemcpyDeviceToHost);
+            result = read_gpu_sample_result();
         }
         return result;
 #endif
@@ -343,7 +377,10 @@ int Sampler::sample_temperature(const TensorPtr& logits, float temperature) {
                                        config_.seed, vocab_size);
         }
         int32_t result;
-        cudaMemcpy(&result, cuda_argmax_buf_, sizeof(int32_t), cudaMemcpyDeviceToHost);
+        {
+            PERF_SCOPE("sampler/d2h_gumbel");
+            result = read_gpu_sample_result();
+        }
         return result;
 #endif
     }

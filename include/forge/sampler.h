@@ -79,6 +79,10 @@ private:
     // vocab_size so begin()/end() always span exactly the live range; capacity
     // grows monotonically to absorb the per-token allocation churn.
     void ensure_scratch(int vocab_size);
+    // Read the single int32 argmax/gumbel result from the device. Uses a pinned
+    // staging buffer so the 4-byte D2H does not take the pageable-memory sync
+    // path (FORGE_NO_PINNED_ARGMAX restores the old behaviour for A/B).
+    int32_t read_gpu_sample_result();
 
     SamplerConfig config_;
     uint64_t rng_state_ = 12345;
@@ -89,6 +93,7 @@ private:
     std::vector<std::pair<float, int>> indexed_scratch_;
 
     void* cuda_argmax_buf_ = nullptr;
+    void* h_argmax_pinned_ = nullptr;  // pinned staging for the argmax D2H
     int32_t* d_token_history_ = nullptr;
     int d_token_history_capacity_ = 0;
 
