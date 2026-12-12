@@ -115,10 +115,20 @@ const tokenGroups = computed<TokGroup[]>(() => {
   return groups
 })
 
-/** True only for the message currently being written into. */
-const isStreaming = computed(
-  () => store.streaming && store.activeId !== '' && props.message.role !== 'user',
-)
+/**
+ * True only for the message currently being written into. `store.streaming`
+ * alone is not enough: every earlier assistant turn that has no visible text
+ * (for example one that only ran tools before the answer) would light up as
+ * well, so sending a new prompt replayed the thinking animation across the
+ * whole thread. The live message is always the last one in the active
+ * conversation, because streamCompletion() appends into that slot.
+ */
+const isStreaming = computed(() => {
+  if (!store.streaming || props.message.role === 'user') return false
+  const conv = activeConv.value
+  if (!conv || conv.id !== store.activeId) return false
+  return conv.messages[conv.messages.length - 1]?.id === props.message.id
+})
 /** Reasoning has started but no visible content yet -> "Thinking". */
 const thinkingMode = computed<'waiting' | 'thinking' | 'writing'>(() => {
   if (!isStreaming.value) return 'waiting'
