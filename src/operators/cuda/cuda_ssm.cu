@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 
 #include "cuda_common.h"
 #include "cuda_ssm.h"
@@ -356,15 +357,124 @@ __global__ void ssm_gated_delta_net_kernel(const float* __restrict__ q, const fl
     }
 }
 
+// ============================================================================
+// Kernel 5b: Gated Delta Net with the per-head state slice staged in shared
+//   memory. Same math and accumulation order as kernel 5, but the 128x128
+//   state is loaded once, updated in shared memory across all seq_len steps,
+//   and written back once. Kernel 5 re-reads the whole slice from global
+//   memory on every step (scale/sum/update/sum2 = ~6 slice-reads-and-writes
+//   per step), which is the in-situ prefill bottleneck: with 48 layers the state
+//   no longer stays L2-resident, so those reads fall back to host memory and
+//   the whole layer costs ~200 ms at seq_len=81. Staging the slice removes
+//   that per-step traffic; only 1 read + 1 write of the slice remain.
+// ============================================================================
+__global__ void ssm_gated_delta_net_smem_kernel(
+    const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
+    const float* __restrict__ gate, const float* __restrict__ beta, float* __restrict__ ssm_state,
+    float* __restrict__ output, int seq_len, int head_k_dim, int head_v_dim, int num_k_heads,
+    int num_v_heads) {
+    int hv = blockIdx.x;
+    if (hv >= num_v_heads)
+        return;
+
+    int tid = threadIdx.x;
+    if (tid >= head_v_dim)
+        return;
+
+    extern __shared__ float smem[];
+    const int state_elems = head_v_dim * head_v_dim;
+    float* smem_S = smem;                     // state_elems (head_v_dim x head_v_dim)
+    float* smem_q_h = smem + state_elems;     // head_k_dim
+    float* smem_k_h = smem_q_h + head_k_dim;  // head_k_dim
+
+    int hk = hv % num_k_heads;
+    float* S = ssm_state + (size_t)hv * state_elems;
+    float scale = rsqrtf(static_cast<float>(head_k_dim));
+
+    // Stage the persistent per-head state slice in shared memory once.
+    for (int idx = tid; idx < state_elems; idx += blockDim.x)
+        smem_S[idx] = S[idx];
+    __syncthreads();
+
+    for (int s = 0; s < seq_len; ++s) {
+        const float* k_h_global = k + s * num_k_heads * head_k_dim + hk * head_k_dim;
+        const float* q_h_global = q + s * num_k_heads * head_k_dim + hk * head_k_dim;
+        const float* v_h = v + s * num_v_heads * head_v_dim + hv * head_v_dim;
+        float* out_h = output + s * num_v_heads * head_v_dim + hv * head_v_dim;
+        float g = expf(gate[s * num_v_heads + hv]);
+        float b = beta[s * num_v_heads + hv];
+
+        for (int i = tid; i < head_k_dim; i += blockDim.x) {
+            smem_k_h[i] = k_h_global[i];
+            smem_q_h[i] = q_h_global[i];
+        }
+        __syncthreads();
+
+#pragma unroll 4
+        for (int j = 0; j < head_k_dim; ++j)
+            smem_S[j * head_v_dim + tid] *= g;
+
+        float sum = 0.0f;
+#pragma unroll 4
+        for (int j = 0; j < head_k_dim; ++j)
+            sum += smem_S[j * head_v_dim + tid] * smem_k_h[j];
+        float delta_val = (v_h[tid] - sum) * b;
+
+#pragma unroll 4
+        for (int j = 0; j < head_k_dim; ++j)
+            smem_S[j * head_v_dim + tid] += smem_k_h[j] * delta_val;
+
+        float sum2 = 0.0f;
+#pragma unroll 4
+        for (int j = 0; j < head_k_dim; ++j)
+            sum2 += smem_S[j * head_v_dim + tid] * smem_q_h[j];
+        out_h[tid] = sum2 * scale;
+
+        __syncthreads();
+    }
+
+    // Write the updated state slice back once.
+    for (int idx = tid; idx < state_elems; idx += blockDim.x)
+        S[idx] = smem_S[idx];
+}
+
 void launch_ssm_gated_delta_net(const float* q, const float* k, const float* v, const float* gate,
                                 const float* beta, float* ssm_state, float* output, int seq_len,
                                 int head_k_dim, int head_v_dim, int num_k_heads, int num_v_heads,
                                 cudaStream_t stream) {
-    int shared_bytes = 2 * head_k_dim * sizeof(float);
-    int threads = head_v_dim;
-    ssm_gated_delta_net_kernel<<<num_v_heads, threads, shared_bytes, stream>>>(
-        q, k, v, gate, beta, ssm_state, output, seq_len, head_k_dim, head_v_dim, num_k_heads,
-        num_v_heads);
+    const int threads = head_v_dim;
+    const size_t smem_elems = (size_t)head_v_dim * head_v_dim + 2 * (size_t)head_k_dim;
+    int smem_optin_max = 0;
+    cudaDeviceGetAttribute(&smem_optin_max, cudaDevAttrMaxSharedMemoryPerBlockOptin, 0);
+    // The shared-memory variant assumes a square per-head state slice, which is
+    // the case for all current models (head_k_dim == head_v_dim == 128).
+    const bool use_smem =
+        (head_k_dim == head_v_dim) && (std::getenv("FORGE_GDN_NO_SMEM") == nullptr) &&
+        (smem_elems * sizeof(float) <= static_cast<size_t>(smem_optin_max));
+    if (use_smem) {
+        static bool smem_attr_set = false;
+        if (!smem_attr_set) {
+            cudaFuncSetAttribute(ssm_gated_delta_net_smem_kernel,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize, smem_optin_max);
+            smem_attr_set = true;
+        }
+    }
+
+    auto launch = [&](float* state, float* out) {
+        if (use_smem) {
+            ssm_gated_delta_net_smem_kernel<<<num_v_heads, threads, smem_elems * sizeof(float),
+                                              stream>>>(q, k, v, gate, beta, state, out, seq_len,
+                                                        head_k_dim, head_v_dim, num_k_heads,
+                                                        num_v_heads);
+        } else {
+            ssm_gated_delta_net_kernel<<<num_v_heads, threads, 2 * head_k_dim * sizeof(float),
+                                         stream>>>(q, k, v, gate, beta, state, out, seq_len,
+                                                   head_k_dim, head_v_dim, num_k_heads,
+                                                   num_v_heads);
+        }
+    };
+
+    launch(ssm_state, output);
 }
 
 // ============================================================================

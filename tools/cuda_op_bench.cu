@@ -517,6 +517,54 @@ int main() {
                                                 dn_out, 1, head_dim, head_dim, num_k_heads,
                                                 num_v_heads, 0);
     });
+    // Same kernel but with the prefill token count. The 3 MB state stays hot
+    // across the 81 steps, isolating the pure recurrence cost from the DRAM /
+    // host-memory state traffic that dominates in-situ prefill.
+    {
+        constexpr int SL = 81;
+        auto* q81 = dev_floats((size_t)key_dim * SL);
+        auto* k81 = dev_floats((size_t)key_dim * SL);
+        auto* v81 = dev_floats((size_t)value_dim * SL);
+        auto* gate81 = dev_floats((size_t)num_v_heads * SL);
+        auto* beta81 = dev_floats((size_t)num_v_heads * SL);
+        auto* dn81 = dev_floats((size_t)value_dim * SL);
+        time_launch(
+            "ssm/gdn seq=81 (1 layer)", 5,
+            [&] {
+                forge::cuda::launch_ssm_gated_delta_net(q81, k81, v81, gate81, beta81, ssm_state,
+                                                        dn81, SL, head_dim, head_dim, num_k_heads,
+                                                        num_v_heads, 0);
+            },
+            (double)num_v_heads * head_dim * head_dim * sizeof(float) * 4.0 * SL);
+        cudaFree(q81);
+        cudaFree(k81);
+        cudaFree(v81);
+        cudaFree(gate81);
+        cudaFree(beta81);
+        cudaFree(dn81);
+    }
+
+    // In-situ, the 48 linear layers' states (48 x 3 MB = 144 MB) are evicted
+    // between tokens, so the recurrence streams from DRAM. The single
+    // L2-resident state above hides that (0.04 ms vs 2.2 ms in-situ), so cycle
+    // through all 48 layer states to reproduce the decode reality.
+    {
+        constexpr int kLayers = 48;
+        const size_t per_layer = (size_t)num_v_heads * head_dim * head_dim;
+        auto* cold_states = dev_floats(per_layer * kLayers);
+        int layer = 0;
+        time_launch(
+            "ssm/gdn cold (48 layer states)", kLayers,
+            [&] {
+                float* st = cold_states + per_layer * (layer++ % kLayers);
+                forge::cuda::launch_ssm_gated_delta_net(q_conv, k_conv, v_conv, gate, beta_out, st,
+                                                        dn_out, 1, head_dim, head_dim, num_k_heads,
+                                                        num_v_heads, 0);
+            },
+            // 2 decay/update passes read+write S, 2 dot passes read it: ~4x state.
+            (double)per_layer * kLayers * sizeof(float) * 4.0 / kLayers);
+        cudaFree(cold_states);
+    }
     auto* norm_w = dev_floats(head_dim);
     auto* z = dev_floats(value_dim);
     time_launch("ssm/gated_norm", 100, [&] {
