@@ -3708,9 +3708,11 @@ static void ptq1_launch_gemv(const float* x, const void* q_weight, float* out, i
     }
 }
 
-// PTQ1_0 MMQ prefill: one warp owns a weight row and reuses it across up to
-// eight activation rows in the tile, instead of re-reading the ternary weight
-// for every (m, n) pair in the batched GEMV path.
+// PTQ1_0 MMQ prefill (re-decode-per-row fallback): one warp owns a weight row
+// and reuses it across up to four activation rows in the tile, instead of
+// re-reading the ternary weight for every (m, n) pair in the batched GEMV path.
+// The default path is mmq_ptq1_0_reuse_kernel below, which also hoists the trit
+// decode across the tile rows. Selectable via FORGE_PTQ1_MMQ_NO_REUSE=1.
 __global__ void mmq_ptq1_0_kernel(const block_q8_1_gemv* __restrict__ x_q8,
                                   const uint8_t* __restrict__ q_weight, float* __restrict__ out,
                                   int M, int K, int N) {
@@ -3743,6 +3745,102 @@ __global__ void mmq_ptq1_0_kernel(const block_q8_1_gemv* __restrict__ x_q8,
     }
 }
 
+// PTQ1_0 MMQ variant that decodes each 128-element ternary weight block ONCE
+// per warp and reuses the decoded int8 trits across MTILE activation rows.
+// The base kernel above re-decodes the block for every (m) row, and the SWAR
+// trit decode is instruction-issue bound, so for prefill this removes the
+// dominant repeated work at the same dp4a count. The per-m accumulation order
+// is unchanged (bi ascending, float add per block), so outputs stay bit-exact.
+template <int MTILE>
+__global__ void mmq_ptq1_0_reuse_kernel(const block_q8_1_gemv* __restrict__ x_q8,
+                                        const uint8_t* __restrict__ q_weight,
+                                        float* __restrict__ out, int M, int K, int N) {
+    constexpr int BLK_E = 128, BLK_B = 28, Q8S = 4;
+    constexpr int WARPS_PER_BLOCK = 8;
+    const int num_wblocks = K / BLK_E;
+    const int xstride = num_wblocks * Q8S;  // block_q8_1_gemv entries per m row
+    const int warp = threadIdx.x / 32;
+    const int lane = threadIdx.x & 31;
+    const int n = blockIdx.x * WARPS_PER_BLOCK + warp;
+    if (n >= N)
+        return;
+    const uint8_t* row = q_weight + (size_t)n * num_wblocks * BLK_B;
+
+    const int m_start = blockIdx.y * MTILE;
+    const int nm = min(MTILE, M - m_start);
+
+    float sum[MTILE];
+#pragma unroll
+    for (int r = 0; r < MTILE; ++r)
+        sum[r] = 0.0f;
+
+    for (int bi = lane; bi < num_wblocks; bi += 32) {
+        const uint8_t* wb = row + bi * BLK_B;
+        // Decode the whole 128-element block into 32 packed int8x4 words once.
+        int32_t packed[32];
+        uint16_t d_bits;
+        memcpy(&d_bits, wb + 26, sizeof(uint16_t));
+        const float d = __half2float(reinterpret_cast<const __half&>(d_bits));
+#pragma unroll
+        for (int gi = 0; gi < 30; ++gi) {
+            const int e = gi * 4;
+            int byte0, level;
+            if (e < 80) {
+                byte0 = e % 16;
+                level = e / 16;
+            } else {
+                const int r = e - 80;
+                byte0 = 16 + (r % 8);
+                level = r / 8;
+            }
+            uint32_t b4;
+            memcpy(&b4, wb + byte0, sizeof(uint32_t));
+            packed[gi] = ptq1_0_trits4_swar(b4, level);
+        }
+#pragma unroll
+        for (int gi = 30; gi < 32; ++gi) {
+            const int e = gi * 4;
+            packed[gi] = static_cast<int32_t>(static_cast<uint8_t>(ptq1_0_trit_at(wb, e + 0))) |
+                         (static_cast<int32_t>(static_cast<uint8_t>(ptq1_0_trit_at(wb, e + 1)))
+                          << 8) |
+                         (static_cast<int32_t>(static_cast<uint8_t>(ptq1_0_trit_at(wb, e + 2)))
+                          << 16) |
+                         (static_cast<int32_t>(static_cast<uint8_t>(ptq1_0_trit_at(wb, e + 3)))
+                          << 24);
+        }
+
+#pragma unroll
+        for (int r = 0; r < MTILE; ++r) {
+            if (r >= nm)
+                break;
+            const block_q8_1_gemv* xb = x_q8 + (size_t)(m_start + r) * xstride + bi * Q8S;
+            int sumi[4] = {0, 0, 0, 0};
+#pragma unroll
+            for (int gi = 0; gi < 32; ++gi) {
+                const int sb = gi / 8;
+                sumi[sb] = forge::cuda::forge_dp4a(packed[gi], get_int_b4(xb[sb].qs, gi - sb * 8),
+                                                   sumi[sb]);
+            }
+            sum[r] += d * (xb[0].ds.x * sumi[0] + xb[1].ds.x * sumi[1] + xb[2].ds.x * sumi[2] +
+                           xb[3].ds.x * sumi[3]);
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < MTILE; ++r) {
+        if (r >= nm)
+            break;
+        float v = sum[r];
+        v += __shfl_down_sync(0xFFFFFFFFu, v, 16);
+        v += __shfl_down_sync(0xFFFFFFFFu, v, 8);
+        v += __shfl_down_sync(0xFFFFFFFFu, v, 4);
+        v += __shfl_down_sync(0xFFFFFFFFu, v, 2);
+        v += __shfl_down_sync(0xFFFFFFFFu, v, 1);
+        if (lane == 0)
+            out[(size_t)(m_start + r) * N + n] = v;
+    }
+}
+
 void launch_mmq_ptq1_0(const float* x, const void* q_weight, float* out, int M, int K, int N,
                        cudaStream_t stream) {
     if (K % 1024 != 0 || M <= 1)
@@ -3763,6 +3861,15 @@ void launch_mmq_ptq1_0(const float* x, const void* q_weight, float* out, int M, 
     block_q8_1_gemv* x_q8 = gemv_take_x_q8(rx, K, M, stream);
     if (!x_q8)
         return;
+    // Default to the decode-once kernel; FORGE_PTQ1_MMQ_NO_REUSE=1 restores the
+    // re-decode-per-row variant for A/B.
+    if (std::getenv("FORGE_PTQ1_MMQ_NO_REUSE") == nullptr) {
+        constexpr int MTILE = 8;
+        dim3 grid8((N + 7) / 8, (M + MTILE - 1) / MTILE);
+        mmq_ptq1_0_reuse_kernel<MTILE><<<grid8, 256, 0, stream>>>(
+            x_q8, static_cast<const uint8_t*>(q_weight), out, M, K, N);
+        return;
+    }
     constexpr int rows_per_block = 4;  // keep in sync with ROWS_PER_BLOCK
     dim3 grid((N + rows_per_block - 1) / rows_per_block, (M + rows_per_block - 1) / rows_per_block);
     mmq_ptq1_0_kernel<<<grid, 256, 0, stream>>>(x_q8, static_cast<const uint8_t*>(q_weight), out, M,
