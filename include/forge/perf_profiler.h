@@ -717,6 +717,12 @@ public:
         if (PerfProfiler::instance().use_cuda_events()) {
             use_cuda_ = true;
             slot_idx_ = PerfProfiler::instance().acquire_slot();
+            // FORGE_PERF_SYNC_EVENTS=1 drains the stream before starting the
+            // event. Without it a scope's interval can include time the GPU sat
+            // idle waiting for the CPU to enqueue (launch backpressure), which
+            // inflates small kernels on WSL. Diagnostic only: it serializes.
+            if (std::getenv("FORGE_PERF_SYNC_EVENTS"))
+                cudaStreamSynchronize(stream_);
             // Record start event on the CUDA stream (end event is recorded in destructor)
             auto& slot = PerfProfiler::instance().thread_local_cuda_state().pool[slot_idx_];
             cudaEventRecord(slot->start, stream_);
