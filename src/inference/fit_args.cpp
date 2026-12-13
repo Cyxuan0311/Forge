@@ -236,6 +236,16 @@ bool apply_fit_args(CommonArgs& args, std::string* err) {
     auto compute_for = [&](int64_t weights) {
         return std::max<int64_t>(kComputeReserveFloor, weights * 15 / 100);
     };
+    // Headroom kept free after the offloaded weights and KV. The 15% compute
+    // reserve and the flat --fit-target both guard the same leftover space, so
+    // take the larger of the two instead of summing them. Summing double-counts
+    // and pushed models that comfortably fit into a needless partial offload:
+    // a 3.3 GB model left ~1.4 GB free yet still dropped its last layer to the
+    // CPU. For large models the proportional compute reserve still wins.
+    const int64_t fit_target_bytes = static_cast<int64_t>(args.fit_target_mb) * kMiB;
+    auto headroom_for = [&](int64_t weights) {
+        return std::max(compute_for(weights), fit_target_bytes);
+    };
     auto kv_for = [&](int ngl, int ctx) {
         // Forge places KV on GPU only when every layer is on CUDA.
         if (!args.offload_kqv || ngl < cfg.num_layers)
@@ -244,7 +254,8 @@ bool apply_fit_args(CommonArgs& args, std::string* err) {
     };
     auto margin_for = [&](int ngl, int ctx) {
         const int64_t weights = weights_for(ngl);
-        return budget - weights - compute_for(weights) - kv_for(ngl, ctx);
+        return static_cast<int64_t>(free_bytes) - weights - headroom_for(weights) -
+               kv_for(ngl, ctx);
     };
 
     int best_ngl = -1;
@@ -255,10 +266,11 @@ bool apply_fit_args(CommonArgs& args, std::string* err) {
     if (ngl_auto) {
         for (int ngl = cfg.num_layers; ngl >= 0; --ngl) {
             const int64_t weights = weights_for(ngl);
-            const int64_t compute = compute_for(weights);
             int ctx = wanted_ctx;
             if (kv_for(ngl, 1) > 0) {
-                const int64_t max_ctx = (budget - weights - compute) / kv_for(ngl, 1);
+                const int64_t max_ctx =
+                    (static_cast<int64_t>(free_bytes) - weights - headroom_for(weights)) /
+                    kv_for(ngl, 1);
                 if (max_ctx < min_ctx)
                     continue;
                 if (ctx_auto)
@@ -277,10 +289,11 @@ bool apply_fit_args(CommonArgs& args, std::string* err) {
     } else {
         const int ngl = std::max(0, std::min(explicit_ngl, cfg.num_layers));
         const int64_t weights = weights_for(ngl);
-        const int64_t compute = compute_for(weights);
         int ctx = wanted_ctx;
         if (kv_for(ngl, 1) > 0) {
-            const int64_t max_ctx = (budget - weights - compute) / kv_for(ngl, 1);
+            const int64_t max_ctx =
+                (static_cast<int64_t>(free_bytes) - weights - headroom_for(weights)) /
+                kv_for(ngl, 1);
             if (max_ctx < min_ctx) {
                 LOG_WARN("[fit] explicit -ngl/-c cannot fit; parameters unchanged");
                 return true;
