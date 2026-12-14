@@ -1,7 +1,9 @@
 #include "forge/model_weights.h"
 
 #include <chrono>
+#include <cmath>
 #include <cstring>
+#include <vector>
 
 #include "forge/arch_registry.h"
 #include "forge/logger.h"
@@ -224,12 +226,24 @@ bool ModelWeights::init(const WeightStore& store, const ModelConfig& config) {
     // so matmul_transB's row dequant applies the same Hadamard transform as
     // every other weight; skips the lossy dequant->Q8_0 round trip.
     static const bool no_head_requant = std::getenv("FORGE_NO_HEAD_REQUANT") != nullptr;
+    // FORCE: keep the legacy dequant->Q8_0 requant for every quantized dtype
+    // (A/B only). The default now uses a dtype's native matmul_transB path
+    // whenever one exists: requantizing a native K-quant/IQ head to Q8_0 is
+    // lossy and, for near-tied vocab logits, flips argmax (observed on
+    // bienenelfe1 Q5_K: " Berlin" -> " capital everywhere...").
+    static const bool force_requant_all = std::getenv("FORGE_HEAD_REQUANT_ALL") != nullptr;
     if (!no_head_requant && output_weight && output_weight->device() == DeviceType::CPU &&
         config.n_embd_out == 0) {
+        auto dt = output_weight->dtype();
         bool has_fused_kernel =
-            (output_weight->dtype() == DataType::Q4_0 || output_weight->dtype() == DataType::Q8_0 ||
-             output_weight->dtype() == DataType::Q4_1 || output_weight->dtype() == DataType::Q4_K ||
-             output_weight->dtype() == DataType::Q6_K);
+            (dt == DataType::Q4_0 || dt == DataType::Q8_0 || dt == DataType::Q4_1 ||
+             dt == DataType::Q4_K || dt == DataType::Q6_K || dt == DataType::Q2_K ||
+             dt == DataType::Q3_K || dt == DataType::Q5_K || dt == DataType::IQ2_S ||
+             dt == DataType::IQ2_XXS || dt == DataType::IQ2_XS || dt == DataType::IQ3_S ||
+             dt == DataType::IQ3_XXS || dt == DataType::IQ4_NL || dt == DataType::IQ4_XS ||
+             dt == DataType::IQ1_S || dt == DataType::IQ1_M || dt == DataType::TQ1_0 ||
+             dt == DataType::PTQ1_0) &&
+            !force_requant_all;
         // Native 2-byte dtypes keep their dedicated f16like GEMV kernel (already
         // the fastest CPU path) and must NOT be re-quantized: quantize_q8_0_weight
         // reads the source as FP32, so feeding a BF16/FP16 tensor corrupts it.
@@ -249,6 +263,77 @@ bool ModelWeights::init(const WeightStore& store, const ModelConfig& config) {
             auto q8 = ops::quantize_q8_0_weight(fp32_weight);
             auto t_end = std::chrono::high_resolution_clock::now();
             double ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
+            if (q8 && std::getenv("FORGE_DEBUG_HEAD_REQUANT")) {
+                // TEMP debug: compare native vs Q8_0 head on a probe vector.
+                auto back = ops::dequantize_weight(q8);
+                const float* a = static_cast<const float*>(fp32_weight->data());
+                const float* b = static_cast<const float*>(back->data());
+                double maxd = 0.0, sumd = 0.0;
+                int64_t cnt = 0;
+                for (int64_t i = 0; i < fp32_weight->numel(); i += 7) {
+                    double d = std::fabs((double)a[i] - (double)b[i]);
+                    if (d > maxd)
+                        maxd = d;
+                    sumd += d;
+                    ++cnt;
+                }
+                int64_t K = fp32_weight->shape()[1];
+                auto x1 = std::make_shared<Tensor>(DataType::FP32,
+                                                   std::vector<int64_t>{1, K}, DeviceType::CPU);
+                auto x5 = std::make_shared<Tensor>(DataType::FP32,
+                                                   std::vector<int64_t>{5, K}, DeviceType::CPU);
+                for (int64_t i = 0; i < K; ++i) {
+                    float v = 0.1f * std::sin(0.1f * (float)i);
+                    static_cast<float*>(x1->data())[i] = v;
+                    for (int m = 0; m < 5; ++m)
+                        static_cast<float*>(x5->data())[m * K + i] = v * (float)(m + 1);
+                }
+                auto ln1 = ops::matmul_transB(x1, output_weight);
+                auto lq1 = ops::matmul_transB(x1, q8);
+                auto lq5 = ops::matmul_transB(x5, q8);
+                auto ln5 = ops::matmul_transB(x5, output_weight);
+                const float* q1 = static_cast<const float*>(lq1->data());
+                const float* q5 = static_cast<const float*>(lq5->data());
+                const float* n1 = static_cast<const float*>(ln1->data());
+                const float* n5 = static_cast<const float*>(ln5->data());
+                int64_t N = output_weight->shape()[0];
+                double dq = 0.0, dn = 0.0;
+                for (int64_t n = 0; n < N; ++n) {
+                    dq = std::max(dq, std::fabs((double)q1[n] - (double)q5[n]));
+                    dn = std::max(dn, std::fabs((double)n1[n] - (double)n5[n]));
+                }
+                LOG_INFO("HEAD-REQUANT M1-vs-M5 q8 maxdiff=" + std::to_string(dq) +
+                         " native maxdiff=" + std::to_string(dn) +
+                         " q1[0]=" + std::to_string(q1[0]) + " q5[0]=" + std::to_string(q5[0]) +
+                         " n1[0]=" + std::to_string(n1[0]) + " n5[0]=" + std::to_string(n5[0]));
+                // Scalar FP32 reference against the dequantized native weights.
+                const float* wf = static_cast<const float*>(fp32_weight->data());
+                const float* xr = static_cast<const float*>(x1->data());
+                std::vector<float> ref((size_t)N);
+                for (int64_t n = 0; n < N; ++n) {
+                    double s = 0.0;
+                    const float* wr = wf + n * K;
+                    for (int64_t k = 0; k < K; ++k)
+                        s += (double)wr[k] * (double)xr[k];
+                    ref[(size_t)n] = (float)s;
+                }
+                int armn = 0, arq = 0, arr = 0;
+                float mxn = -1e30f, mxq = -1e30f, mxr = -1e30f;
+                double en = 0.0, eq = 0.0;
+                for (int64_t n = 0; n < N; ++n) {
+                    if (n1[n] > mxn) { mxn = n1[n]; armn = (int)n; }
+                    if (q1[n] > mxq) { mxq = q1[n]; arq = (int)n; }
+                    if (ref[(size_t)n] > mxr) { mxr = ref[(size_t)n]; arr = (int)n; }
+                    en += std::fabs((double)n1[n] - ref[(size_t)n]);
+                    eq += std::fabs((double)q1[n] - ref[(size_t)n]);
+                }
+                LOG_INFO("HEAD-REQUANT ref argmax=" + std::to_string(arr) + " v=" +
+                         std::to_string(mxr) + " native argmax=" + std::to_string(armn) +
+                         " v=" + std::to_string(mxn) + " q8 argmax=" + std::to_string(arq) +
+                         " v=" + std::to_string(mxq) + " meanerr native=" +
+                         std::to_string(en / (double)N) + " q8=" +
+                         std::to_string(eq / (double)N));
+            }
             if (q8) {
                 output_weight = q8;
                 LOG_INFO("Quantized output_weight to Q8_0 (" +
