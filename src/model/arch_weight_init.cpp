@@ -437,6 +437,40 @@ void init_minicpm5_moe_layer_weights(LayerWeightInitContext& ctx) {
     load_if_present(store, lw, "ffn_down_shexp", base + ".ffn_down_shexp");
 }
 
+// Bienenelfe-1: flint-shaped GQA/MoE slots plus the two sandwich post norms
+// (post_attention_norm / post_ffw_norm) and the routing bias (exp_probs_b).
+void init_bienenelfe1_layer_weights(LayerWeightInitContext& ctx) {
+    const auto& store = ctx.store;
+    auto& lw = ctx.lw;
+    std::string base = "layers." + std::to_string(ctx.layer_idx);
+
+    load_if_present(store, lw, "attn_norm", base + ".attn_norm");
+    load_if_present(store, lw, "wq", base + ".wq");
+    load_if_present(store, lw, "wk", base + ".wk");
+    load_if_present(store, lw, "wv", base + ".wv");
+    load_if_present(store, lw, "wo", base + ".wo");
+    load_if_present(store, lw, "attn_q_norm", base + ".attn_q_norm");
+    load_if_present(store, lw, "attn_k_norm", base + ".attn_k_norm");
+    load_if_present(store, lw, "post_attention_norm", base + ".post_attention_norm");
+
+    // FFN norm + optional leading dense FFN (Bienenelfe-1.1 dense prefix).
+    load_if_present(store, lw, "ffn_norm", base + ".ffn_norm");
+    load_if_present(store, lw, "w1", base + ".gate_proj");
+    load_if_present(store, lw, "w2", base + ".down_proj");
+    load_if_present(store, lw, "w3", base + ".up_proj");
+    load_if_present(store, lw, "post_ffn_norm", base + ".post_ffn_norm");
+
+    // MoE: sigmoid routing with logit bias + one shared expert.
+    load_if_present(store, lw, "ffn_gate_inp", base + ".ffn_gate_inp");
+    load_if_present(store, lw, "ffn_exp_probs_b", base + ".ffn_exp_probs_b");
+    load_if_present(store, lw, "ffn_gate_exps", base + ".ffn_gate_exps");
+    load_if_present(store, lw, "ffn_up_exps", base + ".ffn_up_exps");
+    load_if_present(store, lw, "ffn_down_exps", base + ".ffn_down_exps");
+    load_if_present(store, lw, "ffn_gate_shexp", base + ".ffn_gate_shexp");
+    load_if_present(store, lw, "ffn_up_shexp", base + ".ffn_up_shexp");
+    load_if_present(store, lw, "ffn_down_shexp", base + ".ffn_down_shexp");
+}
+
 void init_bailingmoe3_layer_weights(LayerWeightInitContext& ctx) {
     const auto& store = ctx.store;
     auto& lw = ctx.lw;

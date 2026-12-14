@@ -1015,6 +1015,99 @@ ModelConfig parse_bailingmoe3_config(ModelLoader& loader, const std::string& arc
 }
 
 // ============================================================================
+// Bienenelfe-1 / Bienenelfe-1.1 (Aleph Alpha; llama.cpp src/models/bienenelfe1.cpp)
+//
+// Per layer: rms_norm(attn_norm) → QKV → per-head Q/K RMSNorm → RoPE on the
+// SLIDING-WINDOW layers only (the global layers are NoPE) → attention →
+// x += rms_norm(a @ Wo^T, post_attention_norm)   [sandwich]
+//  → rms_norm(ffn_norm) → sigmoid top-k MoE (384 experts, top-6, routing bias
+//    added to the LOGITS before top-k, weights = sigmoid of the unbiased
+//    logits) + one shared expert → x += rms_norm(ffn_out, post_ffw_norm).
+//
+// SWA is a per-layer bool pattern (4 sliding layers + 1 global per group of 5).
+// The rope pattern is the same sliding-window pattern (global layers are NoPE).
+// This GGUF is the pre-1.1 layout: no indexer/KV-source metadata, so every
+// layer owns its K/V. A dedicated sparse-attention path is NOT implemented;
+// reject checkpoints that carry the 1.1 indexer keys instead of silently
+// running dense attention over them.
+// ============================================================================
+ModelConfig parse_bienenelfe1_config(ModelLoader& loader, const std::string& arch) {
+    auto cfg = parse_common_gguf_config(loader, arch);
+    cfg.ffn_type = FFNType::MoE;
+    cfg.ffn_activation = ActivationType::SiLU_GELU;
+    // llama.cpp reports LLAMA_ROPE_TYPE_NEOX for bienenelfe1, and the converter
+    // (AfmoeModel -> LlamaModel) permutes Q/K to the interleaved GGUF layout.
+    // Forge's llama.cpp-converted path therefore permutes back to half-split
+    // and runs NeoX pairing.
+    cfg.use_neox_rope = true;
+    cfg.rope_type = RopeType::NeoX;
+    cfg.use_qk_norm = true;
+    cfg.has_post_attention_norm = true;
+    cfg.has_post_ffn_norm = true;
+    cfg.has_attn_sinks = false;
+
+    const int indexer_top_k =
+        static_cast<int>(loader.get_metadata_int(arch + ".attention.indexer_top_k", 0));
+    if (indexer_top_k > 0) {
+        throw std::runtime_error(
+            "bienenelfe1: sparse-attention checkpoints (Bienenelfe-1.1, "
+            "attention.indexer_top_k=" +
+            std::to_string(indexer_top_k) + ") are not supported");
+    }
+
+    // MoE: sigmoid gating, no grouped routing, routing bias on the logits.
+    cfg.n_expert = static_cast<int>(loader.get_metadata_int(arch + ".expert_count", 0));
+    cfg.n_expert_used = static_cast<int>(loader.get_metadata_int(arch + ".expert_used_count", 0));
+    cfg.n_ff_exp =
+        static_cast<int>(loader.get_metadata_int(arch + ".expert_feed_forward_length", 0));
+    cfg.moe_gating_func =
+        static_cast<int>(loader.get_metadata_int(arch + ".expert_gating_func", 2));
+    cfg.moe_weights_norm = loader.get_metadata_int(arch + ".expert_weights_norm", 0) != 0;
+    cfg.moe_weights_scale =
+        static_cast<float>(loader.get_metadata_float(arch + ".expert_weights_scale", 0.0f));
+    cfg.expert_shared_count =
+        static_cast<int>(loader.get_metadata_int(arch + ".expert_shared_count", 1));
+    cfg.expert_shared_feed_forward_length = static_cast<int>(
+        loader.get_metadata_int(arch + ".expert_shared_feed_forward_length", cfg.n_ff_exp));
+    cfg.leading_dense_block_count =
+        static_cast<int>(loader.get_metadata_int(arch + ".leading_dense_block_count", 0));
+    cfg.has_routing_bias = loader.has_tensor("blk.0.exp_probs_b.bias");
+    cfg.moe_bias_on_logits = true;
+
+    // SWA: per-layer bool pattern + standard sliding window.
+    cfg.n_swa = static_cast<int>(loader.get_metadata_int(arch + ".attention.sliding_window", 0));
+    auto swa_pattern = loader.get_metadata_int_array(arch + ".attention.sliding_window_pattern", {});
+    cfg.swa_layers.assign(cfg.num_layers, 0);
+    for (size_t i = 0; i < swa_pattern.size() && i < (size_t)cfg.num_layers; ++i)
+        cfg.swa_layers[i] = swa_pattern[i] != 0 ? 1 : 0;
+
+    // llama.cpp: hparams.rope_pattern = is_swa_impl, so RoPE runs only on the
+    // sliding-window layers.
+    cfg.rope_pattern.assign(cfg.num_layers, 0);
+    for (int i = 0; i < cfg.num_layers; ++i)
+        cfg.rope_pattern[i] =
+            (i < (int)cfg.swa_layers.size() && cfg.swa_layers[i] != 0) ? 1 : 0;
+
+    // Every layer owns its K/V; SWA and full layers share the geometry/theta.
+    cfg.head_dim_swa = cfg.head_dim;
+    cfg.num_heads_swa = cfg.num_heads;
+    cfg.num_kv_heads_swa = cfg.num_kv_heads;
+    cfg.rope_theta_swa = cfg.rope_theta;
+    cfg.rope_dim_count = cfg.head_dim;
+    cfg.rope_dim_count_swa = cfg.head_dim;
+    cfg.rope_dimension_count = cfg.head_dim;
+    cfg.n_layer_kv_from_start = cfg.num_layers;
+
+    LOG_INFO("bienenelfe1: n_expert=" + std::to_string(cfg.n_expert) + " topk=" +
+             std::to_string(cfg.n_expert_used) + " n_ff_exp=" + std::to_string(cfg.n_ff_exp) +
+             " shexp=" + std::to_string(cfg.expert_shared_feed_forward_length) +
+             " dense_lead=" + std::to_string(cfg.leading_dense_block_count) +
+             " n_swa=" + std::to_string(cfg.n_swa) + " rope_theta=" +
+             std::to_string(cfg.rope_theta) + " bias=" + (cfg.has_routing_bias ? "logits" : "none"));
+    return cfg;
+}
+
+// ============================================================================
 // Flint: GQA + per-head QK-norm + per-head attention sinks + per-layer RoPE
 // pattern + SWA (standard ring) + lead-dense / sigmoid MoE with shared expert
 // (mirrors llama.cpp flint.cpp). No MLA/SSM, no MoE routing bias tensor.

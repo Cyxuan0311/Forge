@@ -540,6 +540,21 @@ static ArchCapabilityAutoRegister _cap_flint("flint",
                                                  .ffn_activation = ActivationType::SiLU_GELU,
                                                  .use_qk_norm = true});
 
+// Bienenelfe-1 (Aleph Alpha): FlintEngine's attention/MoE path plus sandwich
+// post norms and a routing bias applied to the router logits (top-k selection).
+static EngineAutoRegister _eng_bienenelfe1(
+    "bienenelfe1", [](Model& m, InferenceContext& c) -> std::unique_ptr<InferenceEngine> {
+        return std::make_unique<FlintEngine>(m, c);
+    });
+static ConfigParserAutoRegister _cfg_bienenelfe1("bienenelfe1", parse_bienenelfe1_config);
+static WeightInitAutoRegister _winit_bienenelfe1("bienenelfe1", init_bienenelfe1_layer_weights);
+static ArchCapabilityAutoRegister _cap_bienenelfe1(
+    "bienenelfe1", ArchCapability{.use_gqa = true,
+                                  .ffn_activation = ActivationType::SiLU_GELU,
+                                  .use_qk_norm = true,
+                                  .has_post_attention_norm = true,
+                                  .has_post_ffn_norm = true});
+
 // MiniCPM5-MoE: plain GQA + attention output gate + sigmoid MoE with routing
 // bias/shared expert. Reuses FlintEngine's MoE path with bias/gate support.
 static EngineAutoRegister _eng_minicpm5_moe(

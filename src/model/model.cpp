@@ -1178,6 +1178,30 @@ bool Model::load_from_loader(ModelLoader& loader, const std::vector<DeviceType>&
                     set_if(base + ".ffn_up_shexp", blk + ".ffn_up_shexp.weight");
                     set_if(base + ".ffn_down_shexp", blk + ".ffn_down_shexp.weight");
                 }
+            } else if (config_.arch_type == "bienenelfe1") {
+                // Bienenelfe-1: flint-shaped GQA + per-head QK-norm + sandwich
+                // post norms + sigmoid top-6 MoE with routing bias (logits) and
+                // one shared expert.
+                set_if(base + ".wq", blk + ".attn_q.weight");
+                set_if(base + ".wk", blk + ".attn_k.weight");
+                set_if(base + ".wv", blk + ".attn_v.weight");
+                set_if(base + ".wo", blk + ".attn_output.weight");
+                set_if(base + ".attn_q_norm", blk + ".attn_q_norm.weight");
+                set_if(base + ".attn_k_norm", blk + ".attn_k_norm.weight");
+                set_norm_if(base + ".attn_norm", blk + ".attn_norm.weight");
+                set_norm_if(base + ".ffn_norm", blk + ".ffn_norm.weight");
+                set_norm_if(base + ".post_attention_norm", blk + ".post_attention_norm.weight");
+                set_norm_if(base + ".post_ffn_norm", blk + ".post_ffw_norm.weight");
+                if (i >= config_.leading_dense_block_count) {
+                    set_if(base + ".ffn_gate_inp", blk + ".ffn_gate_inp.weight");
+                    set_if(base + ".ffn_exp_probs_b", blk + ".exp_probs_b.bias");
+                    set_if(base + ".ffn_gate_exps", blk + ".ffn_gate_exps.weight");
+                    set_if(base + ".ffn_up_exps", blk + ".ffn_up_exps.weight");
+                    set_if(base + ".ffn_down_exps", blk + ".ffn_down_exps.weight");
+                    set_if(base + ".ffn_gate_shexp", blk + ".ffn_gate_shexp.weight");
+                    set_if(base + ".ffn_up_shexp", blk + ".ffn_up_shexp.weight");
+                    set_if(base + ".ffn_down_shexp", blk + ".ffn_down_shexp.weight");
+                }
             } else if (config_.arch_type == "minicpm5_moe") {
                 // MiniCPM5-MoE: plain GQA + elementwise attention output gate,
                 // one dense leading FFN, then sigmoid top-k MoE with routing

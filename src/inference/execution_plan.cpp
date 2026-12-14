@@ -184,9 +184,11 @@ ExecutionPlan build_execution_plan(const std::string& arch, const ModelConfig& c
     // Flint 必须显式置于 SSM/MLA 判断之前 (无 mla/ssm), 且早于 gemma4_layout
     // 通配分支: flint 的 per-layer SWA pattern 会使 !cfg.swa_layers.empty()
     // 成立, 误选 Gemma4Engine。
-    if (arch == "flint") {
-        // GQA + per-head QK-norm + per-head attention sinks + per-layer RoPE
-        // pattern + SWA + lead-dense/sigmoid-MoE + shared expert.
+    if (arch == "flint" || arch == "bienenelfe1") {
+        // GQA + per-head QK-norm (+ per-head attention sinks for flint) +
+        // per-layer RoPE pattern + SWA + lead-dense/sigmoid-MoE + shared
+        // expert. bienenelfe1 adds sandwich post norms and biases the router
+        // logits; both run on FlintEngine.
         plan.attention_kind = AttentionKind::GQA;
         plan.engine_kind = EngineKind::Flint;
         plan.memory_kind = MemoryKind::KV;
