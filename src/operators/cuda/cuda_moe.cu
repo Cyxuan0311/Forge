@@ -187,25 +187,28 @@ void launch_moe_shared_gate_add(const float* x, const float* gate, const float* 
 // ============================================================================
 // 逐位镜像 Bailingmoe3Engine::apply_moe_ffn 的 host 路由:
 //   probs[e] = sigmoid(logits[e])                 (无偏专家权重)
-//   sel[e]   = bias ? probs[e] + bias[e] : probs[e]
+//   sel[e]   = bias ? (bias_on_logits ? logits[e] + bias[e] : probs[e] + bias[e])
+//                  : probs[e]
 //   分组 mask: 组分 = 组内 sel 的 top1+top2, 保留 top n_group_used 组,
 //              其余专家 sel = -FLT_MAX
 //   top-k: sel 降序 (平局取小 index, 顺序扫描严格 > 即保持);
 //   w[k]   = norm_w ? probs[idx[k]] / max(topk_sum, 6.103515625e-5) : probs[idx[k]],
 //          再乘 w_scale (仅当 w_scale 不为 0/1)。
-// 每 token 一个 block; n_expert <= 256。消掉每层 ensure_cpu(router_logits)
-// 的同步 D2H 管线排空 (decode 每步 23 次)。
+// 每 token 一个 block; n_expert <= 512 (bienenelfe1: 384)。消掉每层
+// ensure_cpu(router_logits) 的同步 D2H 管线排空 (decode 每步 23 次)。
 __global__ void moe_router_sigmoid_kernel(
     const float* __restrict__ logits,    // [seq_len, n_expert]
     const float* __restrict__ bias,      // [n_expert] 或 nullptr
     int* __restrict__ expert_indices,    // [seq_len, n_expert_used]
     float* __restrict__ expert_weights,  // [seq_len, n_expert_used]
-    int n_expert, int n_expert_used, int n_group, int n_group_used, int norm_w, float w_scale) {
-    __shared__ float s_probs[256];
-    __shared__ float s_sel[256];
-    __shared__ float s_group[256];
-    __shared__ char s_keep[256];
-    __shared__ char s_used[256];
+    int n_expert, int n_expert_used, int n_group, int n_group_used, int norm_w, float w_scale,
+    int bias_on_logits) {
+    constexpr int MAX_EXPERTS = 512;
+    __shared__ float s_probs[MAX_EXPERTS];
+    __shared__ float s_sel[MAX_EXPERTS];
+    __shared__ float s_group[MAX_EXPERTS];
+    __shared__ char s_keep[MAX_EXPERTS];
+    __shared__ char s_used[MAX_EXPERTS];
 
     const int s = blockIdx.x;
     const int tid = threadIdx.x;
@@ -216,7 +219,7 @@ __global__ void moe_router_sigmoid_kernel(
         const float lg = logits[(size_t)s * n + tid];
         const float p = 1.0f / (1.0f + expf(-lg));
         s_probs[tid] = p;
-        s_sel[tid] = bias ? p + bias[tid] : p;
+        s_sel[tid] = bias ? (bias_on_logits ? lg + bias[tid] : p + bias[tid]) : p;
         s_used[tid] = 0;
     }
     __syncthreads();
@@ -287,12 +290,12 @@ __global__ void moe_router_sigmoid_kernel(
 void launch_moe_router_sigmoid(const float* logits, const float* bias, int* expert_indices,
                                float* expert_weights, int n_expert, int n_expert_used, int n_group,
                                int n_group_used, int norm_w, float w_scale, int seq_len,
-                               cudaStream_t stream) {
+                               cudaStream_t stream, int bias_on_logits) {
     stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
-    const int threads = min(n_expert, 256);
+    const int threads = min(n_expert, 512);
     moe_router_sigmoid_kernel<<<seq_len, threads, 0, stream>>>(
         logits, bias, expert_indices, expert_weights, n_expert, n_expert_used, n_group,
-        n_group_used, norm_w, w_scale);
+        n_group_used, norm_w, w_scale, bias_on_logits);
 }
 
 // ============================================================================

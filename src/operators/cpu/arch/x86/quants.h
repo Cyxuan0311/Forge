@@ -819,8 +819,8 @@ static void gemv_iq1_m_q8k_transB_avx2(const float* a, const uint8_t* w, float* 
 // IQ4_NL block: 18 bytes = d[2] + qs[16B] per 32 elements
 // ============================================================================
 
-static inline float dot_iq4_nl_q8_K_avx2(const uint8_t* iq4nl_row, const cpu::block_q8_K* q8,
-                                         int nb) {
+static inline float dot_iq4_nl_q8_K_tail_avx2(const uint8_t* iq4nl_row,
+                                              const cpu::block_q8_K* q8, int nb, int nsub_total) {
     constexpr int QK_K = 256;
     constexpr int IQ4_NL_BLOCK_SIZE = 18;
     constexpr int IQ4_NL_BLOCK_EL = 32;
@@ -838,8 +838,13 @@ static inline float dot_iq4_nl_q8_K_avx2(const uint8_t* iq4nl_row, const cpu::bl
         const uint8_t* block_ptr =
             iq4nl_row + (size_t)bi * (QK_K / IQ4_NL_BLOCK_EL) * IQ4_NL_BLOCK_SIZE;
         float block_acc = 0.0f;
+        // K not a multiple of QK_K (e.g. n_ff_exp=192): the weight row ends
+        // early, so only touch the sub-blocks that carry real data. The q8_K
+        // tail is zeroed, but a NaN/inf fp16 scale in the bytes *past* the row
+        // would still poison the accumulator via 0 * NaN.
+        const int nsub = std::min(QK_K / IQ4_NL_BLOCK_EL, nsub_total - bi * (QK_K / IQ4_NL_BLOCK_EL));
 
-        for (int sb = 0; sb < QK_K / IQ4_NL_BLOCK_EL; ++sb) {
+        for (int sb = 0; sb < nsub; ++sb) {
             float d = cpu::fp16_to_float_scalar(*reinterpret_cast<const uint16_t*>(block_ptr));
             const uint8_t* qs = block_ptr + 2;
 
@@ -877,6 +882,16 @@ static inline float dot_iq4_nl_q8_K_avx2(const uint8_t* iq4nl_row, const cpu::bl
     }
 
     return acc;
+}
+
+// Full-block wrapper (K a multiple of QK_K): used where a 3-arg dot function
+// pointer is required (get_dot_q8k_fn / batched MoE matmul).
+static inline float dot_iq4_nl_q8_K_avx2(const uint8_t* iq4nl_row, const cpu::block_q8_K* q8,
+                                         int nb) {
+    constexpr int QK_K = 256;
+    constexpr int IQ4_NL_BLOCK_EL = 32;
+    return dot_iq4_nl_q8_K_tail_avx2(iq4nl_row, q8, nb,
+                                     nb * (QK_K / IQ4_NL_BLOCK_EL));
 }
 
 // IQ4_XS x Q8_K dot: 256-element block (136 bytes), 8 sub-blocks of 32.
@@ -1452,6 +1467,7 @@ static void gemv_iq4_nl_q8k_transB_avx2(const float* a, const uint8_t* w, float*
     constexpr int IQ4_NL_BLOCK_SIZE = 18;
     constexpr int IQ4_NL_BLOCK_EL = 32;
     const int nb = (K + QK_K - 1) / QK_K;
+    const int nsub_total = (K + IQ4_NL_BLOCK_EL - 1) / IQ4_NL_BLOCK_EL;
     const size_t row_bytes =
         (size_t)(K + IQ4_NL_BLOCK_EL - 1) / IQ4_NL_BLOCK_EL * IQ4_NL_BLOCK_SIZE;
 
@@ -1462,7 +1478,7 @@ static void gemv_iq4_nl_q8k_transB_avx2(const float* a, const uint8_t* w, float*
         cpu::parallel_for_chunks(N, 1, [&](int n0, int n1) {
             for (int n = n0; n < n1; ++n) {
                 const uint8_t* row = w + (size_t)n * row_bytes;
-                out[n] = dot_iq4_nl_q8_K_avx2(row, q8_buf.data(), nb);
+                out[n] = dot_iq4_nl_q8_K_tail_avx2(row, q8_buf.data(), nb, nsub_total);
             }
         });
     } else {
@@ -1474,7 +1490,8 @@ static void gemv_iq4_nl_q8k_transB_avx2(const float* a, const uint8_t* w, float*
             for (int n = n0; n < n1; ++n) {
                 const uint8_t* row = w + (size_t)n * row_bytes;
                 for (int m = 0; m < M; ++m)
-                    out[m * N + n] = dot_iq4_nl_q8_K_avx2(row, q8_all.data() + (size_t)m * nb, nb);
+                    out[m * N + n] = dot_iq4_nl_q8_K_tail_avx2(row, q8_all.data() + (size_t)m * nb,
+                                                              nb, nsub_total);
             }
         });
     }

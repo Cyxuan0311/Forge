@@ -1295,10 +1295,12 @@ void launch_moe_shared_gate_add(const float* x, const float* gate, const float* 
 
 // bailingmoe3 语义路由 (sigmoid + bias + 分组 top-k + renorm), 全程设备端。
 // bias 为 nullptr 时不加偏置; norm_w 非 0 时权重除以 max(topk_sum, 6.1e-5)。
+// bias_on_logits 非 0 时偏置加在 logits 上再做 top-k (bienenelfe1), 否则加在
+// sigmoid 概率上 (minicpm5-moe / muse-spark)。
 void launch_moe_router_sigmoid(const float* logits, const float* bias, int* expert_indices,
                                float* expert_weights, int n_expert, int n_expert_used, int n_group,
                                int n_group_used, int norm_w, float w_scale, int seq_len,
-                               cudaStream_t stream = 0);
+                               cudaStream_t stream = 0, int bias_on_logits = 0);
 
 void launch_moe_router_scale(const float* x, const float* scale, float* out, int hidden_dim,
                              float inv_sqrt, float eps, int seq_len, cudaStream_t stream = 0);

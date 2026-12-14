@@ -1051,6 +1051,15 @@ std::vector<std::string> Tokenizer::bpe_pre_tokenize(const std::string& text) co
         return bpe_pre_tokenize_hunyuan(text);
     }
 
+    // qwen2: llama.cpp LLAMA_VOCAB_PRE_TYPE_QWEN2 — GPT-2 contractions, one
+    // optional non-letter/digit prefix on letter runs, SINGLE digits (\p{N},
+    // not the GPT-2 {1,3} grouping), punctuation runs with trailing newlines,
+    // whitespace runs. The chatglm splitter with max_digit_group=1 implements
+    // exactly that rule set (bienenelfe1 uses pre=qwen2).
+    if (pre_type_ == "qwen2") {
+        return bpe_pre_tokenize_chatglm(text, 1, /*marks_are_letters=*/true);
+    }
+
     // glm4 (GLM-4.5/4.6): llama.cpp LLAMA_VOCAB_PRE_TYPE_CHATGLM4 — English
     // contractions, one optional non-letter/digit prefix on letter runs,
     // 1-3 digit groups, punctuation runs with trailing newlines, and
