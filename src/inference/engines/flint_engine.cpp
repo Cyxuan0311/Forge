@@ -284,27 +284,6 @@ TensorPtr FlintEngine::forward_layer(const TensorPtr& hidden, const LayerExecuti
 
     const DeviceType dev = lctx.device.type;
 
-    auto stage_stats = [&](const TensorPtr& t, const char* tag) {
-        const char* env = getenv("FORGE_DEBUG_STAGES");
-        if (!env || atoi(env) != lctx.layer_idx || !t)
-            return;
-        auto h = ensure_cpu(t);
-        const float* p = static_cast<const float*>(h->data());
-        const int64_t n = h->numel();
-        double sum = 0.0;
-        float mx = 0.0f;
-        for (int64_t i = 0; i < n; ++i) {
-            sum += std::fabs((double)p[i]);
-            mx = std::max(mx, std::fabs(p[i]));
-        }
-        LOG_ERROR("[stage] il=" + std::to_string(lctx.layer_idx) + " " + tag +
-                  " meanabs=" + std::to_string(sum / (double)n) + " absmax=" + std::to_string(mx) +
-                  " p=[" + std::to_string(p[0]) + ", " + std::to_string(p[1]) + ", " +
-                  std::to_string(p[2]) + ", " + std::to_string(p[3]) + ", " + std::to_string(p[4]) +
-                  ", " + std::to_string(p[5]) + ", " + std::to_string(p[6]) + ", " +
-                  std::to_string(p[7]) + "]");
-    };
-
     TensorPtr q, k, v;
     TensorPtr q_norm_w_h, k_norm_w_h;  // CPU 路径保活
 
@@ -361,14 +340,6 @@ TensorPtr FlintEngine::forward_layer(const TensorPtr& hidden, const LayerExecuti
                                   static_cast<const float*>(k_norm_w_h->data()), seq_len,
                                   num_kv_heads, head_dim, cfg.rms_norm_eps);
         }
-    }
-
-    {
-        stage_stats(normed, "normed");
-        stage_stats(lw.attn_sinks(), "sinks");
-        stage_stats(q, "q_after_qknorm");
-        stage_stats(k, "k_after_qknorm");
-        stage_stats(v, "v");
     }
 
     // 批量 decode: flat [rows, dim] 批式路径(行独立算子 + 批式 paged
@@ -453,8 +424,6 @@ TensorPtr FlintEngine::forward_layer(const TensorPtr& hidden, const LayerExecuti
         }
     }
 
-    stage_stats(q_rope, "q_rope");
-    stage_stats(k_rope, "k_rope");
     // ---- Attention (per-head sink logit 参与在线 softmax) ----
     TensorPtr attn_out;
     if (batch_decode) {
@@ -488,8 +457,6 @@ TensorPtr FlintEngine::forward_layer(const TensorPtr& hidden, const LayerExecuti
                                 /*causal=*/true, 0, lw.attn_sinks());
     }
 
-    stage_stats(attn_out, "attn_raw");
-
     // Optional per-head attention output gate (MiniCPM5): attn_out *= sigmoid(gate).
     // `gate` here is the projected [seq, num_heads*head_dim] activation computed
     // above (W_attn_gate is a full matrix), applied before the wo projection.
@@ -522,33 +489,14 @@ TensorPtr FlintEngine::forward_layer(const TensorPtr& hidden, const LayerExecuti
         PERF_SCOPE("layer/attn_proj");
         attn_out = ops::matmul_transB(attn_out, lw.wo());
     }
+    // Sandwich post-norm (bienenelfe1): rms_norm(attn_out, post_attention_norm)
+    // is applied BEFORE the residual add. Gated on the config flag so flint /
+    // minicpm5_moe keep their plain residual path.
+    if (cfg.has_post_attention_norm && lw.post_attention_norm()) {
+        PERF_SCOPE("layer/post_attn_norm");
+        attn_out = ops::rms_norm(attn_out, lw.post_attention_norm(), cfg.rms_norm_eps);
+    }
     auto attn_residual = ops::add(hidden, attn_out);
-
-    auto debug_stats = [&](const TensorPtr& t, const char* tag) {
-        const char* env = getenv("FORGE_DEBUG_LAYER");
-        if (!env || !t)
-            return;
-        const bool all = std::strcmp(env, "all") == 0;
-        if (!all && atoi(env) != lctx.layer_idx)
-            return;
-        if (all && std::strcmp(tag, "post_attn") == 0)
-            return;
-        auto h = ensure_cpu(t);
-        const float* p = static_cast<const float*>(h->data());
-        const int64_t n = h->numel();
-        double sum = 0.0;
-        float mx = 0.0f;
-        for (int64_t i = 0; i < n; ++i) {
-            sum += std::fabs((double)p[i]);
-            mx = std::max(mx, std::fabs(p[i]));
-        }
-        LOG_ERROR("[dbg] layer " + std::to_string(lctx.layer_idx) + " " + tag +
-                  " n=" + std::to_string(n) + " meanabs=" + std::to_string(sum / (double)n) +
-                  " absmax=" + std::to_string(mx) + " head=[" + std::to_string(p[0]) + ", " +
-                  std::to_string(p[1]) + ", " + std::to_string(p[2]) + ", " + std::to_string(p[3]) +
-                  "]");
-    };
-    debug_stats(attn_residual, "post_attn");
 
     // ---- FFN: leading dense 块 / sigmoid MoE + 残差 ----
     if (lctx.layer_idx < cfg.leading_dense_block_count || !lw.ffn_gate_exps()) {
@@ -559,13 +507,9 @@ TensorPtr FlintEngine::forward_layer(const TensorPtr& hidden, const LayerExecuti
                      " missing w1/w2/w3");
             return attn_residual;
         }
-        auto out = apply_dense_ffn(attn_residual, lctx);
-        debug_stats(out, "post_ffn");
-        return out;
+        return apply_dense_ffn(attn_residual, lctx);
     }
-    auto out = apply_moe_ffn(attn_residual, lctx);
-    debug_stats(out, "post_ffn");
-    return out;
+    return apply_moe_ffn(attn_residual, lctx);
 }
 
 TensorPtr FlintEngine::apply_dense_ffn(const TensorPtr& x, const LayerExecutionContext& lctx) {
@@ -577,6 +521,8 @@ TensorPtr FlintEngine::apply_dense_ffn(const TensorPtr& x, const LayerExecutionC
     TensorPtr up = ops::matmul_transB(ffn_normed, lw.w3());
     TensorPtr gated = ops::silu_multiply(gate, up);
     TensorPtr out = ops::matmul_transB(gated, lw.w2());
+    if (cfg.has_post_ffn_norm && lw.post_ffn_norm())
+        out = ops::rms_norm(out, lw.post_ffn_norm(), cfg.rms_norm_eps);
     return ops::add(x, out);
 }
 
@@ -668,7 +614,7 @@ TensorPtr FlintEngine::apply_moe_ffn(const TensorPtr& x, const LayerExecutionCon
     const bool use_rp = kq_slot_ok && gateup_rp;
     const bool fused = on_cuda && gu_fusable && down_fusable &&
                        (moe_dt_supported(gate3d->dtype()) || kq_slot_ok) && !moe_fuse_disabled() &&
-                       !expert_slot_bank_enabled();
+                       !expert_slot_bank_enabled() && n_expert <= 512 && n_expert_used <= n_expert;
 
 #ifdef USE_CUDA
     // 混合 offload (-ngl 部分) 时首个层可能是 CPU: host scratch 已建, CUDA scratch
@@ -688,7 +634,8 @@ TensorPtr FlintEngine::apply_moe_ffn(const TensorPtr& x, const LayerExecutionCon
         cuda::launch_moe_router_sigmoid(
             static_cast<const float*>(router_logits->data()), bias_dev,
             static_cast<int*>(moe_.idx_d->data()), static_cast<float*>(moe_.w_d->data()), n_expert,
-            n_expert_used, 0, 0, cfg.moe_weights_norm ? 1 : 0, cfg.moe_weights_scale, seq_len, 0);
+            n_expert_used, 0, 0, cfg.moe_weights_norm ? 1 : 0, cfg.moe_weights_scale, seq_len, 0,
+            cfg.moe_bias_on_logits ? 1 : 0);
 
         const int n_ff = static_cast<int>(gate3d->shape()[1]);
         const size_t n_gated = static_cast<size_t>(n_ids) * n_ff;
@@ -757,6 +704,8 @@ TensorPtr FlintEngine::apply_moe_ffn(const TensorPtr& x, const LayerExecutionCon
 
         // Residual: llama.cpp does `cur = add(moe, shared); cur = add(cur, ffn_inp)`.
         auto ffn_out = shared_out ? ops::add(shared_out, moe_.expert_out) : moe_.expert_out;
+        if (cfg.has_post_ffn_norm && lw.post_ffn_norm())
+            ffn_out = ops::rms_norm(ffn_out, lw.post_ffn_norm(), cfg.rms_norm_eps);
         return ops::add(x, ffn_out);
 #endif
     }
@@ -772,7 +721,11 @@ TensorPtr FlintEngine::apply_moe_ffn(const TensorPtr& x, const LayerExecutionCon
         std::vector<float> probs(n_expert), sel(n_expert);
         for (int e = 0; e < n_expert; ++e) {
             probs[e] = 1.0f / (1.0f + std::exp(-lrow[e]));
-            sel[e] = bias_host ? probs[e] + bias_host[e] : probs[e];
+            // bienenelfe1 biases the LOGITS for top-k (llama.cpp selection =
+            // logits + exp_probs_b); minicpm5/muse-spark bias the probabilities.
+            sel[e] = bias_host ? (cfg.moe_bias_on_logits ? lrow[e] + bias_host[e]
+                                                         : probs[e] + bias_host[e])
+                               : probs[e];
         }
 
         std::vector<int> idx(n_expert);
@@ -968,6 +921,8 @@ TensorPtr FlintEngine::apply_moe_ffn(const TensorPtr& x, const LayerExecutionCon
 
     // Residual: llama.cpp does `cur = add(moe, shared); cur = add(cur, ffn_inp)`.
     auto ffn_out = shared_out ? ops::add(shared_out, expert_out) : expert_out;
+    if (cfg.has_post_ffn_norm && lw.post_ffn_norm())
+        ffn_out = ops::rms_norm(ffn_out, lw.post_ffn_norm(), cfg.rms_norm_eps);
     return ops::add(x, ffn_out);
 }
 
