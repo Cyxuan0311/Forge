@@ -193,6 +193,14 @@ std::string ChatTemplateEngine::render_jinja(const ChatTemplateInput& input) con
                          {"bos_token", tok_->decode_token(tok_->bos_token_id())},
                          {"eos_token", tok_->decode_token(tok_->eos_token_id())},
                          {"add_generation_prompt", input.add_generation_prompt}};
+    // Some chat templates (e.g. bienenelfe1) test `reasoning_effort in [...]`.
+    // With the variable absent, `default(none)` yields null and this Jinja
+    // engine throws on the `in` test -> the whole CLI aborts. "high" matches
+    // the template's default reasoning branch (the same branch llama.cpp
+    // takes when reasoning_effort is unset). Templates that ignore the key
+    // are unaffected.
+    if (!ctx_json.contains("reasoning_effort"))
+        ctx_json["reasoning_effort"] = "high";
 
     if (!input.tools_json.empty()) {
         json tools = json::parse(input.tools_json, nullptr, false);

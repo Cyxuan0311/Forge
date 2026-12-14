@@ -895,8 +895,9 @@ int run_cli(CliArgs& args) {
             std::cerr << "Error: --embed requires a prompt (-p <text>)\n";
             return 1;
         }
-        auto ids =
-            tokenizer.encode(args.prompt, tokenizer.add_bos_token(), tokenizer.add_eos_token());
+        static const bool parse_special = std::getenv("FORGE_NO_SPECIAL_TOKENS") == nullptr;
+        auto ids = tokenizer.encode(args.prompt, tokenizer.add_bos_token(),
+                                    tokenizer.add_eos_token(), true, parse_special);
         if (ids.empty()) {
             std::cerr << "Error: encoding produced no tokens\n";
             return 1;
@@ -932,8 +933,14 @@ int run_cli(CliArgs& args) {
     if (!args.interactive) {
         // Respect the model's tokenizer metadata (tokenizer.ggml.add_bos_token /
         // add_eos_token) instead of unconditionally prepending BOS.
-        auto prompt_ids =
-            tokenizer.encode(args.prompt, tokenizer.add_bos_token(), tokenizer.add_eos_token());
+        // Parse GGUF special tokens (<|im_start|>, <|im_end|>, ...) by default:
+        // llama.cpp recognizes these as single tokens; leaving them to the BPE
+        // splitter shreds chat delimiters into subwords (observed on
+        // bienenelfe1: 29 tokens instead of 15). FORGE_NO_SPECIAL_TOKENS=1
+        // restores the old behavior.
+        static const bool parse_special = std::getenv("FORGE_NO_SPECIAL_TOKENS") == nullptr;
+        auto prompt_ids = tokenizer.encode(args.prompt, tokenizer.add_bos_token(),
+                                           tokenizer.add_eos_token(), true, parse_special);
         std::cout << "\n";
 
         GenerationStats stats;
