@@ -1315,7 +1315,54 @@ TensorPtr TransformerEngine::forward_batch_fallback(const InferenceBatch& batch)
         {
             PERF_SCOPE("forward_batch/output_proj");
             if (output_weight) {
-                hidden = transfer_hidden(hidden, output_weight->device());
+                hidden = transfer_hidden(hidden, DeviceTarget(output_weight->device()));
+            }
+            static const bool verify_head = std::getenv("FORGE_VERIFY_HEAD") != nullptr;
+            if (verify_head && output_weight) {
+                // TEMP: compare native head vs a Q8_0 requant vs an exact FP32
+                // scalar dot on the real post-norm hidden row.
+                int64_t hrow_idx = static_cast<int64_t>(hidden->shape()[0]) - 1;
+                if (!wanted_rows.empty())
+                    hrow_idx = wanted_rows.back();
+                auto hrow = gather_rows(hidden, {hrow_idx});
+                auto f32 = is_quantized_type(output_weight->dtype())
+                               ? ops::dequantize_weight(output_weight)
+                               : output_weight;
+                auto q8 = ops::quantize_q8_0_weight(f32);
+                auto lq = ops::matmul_transB(hrow, q8);
+                auto ln = ops::matmul_transB(hrow, output_weight);
+                const int64_t V = static_cast<int64_t>(f32->shape()[0]);
+                const int64_t K = static_cast<int64_t>(f32->shape()[1]);
+                const float* wf = static_cast<const float*>(f32->data());
+                const float* xr = static_cast<const float*>(hrow->data());
+                const float* pq = static_cast<const float*>(lq->data());
+                const float* pn = static_cast<const float*>(ln->data());
+                std::vector<double> ref((size_t)V);
+                for (int64_t v = 0; v < V; ++v) {
+                    const float* wr = wf + v * K;
+                    double s = 0.0;
+                    for (int64_t k = 0; k < K; ++k)
+                        s += (double)wr[k] * (double)xr[k];
+                    ref[(size_t)v] = s;
+                }
+                auto top = [&](auto get, int n) {
+                    std::vector<int> ord((size_t)V);
+                    for (int64_t v = 0; v < V; ++v)
+                        ord[(size_t)v] = (int)v;
+                    std::partial_sort(ord.begin(), ord.begin() + n, ord.end(),
+                                      [&](int a, int b) { return get(a) > get(b); });
+                    std::string s;
+                    for (int i = 0; i < n; ++i)
+                        s += " " + std::to_string(ord[i]) + ":" +
+                             std::to_string((double)get(ord[i]));
+                    return s;
+                };
+                std::fprintf(stderr, "[verify-head] ref:%s\n",
+                             top([&](int v) { return ref[(size_t)v]; }, 5).c_str());
+                std::fprintf(stderr, "[verify-head] nat:%s\n",
+                             top([&](int v) { return pq ? (double)pn[v] : 0.0; }, 5).c_str());
+                std::fprintf(stderr, "[verify-head] q8 :%s\n",
+                             top([&](int v) { return (double)pq[v]; }, 5).c_str());
             }
             if (batch.all_logits || !sparse_logits ||
                 wanted_rows.size() == static_cast<size_t>(total_tokens)) {
@@ -2177,6 +2224,48 @@ TensorPtr TransformerEngine::forward_layers(const TensorPtr& hidden, const Forwa
     }
     // CPU: output_weight keeps its native quantized format in ModelWeights::init()
     // (Q4_0/Q8_0/Q4_1/Q4_K/Q6_K supported), dispatched to fused GEMV kernels by matmul_transB.
+    if (std::getenv("FORGE_VERIFY_HEAD") && output_weight) {
+        // TEMP: compare native head vs Q8_0 requant vs exact FP32 scalar dot.
+        int64_t hrow_idx = static_cast<int64_t>(cur_hidden->shape()[0]) - 1;
+        auto hrow = gather_rows(cur_hidden, {hrow_idx});
+        auto f32 = is_quantized_type(output_weight->dtype())
+                       ? ops::dequantize_weight(output_weight)
+                       : output_weight;
+        auto q8 = ops::quantize_q8_0_weight(f32);
+        auto lq = ops::matmul_transB(hrow, q8);
+        auto ln = ops::matmul_transB(hrow, output_weight);
+        const int64_t V = static_cast<int64_t>(f32->shape()[0]);
+        const int64_t K = static_cast<int64_t>(f32->shape()[1]);
+        const float* wf = static_cast<const float*>(f32->data());
+        const float* xr = static_cast<const float*>(hrow->data());
+        const float* pq = static_cast<const float*>(lq->data());
+        const float* pn = static_cast<const float*>(ln->data());
+        std::vector<double> ref((size_t)V);
+        for (int64_t v = 0; v < V; ++v) {
+            const float* wr = wf + v * K;
+            double s = 0.0;
+            for (int64_t k = 0; k < K; ++k)
+                s += (double)wr[k] * (double)xr[k];
+            ref[(size_t)v] = s;
+        }
+        auto top = [&](auto get, int n) {
+            std::vector<int> ord((size_t)V);
+            for (int64_t v = 0; v < V; ++v)
+                ord[(size_t)v] = (int)v;
+            std::partial_sort(ord.begin(), ord.begin() + n, ord.end(),
+                              [&](int a, int b) { return get(a) > get(b); });
+            std::string s;
+            for (int i = 0; i < n; ++i)
+                s += " " + std::to_string(ord[i]) + ":" + std::to_string((double)get(ord[i]));
+            return s;
+        };
+        std::fprintf(stderr, "[verify-head] ref:%s\n",
+                     top([&](int v) { return ref[(size_t)v]; }, 5).c_str());
+        std::fprintf(stderr, "[verify-head] nat:%s\n",
+                     top([&](int v) { return (double)pn[v]; }, 5).c_str());
+        std::fprintf(stderr, "[verify-head] q8 :%s\n",
+                     top([&](int v) { return (double)pq[v]; }, 5).c_str());
+    }
     if (output_weight) {
         // output_weight->device() returns DeviceType; implicit conversion to DeviceTarget
         cur_hidden = transfer_hidden(cur_hidden, DeviceTarget(output_weight->device()));
