@@ -109,8 +109,10 @@ static bool is_graph_safe_op(OpType op) {
     case OpType::SSM_CONV1D:
     case OpType::SSM_SILU_SPLIT:
     case OpType::SSM_L2NORM:
+    case OpType::SSM_PROLOGUE_FUSED:
     case OpType::SSM_GATED_DELTA_NET:
     case OpType::SSM_GATED_NORM:
+    case OpType::SSM_GDN_GATED_NORM_FUSED:
     // Shared-x quantization — one quantize kernel launch + host slot
     // bookkeeping; scratch comes from the pooled pool (no sync/alloc steady-state)
     case OpType::SHARED_X_QUANT:

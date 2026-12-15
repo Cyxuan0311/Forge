@@ -1435,6 +1435,15 @@ void launch_ssm_gated_delta_net(const float* q, const float* k, const float* v, 
                                 int head_k_dim, int head_v_dim, int num_k_heads, int num_v_heads,
                                 cudaStream_t stream = 0);
 
+// Decode-only fused GDN + gated norm. Returns false via `supported` when the
+// dimensions or shared-memory budget require the two-kernel fallback.
+void launch_ssm_gated_delta_norm_fused(const float* q, const float* k, const float* v,
+                                       const float* gate, const float* beta, const float* z,
+                                       const float* norm_w, float* ssm_state, float* output,
+                                       int seq_len, int head_k_dim, int head_v_dim, int num_k_heads,
+                                       int num_v_heads, float eps, cudaStream_t stream = 0,
+                                       bool* supported = nullptr);
+
 void launch_ssm_gated_norm(float* delta_out, const float* z, const float* norm_w, int seq_len,
                            int head_v_dim, int num_v_heads, float eps, cudaStream_t stream = 0,
                            bool sigmoid_gate = false);

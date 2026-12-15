@@ -405,7 +405,14 @@ void MemoryPlanner::plan(const ComputeGraph& graph, bool release_intermediates) 
                                       ? static_cast<int64_t>(node.op_params[2])
                                       : static_cast<int64_t>(node.op_params[1]);
             out_shape = {out_shape[0], width};
+        } else if (node.op_type == OpType::SSM_PROLOGUE_FUSED) {
+            // Effect-only: all six outputs are stable graph inputs baked by the
+            // builder. Zero-size dst keeps the legacy allocation-free launch.
+            out_shape = {out_shape[0], 0};
         } else if (node.op_type == OpType::SSM_GATED_DELTA_NET) {
+            out_shape = {out_shape[0], static_cast<int64_t>(node.op_params[3]) *
+                                           static_cast<int64_t>(node.op_params[5])};
+        } else if (node.op_type == OpType::SSM_GDN_GATED_NORM_FUSED) {
             out_shape = {out_shape[0], static_cast<int64_t>(node.op_params[3]) *
                                            static_cast<int64_t>(node.op_params[5])};
         }

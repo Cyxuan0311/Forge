@@ -2150,6 +2150,46 @@ void ssm_gated_norm_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr d
 #endif
 }
 
+// SSM_GDN_GATED_NORM_FUSED: inputs{q,k,v,gate,beta,z,norm_w} + baked ssm_state
+// -> final gated RMS output [M, head_v_dim*num_v_heads].
+// params: [0..1] ssm_state ptr  [2] head_k_dim  [3] head_v_dim
+//         [4] num_k_heads  [5] num_v_heads  [6..7] eps (float)
+void ssm_gdn_gated_norm_fused_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst,
+                                         const int32_t* params, cudaStream_t stream) {
+    if (!params || inputs.size() < 7 || !dst)
+        throw std::runtime_error("ssm_gdn_gated_norm_fused_kernel_dst: needs 7 inputs");
+    for (auto& t : inputs)
+        if (!t || t->dtype() != DataType::FP32)
+            throw std::runtime_error("ssm_gdn_gated_norm_fused_kernel_dst: FP32 only");
+    void* ssm_state = nullptr;
+    std::memcpy(&ssm_state, params + 0, sizeof(void*));
+    if (!ssm_state)
+        throw std::runtime_error("ssm_gdn_gated_norm_fused_kernel_dst: null ssm_state");
+    const int head_k_dim = params[2];
+    const int head_v_dim = params[3];
+    const int num_k_heads = params[4];
+    const int num_v_heads = params[5];
+    float eps = 1e-6f;
+    std::memcpy(&eps, params + 6, sizeof(float));
+#ifdef USE_CUDA
+    bool supported = false;
+    cuda::launch_ssm_gated_delta_norm_fused(
+        static_cast<const float*>(inputs[0]->data()), static_cast<const float*>(inputs[1]->data()),
+        static_cast<const float*>(inputs[2]->data()), static_cast<const float*>(inputs[3]->data()),
+        static_cast<const float*>(inputs[4]->data()), static_cast<const float*>(inputs[5]->data()),
+        static_cast<const float*>(inputs[6]->data()), static_cast<float*>(ssm_state),
+        static_cast<float*>(dst->data()), static_cast<int>(inputs[0]->shape()[0]), head_k_dim,
+        head_v_dim, num_k_heads, num_v_heads, eps, stream, &supported);
+    if (!supported)
+        throw std::runtime_error(
+            "ssm_gdn_gated_norm_fused_kernel_dst: unsupported dims/smem; use two-kernel path");
+#else
+    (void)stream;
+    throw std::runtime_error(
+        "ssm_gdn_gated_norm_fused_kernel_dst: CUDA kernel unavailable in CPU-only build");
+#endif
+}
+
 // Legacy (allocate + compute) CUDA wrappers so FORGE_NO_DST / non-planned
 // execution of these ops still works. CPU has no kernels here by design: the
 // builder keeps the monolithic closure on CPU, so these ops never run there.
@@ -2182,6 +2222,42 @@ TensorPtr ssm_l2norm_kernel(const std::vector<TensorPtr>& in, const int32_t* p, 
     return out;
 }
 
+// SSM_PROLOGUE_FUSED: effect-only legacy node. All six outputs are stable graph
+// inputs (scratch tensors baked by Qwen35GraphBuilder), so this wrapper performs
+// exactly one kernel launch and allocates nothing. Returning input 0 keeps the
+// graph's output bookkeeping valid; downstream nodes read the scratch inputs.
+// params: [0] num_k_heads [1] num_v_heads [2] head_dim [3] key_dim [4] value_dim
+//         [5] d_conv [6] conv_channels [7..8] conv_state ptr [9..10] eps (float)
+TensorPtr ssm_prologue_fused_kernel(const std::vector<TensorPtr>& in, const int32_t* p,
+                                   cudaStream_t s) {
+    if (!p || in.size() < 12)
+        throw std::runtime_error("ssm_prologue_fused_kernel: needs 12 graph inputs");
+    for (size_t i = 0; i < in.size(); ++i)
+        if (!in[i] || in[i]->dtype() != DataType::FP32)
+            throw std::runtime_error("ssm_prologue_fused_kernel: FP32 only");
+#ifdef USE_CUDA
+    void* conv_state = nullptr;
+    std::memcpy(&conv_state, p + 7, sizeof(void*));
+    if (!conv_state)
+        throw std::runtime_error("ssm_prologue_fused_kernel: null conv_state");
+    float eps = 1e-6f;
+    std::memcpy(&eps, p + 9, sizeof(float));
+    cuda::launch_ssm_pre_conv_fused(
+        static_cast<const float*>(in[4]->data()), static_cast<const float*>(in[5]->data()),
+        static_cast<float*>(conv_state), static_cast<float*>(in[6]->data()),
+        static_cast<const float*>(in[0]->data()), static_cast<const float*>(in[1]->data()),
+        static_cast<const float*>(in[2]->data()), static_cast<const float*>(in[3]->data()),
+        static_cast<float*>(in[7]->data()), static_cast<float*>(in[8]->data()),
+        static_cast<float*>(in[9]->data()), static_cast<float*>(in[10]->data()),
+        static_cast<float*>(in[11]->data()), p[0], p[1], p[2], p[3], p[4], p[5], p[6], eps, s);
+#else
+    (void)s;
+    throw std::runtime_error(
+        "ssm_prologue_fused_kernel: CUDA kernel unavailable in CPU-only build");
+#endif
+    return in[6];
+}
+
 TensorPtr ssm_gated_delta_net_kernel(const std::vector<TensorPtr>& in, const int32_t* p,
                                      cudaStream_t s) {
     auto out = std::make_shared<Tensor>(
@@ -2194,6 +2270,16 @@ TensorPtr ssm_gated_norm_kernel(const std::vector<TensorPtr>& in, const int32_t*
                                 cudaStream_t s) {
     auto out = std::make_shared<Tensor>(DataType::FP32, in[0]->shape(), DeviceType::CUDA);
     ssm_gated_norm_kernel_dst(in, out, p, s);
+    return out;
+}
+
+TensorPtr ssm_gdn_gated_norm_fused_kernel(const std::vector<TensorPtr>& in, const int32_t* p,
+                                          cudaStream_t s) {
+    auto out = std::make_shared<Tensor>(
+        DataType::FP32, std::vector<int64_t>{in[0]->shape()[0],
+                                             static_cast<int64_t>(p[3]) * p[5]},
+        DeviceType::CUDA);
+    ssm_gdn_gated_norm_fused_kernel_dst(in, out, p, s);
     return out;
 }
 
@@ -2450,12 +2536,19 @@ static bool register_all_kernels() {
     d.register_kernel_dst(OpType::SSM_GATED_DELTA_NET, DeviceType::CUDA,
                           ssm_gated_delta_net_kernel_dst);
     d.register_kernel_dst(OpType::SSM_GATED_NORM, DeviceType::CUDA, ssm_gated_norm_kernel_dst);
+    d.register_kernel_dst(OpType::SSM_GDN_GATED_NORM_FUSED, DeviceType::CUDA,
+                          ssm_gdn_gated_norm_fused_kernel_dst);
     d.register_kernel(OpType::SSM_PREPROCESS, DeviceType::CUDA, ssm_preprocess_kernel);
     d.register_kernel(OpType::SSM_CONV1D, DeviceType::CUDA, ssm_conv1d_kernel);
     d.register_kernel(OpType::SSM_SILU_SPLIT, DeviceType::CUDA, ssm_silu_split_kernel);
     d.register_kernel(OpType::SSM_L2NORM, DeviceType::CUDA, ssm_l2norm_kernel);
+    // Effect-only legacy node: no dst kernel is registered, so the planner gives
+    // it a zero-size allocation and ComputeGraph runs this allocation-free launch.
+    d.register_kernel(OpType::SSM_PROLOGUE_FUSED, DeviceType::CUDA, ssm_prologue_fused_kernel);
     d.register_kernel(OpType::SSM_GATED_DELTA_NET, DeviceType::CUDA, ssm_gated_delta_net_kernel);
     d.register_kernel(OpType::SSM_GATED_NORM, DeviceType::CUDA, ssm_gated_norm_kernel);
+    d.register_kernel(OpType::SSM_GDN_GATED_NORM_FUSED, DeviceType::CUDA,
+                      ssm_gdn_gated_norm_fused_kernel);
 
     // ---- FFN fused legacy (FORGE_NO_DST / non-planned paths) ----
     d.register_kernel(OpType::FFN_UP_FUSED, DeviceType::CPU, ffn_up_fused_kernel);

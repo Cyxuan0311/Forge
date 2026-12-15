@@ -123,8 +123,16 @@ enum class OpType : uint32_t {
     SSM_CONV1D,           // inputs{x} + conv_w/conv_state -> y [M, conv_channels]
     SSM_SILU_SPLIT,       // inputs{conv_out} -> q|k|v slice, part param
     SSM_L2NORM,           // inputs{x} -> per-head L2 norm, shape preserved
+    // Decode-only effect node: preprocess + conv1d + silu_split + l2norm in one
+    // launch. Multi-output scratch tensors are graph inputs baked into the node;
+    // the planner gives this node a zero-size dst, so the legacy kernel path is
+    // used without any allocation during capture.
+    SSM_PROLOGUE_FUSED,
     SSM_GATED_DELTA_NET,  // inputs{q,k,v,gate,beta} + ssm_state -> [M, value_dim]
     SSM_GATED_NORM,       // inputs{delta, z} + norm_w -> gated RMS norm, shape preserved
+    // Decode-only fused GDN + gated norm: inputs{q,k,v,gate,beta,z,norm_w} +
+    // ssm_state -> final normalized [M, value_dim] in one launch.
+    SSM_GDN_GATED_NORM_FUSED,
 
     // LFM2/LFM3 shortconv: in_proj emits "b|c|x" packed rows [M, 3H]; this op
     // yields one [M, H] part. params[0]: 0 -> bx = b ⊙ x, 1 -> gate = c.
@@ -304,10 +312,14 @@ inline std::string op_type_name(OpType op) {
         return "ssm_silu_split";
     case OpType::SSM_L2NORM:
         return "ssm_l2norm";
+    case OpType::SSM_PROLOGUE_FUSED:
+        return "ssm_prologue_fused";
     case OpType::SSM_GATED_DELTA_NET:
         return "ssm_gated_delta_net";
     case OpType::SSM_GATED_NORM:
         return "ssm_gated_norm";
+    case OpType::SSM_GDN_GATED_NORM_FUSED:
+        return "ssm_gdn_gated_norm_fused";
     case OpType::LFM_BCX_SPLIT:
         return "lfm_bcx_split";
     case OpType::MOE_ROUTER:

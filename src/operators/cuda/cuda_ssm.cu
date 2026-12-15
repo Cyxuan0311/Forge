@@ -478,6 +478,128 @@ void launch_ssm_gated_delta_net(const float* q, const float* k, const float* v, 
 }
 
 // ============================================================================
+// Decode-only GDN + gated-norm fusion. The two standalone kernels write a
+// [seq, head] delta tensor and then reduce each head in a separate launch.
+// Here each block owns one V head, so the delta stays in registers and reuses
+// the GDN q/k shared-memory slice for the same deterministic tree reduction.
+// Requires head_k_dim == head_v_dim and a square state slice that fits dynamic
+// shared memory; callers fall back to the two-kernel path otherwise.
+// ============================================================================
+__global__ void ssm_gdn_gated_norm_fused_kernel(
+    const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
+    const float* __restrict__ gate, const float* __restrict__ beta, const float* __restrict__ z,
+    const float* __restrict__ norm_w, float* __restrict__ ssm_state, float* __restrict__ output,
+    int seq_len, int head_dim, int num_k_heads, int num_v_heads, float eps) {
+    const int hv = blockIdx.x;
+    if (hv >= num_v_heads)
+        return;
+
+    const int tid = threadIdx.x;
+    if (tid >= head_dim)
+        return;
+
+    extern __shared__ float smem[];
+    const int state_elems = head_dim * head_dim;
+    float* smem_S = smem;
+    float* smem_q_h = smem + state_elems;  // reused as reduction scratch after sum2
+    float* smem_k_h = smem_q_h + head_dim;
+
+    const int hk = hv % num_k_heads;
+    float* S = ssm_state + (size_t)hv * state_elems;
+    const float scale = rsqrtf(static_cast<float>(head_dim));
+
+    for (int idx = tid; idx < state_elems; idx += blockDim.x)
+        smem_S[idx] = S[idx];
+    __syncthreads();
+
+    for (int s = 0; s < seq_len; ++s) {
+        const float* k_h_global = k + s * num_k_heads * head_dim + hk * head_dim;
+        const float* q_h_global = q + s * num_k_heads * head_dim + hk * head_dim;
+        const float* v_h = v + s * num_v_heads * head_dim + hv * head_dim;
+        const float* z_h = z + s * num_v_heads * head_dim + hv * head_dim;
+        float* out_h = output + s * num_v_heads * head_dim + hv * head_dim;
+        const float g = expf(gate[s * num_v_heads + hv]);
+        const float b = beta[s * num_v_heads + hv];
+
+        for (int i = tid; i < head_dim; i += blockDim.x) {
+            smem_k_h[i] = k_h_global[i];
+            smem_q_h[i] = q_h_global[i];
+        }
+        __syncthreads();
+
+#pragma unroll 4
+        for (int j = 0; j < head_dim; ++j)
+            smem_S[j * head_dim + tid] *= g;
+
+        float sum = 0.0f;
+#pragma unroll 4
+        for (int j = 0; j < head_dim; ++j)
+            sum += smem_S[j * head_dim + tid] * smem_k_h[j];
+        const float delta_val = (v_h[tid] - sum) * b;
+
+#pragma unroll 4
+        for (int j = 0; j < head_dim; ++j)
+            smem_S[j * head_dim + tid] += smem_k_h[j] * delta_val;
+
+        float sum2 = 0.0f;
+#pragma unroll 4
+        for (int j = 0; j < head_dim; ++j)
+            sum2 += smem_S[j * head_dim + tid] * smem_q_h[j];
+        const float delta = sum2 * scale;
+
+        // Every thread reads all of smem_q_h in sum2. Wait before reusing it
+        // as the gated-norm reduction scratch.
+        __syncthreads();
+        smem_q_h[tid] = delta * delta;
+        __syncthreads();
+        for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+            if (tid < stride)
+                smem_q_h[tid] += smem_q_h[tid + stride];
+            __syncthreads();
+        }
+        const float inv_rms = rsqrtf(smem_q_h[0] / head_dim + eps);
+        const float zv = z_h[tid];
+        const float gz = zv / (1.0f + expf(-zv));
+        out_h[tid] = delta * inv_rms * norm_w[tid] * gz;
+        __syncthreads();
+    }
+
+    for (int idx = tid; idx < state_elems; idx += blockDim.x)
+        S[idx] = smem_S[idx];
+}
+
+void launch_ssm_gated_delta_norm_fused(const float* q, const float* k, const float* v,
+                                       const float* gate, const float* beta, const float* z,
+                                       const float* norm_w, float* ssm_state, float* output,
+                                       int seq_len, int head_k_dim, int head_v_dim, int num_k_heads,
+                                       int num_v_heads, float eps, cudaStream_t stream,
+                                       bool* supported) {
+    const bool ok = head_k_dim == head_v_dim && head_v_dim <= 128 && num_v_heads > 0;
+    if (supported)
+        *supported = ok;
+    if (!ok)
+        return;
+
+    const size_t smem_elems = (size_t)head_v_dim * head_v_dim + 2 * (size_t)head_v_dim;
+    int smem_optin_max = 0;
+    cudaDeviceGetAttribute(&smem_optin_max, cudaDevAttrMaxSharedMemoryPerBlockOptin, 0);
+    if (smem_elems * sizeof(float) > static_cast<size_t>(smem_optin_max)) {
+        if (supported)
+            *supported = false;
+        return;
+    }
+    static bool attr_set = false;
+    if (!attr_set) {
+        cudaFuncSetAttribute(ssm_gdn_gated_norm_fused_kernel,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, smem_optin_max);
+        attr_set = true;
+    }
+    ssm_gdn_gated_norm_fused_kernel<<<num_v_heads, head_v_dim, smem_elems * sizeof(float),
+                                      stream>>>(q, k, v, gate, beta, z, norm_w, ssm_state, output,
+                                                seq_len, head_v_dim, num_k_heads, num_v_heads, eps);
+}
+
+// ============================================================================
 // Kernel 6: SSM Gated Norm
 //   Per-head RMSNorm on delta_out, then multiply by SiLU(z)
 // ============================================================================
