@@ -347,6 +347,20 @@ TensorPtr ComputeGraph::execute_range(int start, int end, cudaStream_t stream) {
     if (trace_dtype_enabled())
         dtype_trace_.clear();
 
+    // Apply the scheduling plan exactly like execute() does: a sub-range replay
+    // (CUDA-graph island/gap) must dispatch each node to the device the plan
+    // chose, otherwise a node whose weights live on the CPU is launched as a
+    // CUDA kernel (silently wrong output / stale hybrid placement).
+    if (schedule_ && schedule_->valid) {
+        int n_plan = static_cast<int>(nodes_.size());
+        for (int i = 0; i < n_plan && i < static_cast<int>(schedule_->node_to_device.size()); ++i) {
+            int dev_idx = schedule_->node_to_device[i];
+            if (dev_idx >= 0 && dev_idx < static_cast<int>(schedule_->devices.size())) {
+                nodes_[i].device = schedule_->devices[dev_idx].type;
+            }
+        }
+    }
+
     // Reuse the cached topological order (recomputed only when node count changes).
     // Without this, every island/gap replay re-ran the full Kahn pass, which was a
     // hot-path regression for graphs with many segments.

@@ -1564,6 +1564,26 @@ int KVCache::update(int layer, int seq_id, int64_t pos, const TensorPtr& new_key
         ring_cursor_[layer] = static_cast<int>((pos + seq_len) % window_size_);
     }
 
+    // Keep the FP32 mirror in step with the rows just written. Quantized KV
+    // (F16/BF16/Q8_0/...) is stored quantized; attention -- and, critically, a
+    // decode graph that baked the mirror pointer at build time -- reads the
+    // mirror, not the store. Without this write-through the mirror is only
+    // materialized once (build time, when it is still null), so a re-prefill
+    // that rewrites rows through update() leaves a cached graph reading the
+    // previous sequence's rows (observed: warmup decode graph -> real prefill
+    // -> first decode reads stale rows 0..2 and a zeroed row 3).
+    // dequantize_layer() is incremental (no-op when already current) and the
+    // imperative attention path asks for the same rows a moment later, so this
+    // moves work rather than adding it. FP8 values dequantize differently when
+    // driven row-at-a-time (see test_kv_quant_segment), and the graph mirror
+    // path is half-precision only, so leave those stores alone.
+    if ((kv_config_.type_k != KVCacheDType::FP32 && kv_config_.type_k != KVCacheDType::FP8_E4M3 &&
+         kv_config_.type_k != KVCacheDType::FP8_E5M2) ||
+        (kv_config_.type_v != KVCacheDType::FP32 && kv_config_.type_v != KVCacheDType::FP8_E4M3 &&
+         kv_config_.type_v != KVCacheDType::FP8_E5M2)) {
+        dequantize_layer(layer);
+    }
+
     if (layer_uses_ring) {
         return std::min(kv.logical_filled, window_size_);
     }

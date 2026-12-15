@@ -462,34 +462,27 @@ TensorPtr GraphRuntime::run(const TensorPtr& hidden, const ForwardRequest& req, 
                                 cs);
                 active_graph->set_input(0, decode_input_buf_);
 
-                // dev_dyn upload is part of the lambda: during capture it is
-                // recorded as the graph's leading memcpy node (replay re-reads
-                // the pinned staging); on the plain-execute fallback it is a
-                // regular ordered H2D.
-                auto execute_fn = [this, cs, g = active_graph.get()]() {
-                    if (dev_dyn_) {
-                        cudaMemcpyAsync(dev_dyn_, host_dyn_, kNumDynParams * sizeof(int64_t),
-                                        cudaMemcpyHostToDevice, cs);
-                    }
-                    // Per-step per-layer embedding cache upload (pinned-staging
-                    // H2D into the stable device buffer). The captured memcpy node
-                    // references the CONSTANT staging pointer; its contents were
-                    // refreshed on the host each step (see refresh_ple_staging),
-                    // so replays read fresh data.
-                    if (ple_dev_buf_ && ple_host_staging_ && ple_staging_bytes_ > 0) {
-                        cudaMemcpyAsync(ple_dev_buf_->data(), ple_host_staging_->data(),
-                                        ple_staging_bytes_, cudaMemcpyHostToDevice, cs);
-                    }
-                    g->execute(cs);
-                };
+                // NOTE: the per-step dev_dyn / PLE uploads deliberately stay
+                // OUTSIDE this lambda (see the eager H2D right below). Capturing
+                // them bakes the refresh into the graph, so replays stop
+                // updating rope position / KV write row / kv_len: e.g. lfm3's
+                // decode graph then emits fluent-looking but wrong text
+                // ("Paris is on the capital of France? No..."), because every
+                // replay still rotates at the capture step's position and
+                // overwrites the same KV row. The kernels read the stable
+                // dev_dyn_ / ple_dev_buf_ pointers, so an eager H2D on the same
+                // stream before cudaGraphLaunch is enough (identical to the
+                // plan-B island path).
+                auto execute_fn = [g = active_graph.get(), cs]() { g->execute(cs); };
 
                 // Warmup-before-capture: (重)建图后的首个 decode 步先真执行,
                 // 让惰性设备资源（gemv Q8_1 scratch pool、cuBLAS workspace、
                 // dequant scratch）在捕获尝试前就绪 —— 捕获内的首次 cudaMalloc
                 // 会使整个 capture 失效（llama.cpp/vLLM 的标准做法）。
-                // dev_dyn / ple 的每步刷新在捕获外完成（eager H2D）: 重放的
-                // island 图引用恒定的 dev_dyn_ 指针, 读到每次刷新后的内容; 若把
-                // 刷新烤进 island 捕获, 每步的 rope pos / kv_len 会冻死。
+                // 每次执行（warmup、捕获、失败回退、以及后续重放）前都在流上做
+                // 一次 eager H2D。重放图引用的是恒定的 dev_dyn_ / ple_dev_buf_
+                // 指针, 因此重放读到的是本次刷新后的值; 绝不能把这次拷贝烤进捕获
+                // （见上面 execute_fn 的说明）。
                 if (dev_dyn_) {
                     cudaMemcpyAsync(dev_dyn_, host_dyn_, kNumDynParams * sizeof(int64_t),
                                     cudaMemcpyHostToDevice, cs);
