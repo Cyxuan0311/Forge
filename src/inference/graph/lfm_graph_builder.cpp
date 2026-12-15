@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "forge/cuda_kernels.h"
+#include "forge/engines/transformer_engine.h"
 #include "forge/inference/graph/graph_decode_kit.h"
 #include "forge/inference/graph/graph_runtime_state.h"
 #include "forge/model.h"
@@ -244,33 +245,46 @@ int LfmGraphBuilder::build_shortconv(const GraphBuildContext& bctx, int normed_i
     const int KW = conv_kernel_width(cfg, lw);
     const int SR = KW - 1;  // recurrent state rows
 
-    // Persistent conv state. Owned here so the pointer baked into op_params is
-    // stable for the lifetime of every graph that references it. The recurrent
-    // window must be reset whenever this forward does NOT continue exactly where
-    // the previous left off -- mirroring Lfm2Engine::conv_state's
-    // `entry.next_pos != start_pos` gap check. Without it, a mid-prefill decode
-    // (Forge's chunked prefill issues an extra decode at start_pos=2 before the
-    // full start_pos=0 re-prefill) would leave stale rows in the buffer, poisoning
-    // the KV cache that the full prefill writes and corrupting every later decode.
-    if (static_cast<int>(conv_states_.size()) <= layer) {
-        conv_states_.resize(static_cast<size_t>(layer) + 1);
-        conv_next_pos_.resize(conv_states_.size(), -1);
-    }
+    // Persistent conv state. The window MUST be the engine's own buffer: the
+    // imperative prefill path (Lfm2Engine::shortconv_*) advances that buffer, and
+    // the decode graph has to continue from exactly where the prefill stopped.
+    // Keeping a builder-private copy (the original design) made every graph
+    // decode start from a zeroed/stale window -- the probe decode at start_pos=2
+    // left rows that the following prefill never fed in, so the first replayed
+    // token was already wrong ("Paris is on the capital of France?" instead of
+    // "Paris."). Only fall back to a private buffer when no engine is attached
+    // (bare-builder tests).
     int64_t start_pos = bctx.runtime ? bctx.runtime->start_pos : 0;
     const int seq_len = bctx.seq_len;
-    auto& state = conv_states_[layer];
-    if (!state || state->shape()[0] != SR || state->shape()[1] != H || state->device() != dev) {
-        state = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{SR, H}, dev);
-        state->zero_();
-        conv_next_pos_[layer] = -1;
+    const int64_t seq_id = bctx.runtime ? bctx.runtime->seq_id : 0;
+    // A fresh sequence / re-prefill always starts at position 0; anything else
+    // continues the window the prefill just wrote.
+    const bool reset_state = (start_pos == 0);
+
+    TensorPtr state;
+    if (bctx.engine) {
+        state = bctx.engine->graph_recurrent_state(seq_id, layer, dev, SR, H, reset_state);
+        // The baked pointer belongs to this seq_id's buffer; ask GraphRuntime to
+        // drop the cached graph when the sequence changes.
+        if (bctx.baked_seq_slot)
+            *bctx.baked_seq_slot = seq_id;
     }
-    // Gap detection: first touch (conv_next_pos_ == -1) or a positional gap
-    // (previous forward's expected next_pos != this forward's start_pos) zeroes
-    // the recurrent window so stale history never leaks into a fresh sequence.
-    if (conv_next_pos_[layer] != start_pos) {
-        state->zero_();
+    if (!state) {
+        if (static_cast<int>(conv_states_.size()) <= layer) {
+            conv_states_.resize(static_cast<size_t>(layer) + 1);
+            conv_next_pos_.resize(conv_states_.size(), -1);
+        }
+        auto& own = conv_states_[layer];
+        if (!own || own->shape()[0] != SR || own->shape()[1] != H || own->device() != dev) {
+            own = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{SR, H}, dev);
+            own->zero_();
+            conv_next_pos_[layer] = -1;
+        }
+        if (conv_next_pos_[layer] != start_pos)
+            own->zero_();
+        conv_next_pos_[layer] = start_pos + seq_len;
+        state = own;
     }
-    conv_next_pos_[layer] = start_pos + seq_len;
 
     // bcx = in_proj(normed): [T, 3H], row layout [b | c | x].
     int bcx_idx =

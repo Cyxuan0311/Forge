@@ -45,7 +45,21 @@ void Lfm2Engine::reset() {
     }
     // Shortconv recurrent state is positional like the KV cache: dropping the
     // KV cache without dropping it would mix tokens across generations.
-    conv_states_.clear();
+    //
+    // Zero the windows in place instead of clear()ing the map: a decode graph
+    // bakes the state pointer into its SSM_CONV1D params
+    // (LfmGraphBuilder::build_shortconv), so replacing the tensors here would
+    // leave an already-built graph writing to (and reading from) freed memory.
+    // The next prefill/decode then silently continues from a stale window --
+    // exactly the "graph decode after warmup decodes differently" failure.
+    for (auto& per_layer : conv_states_) {
+        for (auto& entry : per_layer.second) {
+            if (entry.state)
+                entry.state->zero_();
+            entry.valid = false;
+            entry.next_pos = -1;
+        }
+    }
 }
 
 int Lfm2Engine::conv_kernel(const ModelConfig& cfg, const LayerWeights& lw) const {
@@ -154,6 +168,25 @@ float* Lfm2Engine::conv_state(int seq_id, int layer_idx, int64_t start_pos, int 
     }
     entry.next_pos = start_pos + seq_len;
     return static_cast<float*>(entry.state->data());
+}
+
+TensorPtr Lfm2Engine::graph_recurrent_state(int seq_id, int layer_idx, DeviceType dev,
+                                            int state_rows, int hidden_dim, bool reset) {
+    auto& per_layer = conv_states_[seq_id];
+    if (per_layer.empty()) {
+        per_layer.resize(static_cast<size_t>(model_.config().num_layers));
+    }
+    auto& entry = per_layer[static_cast<size_t>(layer_idx)];
+    if (!entry.state || entry.state->shape()[0] != state_rows ||
+        entry.state->shape()[1] != hidden_dim || entry.state->device() != dev) {
+        entry.state = std::make_shared<Tensor>(
+            DataType::FP32, std::vector<int64_t>{state_rows, hidden_dim}, dev);
+        entry.valid = true;
+        reset = true;  // fresh buffer is already zeroed; keep the contract explicit
+    }
+    if (reset)
+        entry.state->zero_();
+    return entry.state;
 }
 
 TensorPtr Lfm2Engine::shortconv_cpu(const TensorPtr& normed, const LayerExecutionContext& lctx) {

@@ -205,6 +205,20 @@ public:
         return forward_layer(hidden, lctx);
     }
 
+    // Hybrid recurrent state shared with the graph builder (shortconv window for
+    // LFM2/LFM3). Returning the SAME tensor as the imperative path is what keeps
+    // prefill and decode consistent: an imperative prefill advances the window,
+    // the cached decode graph must continue from it. The builder may only bake
+    // the returned pointer because the tensor is owned by the engine and kept
+    // stable for a given (seq_id, layer, shape, device). `reset` (new sequence /
+    // re-prefill) zeroes the window before use. nullptr = architecture has no
+    // such state (builder falls back to its own buffer).
+    virtual TensorPtr graph_recurrent_state(int /*seq_id*/, int /*layer_idx*/,
+                                            DeviceType /*dev*/, int /*state_rows*/,
+                                            int /*hidden_dim*/, bool /*reset*/) {
+        return nullptr;
+    }
+
 protected:
     // 单层前向。所有运行时状态由 LayerExecutionContext 携带, 不再使用位置参数。
     virtual TensorPtr forward_layer(const TensorPtr& hidden, const LayerExecutionContext& lctx) = 0;

@@ -55,6 +55,14 @@ protected:
     // conv weight's trailing dim = [channels, kernel]).
     int conv_kernel(const ModelConfig& cfg, const LayerWeights& lw) const;
 
+    // Shared accessor for the decode graph builder: hands out the SAME per-seq
+    // conv window the imperative path uses (conv_state below), so an imperative
+    // prefill and a cached graph decode operate on one buffer. Zeroes on `reset`
+    // and on (re)allocation; never advances next_pos (the graph advances the
+    // window in-kernel, only the value matters).
+    TensorPtr graph_recurrent_state(int seq_id, int layer_idx, DeviceType dev, int state_rows,
+                                    int hidden_dim, bool reset) override;
+
     // ---- per-sequence shortconv recurrent state ----
     // conv_states_[seq][layer]: [kernel-1, hidden_dim] FP32 tensor on the
     // layer's device, lazily zero-initialized on first touch.
