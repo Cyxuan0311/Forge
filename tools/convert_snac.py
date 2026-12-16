@@ -43,8 +43,9 @@ def load_model(snac_dir):
 
     cfg_path = os.path.join(snac_dir, "config.json")
     model = SNAC.from_config(cfg_path)
-    state = torch.load(os.path.join(snac_dir, "pytorch_model.bin"), map_location="cpu",
-                       weights_only=False)
+    state = torch.load(
+        os.path.join(snac_dir, "pytorch_model.bin"), map_location="cpu", weights_only=False
+    )
     model.load_state_dict(state)
     model.eval()
     # weight_norm here is a parametrization: reading `module.weight` recomputes
@@ -146,12 +147,13 @@ def reference_decode(model, out_dir, n_frames):
         w.setsampwidth(2)
         w.setframerate(24000)
         w.writeframes(pcm.tobytes())
-    print(f"reference: {len(pcm)} samples ({len(pcm)/24000.0:.3f}s) -> {wav}, codes -> {txt}")
+    print(f"reference: {len(pcm)} samples ({len(pcm) / 24000.0:.3f}s) -> {wav}, codes -> {txt}")
     return codes
 
 
 def wave_open(path):
     import wave
+
     return wave.open(path, "wb")
 
 
@@ -159,16 +161,22 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("snac_dir")
     ap.add_argument("out")
-    ap.add_argument("--ref-codes", type=int, default=0,
-                    help="also emit a reference wav for N frames of random codes")
+    ap.add_argument(
+        "--ref-codes",
+        type=int,
+        default=0,
+        help="also emit a reference wav for N frames of random codes",
+    )
     args = ap.parse_args()
 
     model = load_model(args.snac_dir)
     tensors = collect_tensors(model)
     total = sum(int(np.prod(a.shape)) for _, a in tensors)
     write_blob(args.out, tensors)
-    print(f"wrote {len(tensors)} tensors, {total} floats "
-          f"({total * 4 / (1 << 20):.1f} MiB) -> {args.out}")
+    print(
+        f"wrote {len(tensors)} tensors, {total} floats "
+        f"({total * 4 / (1 << 20):.1f} MiB) -> {args.out}"
+    )
     if args.ref_codes:
         reference_decode(model, os.path.dirname(os.path.abspath(args.out)), args.ref_codes)
 

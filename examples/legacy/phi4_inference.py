@@ -26,7 +26,7 @@ import sys
 import time
 
 # Allow running from within examples/legacy/ — add examples/ to path
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import argparse
 
@@ -126,9 +126,11 @@ def run_once(model, tokenizer, args, prompt_text):
 def main():
     parser = argparse.ArgumentParser(description="Phi-4 inference with Forge")
     add_common_args(parser, gpu_layers_default=-1, temperature_default=0.7)
-    parser.add_argument("--prompt", default=None,
-                        help="Single-shot prompt. Use '-' to read from stdin. "
-                             "Omit for interactive chat.")
+    parser.add_argument(
+        "--prompt",
+        default=None,
+        help="Single-shot prompt. Use '-' to read from stdin. Omit for interactive chat.",
+    )
     args = parser.parse_args()
 
     if args.profile:
@@ -152,7 +154,9 @@ def main():
         run_once(model, tokenizer, args, prompt_text)
     else:
         interactive_chat(
-            model, tokenizer, args,
+            model,
+            tokenizer,
+            args,
             apply_chat_template_fn=apply_chat_template,
             model_name="Phi-4",
             eos_token_id=PHI4_EOS_ID,

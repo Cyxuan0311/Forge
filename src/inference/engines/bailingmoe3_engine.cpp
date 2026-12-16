@@ -1233,12 +1233,11 @@ TensorPtr Bailingmoe3Engine::apply_moe_ffn(const TensorPtr& x, const LayerExecut
     // FORGE_NO_MOE_GROUPED 强制走 host 逐专家回退 (对照基线 / 排障用)。
     const bool grouped_ok =
         (moe_dt == DataType::IQ3_XXS || moe_dt == DataType::IQ1_M || moe_dt == DataType::IQ2_S);
-    const bool grouped = cuda_mode_ && gate3d && up3d && down3d &&
-                         gate3d->device() == DeviceType::CUDA &&
-                         up3d->device() == DeviceType::CUDA &&
-                         down3d->device() == DeviceType::CUDA && up3d->dtype() == moe_dt &&
-                         down3d->dtype() == moe_dt && grouped_ok && !getenv("FORGE_NO_MOE_GROUPED") &&
-                         !expert_slot_bank_enabled();
+    const bool grouped =
+        cuda_mode_ && gate3d && up3d && down3d && gate3d->device() == DeviceType::CUDA &&
+        up3d->device() == DeviceType::CUDA && down3d->device() == DeviceType::CUDA &&
+        up3d->dtype() == moe_dt && down3d->dtype() == moe_dt && grouped_ok &&
+        !getenv("FORGE_NO_MOE_GROUPED") && !expert_slot_bank_enabled();
 
     if (grouped) {
 #ifdef USE_CUDA
@@ -1439,11 +1438,11 @@ TensorPtr Bailingmoe3Engine::apply_moe_ffn(const TensorPtr& x, const LayerExecut
             // directly (zero dequant per token; llama.cpp mul_mat semantics).
             const DeviceTarget want = cuda_mode_ ? DeviceTarget::cuda() : DeviceTarget::cpu();
             auto gw = expert_weight_for_compute(
-                lctx.layer_idx, e, ExpertSlot::Gate, ops::expert_quant_view(lw.ffn_gate_exps(), e, n_expert),
-                want);
+                lctx.layer_idx, e, ExpertSlot::Gate,
+                ops::expert_quant_view(lw.ffn_gate_exps(), e, n_expert), want);
             auto uw = expert_weight_for_compute(
-                lctx.layer_idx, e, ExpertSlot::Up, ops::expert_quant_view(lw.ffn_up_exps(), e, n_expert),
-                want);
+                lctx.layer_idx, e, ExpertSlot::Up,
+                ops::expert_quant_view(lw.ffn_up_exps(), e, n_expert), want);
             auto dw = expert_weight_for_compute(
                 lctx.layer_idx, e, ExpertSlot::Down,
                 ops::expert_quant_view(lw.ffn_down_exps(), e, n_expert), want);

@@ -81,7 +81,7 @@ class TestHymt3Tokenizer:
 
     def test_vocab_and_specials(self):
         assert self.tok.vocab_size == 120818
-        assert self.tok.bos_token_id == 120000   # <｜hy_begin▁of▁sentence｜>
+        assert self.tok.bos_token_id == 120000  # <｜hy_begin▁of▁sentence｜>
         assert self.tok.eos_token_id == 120020
         assert self.tok.pad_token_id == 120002
 
@@ -115,7 +115,7 @@ class TestHymt3Loading:
         assert cfg.head_dim == 128
         assert cfg.tie_embeddings is True
         assert cfg.use_qk_norm is True
-        assert cfg.qk_norm_after_rope is True   # Hunyuan: QK-norm AFTER RoPE
+        assert cfg.qk_norm_after_rope is True  # Hunyuan: QK-norm AFTER RoPE
         assert cfg.use_neox_rope is False
         assert abs(cfg.rope_theta - 11158840.0) < 1.0
         assert cfg.arch_type == "hunyuan-dense"

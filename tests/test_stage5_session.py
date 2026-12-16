@@ -22,6 +22,7 @@ import forge_llm
 # Fixtures
 # ---------------------------------------------------------------------------
 
+
 @pytest.fixture
 def llm():
     """Create a minimal LLM for session tests (no actual model load needed)."""
@@ -50,18 +51,23 @@ def llm():
 
 class _MockCtx:
     """Mock InferenceContext for unit tests (no actual engine)."""
+
     @staticmethod
     def is_paged():
         return False
+
     @staticmethod
     def reset_kv():
         pass
+
     @staticmethod
     def seq_release(sid):
         pass
+
     @staticmethod
     def seq_share(src, dst, p0, p1):
         return False
+
     @staticmethod
     def seq_keep(sid):
         pass
@@ -70,6 +76,7 @@ class _MockCtx:
 # ---------------------------------------------------------------------------
 # 1. C++ seq bindings exist on InferenceContext
 # ---------------------------------------------------------------------------
+
 
 def test_inference_context_has_seq_methods():
     """Verify the new Phase 5 C++ bindings are available."""
@@ -81,6 +88,7 @@ def test_inference_context_has_seq_methods():
 # ---------------------------------------------------------------------------
 # 2. Session tracks prefix_token_count and seq_id
 # ---------------------------------------------------------------------------
+
 
 def test_session_has_prefix_token_count(llm):
     """Session exposes prefix_token_count property."""
@@ -111,10 +119,10 @@ def test_session_has_seq_id(llm):
 # 3. Session.fork() copies messages correctly
 # ---------------------------------------------------------------------------
 
+
 def test_fork_copies_messages(llm):
     """Forked session inherits parent's message history."""
-    msg = [{"role": "system", "content": "You are helpful."},
-           {"role": "user", "content": "Hello"}]
+    msg = [{"role": "system", "content": "You are helpful."}, {"role": "user", "content": "Hello"}]
 
     parent = forge_llm.Session.__new__(forge_llm.Session)
     parent._llm = llm
@@ -175,12 +183,12 @@ def test_fork_preserves_gen_defaults(llm):
 # 4. Session.reset() properly clears state
 # ---------------------------------------------------------------------------
 
+
 def test_reset_clears_messages_and_prefix(llm):
     """reset() clears messages and prefix_token_count."""
     s = forge_llm.Session.__new__(forge_llm.Session)
     s._llm = llm
-    s._messages = [{"role": "user", "content": "Hello"},
-                   {"role": "assistant", "content": "Hi!"}]
+    s._messages = [{"role": "user", "content": "Hello"}, {"role": "assistant", "content": "Hi!"}]
     s._gen_defaults = {}
     s._prefix_token_count = 100
     s._seq_id = 1
@@ -196,9 +204,13 @@ def test_reset_paged_releases_seq(llm):
 
     class _MockPagedCtx:
         @staticmethod
-        def is_paged(): return True
+        def is_paged():
+            return True
+
         @staticmethod
-        def reset_kv(): pass
+        def reset_kv():
+            pass
+
         def seq_release(self, sid):
             seq_released.append(sid)
 
@@ -218,6 +230,7 @@ def test_reset_paged_releases_seq(llm):
 # 5. memory_stats includes prefix_cache fields
 # ---------------------------------------------------------------------------
 
+
 def test_memory_stats_has_prefix_cache_fields():
     """memory_stats() dict always contains prefix_cache_hits / prefix_cache_tokens."""
     # Even without a loaded model, the returned dict should have the keys.
@@ -234,6 +247,7 @@ def test_scheduler_memory_stats_has_prefix_cache_fields():
 # ---------------------------------------------------------------------------
 # 6. _next_seq_id increments across sessions
 # ---------------------------------------------------------------------------
+
 
 def test_seq_id_auto_increments(llm):
     """Each Session gets a unique, auto-incremented seq_id."""

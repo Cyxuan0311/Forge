@@ -179,8 +179,8 @@ TensorPtr Lfm2Engine::graph_recurrent_state(int seq_id, int layer_idx, DeviceTyp
     auto& entry = per_layer[static_cast<size_t>(layer_idx)];
     if (!entry.state || entry.state->shape()[0] != state_rows ||
         entry.state->shape()[1] != hidden_dim || entry.state->device() != dev) {
-        entry.state = std::make_shared<Tensor>(
-            DataType::FP32, std::vector<int64_t>{state_rows, hidden_dim}, dev);
+        entry.state = std::make_shared<Tensor>(DataType::FP32,
+                                               std::vector<int64_t>{state_rows, hidden_dim}, dev);
         entry.valid = true;
         reset = true;  // fresh buffer is already zeroed; keep the contract explicit
     }

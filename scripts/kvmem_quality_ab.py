@@ -48,6 +48,7 @@ NOT assumed -- report the numbers as they come out.
 
 Usage: python3 scripts/kvmem_quality_ab.py [--reps 2] [--cases 6]
 """
+
 import argparse
 import os
 import re
@@ -60,16 +61,37 @@ MODEL = "/mnt/g/AI/e2e-fp16/qwen2-0_5b-instruct-fp16.gguf"
 
 # Distinct, unlikely-to-be-guessed codewords.
 CODEWORDS = [
-    "ZEPHYR7731", "OBSIDIAN42", "QUARTZ905", "MANGROVE68",
-    "VANTA5510", "CINDER840", "LUMEN3391", "BASALT207",
+    "ZEPHYR7731",
+    "OBSIDIAN42",
+    "QUARTZ905",
+    "MANGROVE68",
+    "VANTA5510",
+    "CINDER840",
+    "LUMEN3391",
+    "BASALT207",
 ]
 FILLER = "Alpha beta gamma delta epsilon zeta eta theta iota kappa lambda. "
 ALT_FILLER = "The weather station logged calm readings again this morning. "
 
 BASE_ARGS = [
-    CLI, "-m", MODEL, "-i", "--temp", "0", "-c", "512", "-ngl", "99",
-    "--kvmem", "--kvmem-sink", "8", "--kvmem-gen-reserve", "40",
-    "-n", "12", "-v",
+    CLI,
+    "-m",
+    MODEL,
+    "-i",
+    "--temp",
+    "0",
+    "-c",
+    "512",
+    "-ngl",
+    "99",
+    "--kvmem",
+    "--kvmem-sink",
+    "8",
+    "--kvmem-gen-reserve",
+    "40",
+    "-n",
+    "12",
+    "-v",
 ]
 
 
@@ -80,10 +102,7 @@ def build_case(i):
     # Keep turn 1 SHORT: the paged pool is capped to --kvmem-budget, and a long
     # first turn occupies most pages so a later restore fails with "page pool
     # exhausted". A short turn 1 leaves room for archive + recall + tail.
-    turn1 = (
-        f"Project Aurora verification. The secret codeword is {word}. "
-        + "Reply with OK."
-    )
+    turn1 = f"Project Aurora verification. The secret codeword is {word}. " + "Reply with OK."
     # Long haystack pushes turn 1's page out of the bounded window.
     turn2 = (
         filler * 22
@@ -116,12 +135,26 @@ def run_arm(arm, case_idx, budget, recall_pages):
     stdin = f"{t1}\n{t2}\n/quit\n"
     try:
         proc = subprocess.run(
-            args, input=stdin, capture_output=True, text=True,
-            env=env, timeout=200, cwd=ROOT,
+            args,
+            input=stdin,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=200,
+            cwd=ROOT,
         )
     except subprocess.TimeoutExpired:
-        return dict(arm=arm, case=case_idx, word=word, correct=False,
-                    crashed=False, timedout=True, recalled=0, mode="?", ranges=[])
+        return dict(
+            arm=arm,
+            case=case_idx,
+            word=word,
+            correct=False,
+            crashed=False,
+            timedout=True,
+            recalled=0,
+            mode="?",
+            ranges=[],
+        )
 
     out, err = proc.stdout, proc.stderr
     # The LAST assistant reply is the answer to turn 2. Interactive mode prints
@@ -132,9 +165,23 @@ def run_arm(arm, case_idx, budget, recall_pages):
         s = line.strip()
         if not s or s.startswith("[") or s.startswith(">") or "prompt," in s:
             continue
-        if any(k in s for k in ("Tokenizer", "Model loaded", "KV Cache", "KVMem",
-                                "logical ctx", "CUDA warmup", "Startup", "Goodbye",
-                                "Commands:", "Model:", "Device:", "GPU layers:")):
+        if any(
+            k in s
+            for k in (
+                "Tokenizer",
+                "Model loaded",
+                "KV Cache",
+                "KVMem",
+                "logical ctx",
+                "CUDA warmup",
+                "Startup",
+                "Goodbye",
+                "Commands:",
+                "Model:",
+                "Device:",
+                "GPU layers:",
+            )
+        ):
             continue
         if set(s) <= set(" |_\\/(),."):
             continue
@@ -149,16 +196,27 @@ def run_arm(arm, case_idx, budget, recall_pages):
     recalled = 0
     ranges = []
     mode = "off" if arm == "off" else "?"
-    for m in re.finditer(r"recalled (\d+) archived page\(s\).*?logical_ranges:(.*?), mode=(semantic|lexical)",
-                         err):
+    for m in re.finditer(
+        r"recalled (\d+) archived page\(s\).*?logical_ranges:(.*?), mode=(semantic|lexical)", err
+    ):
         recalled = max(recalled, int(m.group(1)))
         mode = m.group(3)
         ranges += [tuple(map(int, x)) for x in re.findall(r"\[(\d+),(\d+)\)", m.group(2))]
     crashed = proc.returncode != 0
 
-    return dict(arm=arm, case=case_idx, word=word, correct=correct,
-                crashed=crashed, timedout=False, recalled=recalled,
-                mode=mode, ranges=ranges, answer=answer[:60], rc=proc.returncode)
+    return dict(
+        arm=arm,
+        case=case_idx,
+        word=word,
+        correct=correct,
+        crashed=crashed,
+        timedout=False,
+        recalled=recalled,
+        mode=mode,
+        ranges=ranges,
+        answer=answer[:60],
+        rc=proc.returncode,
+    )
 
 
 def main():
@@ -180,8 +238,10 @@ def main():
 
     arms = ["ceiling", "off", "lexical", "semantic"]
     results = {a: [] for a in arms}
-    print(f"KVMem quality A/B: cases={args.cases} reps={args.reps} "
-          f"budget={args.budget} recall_pages={args.recall_pages}")
+    print(
+        f"KVMem quality A/B: cases={args.cases} reps={args.reps} "
+        f"budget={args.budget} recall_pages={args.recall_pages}"
+    )
     print("  model = qwen2-0.5B fp16, greedy (temp=0), CUDA paged F16 KV")
 
     for rep in range(args.reps):
@@ -191,9 +251,11 @@ def main():
                 r = run_arm(arm, ci, budget, args.recall_pages)
                 results[arm].append(r)
                 flag = "HIT " if r["correct"] else "miss"
-                print(f"  rep={rep} case={ci} arm={arm:8s} {flag} "
-                      f"recalled={r['recalled']} mode={r['mode']:8s} "
-                      f"rc={r.get('rc', -1)} ans={r['answer']!r}")
+                print(
+                    f"  rep={rep} case={ci} arm={arm:8s} {flag} "
+                    f"recalled={r['recalled']} mode={r['mode']:8s} "
+                    f"rc={r.get('rc', -1)} ans={r['answer']!r}"
+                )
                 sys.stdout.flush()
 
     print("\n==== AGGREGATE (answer contains codeword) ====")
@@ -202,8 +264,10 @@ def main():
         hits = sum(1 for r in results[arm] if r["correct"])
         crashes = sum(1 for r in results[arm] if r["crashed"] or r["timedout"])
         recalled_turns = sum(1 for r in results[arm] if r["recalled"] > 0)
-        print(f"  {arm:8s}: {hits}/{total} = {100.0*hits/total:5.1f}%  "
-              f"recalled_turns={recalled_turns}/{total}  errors={crashes}")
+        print(
+            f"  {arm:8s}: {hits}/{total} = {100.0 * hits / total:5.1f}%  "
+            f"recalled_turns={recalled_turns}/{total}  errors={crashes}"
+        )
 
     lex = sum(1 for r in results["lexical"] if r["correct"])
     sem = sum(1 for r in results["semantic"] if r["correct"])
@@ -215,18 +279,24 @@ def main():
     print(f"  lexical                        : {lex}/{total}")
     print(f"  semantic                       : {sem}/{total}")
     if ceil_ == 0:
-        print("  VERDICT: INVALID -- model cannot solve even with needle resident; "
-              "use a larger model or an easier task.")
+        print(
+            "  VERDICT: INVALID -- model cannot solve even with needle resident; "
+            "use a larger model or an easier task."
+        )
     elif off > total // 4:
-        print("  VERDICT: INVALID -- 'off' answers too often; needle not actually "
-              "clipped, so A/B does not measure recall.")
+        print(
+            "  VERDICT: INVALID -- 'off' answers too often; needle not actually "
+            "clipped, so A/B does not measure recall."
+        )
     elif sem > lex:
-        print(f"  VERDICT: semantic OUTPERFORMS lexical by {sem-lex}/{total}.")
+        print(f"  VERDICT: semantic OUTPERFORMS lexical by {sem - lex}/{total}.")
     elif sem == lex:
         print("  VERDICT: TIE -- no measured quality benefit from semantic recall.")
     else:
-        print(f"  VERDICT: lexical OUTPERFORMS semantic by {lex-sem}/{total}; "
-              "semantic should NOT be made default on this evidence.")
+        print(
+            f"  VERDICT: lexical OUTPERFORMS semantic by {lex - sem}/{total}; "
+            "semantic should NOT be made default on this evidence."
+        )
     return 0
 
 

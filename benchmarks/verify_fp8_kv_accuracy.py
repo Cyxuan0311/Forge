@@ -65,8 +65,7 @@ def run_fp32(model_path, prompt, gen_len, use_tokenizer, out_path, device="cuda"
     print(f"[fp32] loading model on {device}: {model_path}")
     model = forge.Model()
     model.load_auto(model_path, device=device)
-    ctx = model.create_context(kv_cache_dtype="fp32",
-                               gpu_layers=-1 if device == "cuda" else 0)
+    ctx = model.create_context(kv_cache_dtype="fp32", gpu_layers=-1 if device == "cuda" else 0)
 
     stats = ctx.memory_stats()
     print(f"[fp32] kv_cache_dtype = {stats.get('kv_cache_dtype')}")
@@ -82,22 +81,25 @@ def run_fp32(model_path, prompt, gen_len, use_tokenizer, out_path, device="cuda"
 
     start = prompt_len
     for i in range(gen_len - 1):
-        lg = _squeeze_logits(ctx.forward(np.array([tokens[-1]], dtype=np.int32),
-                                        start_pos=start))
+        lg = _squeeze_logits(ctx.forward(np.array([tokens[-1]], dtype=np.int32), start_pos=start))
         logits_seq.append(lg)
         nxt = int(np.argmax(lg))
         tokens.append(nxt)
         start += 1
 
     # save the FINAL predicted logits for the last generated token too
-    lg_last = _squeeze_logits(ctx.forward(np.array([tokens[-1]], dtype=np.int32),
-                                          start_pos=start))
+    lg_last = _squeeze_logits(ctx.forward(np.array([tokens[-1]], dtype=np.int32), start_pos=start))
     logits_seq.append(lg_last)
 
     logits_seq = np.stack(logits_seq, axis=0).astype(np.float32)  # (gen_len, vocab)
     tokens = np.asarray(tokens, dtype=np.int32)
-    np.savez(out_path, logits=logits_seq, tokens=tokens, prompt_len=np.int32(prompt_len),
-             prompt_ids=np.asarray(prompt_ids, dtype=np.int32))
+    np.savez(
+        out_path,
+        logits=logits_seq,
+        tokens=tokens,
+        prompt_len=np.int32(prompt_len),
+        prompt_ids=np.asarray(prompt_ids, dtype=np.int32),
+    )
     print(f"[fp32] saved baseline -> {out_path}")
     print(f"[fp32] first 16 tokens: {tokens[:16].tolist()}")
 
@@ -113,8 +115,7 @@ def run_fp8(model_path, mode, gen_len, use_tokenizer, out_path, device="cuda"):
     print(f"[{mode}] loading model on {device}: {model_path}")
     model = forge.Model()
     model.load_auto(model_path, device=device)
-    ctx = model.create_context(kv_cache_dtype=kv_dtype,
-                               gpu_layers=-1 if device == "cuda" else 0)
+    ctx = model.create_context(kv_cache_dtype=kv_dtype, gpu_layers=-1 if device == "cuda" else 0)
 
     # Reuse the EXACT prompt ids from the baseline (no re-encode -> no drift).
     if "prompt_ids" in base.files:
@@ -128,8 +129,10 @@ def run_fp8(model_path, mode, gen_len, use_tokenizer, out_path, device="cuda"):
 
     # Now the KV cache is materialized: verify the dtype was actually applied.
     stats = ctx.memory_stats()
-    print(f"[{mode}] kv_cache_dtype = {stats.get('kv_cache_dtype')} "
-          f"(type_k={stats.get('kv_cache_type_k')}, type_v={stats.get('kv_cache_type_v')})")
+    print(
+        f"[{mode}] kv_cache_dtype = {stats.get('kv_cache_dtype')} "
+        f"(type_k={stats.get('kv_cache_type_k')}, type_v={stats.get('kv_cache_type_v')})"
+    )
     if stats.get("kv_cache_dtype") != kv_dtype:
         raise RuntimeError(
             f"FP8 KV cache was NOT applied! requested={kv_dtype} "
@@ -139,8 +142,9 @@ def run_fp8(model_path, mode, gen_len, use_tokenizer, out_path, device="cuda"):
     fp8_logits = []
     start = prompt_len
     for i in range(gen_len):
-        lg = _squeeze_logits(ctx.forward(np.array([base_tokens[i]], dtype=np.int32),
-                                         start_pos=start))
+        lg = _squeeze_logits(
+            ctx.forward(np.array([base_tokens[i]], dtype=np.int32), start_pos=start)
+        )
         fp8_logits.append(lg)
         start += 1
     fp8_logits = np.stack(fp8_logits, axis=0).astype(np.float32)
@@ -171,7 +175,7 @@ def run_fp8(model_path, mode, gen_len, use_tokenizer, out_path, device="cuda"):
     print(f"  mean cosine similarity : {mean_cos:.6f}")
     print(f"  min  cosine similarity : {min_cos:.6f}")
     print(f"  max |logits diff|      : {max_abs:.4f}")
-    print(f"  top-1 argmax match     : {top1*100:.1f}%")
+    print(f"  top-1 argmax match     : {top1 * 100:.1f}%")
     print(f"  acceptance bar         : >= {thr}")
     ok = min_cos >= thr
     print(f"  RESULT                 : {'PASS' if ok else 'FAIL'}")
@@ -184,8 +188,11 @@ def main():
     ap.add_argument("--model", default=DEFAULT_MODEL)
     ap.add_argument("--out", default="/tmp/fp8_kv_baseline.npz")
     ap.add_argument("--gen-len", type=int, default=32)
-    ap.add_argument("--no-tokenizer", action="store_true",
-                    help="Use a synthetic prompt instead of real tokenizer ids")
+    ap.add_argument(
+        "--no-tokenizer",
+        action="store_true",
+        help="Use a synthetic prompt instead of real tokenizer ids",
+    )
     ap.add_argument("--device", default="cuda", choices=["cuda", "cpu"])
     args = ap.parse_args()
 

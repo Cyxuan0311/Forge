@@ -72,8 +72,10 @@ def _run(model, watermark, prompt=None, max_new_tokens=24, n_requests=2):
     sched.kv_swap_watermark = watermark
     prompt = PROMPT if prompt is None else prompt
 
-    ids = [sched.submit(prompt, max_new_tokens=max_new_tokens, eos_token_id=-1)
-           for _ in range(n_requests)]
+    ids = [
+        sched.submit(prompt, max_new_tokens=max_new_tokens, eos_token_id=-1)
+        for _ in range(n_requests)
+    ]
 
     for _ in range(400):
         if not sched.has_pending():
@@ -105,8 +107,7 @@ def test_swap_output_is_identical_to_no_swap(model):
     assert sched.swap_events > 0, "precondition: pressure run must have swapped"
     for i, (c, s) in enumerate(zip(control, swapped)):
         assert c == s, (
-            f"request {i}: swapped run produced different tokens "
-            f"(control={c}, swapped={s})"
+            f"request {i}: swapped run produced different tokens (control={c}, swapped={s})"
         )
 
 

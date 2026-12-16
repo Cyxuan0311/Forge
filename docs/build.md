@@ -87,6 +87,7 @@ After building, the `.so` file can be imported directly:
 
 ```python
 import sys
+
 sys.path.insert(0, "build")
 import forge
 ```
@@ -101,6 +102,7 @@ pip install .
 
 ```python
 import forge
+
 print(forge.__version__)  # 0.5.0
 ```
 

@@ -291,8 +291,8 @@ ModelConfig parse_mistral3_config(ModelLoader& loader, const std::string& arch) 
         cfg.rope_type = RopeType::Proportional;  // half-split + per-dim factors
         LOG_INFO("mistral3: YaRN enabled (factor " + std::to_string(f) + ", freq_scale " +
                  std::to_string(cfg.rope_yarn_freq_scale) + ", orig_ctx " +
-                 std::to_string(cfg.rope_yarn_orig_ctx) + ", mscale " +
-                 std::to_string(mscale) + ")");
+                 std::to_string(cfg.rope_yarn_orig_ctx) + ", mscale " + std::to_string(mscale) +
+                 ")");
     }
     return cfg;
 }
@@ -1076,7 +1076,8 @@ ModelConfig parse_bienenelfe1_config(ModelLoader& loader, const std::string& arc
 
     // SWA: per-layer bool pattern + standard sliding window.
     cfg.n_swa = static_cast<int>(loader.get_metadata_int(arch + ".attention.sliding_window", 0));
-    auto swa_pattern = loader.get_metadata_int_array(arch + ".attention.sliding_window_pattern", {});
+    auto swa_pattern =
+        loader.get_metadata_int_array(arch + ".attention.sliding_window_pattern", {});
     cfg.swa_layers.assign(cfg.num_layers, 0);
     for (size_t i = 0; i < swa_pattern.size() && i < (size_t)cfg.num_layers; ++i)
         cfg.swa_layers[i] = swa_pattern[i] != 0 ? 1 : 0;
@@ -1085,8 +1086,7 @@ ModelConfig parse_bienenelfe1_config(ModelLoader& loader, const std::string& arc
     // sliding-window layers.
     cfg.rope_pattern.assign(cfg.num_layers, 0);
     for (int i = 0; i < cfg.num_layers; ++i)
-        cfg.rope_pattern[i] =
-            (i < (int)cfg.swa_layers.size() && cfg.swa_layers[i] != 0) ? 1 : 0;
+        cfg.rope_pattern[i] = (i < (int)cfg.swa_layers.size() && cfg.swa_layers[i] != 0) ? 1 : 0;
 
     // Every layer owns its K/V; SWA and full layers share the geometry/theta.
     cfg.head_dim_swa = cfg.head_dim;
@@ -1100,10 +1100,10 @@ ModelConfig parse_bienenelfe1_config(ModelLoader& loader, const std::string& arc
 
     LOG_INFO("bienenelfe1: n_expert=" + std::to_string(cfg.n_expert) + " topk=" +
              std::to_string(cfg.n_expert_used) + " n_ff_exp=" + std::to_string(cfg.n_ff_exp) +
-             " shexp=" + std::to_string(cfg.expert_shared_feed_forward_length) +
-             " dense_lead=" + std::to_string(cfg.leading_dense_block_count) +
-             " n_swa=" + std::to_string(cfg.n_swa) + " rope_theta=" +
-             std::to_string(cfg.rope_theta) + " bias=" + (cfg.has_routing_bias ? "logits" : "none"));
+             " shexp=" + std::to_string(cfg.expert_shared_feed_forward_length) + " dense_lead=" +
+             std::to_string(cfg.leading_dense_block_count) + " n_swa=" + std::to_string(cfg.n_swa) +
+             " rope_theta=" + std::to_string(cfg.rope_theta) +
+             " bias=" + (cfg.has_routing_bias ? "logits" : "none"));
     return cfg;
 }
 

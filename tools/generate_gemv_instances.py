@@ -182,8 +182,7 @@ def validate(manifest: dict) -> list[str]:
     expected = list(range(len(dispatch)))
     if sorted(seen) != expected:
         errors.append(
-            f"dispatch indices are not a contiguous 0..{len(dispatch) - 1} range: "
-            f"{sorted(seen)}"
+            f"dispatch indices are not a contiguous 0..{len(dispatch) - 1} range: {sorted(seen)}"
         )
 
     for t in manifest.get("template_instances", []):

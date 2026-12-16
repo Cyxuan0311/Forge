@@ -7,10 +7,18 @@ import forge
 
 def _make_model(model_path):
     model = forge.Model()
-    model.load(model_path, arch_type="llama",
-               vocab_size=100, hidden_dim=32, intermediate_dim=64,
-               num_layers=1, num_heads=2, num_kv_heads=1, head_dim=16,
-               device="cpu")
+    model.load(
+        model_path,
+        arch_type="llama",
+        vocab_size=100,
+        hidden_dim=32,
+        intermediate_dim=64,
+        num_layers=1,
+        num_heads=2,
+        num_kv_heads=1,
+        head_dim=16,
+        device="cpu",
+    )
     return model
 
 
@@ -24,6 +32,7 @@ def _make_gen_cfg(max_tokens=2):
 # ====================================================================
 #  1. GenerationConfig.reset_kv_cache field
 # ====================================================================
+
 
 class TestResetKvCacheFlag:
     def test_field_exists_and_defaults_true(self):
@@ -39,6 +48,7 @@ class TestResetKvCacheFlag:
 # ====================================================================
 #  2. ctx.generate_kv / ctx.generate_stream_kv
 # ====================================================================
+
 
 class TestGenerateKvMethods:
     def test_generate_kv_returns_result(self, model_path):
@@ -60,8 +70,10 @@ class TestGenerateKvMethods:
         model = _make_model(model_path)
         ctx = model.create_context(kv_cache_dtype="fp32", gpu_layers=-1)
         tokens = []
+
         def cb(tid, step):
             tokens.append(tid)
+
         ctx.generate_stream_kv([1, 2, 3, 4, 5], _make_gen_cfg(3), cb)
         assert len(tokens) >= 1
 
@@ -83,6 +95,7 @@ class TestGenerateKvMethods:
 #  3. Context reuse saves context-creation time
 # ====================================================================
 
+
 class TestContextReusePerformance:
     def test_generate_kv_avoids_recreation_cost(self, model_path):
         """Second generate_kv() on same ctx should not crash (context kept alive)."""
@@ -99,12 +112,13 @@ class TestContextReusePerformance:
 
         first_dur = t1 - t0
         second_dur = t3 - t2
-        print(f"  First: {first_dur*1000:.2f}ms  Second: {second_dur*1000:.2f}ms")
+        print(f"  First: {first_dur * 1000:.2f}ms  Second: {second_dur * 1000:.2f}ms")
 
 
 # ====================================================================
 #  4. reset_kv clears session between turns
 # ====================================================================
+
 
 class TestResetKvSemantics:
     def test_reset_kv_between_turns(self, model_path):
@@ -123,6 +137,7 @@ class TestResetKvSemantics:
 # ====================================================================
 #  5. FORGE_DISABLE_CONTEXT_REUSE rollback
 # ====================================================================
+
 
 class TestDisableContextReuse:
     def test_env_var_disables_caching(self, model_path, monkeypatch):
@@ -154,6 +169,7 @@ class TestDisableContextReuse:
 #  6. Multi-turn conversation simulation
 # ====================================================================
 
+
 class TestMultiTurnConversation:
     def test_multi_turn_no_crash(self, model_path):
         """Simulate a 5-turn conversation using persistent context."""
@@ -170,7 +186,7 @@ class TestMultiTurnConversation:
 
         for i, tokens in enumerate(turns):
             result = ctx.generate_kv(tokens, _make_gen_cfg(2))
-            assert result.finished, f"Turn {i+1} did not finish"
+            assert result.finished, f"Turn {i + 1} did not finish"
 
     def test_multi_turn_memory_stable(self, model_path):
         """Memory stats should remain bounded across turns."""
@@ -187,5 +203,6 @@ class TestMultiTurnConversation:
             ctx.generate_kv([100 + i, 200 + i, 300 + i], _make_gen_cfg(2))
 
         stats1 = ctx.memory_stats()
-        assert stats1["kv_cache_nbytes"] == initial_bytes, \
+        assert stats1["kv_cache_nbytes"] == initial_bytes, (
             "KV cache bytes changed unexpectedly across turns"
+        )

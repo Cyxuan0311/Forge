@@ -2,7 +2,8 @@
 // Packed lookup grids for IQ1_S / IQ1_M / IQ3_XXS dequantization.
 #pragma once
 #include <cstdint>
-namespace forge { namespace ops {
+namespace forge {
+namespace ops {
 // iq1s_grid: 2048 x uint64, each packing 8 int8 grid values (indexed by qs | (qh bits << 8)).
 static const uint64_t iq1s_grid[2048] = {
     0xffffffffffffffff, 0xffffffffffffff01, 0xffffffffffff0000, 0xffffffffffff01ff,
@@ -554,4 +555,5 @@ static const uint32_t iq3xxs_grid[256] = {
     0x3e1c1c1c, 0x3e1c3404, 0x3e24140c, 0x3e24240c, 0x3e2c0404, 0x3e2c0414, 0x3e2c1424, 0x3e341c04,
 };
 static constexpr float IQ1S_DELTA = 0.125f;
-}} // namespace forge::ops
+}  // namespace ops
+}  // namespace forge

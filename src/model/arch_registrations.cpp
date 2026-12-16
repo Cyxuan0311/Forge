@@ -548,12 +548,13 @@ static EngineAutoRegister _eng_bienenelfe1(
     });
 static ConfigParserAutoRegister _cfg_bienenelfe1("bienenelfe1", parse_bienenelfe1_config);
 static WeightInitAutoRegister _winit_bienenelfe1("bienenelfe1", init_bienenelfe1_layer_weights);
-static ArchCapabilityAutoRegister _cap_bienenelfe1(
-    "bienenelfe1", ArchCapability{.use_gqa = true,
-                                  .ffn_activation = ActivationType::SiLU_GELU,
-                                  .use_qk_norm = true,
-                                  .has_post_attention_norm = true,
-                                  .has_post_ffn_norm = true});
+static ArchCapabilityAutoRegister _cap_bienenelfe1("bienenelfe1",
+                                                   ArchCapability{
+                                                       .use_gqa = true,
+                                                       .ffn_activation = ActivationType::SiLU_GELU,
+                                                       .use_qk_norm = true,
+                                                       .has_post_attention_norm = true,
+                                                       .has_post_ffn_norm = true});
 
 // MiniCPM5-MoE: plain GQA + attention output gate + sigmoid MoE with routing
 // bias/shared expert. Reuses FlintEngine's MoE path with bias/gate support.

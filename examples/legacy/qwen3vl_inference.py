@@ -19,7 +19,7 @@ import os
 import sys
 
 # Allow running from within examples/legacy/ — add examples/ to path
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import time
 import gc
@@ -48,6 +48,7 @@ def _sanitize_utf8(text: str) -> str:
 def _extract_frames(video_path, num_frames=8):
     """Extract frames from video using decord."""
     import decord
+
     vr = decord.VideoReader(video_path)
     total = len(vr)
     indices = [int(total * i / num_frames) for i in range(num_frames)]
@@ -125,12 +126,22 @@ def find_think_tokens(tokenizer):
     return think_start_id, think_end_id
 
 
-def generate_response(ctx, tokenizer, prompt_ids, image_embeddings_list=None,
-                      max_new_tokens=256, temperature=0.7, top_k=40, top_p=0.9,
-                      repeat_penalty=1.1):
+def generate_response(
+    ctx,
+    tokenizer,
+    prompt_ids,
+    image_embeddings_list=None,
+    max_new_tokens=256,
+    temperature=0.7,
+    top_k=40,
+    top_p=0.9,
+    repeat_penalty=1.1,
+):
     """Generate a response for a single turn with thinking mode support."""
     if image_embeddings_list:
-        combined_emb = build_multimodal_embeddings(ctx, tokenizer, prompt_ids, image_embeddings_list)
+        combined_emb = build_multimodal_embeddings(
+            ctx, tokenizer, prompt_ids, image_embeddings_list
+        )
         logits = ctx.forward_with_embeddings(combined_emb, 0)
     else:
         prompt_array = np.array(prompt_ids, dtype=np.int32)
@@ -198,9 +209,10 @@ def generate_response(ctx, tokenizer, prompt_ids, image_embeddings_list=None,
                 # Multi-byte char split across token boundary — keep accumulating.
                 # If buffer grows too large, fall back to full-sequence decode.
                 if len(token_buffer) > 16:
-                    full_text = tokenizer.decode(generated_ids, skip_special=True,
-                                                 strip_leading_space=False)
-                    text = full_text[len(generated_text):]
+                    full_text = tokenizer.decode(
+                        generated_ids, skip_special=True, strip_leading_space=False
+                    )
+                    text = full_text[len(generated_text) :]
                     if in_thinking:
                         thinking_text += text
                     else:
@@ -223,9 +235,10 @@ def generate_response(ctx, tokenizer, prompt_ids, image_embeddings_list=None,
             text = tokenizer.decode(token_buffer, skip_special=True, strip_leading_space=False)
         except (UnicodeDecodeError, UnicodeError):
             # Decode all generated IDs to get the tail portion
-            full_text = tokenizer.decode(generated_ids, skip_special=True,
-                                         strip_leading_space=False)
-            text = full_text[len(generated_text):]
+            full_text = tokenizer.decode(
+                generated_ids, skip_special=True, strip_leading_space=False
+            )
+            text = full_text[len(generated_text) :]
         if in_thinking:
             thinking_text += text
             if thinking_text:
@@ -303,6 +316,7 @@ def interactive_chat_vl(mm_model, tokenizer, args):
                 continue
             try:
                 from PIL import Image
+
                 print(f"  Encoding image: {img_path}...")
                 t0 = time.time()
                 img = Image.open(img_path).convert("RGB")
@@ -314,7 +328,9 @@ def interactive_chat_vl(mm_model, tokenizer, args):
                     {"type": "image", "num_tokens": num_tokens},
                     {"type": "text", "text": ""},
                 ]
-                print(f"  Image loaded: {img.size}, {num_tokens} tokens, took {time.time() - t0:.2f}s\n")
+                print(
+                    f"  Image loaded: {img.size}, {num_tokens} tokens, took {time.time() - t0:.2f}s\n"
+                )
             except Exception as e:
                 print(f"  ERROR encoding image: {e}\n")
                 image_embeddings_list = []
@@ -335,7 +351,7 @@ def interactive_chat_vl(mm_model, tokenizer, args):
                     t1 = time.time()
                     emb = mm_model.encode_image(frame)
                     frame_embs.append(emb)
-                    print(f"    frame {i+1}/{len(frames)} encoded ({time.time()-t1:.2f}s)")
+                    print(f"    frame {i + 1}/{len(frames)} encoded ({time.time() - t1:.2f}s)")
                 all_embs = np.concatenate(frame_embs, axis=0)
                 total_tokens = all_embs.shape[0]
                 # Each frame's tokens need separate image segments
@@ -351,7 +367,9 @@ def interactive_chat_vl(mm_model, tokenizer, args):
                     for emb in frame_embs:
                         pending_image_content.append({"type": "image", "num_tokens": emb.shape[0]})
                     pending_image_content.append({"type": "text", "text": ""})
-                print(f"  Video loaded: {len(frames)} frames, {total_tokens} tokens, took {time.time()-t0:.2f}s\n")
+                print(
+                    f"  Video loaded: {len(frames)} frames, {total_tokens} tokens, took {time.time() - t0:.2f}s\n"
+                )
             except ImportError:
                 print("  ERROR: decord not installed. Run: pip install decord\n")
                 image_embeddings_list = []
@@ -386,7 +404,9 @@ def interactive_chat_vl(mm_model, tokenizer, args):
 
         try:
             response_text, num_generated, elapsed = generate_response(
-                ctx, tokenizer, input_ids,
+                ctx,
+                tokenizer,
+                input_ids,
                 image_embeddings_list if multimodal else None,
                 max_new_tokens=args.max_new_tokens,
                 temperature=args.temperature,
@@ -418,8 +438,12 @@ def interactive_chat_vl(mm_model, tokenizer, args):
 def main():
     parser = argparse.ArgumentParser(description="Qwen3-VL-4B-Instruct inference with Forge")
     add_common_args(parser, gpu_layers_default=36, temperature_default=0.7)
-    parser.add_argument("--multimodal", action="store_true", help="Enable multimodal (image/video) support")
-    parser.add_argument("--video-frames", type=int, default=8, help="Number of frames to sample for video input")
+    parser.add_argument(
+        "--multimodal", action="store_true", help="Enable multimodal (image/video) support"
+    )
+    parser.add_argument(
+        "--video-frames", type=int, default=8, help="Number of frames to sample for video input"
+    )
     parser.add_argument("--debug", action="store_true", help="Enable DEBUG logging")
     parser.add_argument("--trace", action="store_true", help="Enable TRACE logging")
     args = parser.parse_args()
@@ -500,7 +524,9 @@ def main():
     try:
         ctx = mm_model.create_context(args.kv_cache_dtype, args.gpu_layers)
         stats = ctx.memory_stats()
-        print(f"KV Cache: dtype={stats.get('kv_cache_dtype', 'unknown')}, size: {stats.get('kv_cache_nbytes', 0) / 1024 / 1024:.1f} MB")
+        print(
+            f"KV Cache: dtype={stats.get('kv_cache_dtype', 'unknown')}, size: {stats.get('kv_cache_nbytes', 0) / 1024 / 1024:.1f} MB"
+        )
         if args.device == "cuda":
             print("Warming up CUDA kernels...")
             if chat_utils_mod.profiling_enabled:

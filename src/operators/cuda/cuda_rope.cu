@@ -98,8 +98,8 @@ void launch_rope_gqa(const float* q, const float* k, float* q_out, float* k_out,
 
 // Interleaved variant (llama.cpp GGML_ROPE_TYPE_NORMAL, e.g. nanbeige):
 // rotate consecutive pairs (x[2j], x[2j+1]) with freq theta^(-2j/head_dim).
-__global__ void rope_q_interleaved_kernel(const float* x, float* x_out, int seq_len,
-                                          int num_heads, int head_dim, int64_t pos, float theta,
+__global__ void rope_q_interleaved_kernel(const float* x, float* x_out, int seq_len, int num_heads,
+                                          int head_dim, int64_t pos, float theta,
                                           const int64_t* dev_pos = nullptr) {
     if (dev_pos)
         pos = *dev_pos;
@@ -136,14 +136,14 @@ void launch_rope_gqa_interleaved(const float* q, const float* k, float* q_out, f
     if (q_total > 0) {
         int q_blocks = (q_total + threads - 1) / threads;
         rope_q_interleaved_kernel<<<q_blocks, threads, 0, stream>>>(q, q_out, seq_len, num_q_heads,
-                                                                   head_dim, pos, theta, dev_pos);
+                                                                    head_dim, pos, theta, dev_pos);
     }
 
     int k_total = seq_len * num_kv_heads * head_dim;
     if (k_total > 0) {
         int k_blocks = (k_total + threads - 1) / threads;
         rope_q_interleaved_kernel<<<k_blocks, threads, 0, stream>>>(k, k_out, seq_len, num_kv_heads,
-                                                                   head_dim, pos, theta, dev_pos);
+                                                                    head_dim, pos, theta, dev_pos);
     }
 }
 

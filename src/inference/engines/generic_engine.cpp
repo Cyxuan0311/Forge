@@ -73,8 +73,7 @@ bool GenericEngine::init_weights() {
             // rope_freqs tensor). build_yarn_freq_table returns the multiplier
             // s (theta = pos * inv_freq * s); the Proportional kernel divides by
             // the factor, so store the reciprocal.
-            const int dim =
-                cfg.rope_dimension_count > 0 ? cfg.rope_dimension_count : cfg.head_dim;
+            const int dim = cfg.rope_dimension_count > 0 ? cfg.rope_dimension_count : cfg.head_dim;
             std::vector<float> s;
             float mscale = 1.0f;
             if (build_yarn_freq_table(cfg, dim, s, mscale)) {
@@ -82,8 +81,7 @@ bool GenericEngine::init_weights() {
                 for (float& v : pairs)
                     v = (v != 0.0f) ? 1.0f / v : 1.0f;
                 rope_freqs = std::make_shared<Tensor>(
-                    DataType::FP32,
-                    std::vector<int64_t>{static_cast<int64_t>(pairs.size())},
+                    DataType::FP32, std::vector<int64_t>{static_cast<int64_t>(pairs.size())},
                     DeviceType::CPU);
                 std::memcpy(rope_freqs->data(), pairs.data(), pairs.size() * sizeof(float));
                 synth_rope_freqs_ = rope_freqs;  // shared with the batch rope path

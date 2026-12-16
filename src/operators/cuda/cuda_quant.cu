@@ -3800,13 +3800,11 @@ __global__ void mmq_ptq1_0_reuse_kernel(const block_q8_1_gemv* __restrict__ x_q8
 #pragma unroll
         for (int gi = 30; gi < 32; ++gi) {
             const int e = gi * 4;
-            packed[gi] = static_cast<int32_t>(static_cast<uint8_t>(ptq1_0_trit_at(wb, e + 0))) |
-                         (static_cast<int32_t>(static_cast<uint8_t>(ptq1_0_trit_at(wb, e + 1)))
-                          << 8) |
-                         (static_cast<int32_t>(static_cast<uint8_t>(ptq1_0_trit_at(wb, e + 2)))
-                          << 16) |
-                         (static_cast<int32_t>(static_cast<uint8_t>(ptq1_0_trit_at(wb, e + 3)))
-                          << 24);
+            packed[gi] =
+                static_cast<int32_t>(static_cast<uint8_t>(ptq1_0_trit_at(wb, e + 0))) |
+                (static_cast<int32_t>(static_cast<uint8_t>(ptq1_0_trit_at(wb, e + 1))) << 8) |
+                (static_cast<int32_t>(static_cast<uint8_t>(ptq1_0_trit_at(wb, e + 2))) << 16) |
+                (static_cast<int32_t>(static_cast<uint8_t>(ptq1_0_trit_at(wb, e + 3))) << 24);
         }
 
 #pragma unroll
@@ -3866,8 +3864,8 @@ void launch_mmq_ptq1_0(const float* x, const void* q_weight, float* out, int M, 
     if (std::getenv("FORGE_PTQ1_MMQ_NO_REUSE") == nullptr) {
         constexpr int MTILE = 8;
         dim3 grid8((N + 7) / 8, (M + MTILE - 1) / MTILE);
-        mmq_ptq1_0_reuse_kernel<MTILE><<<grid8, 256, 0, stream>>>(
-            x_q8, static_cast<const uint8_t*>(q_weight), out, M, K, N);
+        mmq_ptq1_0_reuse_kernel<MTILE>
+            <<<grid8, 256, 0, stream>>>(x_q8, static_cast<const uint8_t*>(q_weight), out, M, K, N);
         return;
     }
     constexpr int rows_per_block = 4;  // keep in sync with ROWS_PER_BLOCK
@@ -3978,8 +3976,8 @@ static inline void launch_ffn_down_tuned(const block_q8_1_gemv* x_q8, const uint
                                          const float* residual, float* out, int K, int N,
                                          cudaStream_t stream) {
     const int grid_blocks = (N + WPB * RPW - 1) / (WPB * RPW);
-    ffn_down_fused_ptq1_0_kernel<RPW, WPB><<<grid_blocks, WPB * 32, 0, stream>>>(
-        x_q8, w_down, residual, out, K, N);
+    ffn_down_fused_ptq1_0_kernel<RPW, WPB>
+        <<<grid_blocks, WPB * 32, 0, stream>>>(x_q8, w_down, residual, out, K, N);
 }
 
 static int ptq1_down_env_int(const char* name, int def, int lo, int hi) {
@@ -4022,10 +4020,10 @@ void launch_ffn_down_fused_ptq1_0(const float* x, const void* w_down, const floa
     const uint8_t* wd = static_cast<const uint8_t*>(w_down);
     const int rpw = ptq1_down_env_int("FORGE_PTQ1_DOWN_RPW", 1, 1, 8);
     const int wpb = ptq1_down_env_int("FORGE_PTQ1_DOWN_WPB", 8, 4, 16);
-#define FORGE_FFN_DOWN_CASE(R, W)                                                     \
-    if (rpw == (R) && wpb == (W)) {                                                   \
-        launch_ffn_down_tuned<R, W>(x_q8, wd, residual, out, K, N, stream);           \
-        return;                                                                       \
+#define FORGE_FFN_DOWN_CASE(R, W)                                           \
+    if (rpw == (R) && wpb == (W)) {                                         \
+        launch_ffn_down_tuned<R, W>(x_q8, wd, residual, out, K, N, stream); \
+        return;                                                             \
     }
     FORGE_FFN_DOWN_CASE(1, 4)
     FORGE_FFN_DOWN_CASE(1, 8)

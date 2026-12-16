@@ -1500,8 +1500,7 @@ bool Model::load_from_loader(ModelLoader& loader, const std::vector<DeviceType>&
                     weight_store_.set(base + ".gate_proj", gate_proj);
                     weight_store_.set(base + ".up_proj", up_proj);
                 } else {
-                    LOG_ERROR("glm4: failed to split fused ffn_up at layer " +
-                              std::to_string(i));
+                    LOG_ERROR("glm4: failed to split fused ffn_up at layer " + std::to_string(i));
                 }
             } else {
                 // Standard GQA attention

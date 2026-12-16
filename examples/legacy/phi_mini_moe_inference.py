@@ -20,7 +20,7 @@ import os
 import sys
 
 # Allow running from within examples/legacy/ — add examples/ to path
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import chat_utils as chat_utils_mod
 from chat_utils import (
@@ -72,9 +72,7 @@ def apply_chat_template(tokenizer, messages, add_generation_prompt=True):
 def main():
     import argparse
 
-    parser = argparse.ArgumentParser(
-        description="Phi-mini-MoE-instruct inference with Forge"
-    )
+    parser = argparse.ArgumentParser(description="Phi-mini-MoE-instruct inference with Forge")
     add_common_args(parser, gpu_layers_default=-1, temperature_default=0.7)
     args = parser.parse_args()
 
@@ -91,7 +89,9 @@ def main():
     # Print MoE-specific config
     cfg = model.config
     if cfg.n_expert > 0:
-        print(f"MoE config: experts={cfg.n_expert}, top_k={cfg.n_expert_used}, ff_exp={cfg.n_ff_exp}")
+        print(
+            f"MoE config: experts={cfg.n_expert}, top_k={cfg.n_expert_used}, ff_exp={cfg.n_ff_exp}"
+        )
     print(f"Architecture: {cfg.arch_type}, layers={cfg.num_layers}, hidden={cfg.hidden_dim}")
     print(f"Heads: q={cfg.num_heads}, kv={cfg.num_kv_heads}, head_dim={cfg.head_dim}")
 

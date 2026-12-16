@@ -18,7 +18,7 @@ import os
 import sys
 
 # Allow running from within examples/legacy/ — add examples/ to path
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import gc
 import argparse
@@ -150,7 +150,9 @@ def interactive_chat_gemma4(model, tokenizer, args):
         if chat_utils_mod.profiling_enabled:
             perf.start("template/encode")
         input_ids = apply_chat_template(
-            tokenizer, conversation, add_generation_prompt=True,
+            tokenizer,
+            conversation,
+            add_generation_prompt=True,
             enable_thinking=args.think,
         )
         if chat_utils_mod.profiling_enabled:
@@ -160,7 +162,9 @@ def interactive_chat_gemma4(model, tokenizer, args):
 
         if args.no_stream:
             num_generated, elapsed = generate_batch(
-                model, tokenizer, input_ids,
+                model,
+                tokenizer,
+                input_ids,
                 max_new_tokens=args.max_new_tokens,
                 temperature=args.temperature,
                 top_k=args.top_k,
@@ -180,7 +184,10 @@ def interactive_chat_gemma4(model, tokenizer, args):
                 gpu_layers=args.gpu_layers,
             )
             generated_tokens, elapsed = generate_streaming(
-                model, ctx, tokenizer, input_ids,
+                model,
+                ctx,
+                tokenizer,
+                input_ids,
                 max_new_tokens=args.max_new_tokens,
                 temperature=args.temperature,
                 top_k=args.top_k,
@@ -199,7 +206,9 @@ def interactive_chat_gemma4(model, tokenizer, args):
         if num_generated > 0 and elapsed > 0:
             speed = num_generated / elapsed
             prompt_len = len(input_ids)
-            print(f"[{num_generated} tokens, {elapsed:.2f}s, {speed:.1f} tok/s, prompt={prompt_len} tokens]")
+            print(
+                f"[{num_generated} tokens, {elapsed:.2f}s, {speed:.1f} tok/s, prompt={prompt_len} tokens]"
+            )
 
         if chat_utils_mod.profiling_enabled:
             print_full_profile()
@@ -215,7 +224,9 @@ def main():
     add_common_args(parser, gpu_layers_default=-1, temperature_default=0.7)
     parser.add_argument("--think", action="store_true", help="Enable thinking mode for Gemma4")
     parser.add_argument(
-        "--prompt", type=str, default=None,
+        "--prompt",
+        type=str,
+        default=None,
         help="Single-turn prompt (if omitted, enters interactive chat mode)",
     )
     args = parser.parse_args()
@@ -233,7 +244,9 @@ def main():
     # Print MoE-specific config
     cfg = model.config
     if cfg.n_expert > 0:
-        print(f"MoE config: experts={cfg.n_expert}, top_k={cfg.n_expert_used}, ff_exp={cfg.n_ff_exp}")
+        print(
+            f"MoE config: experts={cfg.n_expert}, top_k={cfg.n_expert_used}, ff_exp={cfg.n_ff_exp}"
+        )
     if cfg.n_embd_per_layer > 0:
         print(f"Per-layer embeddings: dim={cfg.n_embd_per_layer}")
     if cfg.n_swa > 0:

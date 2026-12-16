@@ -55,8 +55,8 @@ enum class OpType : uint32_t {
     // Matrix multiply
     MUL_MAT,
     MUL_MAT_TRANSB,
-    GEMV_PAIR,       // inputs{x, w1, w2} -> [M, N1+N2] (two projections, one quantization)
-    SPLIT_PAIR_HALF, // inputs{combined} -> one [M, len] half; params{offset, len}
+    GEMV_PAIR,        // inputs{x, w1, w2} -> [M, N1+N2] (two projections, one quantization)
+    SPLIT_PAIR_HALF,  // inputs{combined} -> one [M, len] half; params{offset, len}
     MUL_MAT_ID,
     OUT_PROD,
 
@@ -119,10 +119,10 @@ enum class OpType : uint32_t {
     // to the monolithic linear_attn closure. CUDA-only dst kernels; the builder
     // keeps the closure on CPU. Persistent conv/ssm state pointers are baked
     // into params (stable per seq_id; the graph is invalidated on seq change).
-    SSM_PREPROCESS,       // inputs{alpha, beta} + dt_bias/ssm_a -> gate|beta, part param
-    SSM_CONV1D,           // inputs{x} + conv_w/conv_state -> y [M, conv_channels]
-    SSM_SILU_SPLIT,       // inputs{conv_out} -> q|k|v slice, part param
-    SSM_L2NORM,           // inputs{x} -> per-head L2 norm, shape preserved
+    SSM_PREPROCESS,  // inputs{alpha, beta} + dt_bias/ssm_a -> gate|beta, part param
+    SSM_CONV1D,      // inputs{x} + conv_w/conv_state -> y [M, conv_channels]
+    SSM_SILU_SPLIT,  // inputs{conv_out} -> q|k|v slice, part param
+    SSM_L2NORM,      // inputs{x} -> per-head L2 norm, shape preserved
     // Decode-only effect node: preprocess + conv1d + silu_split + l2norm in one
     // launch. Multi-output scratch tensors are graph inputs baked into the node;
     // the planner gives this node a zero-size dst, so the legacy kernel path is

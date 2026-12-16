@@ -508,8 +508,8 @@ TensorPtr PhimoeEngine::moe_ffn_cuda(const TensorPtr& ffn_normed, const LayerWei
         // actually resident on the compute device; an evicted (CPU) expert would
         // make the CUDA GEMV see a host tensor, so fall back to the 3D slice
         // (which stays fully on device) in that case.
-        auto preferred = expert_weight_for_compute(layer_idx, expert_idx, slot, nullptr,
-                                                    DeviceTarget::cuda());
+        auto preferred =
+            expert_weight_for_compute(layer_idx, expert_idx, slot, nullptr, DeviceTarget::cuda());
         if (preferred && preferred->device() == DeviceType::CUDA)
             return preferred;
         if (!w3d)

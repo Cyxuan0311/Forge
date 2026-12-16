@@ -14,6 +14,7 @@ process-level ones below. ``scheduler_not_ready``, ``kv_not_paged`` and
 driver never starts in those states), so they are covered by the pure-function
 ctest instead -- asserting them here would be a false test.
 """
+
 import json
 import os
 import socket
@@ -64,20 +65,29 @@ class Server:
         # Both streams share one log: INFO / [batch] reasons go to stderr, the
         # --perf-detail operator report goes to stdout (flushed explicitly).
         cmd = [
-            str(SERVER_BIN), "-m", MODEL,
-            "--port", str(self.port),
-            "-ngl", "0",
-            "-c", "256",
+            str(SERVER_BIN),
+            "-m",
+            MODEL,
+            "--port",
+            str(self.port),
+            "-ngl",
+            "0",
+            "-c",
+            "256",
             "--paged-kv",
             "--dashboard",
-            "--dashboard-port", str(self.dashboard_port),
+            "--dashboard-port",
+            str(self.dashboard_port),
             *extra_args,
         ]
         self.logfile = tempfile.NamedTemporaryFile(
             mode="w+", prefix="forge-batch-fallback-", suffix=".log", delete=False
         )
         self.proc = subprocess.Popen(
-            cmd, env=env, stdout=self.logfile, stderr=self.logfile,
+            cmd,
+            env=env,
+            stdout=self.logfile,
+            stderr=self.logfile,
         )
 
     def logs(self):
@@ -175,11 +185,18 @@ def test_fallback_reasons_in_log_and_metrics():
     with Server(batch=True) as srv:
         cases = [
             {"tool_choice": "none"},
-            {"tools": [{
-                "type": "function",
-                "function": {"name": "dummy", "description": "x",
-                             "parameters": {"type": "object", "properties": {}}},
-            }]},
+            {
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "dummy",
+                            "description": "x",
+                            "parameters": {"type": "object", "properties": {}},
+                        },
+                    }
+                ]
+            },
             TOOLS_PAYLOAD,
         ]
         before = srv.metrics()["batch"]["batched"]
@@ -192,8 +209,7 @@ def test_fallback_reasons_in_log_and_metrics():
 
         assert "by_reason" in j["batch"]
         assert "batched" in j["batch"] and "fallback" in j["batch"]
-        assert j["batch"]["batched"] >= before + len(cases), \
-            "tools requests were not batched"
+        assert j["batch"]["batched"] >= before + len(cases), "tools requests were not batched"
         assert j["batch"]["fallback"] == 0, "a request-level gate fired over HTTP"
         assert j["totals"]["rejected"] == 0, "fallbacks must not count as rejections"
         # Untouched reasons stay explicit zeros (dashboard can render all keys).
@@ -213,8 +229,7 @@ def test_fallback_reasons_in_log_and_metrics():
         srv.chat(extra={"reset_session": True, "session_id": "obs-reset"})
         j2 = srv.metrics()
         assert j2["batch"]["batched"] >= before2 + 1, "reset_session request not batched"
-        assert j2["batch"]["fallback"] == j["batch"]["fallback"], \
-            "reset_session tripped a fallback"
+        assert j2["batch"]["fallback"] == j["batch"]["fallback"], "reset_session tripped a fallback"
 
         # Plain session_id must also be served by the batch path.
         before3 = j2["batch"]["batched"]
@@ -239,22 +254,27 @@ def test_session_delta_routed_to_batch_path():
     """
     sid = "mt-batch-2b2"
     with Server(batch=True) as srv:
-        srv.chat(extra={
-            "session_id": sid,
-            "messages": [{"role": "user", "content": "My name is Bob."}],
-        })
-        turn2 = srv.chat(extra={
-            "session_id": sid,
-            "delta_messages": [{"role": "user", "content": "What is my name?"}],
-        })
+        srv.chat(
+            extra={
+                "session_id": sid,
+                "messages": [{"role": "user", "content": "My name is Bob."}],
+            }
+        )
+        turn2 = srv.chat(
+            extra={
+                "session_id": sid,
+                "delta_messages": [{"role": "user", "content": "What is my name?"}],
+            }
+        )
         t2 = _text(turn2)
 
         assert t2, "delta turn produced no text"
 
         j = srv.metrics()
         assert j["batch"]["batched"] >= 2, "turn1 + delta must be batched"
-        assert "session_semantics" not in j["batch"]["by_reason"], \
+        assert "session_semantics" not in j["batch"]["by_reason"], (
             "retired gate still present in /api/metrics"
+        )
         assert j["batch"]["fallback"] == 0, "delta turn tripped a fallback"
 
 
@@ -275,11 +295,13 @@ def test_perf_detail_served_by_batch_path():
         srv.chat()
         j = srv.metrics()
         assert j["batch"]["batched"] >= 1, "--perf-detail request not batched"
-        assert "profiling_active" not in j["batch"]["by_reason"], \
+        assert "profiling_active" not in j["batch"]["by_reason"], (
             "retired gate still present in /api/metrics"
+        )
         assert "[batch] fallback reason=profiling_active" not in srv.logs()
-        assert "[perf] top operators (this request):" in srv.logs(), \
+        assert "[perf] top operators (this request):" in srv.logs(), (
             "--perf-detail operator report lost on the batch path"
+        )
 
 
 def test_reset_session_routed_to_batch_path():
@@ -307,18 +329,20 @@ def test_batch_on_off_text_identical():
 
 
 TOOLS_PAYLOAD = {
-    "tools": [{
-        "type": "function",
-        "function": {
-            "name": "get_weather",
-            "description": "Return the weather for a city",
-            "parameters": {
-                "type": "object",
-                "properties": {"city": {"type": "string"}},
-                "required": ["city"],
+    "tools": [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Return the weather for a city",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                    "required": ["city"],
+                },
             },
-        },
-    }],
+        }
+    ],
     "tool_choice": "auto",
 }
 
@@ -349,17 +373,20 @@ def test_tools_served_by_batch_path():
         j = on.metrics()
         logs = on.logs()
 
-    assert j["batch"]["batched"] >= 1, \
-        "tools request fell back to serial instead of using batching"
-    assert "tools_requested" not in j["batch"]["by_reason"], \
+    assert j["batch"]["batched"] >= 1, "tools request fell back to serial instead of using batching"
+    assert "tools_requested" not in j["batch"]["by_reason"], (
         "retired tools_requested gate still present in /api/metrics"
-    assert "[batch] fallback reason=tools_requested" not in logs, \
+    )
+    assert "[batch] fallback reason=tools_requested" not in logs, (
         "tools request logged a fallback: " + logs[-1500:]
+    )
 
-    assert _message(r_on) == _message(r_off), \
+    assert _message(r_on) == _message(r_off), (
         "assistant message differs between batch and serial tool paths"
-    assert _finish(r_on) == _finish(r_off), \
+    )
+    assert _finish(r_on) == _finish(r_off), (
         "finish_reason differs between batch and serial tool paths"
+    )
     # OpenAI contract: a parsed tool call must override stop/length.
     if _message(r_on).get("tool_calls"):
         assert _finish(r_on) == "tool_calls"

@@ -285,10 +285,9 @@ TensorPtr MellumMoe::apply(const TensorPtr& attn_residual, const LayerExecutionC
                                         lctx.layer_idx, e, kind, fallback, DeviceTarget::cuda())
                                   : fallback;
                 };
-                auto gate_w = pick(extract_expert_2d(lw.ffn_gate_exps(), e, n_expert),
-                                   ExpertSlot::Gate);
-                auto up_w =
-                    pick(extract_expert_2d(lw.ffn_up_exps(), e, n_expert), ExpertSlot::Up);
+                auto gate_w =
+                    pick(extract_expert_2d(lw.ffn_gate_exps(), e, n_expert), ExpertSlot::Gate);
+                auto up_w = pick(extract_expert_2d(lw.ffn_up_exps(), e, n_expert), ExpertSlot::Up);
                 auto down_w =
                     pick(extract_expert_2d(lw.ffn_down_exps(), e, n_expert), ExpertSlot::Down);
                 auto gate_t = ops::matmul_transB(token_hidden, gate_w);

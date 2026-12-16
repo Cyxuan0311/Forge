@@ -38,7 +38,6 @@ import sys
 import time
 
 
-
 # ============================================================================
 # SIMULATED LATENCY MODEL
 # ============================================================================
@@ -47,12 +46,12 @@ import time
 # that stall). They are the basis of the simulated output.
 
 # Real latencies observed / measured on the hot path.
-RAW_CUDA_MALLOC_US = 40.0    # cudaMalloc device alloc (driver round-trip)
-RAW_CUDA_FREE_US = 20.0      # cudaFree (may stall the busy stream)
-RAW_HOST_MALLOC_NS = 120.0   # glibc malloc, small block
-RAW_HOST_FREE_NS = 60.0      # glibc free
-POOL_HIT_NS = 25.0           # pooled alloc/free (mutex + bucket lookup)
-POOL_MISS_NS = 30.0          # pooled alloc that misses = raw + bookkeeping
+RAW_CUDA_MALLOC_US = 40.0  # cudaMalloc device alloc (driver round-trip)
+RAW_CUDA_FREE_US = 20.0  # cudaFree (may stall the busy stream)
+RAW_HOST_MALLOC_NS = 120.0  # glibc malloc, small block
+RAW_HOST_FREE_NS = 60.0  # glibc free
+POOL_HIT_NS = 25.0  # pooled alloc/free (mutex + bucket lookup)
+POOL_MISS_NS = 30.0  # pooled alloc that misses = raw + bookkeeping
 
 # Cache caps actually in effect.
 CUDA_POOL_CAP_BYTES = 256 * 1024 * 1024
@@ -69,16 +68,27 @@ FF_EXP = 960
 # Per-token allocation pattern (bytes), one entry per op temp lifetime.
 # Small interleaved temp sets dominate; large blocks (kv/prefill) are rare.
 _OP_SIZES_SMALL = [
-    8, 8, 16, 16, 32, 64, 64, 128, 256, 256, 512, 512,
-    HIDDEN * 4,            # [1,4096] fp32 act tensors (16 KB)
+    8,
+    8,
+    16,
+    16,
+    32,
+    64,
+    64,
+    128,
+    256,
+    256,
+    512,
+    512,
+    HIDDEN * 4,  # [1,4096] fp32 act tensors (16 KB)
     HIDDEN * 4,
-    3 * HIDDEN * 4,        # qkv concat temp (48 KB) -- occasionally
+    3 * HIDDEN * 4,  # qkv concat temp (48 KB) -- occasionally
 ]
 
 _OP_SIZES_LARGE = [
     HIDDEN * 4 * 1,
     3 * HIDDEN * 4,
-    8 * 1024 * 1024 + 1,   # above the 8 MB host cache cap -> never retained
+    8 * 1024 * 1024 + 1,  # above the 8 MB host cache cap -> never retained
 ]
 
 
@@ -90,9 +100,16 @@ _OP_SIZES_LARGE = [
 class SimulatedPool:
     """Deterministic model of a bucketed caching allocator."""
 
-    def __init__(self, raw_alloc_us, raw_free_us, cap_bytes,
-                 max_block_cached_bytes, alloc_overhead_ns, miss_overhead_ns,
-                 seed=42):
+    def __init__(
+        self,
+        raw_alloc_us,
+        raw_free_us,
+        cap_bytes,
+        max_block_cached_bytes,
+        alloc_overhead_ns,
+        miss_overhead_ns,
+        seed=42,
+    ):
         self.raw_alloc_us = raw_alloc_us
         self.raw_free_us = raw_free_us
         self.cap_bytes = cap_bytes
@@ -131,10 +148,7 @@ class SimulatedPool:
     def deallocate(self, ptr, size):
         bucket = self._bucket(size)
         self.live.discard(ptr)
-        if (
-            bucket <= self.max_block_cached
-            and self.cached + bucket <= self.cap_bytes
-        ):
+        if bucket <= self.max_block_cached and self.cached + bucket <= self.cap_bytes:
             self.free_buckets.setdefault(bucket, []).append(ptr)
             self.cached += bucket
             self.total_free_ns += self.alloc_overhead_ns
@@ -176,7 +190,7 @@ def make_decode_workload(n_tokens, rng):
             # occasionally a large temp (rare: prefill-sized, ~0.5% of tokens)
             if rng.random() < 0.005:
                 chain.append(("alloc", rng.choice(_OP_SIZES_LARGE)))
-        for s in [HIDDEN * 4]:   # final layer output
+        for s in [HIDDEN * 4]:  # final layer output
             chain.append(("alloc", s))
         # Echo: all temporaries die before the next token (pool reuse).
         yield chain
@@ -186,17 +200,21 @@ def simulate(n_tokens, is_cuda):
     rng = random.Random(7)
     if is_cuda:
         pool = SimulatedPool(
-            raw_alloc_us=RAW_CUDA_MALLOC_US, raw_free_us=RAW_CUDA_FREE_US,
+            raw_alloc_us=RAW_CUDA_MALLOC_US,
+            raw_free_us=RAW_CUDA_FREE_US,
             cap_bytes=CUDA_POOL_CAP_BYTES,
             max_block_cached_bytes=CUDA_MAX_BLOCK_CACHED,
-            alloc_overhead_ns=POOL_HIT_NS, miss_overhead_ns=POOL_MISS_NS,
+            alloc_overhead_ns=POOL_HIT_NS,
+            miss_overhead_ns=POOL_MISS_NS,
         )
     else:
         pool = SimulatedPool(
-            raw_alloc_us=RAW_HOST_MALLOC_NS / 1e3, raw_free_us=RAW_HOST_FREE_NS / 1e3,
+            raw_alloc_us=RAW_HOST_MALLOC_NS / 1e3,
+            raw_free_us=RAW_HOST_FREE_NS / 1e3,
             cap_bytes=HOST_POOL_CAP_BYTES,
             max_block_cached_bytes=HOST_MAX_BLOCK_CACHED,
-            alloc_overhead_ns=POOL_HIT_NS, miss_overhead_ns=POOL_MISS_NS,
+            alloc_overhead_ns=POOL_HIT_NS,
+            miss_overhead_ns=POOL_MISS_NS,
         )
 
     for chain in make_decode_workload(n_tokens, rng):
@@ -223,8 +241,11 @@ def print_simulated(device, n_tok):
 
     # Raw baseline (no pool): every alloc/free pays the driver/heap cost.
     hit_fraction = st["hits"] / max(st["allocs"], 1)
-    per_alloc_raw_us = (RAW_CUDA_MALLOC_US + RAW_CUDA_FREE_US if is_cuda
-                        else (RAW_HOST_MALLOC_NS + RAW_HOST_FREE_NS) / 1e3)
+    per_alloc_raw_us = (
+        RAW_CUDA_MALLOC_US + RAW_CUDA_FREE_US
+        if is_cuda
+        else (RAW_HOST_MALLOC_NS + RAW_HOST_FREE_NS) / 1e3
+    )
     saved_per_token_us = st["allocs"] * hit_fraction * per_alloc_raw_us / n_tok
 
     print(f"\n--- Simulated: {label} (per-token decode pattern) ---")
@@ -235,8 +256,10 @@ def print_simulated(device, n_tok):
     print(f"  retained cached           : {st['cached_bytes'] / 1024 / 1024:.2f} MB")
     print(f"  live buffers at end       : {st['live']}")
     print(f"  pooled alloc+free cost    : {overhead_per_token_ms * 1e3:.2f} us/token")
-    print(f"  est. saved vs raw alloc   : {saved_per_token_us / 1e3:.3f} ms/token "
-          f"(latency avoided by cache hits)")
+    print(
+        f"  est. saved vs raw alloc   : {saved_per_token_us / 1e3:.3f} ms/token "
+        f"(latency avoided by cache hits)"
+    )
 
 
 # ============================================================================
@@ -290,10 +313,7 @@ def print_real_device(label, st, unit="us", iters=None):
     hit = st["hits"] / st["allocs"] * 100 if st["allocs"] else 0.0
     scale = {"ns": 1e9, "us": 1e6, "ms": 1e3}[unit]
     mean = st["mean_s"] * scale
-    print(
-        f"  {label:36s} alloc={st['allocs']:>6d} hit={hit:5.2f}% "
-        f"mean={mean:9.2f} {unit}"
-    )
+    print(f"  {label:36s} alloc={st['allocs']:>6d} hit={hit:5.2f}% mean={mean:9.2f} {unit}")
 
 
 def print_real(device, iters):
@@ -309,11 +329,15 @@ def print_real(device, iters):
     if device == "cuda":
         print(f"  pool cached      : {forge.pool_cached_bytes() / 1024 / 1024:.2f} MB")
         print(f"  pool total allocs: {forge.pool_alloc_count()}")
-        print(f"  pool hit rate    : {100.0 * forge.pool_hit_count() / max(forge.pool_alloc_count(), 1):.2f} %")
+        print(
+            f"  pool hit rate    : {100.0 * forge.pool_hit_count() / max(forge.pool_alloc_count(), 1):.2f} %"
+        )
     else:
         print(f"  hostpool cached      : {forge.hostpool_cached_bytes() / 1024 / 1024:.2f} MB")
         print(f"  hostpool total allocs: {forge.hostpool_alloc_count()}")
-        print(f"  hostpool hit rate    : {100.0 * forge.hostpool_hit_count() / max(forge.hostpool_alloc_count(), 1):.2f} %")
+        print(
+            f"  hostpool hit rate    : {100.0 * forge.hostpool_hit_count() / max(forge.hostpool_alloc_count(), 1):.2f} %"
+        )
 
 
 def _get_forge():
@@ -328,6 +352,7 @@ def _get_forge():
             )
         sys.path.insert(0, build_dir)
         import forge as f
+
         _MODULE = f
     return _MODULE
 
@@ -343,17 +368,19 @@ _MODULE = None
 def main():
     parser = argparse.ArgumentParser(description="Forge Memory Pool Benchmarks")
     parser.add_argument(
-        "--mode", choices=["simulate", "real"], default="simulate",
+        "--mode",
+        choices=["simulate", "real"],
+        default="simulate",
         help="simulate = hand-modeled data (default); real = live measurement",
     )
     parser.add_argument(
-        "--device", choices=["cpu", "cuda"], default="cpu",
+        "--device",
+        choices=["cpu", "cuda"],
+        default="cpu",
         help="Pool to benchmark",
     )
     parser.add_argument("--tokens", type=int, default=128, help="Simulated decoded tokens")
-    parser.add_argument(
-        "--iters", type=int, default=2000, help="Iterations for real-mode loops"
-    )
+    parser.add_argument("--iters", type=int, default=2000, help="Iterations for real-mode loops")
     args = parser.parse_args()
 
     print("=" * 70)

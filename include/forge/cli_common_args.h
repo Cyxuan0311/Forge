@@ -49,16 +49,16 @@ struct CommonArgs {
     // MoE expert placement. --cpu-moe pins every layer's experts to CPU;
     // --n-cpu-moe N pins the first N layers (Forge offloads layers from 0).
     bool cpu_moe = false;
-    int n_cpu_moe = -1;                   // -1 = flag absent
+    int n_cpu_moe = -1;  // -1 = flag absent
     // GPU expert slot bank (opt-in, all MoE models with 3D expert tensors).
     bool expert_slot_bank = false;
-    int expert_slot_bank_mb = 0;          // 0 = built-in 256 MiB default
+    int expert_slot_bank_mb = 0;  // 0 = built-in 256 MiB default
     bool fit = false;
     bool fit_print = false;
-    int fit_target_mb = 1024;             // VRAM headroom kept free
-    int fit_ctx_min = 4096;               // smallest context fit may choose
-    int threads = -1;                     // -1 = auto-tune
-    int ctx_size = 0;                     // 0 = auto
+    int fit_target_mb = 1024;  // VRAM headroom kept free
+    int fit_ctx_min = 4096;    // smallest context fit may choose
+    int threads = -1;          // -1 = auto-tune
+    int ctx_size = 0;          // 0 = auto
 
     // ---- KV cache ----
     // Unset = -1 sentinel so an explicit 0 or an explicit value is

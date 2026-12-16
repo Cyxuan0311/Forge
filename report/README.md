@@ -63,6 +63,7 @@ python -m report.qwen --skip-cpu --num-runs 5
 ```python
 from base import BenchmarkBase
 
+
 class DeepSeekBenchmark(BenchmarkBase):
     MODEL_NAME = "DeepSeek-R1-Distill-Qwen-7B Q4_K_M"
     MODEL_PATH = "/path/to/model.gguf"

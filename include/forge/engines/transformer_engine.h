@@ -213,9 +213,9 @@ public:
     // stable for a given (seq_id, layer, shape, device). `reset` (new sequence /
     // re-prefill) zeroes the window before use. nullptr = architecture has no
     // such state (builder falls back to its own buffer).
-    virtual TensorPtr graph_recurrent_state(int /*seq_id*/, int /*layer_idx*/,
-                                            DeviceType /*dev*/, int /*state_rows*/,
-                                            int /*hidden_dim*/, bool /*reset*/) {
+    virtual TensorPtr graph_recurrent_state(int /*seq_id*/, int /*layer_idx*/, DeviceType /*dev*/,
+                                            int /*state_rows*/, int /*hidden_dim*/,
+                                            bool /*reset*/) {
         return nullptr;
     }
 

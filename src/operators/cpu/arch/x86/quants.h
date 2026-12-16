@@ -819,8 +819,8 @@ static void gemv_iq1_m_q8k_transB_avx2(const float* a, const uint8_t* w, float* 
 // IQ4_NL block: 18 bytes = d[2] + qs[16B] per 32 elements
 // ============================================================================
 
-static inline float dot_iq4_nl_q8_K_tail_avx2(const uint8_t* iq4nl_row,
-                                              const cpu::block_q8_K* q8, int nb, int nsub_total) {
+static inline float dot_iq4_nl_q8_K_tail_avx2(const uint8_t* iq4nl_row, const cpu::block_q8_K* q8,
+                                              int nb, int nsub_total) {
     constexpr int QK_K = 256;
     constexpr int IQ4_NL_BLOCK_SIZE = 18;
     constexpr int IQ4_NL_BLOCK_EL = 32;
@@ -842,7 +842,8 @@ static inline float dot_iq4_nl_q8_K_tail_avx2(const uint8_t* iq4nl_row,
         // early, so only touch the sub-blocks that carry real data. The q8_K
         // tail is zeroed, but a NaN/inf fp16 scale in the bytes *past* the row
         // would still poison the accumulator via 0 * NaN.
-        const int nsub = std::min(QK_K / IQ4_NL_BLOCK_EL, nsub_total - bi * (QK_K / IQ4_NL_BLOCK_EL));
+        const int nsub =
+            std::min(QK_K / IQ4_NL_BLOCK_EL, nsub_total - bi * (QK_K / IQ4_NL_BLOCK_EL));
 
         for (int sb = 0; sb < nsub; ++sb) {
             float d = cpu::fp16_to_float_scalar(*reinterpret_cast<const uint16_t*>(block_ptr));
@@ -890,8 +891,7 @@ static inline float dot_iq4_nl_q8_K_avx2(const uint8_t* iq4nl_row, const cpu::bl
                                          int nb) {
     constexpr int QK_K = 256;
     constexpr int IQ4_NL_BLOCK_EL = 32;
-    return dot_iq4_nl_q8_K_tail_avx2(iq4nl_row, q8, nb,
-                                     nb * (QK_K / IQ4_NL_BLOCK_EL));
+    return dot_iq4_nl_q8_K_tail_avx2(iq4nl_row, q8, nb, nb * (QK_K / IQ4_NL_BLOCK_EL));
 }
 
 // IQ4_XS x Q8_K dot: 256-element block (136 bytes), 8 sub-blocks of 32.
@@ -1124,8 +1124,7 @@ static void gemv_iq2_s_fused_ffn_up_avx2(const float* a, const uint8_t* w_gate, 
     // and a vectorized SiLU avoids one scalar libm exp per output row. Keep the
     // old static/scalar path as an A/B reference via env opt-out.
     static const bool use_dynamic = std::getenv("FORGE_IQ2S_FUSED_STATIC") == nullptr;
-    static const bool inline_silu =
-        std::getenv("FORGE_IQ2S_FUSED_NO_INLINE_SILU") == nullptr;
+    static const bool inline_silu = std::getenv("FORGE_IQ2S_FUSED_NO_INLINE_SILU") == nullptr;
     if (use_dynamic && inline_silu) {
         // Compute SiLU(gate)*up inside each dynamic chunk. This keeps the same
         // vectorized exp approximation and the same per-element order, but
@@ -1491,7 +1490,7 @@ static void gemv_iq4_nl_q8k_transB_avx2(const float* a, const uint8_t* w, float*
                 const uint8_t* row = w + (size_t)n * row_bytes;
                 for (int m = 0; m < M; ++m)
                     out[m * N + n] = dot_iq4_nl_q8_K_tail_avx2(row, q8_all.data() + (size_t)m * nb,
-                                                              nb, nsub_total);
+                                                               nb, nsub_total);
             }
         });
     }

@@ -6,7 +6,7 @@
 
 #include "forge/logger.h"
 #ifdef USE_CUDA
-#include <cuda_runtime.h>
+#    include <cuda_runtime.h>
 #endif
 
 namespace forge {
@@ -122,8 +122,8 @@ bool ExpertSlotBank::ensure_locked(int layer, const std::vector<int>& active_exp
 }
 
 bool ExpertSlotBank::init_locked(Bank& b, const std::vector<TensorPtr>& src3d,
-                                 const std::vector<ExpertSlot>& slots, int expert_dim,
-                                 int n_expert, DeviceTarget target) {
+                                 const std::vector<ExpertSlot>& slots, int expert_dim, int n_expert,
+                                 DeviceTarget target) {
     if (src3d.empty() || src3d.size() != slots.size() || n_expert <= 0 || expert_dim < 0) {
         LOG_WARN("expert slot bank: invalid source (src=" + std::to_string(src3d.size()) +
                  " slots=" + std::to_string(slots.size()) + " n_expert=" +
@@ -166,8 +166,8 @@ bool ExpertSlotBank::init_locked(Bank& b, const std::vector<TensorPtr>& src3d,
         ScopedDevice dev(target);
         for (int s = 0; s < n_slots; ++s) {
             for (size_t i = 0; i < src3d.size(); ++i) {
-                b.tensors.push_back(std::make_shared<Tensor>(src3d[i]->dtype(), b.shapes2[i],
-                                                             DeviceType::CUDA));
+                b.tensors.push_back(
+                    std::make_shared<Tensor>(src3d[i]->dtype(), b.shapes2[i], DeviceType::CUDA));
             }
         }
     }
@@ -175,8 +175,8 @@ bool ExpertSlotBank::init_locked(Bank& b, const std::vector<TensorPtr>& src3d,
     b.last_used.assign(static_cast<size_t>(n_slots), 0);
     b.expert_slot.clear();
     b.init = true;
-    LOG_INFO("expert slot bank: " + std::to_string(n_slots) + " slots x " +
-             std::to_string(bytes) + " B/expert, budget=" + std::to_string(budget));
+    LOG_INFO("expert slot bank: " + std::to_string(n_slots) + " slots x " + std::to_string(bytes) +
+             " B/expert, budget=" + std::to_string(budget));
     return true;
 }
 

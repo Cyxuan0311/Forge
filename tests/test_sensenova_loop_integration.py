@@ -35,7 +35,9 @@ try:
 except Exception:
     pass
 
-skip_no_model = pytest.mark.skipif(not os.path.exists(MODEL_PATH), reason="SenseNova GGUF not found")
+skip_no_model = pytest.mark.skipif(
+    not os.path.exists(MODEL_PATH), reason="SenseNova GGUF not found"
+)
 skip_no_cuda = pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA not available")
 
 PROMPT = "The capital of France is"

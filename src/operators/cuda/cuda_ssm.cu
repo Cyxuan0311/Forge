@@ -448,9 +448,9 @@ void launch_ssm_gated_delta_net(const float* q, const float* k, const float* v, 
     cudaDeviceGetAttribute(&smem_optin_max, cudaDevAttrMaxSharedMemoryPerBlockOptin, 0);
     // The shared-memory variant assumes a square per-head state slice, which is
     // the case for all current models (head_k_dim == head_v_dim == 128).
-    const bool use_smem =
-        (head_k_dim == head_v_dim) && (std::getenv("FORGE_GDN_NO_SMEM") == nullptr) &&
-        (smem_elems * sizeof(float) <= static_cast<size_t>(smem_optin_max));
+    const bool use_smem = (head_k_dim == head_v_dim) &&
+                          (std::getenv("FORGE_GDN_NO_SMEM") == nullptr) &&
+                          (smem_elems * sizeof(float) <= static_cast<size_t>(smem_optin_max));
     if (use_smem) {
         static bool smem_attr_set = false;
         if (!smem_attr_set) {

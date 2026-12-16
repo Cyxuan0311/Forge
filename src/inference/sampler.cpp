@@ -198,8 +198,8 @@ int32_t Sampler::read_gpu_sample_result() {
     // setenv; it is negligible next to the copy itself.
     const bool use_pinned = std::getenv("FORGE_NO_PINNED_ARGMAX") == nullptr;
     if (use_pinned) {
-        if (!h_argmax_pinned_ &&
-            cudaHostAlloc(&h_argmax_pinned_, sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
+        if (!h_argmax_pinned_ && cudaHostAlloc(&h_argmax_pinned_, sizeof(int32_t),
+                                               cudaHostAllocDefault) != cudaSuccess) {
             cudaGetLastError();          // clear a failed allocation
             h_argmax_pinned_ = nullptr;  // fall back to pageable
         }

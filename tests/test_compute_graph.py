@@ -208,6 +208,7 @@ class TestGraphModeTinyLlama:
 CUDA_AVAILABLE = False
 try:
     import ctypes
+
     cuda_rt = ctypes.CDLL("libcudart.so")
     device_count = ctypes.c_int(0)
     result = cuda_rt.cudaGetDeviceCount(ctypes.byref(device_count))

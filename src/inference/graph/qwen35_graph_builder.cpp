@@ -236,8 +236,7 @@ int Qwen35GraphBuilder::build_linear_attn_layer(const GraphBuildContext& bctx) {
         const bool ptq_qkvz_pair =
             dev == DeviceType::CUDA && bctx.seq_len == 1 && qkv_w && z_w &&
             qkv_w->dtype() == DataType::PTQ1_0 && z_w->dtype() == DataType::PTQ1_0 &&
-            qkv_w->shape()[1] % 1024 == 0 &&
-            std::getenv("FORGE_NO_FUSED_PTQ1_QKVZ") == nullptr;
+            qkv_w->shape()[1] % 1024 == 0 && std::getenv("FORGE_NO_FUSED_PTQ1_QKVZ") == nullptr;
 
         int qkv_idx;
         int z_idx;
@@ -246,10 +245,9 @@ int Qwen35GraphBuilder::build_linear_attn_layer(const GraphBuildContext& bctx) {
             const int n2 = static_cast<int>(z_w->shape()[0]);
             int32_t pair_params[OP_PARAMS_MAX_SIZE / sizeof(int32_t)] = {};
             pair_params[0] = n1;
-            int pair_idx = graph.add_node("ssm_qkvz_pair", OpType::GEMV_PAIR,
-                                          {ref(normed_idx), graph.add_input(qkv_w),
-                                           graph.add_input(z_w)},
-                                          pair_params, dev);
+            int pair_idx = graph.add_node(
+                "ssm_qkvz_pair", OpType::GEMV_PAIR,
+                {ref(normed_idx), graph.add_input(qkv_w), graph.add_input(z_w)}, pair_params, dev);
             int32_t qkv_half[OP_PARAMS_MAX_SIZE / sizeof(int32_t)] = {};
             qkv_half[0] = 0;
             qkv_half[1] = n1;
@@ -277,13 +275,13 @@ int Qwen35GraphBuilder::build_linear_attn_layer(const GraphBuildContext& bctx) {
         int ssm_a_idx = graph.add_input(ensure_fp32_cuda(lw.ssm_a()));
         int conv_w_idx = graph.add_input(ensure_fp32_cuda(lw.ssm_conv1d()));
 
-        const bool fused_prologue =
-            seq_len == 1 && head_k_dim == head_v_dim && head_k_dim <= 256 &&
-            head_k_dim == dims.key_dim() / num_k_heads &&
-            head_k_dim == dims.value_dim() / num_v_heads && head_k_dim >= num_v_heads &&
-            dims.d_conv >= 2 && dims.d_conv <= 8 &&
-            dims.conv_channels == 2 * dims.key_dim() + dims.value_dim() &&
-            std::getenv("FORGE_NO_FUSED_SSM_PROLOGUE") == nullptr;
+        const bool fused_prologue = seq_len == 1 && head_k_dim == head_v_dim && head_k_dim <= 256 &&
+                                    head_k_dim == dims.key_dim() / num_k_heads &&
+                                    head_k_dim == dims.value_dim() / num_v_heads &&
+                                    head_k_dim >= num_v_heads && dims.d_conv >= 2 &&
+                                    dims.d_conv <= 8 &&
+                                    dims.conv_channels == 2 * dims.key_dim() + dims.value_dim() &&
+                                    std::getenv("FORGE_NO_FUSED_SSM_PROLOGUE") == nullptr;
 
         int gate_idx = -1;
         int beta_out_idx = -1;
@@ -296,9 +294,8 @@ int Qwen35GraphBuilder::build_linear_attn_layer(const GraphBuildContext& bctx) {
             // silu_split(3) + l2norm(2). The six outputs are stable graph inputs;
             // pointers stay valid for every replay of this cached graph.
             auto add_scratch = [&](int64_t cols) {
-                auto t = std::make_shared<Tensor>(DataType::FP32,
-                                                  std::vector<int64_t>{seq_len, cols},
-                                                  DeviceType::CUDA);
+                auto t = std::make_shared<Tensor>(
+                    DataType::FP32, std::vector<int64_t>{seq_len, cols}, DeviceType::CUDA);
                 return graph.add_input(t);
             };
             int y_scratch_idx = add_scratch(dims.conv_channels);
@@ -319,11 +316,11 @@ int Qwen35GraphBuilder::build_linear_attn_layer(const GraphBuildContext& bctx) {
             void* conv_state = recurrent_memory->conv_state_gpu(runtime->seq_id, layer_idx);
             std::memcpy(fp_params + 7, &conv_state, sizeof(void*));
             std::memcpy(fp_params + 9, &rms_eps, sizeof(float));
-            graph.add_node("ssm_prologue_fused", OpType::SSM_PROLOGUE_FUSED,
-                           {ref(alpha_idx), ref(beta_idx), dt_idx, ssm_a_idx, ref(qkv_idx),
-                            conv_w_idx, y_scratch_idx, gate_idx, beta_out_idx, q_norm_idx,
-                            k_norm_idx, v_conv_idx},
-                           fp_params, dev);
+            graph.add_node(
+                "ssm_prologue_fused", OpType::SSM_PROLOGUE_FUSED,
+                {ref(alpha_idx), ref(beta_idx), dt_idx, ssm_a_idx, ref(qkv_idx), conv_w_idx,
+                 y_scratch_idx, gate_idx, beta_out_idx, q_norm_idx, k_norm_idx, v_conv_idx},
+                fp_params, dev);
             LOG_INFO("Qwen35 graph layer " + std::to_string(layer_idx) +
                      ": fused SSM prologue (8 nodes -> 1)");
         } else {
@@ -331,13 +328,13 @@ int Qwen35GraphBuilder::build_linear_attn_layer(const GraphBuildContext& bctx) {
             int32_t pre_params[OP_PARAMS_MAX_SIZE / sizeof(int32_t)] = {};
             pre_params[1] = num_v_heads;
             pre_params[0] = 0;
-            gate_idx = graph.add_node("ssm_pre_gate", OpType::SSM_PREPROCESS,
-                                      {ref(alpha_idx), ref(beta_idx), dt_idx, ssm_a_idx},
-                                      pre_params, dev);
+            gate_idx =
+                graph.add_node("ssm_pre_gate", OpType::SSM_PREPROCESS,
+                               {ref(alpha_idx), ref(beta_idx), dt_idx, ssm_a_idx}, pre_params, dev);
             pre_params[0] = 1;
-            beta_out_idx = graph.add_node("ssm_pre_beta", OpType::SSM_PREPROCESS,
-                                          {ref(alpha_idx), ref(beta_idx), dt_idx, ssm_a_idx},
-                                          pre_params, dev);
+            beta_out_idx =
+                graph.add_node("ssm_pre_beta", OpType::SSM_PREPROCESS,
+                               {ref(alpha_idx), ref(beta_idx), dt_idx, ssm_a_idx}, pre_params, dev);
 
             // causal conv1d: conv_state 指针烤入（当前 seq 稳定）。
             int32_t conv_params[OP_PARAMS_MAX_SIZE / sizeof(int32_t)] = {};
@@ -359,8 +356,8 @@ int Qwen35GraphBuilder::build_linear_attn_layer(const GraphBuildContext& bctx) {
             int k_conv_idx = graph.add_node("ssm_k_conv", OpType::SSM_SILU_SPLIT,
                                             {ref(conv_out_idx)}, split_params, dev);
             split_params[0] = 2;
-            v_conv_idx = graph.add_node("ssm_v_conv", OpType::SSM_SILU_SPLIT,
-                                        {ref(conv_out_idx)}, split_params, dev);
+            v_conv_idx = graph.add_node("ssm_v_conv", OpType::SSM_SILU_SPLIT, {ref(conv_out_idx)},
+                                        split_params, dev);
 
             // per-head L2 norm（q/k）。
             int32_t l2_params[OP_PARAMS_MAX_SIZE / sizeof(int32_t)] = {};
@@ -377,9 +374,9 @@ int Qwen35GraphBuilder::build_linear_attn_layer(const GraphBuildContext& bctx) {
         // prologue outputs are node indices (negative refs).
         auto ssm_ref = [&](int idx) { return fused_prologue ? idx : ref(idx); };
         int norm_w_idx = graph.add_input(ensure_fp32_cuda(lw.ssm_norm()));
-        const bool fused_gdn_norm =
-            seq_len == 1 && head_k_dim == head_v_dim && head_v_dim <= 128 && num_v_heads > 0 &&
-            std::getenv("FORGE_NO_FUSED_GDN_NORM") == nullptr;
+        const bool fused_gdn_norm = seq_len == 1 && head_k_dim == head_v_dim && head_v_dim <= 128 &&
+                                    num_v_heads > 0 &&
+                                    std::getenv("FORGE_NO_FUSED_GDN_NORM") == nullptr;
 
         int32_t gdn_params[OP_PARAMS_MAX_SIZE / sizeof(int32_t)] = {};
         void* ssm_state = recurrent_memory->ssm_state_gpu(runtime->seq_id, layer_idx);
@@ -394,19 +391,19 @@ int Qwen35GraphBuilder::build_linear_attn_layer(const GraphBuildContext& bctx) {
             // Keep the delta in registers: GDN's per-head shared-memory slice is
             // reused for the same deterministic RMS reduction as gated_norm_out.
             std::memcpy(gdn_params + 6, &rms_eps, sizeof(float));
-            gn_idx = graph.add_node(
-                "ssm_gdn_gated_norm_fused", OpType::SSM_GDN_GATED_NORM_FUSED,
-                {ssm_ref(q_norm_idx), ssm_ref(k_norm_idx), ssm_ref(v_conv_idx), ssm_ref(gate_idx),
-                 ssm_ref(beta_out_idx), ref(z_idx), norm_w_idx},
-                gdn_params, dev);
+            gn_idx =
+                graph.add_node("ssm_gdn_gated_norm_fused", OpType::SSM_GDN_GATED_NORM_FUSED,
+                               {ssm_ref(q_norm_idx), ssm_ref(k_norm_idx), ssm_ref(v_conv_idx),
+                                ssm_ref(gate_idx), ssm_ref(beta_out_idx), ref(z_idx), norm_w_idx},
+                               gdn_params, dev);
             LOG_INFO("Qwen35 graph layer " + std::to_string(layer_idx) +
                      ": fused GDN+gated_norm (2 nodes -> 1)");
         } else {
-            int dn_idx = graph.add_node(
-                "ssm_gdn", OpType::SSM_GATED_DELTA_NET,
-                {ssm_ref(q_norm_idx), ssm_ref(k_norm_idx), ssm_ref(v_conv_idx), ssm_ref(gate_idx),
-                 ssm_ref(beta_out_idx)},
-                gdn_params, dev);
+            int dn_idx =
+                graph.add_node("ssm_gdn", OpType::SSM_GATED_DELTA_NET,
+                               {ssm_ref(q_norm_idx), ssm_ref(k_norm_idx), ssm_ref(v_conv_idx),
+                                ssm_ref(gate_idx), ssm_ref(beta_out_idx)},
+                               gdn_params, dev);
 
             // gated norm: per-head RMS * silu(z)（norm_w 作为图输入）。
             int32_t gn_params[OP_PARAMS_MAX_SIZE / sizeof(int32_t)] = {};

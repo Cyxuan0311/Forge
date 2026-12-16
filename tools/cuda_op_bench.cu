@@ -394,9 +394,10 @@ int main() {
             maxa = std::max(maxa, std::fabs(a));
             rel = std::max(rel, std::fabs(a) > 1e-9 ? d / std::fabs(a) : 0.0);
         }
-        std::printf("[parity] ffn_down generic+residual vs fused: max|diff| = %.3e  max|val| = %.3e  "
-                    "max rel = %.3e\n",
-                    maxd, maxa, rel);
+        std::printf(
+            "[parity] ffn_down generic+residual vs fused: max|diff| = %.3e  max|val| = %.3e  "
+            "max rel = %.3e\n",
+            maxd, maxa, rel);
     }
 
     // RPW/WPB sweep: the launcher reads the env on every call, so setenv is
@@ -439,8 +440,7 @@ int main() {
                 time_launch(
                     nm, 3,
                     [&] {
-                        forge::cuda::launch_gemv_ptq1_0(x_down, w_dram, y_dram, K_DOWN, n_dram,
-                                                         0);
+                        forge::cuda::launch_gemv_ptq1_0(x_down, w_dram, y_dram, K_DOWN, n_dram, 0);
                     },
                     (double)n_dram * row_bytes);
             }
@@ -450,8 +450,7 @@ int main() {
                 time_launch(
                     nm, 3,
                     [&] {
-                        forge::cuda::launch_gemv_ptq1_0(x_down, w_dram, y_dram, K_DOWN, n_dram,
-                                                         0);
+                        forge::cuda::launch_gemv_ptq1_0(x_down, w_dram, y_dram, K_DOWN, n_dram, 0);
                         forge::cuda::launch_add_inplace(y_dram, resid_dram, n_dram, 0);
                     },
                     (double)n_dram * row_bytes + 2.0 * n_dram * sizeof(float));
@@ -465,8 +464,8 @@ int main() {
                 time_launch(
                     nm, 3,
                     [&] {
-                        forge::cuda::launch_ffn_down_fused_ptq1_0(
-                            x_down, w_dram, resid_dram, y_dram, K_DOWN, n_dram, 0);
+                        forge::cuda::launch_ffn_down_fused_ptq1_0(x_down, w_dram, resid_dram,
+                                                                  y_dram, K_DOWN, n_dram, 0);
                     },
                     (double)n_dram * row_bytes);
             }

@@ -124,12 +124,12 @@ WeightEstimate estimate_weights(const GgufModel& gguf, const ModelConfig& cfg, i
 
 int64_t kv_per_token(const ModelConfig& cfg, const CommonArgs& args) {
     const KVCacheTypeConfig types = args.kv_cache_types();
-    const int head_dim = cfg.head_dim > 0 ? cfg.head_dim
-                                          : (cfg.num_heads > 0 ? cfg.hidden_dim / cfg.num_heads : 0);
+    const int head_dim =
+        cfg.head_dim > 0 ? cfg.head_dim : (cfg.num_heads > 0 ? cfg.hidden_dim / cfg.num_heads : 0);
     int64_t total = 0;
     for (int l = 0; l < cfg.num_layers; ++l) {
-        const bool is_swa = !cfg.swa_layers.empty() && l < static_cast<int>(cfg.swa_layers.size()) &&
-                            cfg.swa_layers[l] != 0;
+        const bool is_swa = !cfg.swa_layers.empty() &&
+                            l < static_cast<int>(cfg.swa_layers.size()) && cfg.swa_layers[l] != 0;
         const int heads = cfg.kv_heads_for_layer(l, is_swa);
         const int dim = (is_swa && cfg.head_dim_swa > 0) ? cfg.head_dim_swa : head_dim;
         total += static_cast<int64_t>(kv_token_bytes(types.type_k, types.type_v, heads * dim));
@@ -179,8 +179,8 @@ bool apply_fit_args(CommonArgs& args, std::string* err) {
                 args.ctx_size = std::min(cfg.max_seq_len > 0 ? cfg.max_seq_len : 4096, kFitMaxCtx);
             }
             LOG_WARN("[fit] PTQ1_0 model fits VRAM (" + mib(total_weight_bytes) + " / " +
-                     mib(device_total) + "); selecting full offload n_gpu_layers=" +
-                     std::to_string(args.n_gpu_layers));
+                     mib(device_total) +
+                     "); selecting full offload n_gpu_layers=" + std::to_string(args.n_gpu_layers));
             return true;
         }
         LOG_WARN("[fit] PTQ1_0 model does not fit VRAM; using conservative layer estimate");
@@ -213,8 +213,8 @@ bool apply_fit_args(CommonArgs& args, std::string* err) {
     for (int l = 0; l < cfg.num_layers; ++l)
         prefix[static_cast<size_t>(l) + 1] = prefix[static_cast<size_t>(l)] + we.per_layer[l];
 
-    const int64_t budget = static_cast<int64_t>(free_bytes) -
-                           static_cast<int64_t>(args.fit_target_mb) * kMiB;
+    const int64_t budget =
+        static_cast<int64_t>(free_bytes) - static_cast<int64_t>(args.fit_target_mb) * kMiB;
     if (budget <= 0) {
         LOG_WARN("[fit] --fit-target leaves no usable VRAM; parameters unchanged");
         return true;
@@ -230,8 +230,7 @@ bool apply_fit_args(CommonArgs& args, std::string* err) {
         const bool partial = ngl < cfg.num_layers;
         const bool base_on_gpu = !partial || args.offload_embedding;
         return prefix[static_cast<size_t>(std::max(0, std::min(ngl, cfg.num_layers)))] +
-               (base_on_gpu ? we.base : 0) +
-               (!base_on_gpu && head_offload ? output_head_bytes : 0);
+               (base_on_gpu ? we.base : 0) + (!base_on_gpu && head_offload ? output_head_bytes : 0);
     };
     auto compute_for = [&](int64_t weights) {
         return std::max<int64_t>(kComputeReserveFloor, weights * 15 / 100);
@@ -326,10 +325,9 @@ bool apply_fit_args(CommonArgs& args, std::string* err) {
 
     if (want_print || old_ngl != args.n_gpu_layers || old_ctx != args.ctx_size) {
         const int64_t weights = weights_for(best_ngl);
-        LOG_WARN("[fit] free=" + mib(static_cast<int64_t>(free_bytes)) +
-                 " target=" + mib(static_cast<int64_t>(args.fit_target_mb) * kMiB) +
-                 " budget=" + mib(budget) + " model=" + mib(weights) +
-                 " compute=" + mib(compute_for(weights)) +
+        LOG_WARN("[fit] free=" + mib(static_cast<int64_t>(free_bytes)) + " target=" +
+                 mib(static_cast<int64_t>(args.fit_target_mb) * kMiB) + " budget=" + mib(budget) +
+                 " model=" + mib(weights) + " compute=" + mib(compute_for(weights)) +
                  " kv=" + mib(kv_for(best_ngl, best_ctx)) +
                  " margin=" + mib(margin_for(best_ngl, best_ctx)));
         LOG_WARN("[fit] n_gpu_layers " + std::to_string(old_ngl) + " -> " +

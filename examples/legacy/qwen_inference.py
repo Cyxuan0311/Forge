@@ -19,7 +19,7 @@ import os
 import sys
 
 # Allow running from within examples/legacy/ — add examples/ to path
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import chat_utils as chat_utils_mod
 from chat_utils import (
@@ -56,7 +56,9 @@ def apply_chat_template(tokenizer, messages, add_generation_prompt=True):
 
 
 def main():
-    parser = __import__("argparse").ArgumentParser(description="Qwen2.5-7B-Instruct inference with Forge")
+    parser = __import__("argparse").ArgumentParser(
+        description="Qwen2.5-7B-Instruct inference with Forge"
+    )
     add_common_args(parser, gpu_layers_default=28, temperature_default=0.7)
     args = parser.parse_args()
 
@@ -72,7 +74,9 @@ def main():
         return
 
     interactive_chat(
-        model, tokenizer, args,
+        model,
+        tokenizer,
+        args,
         apply_chat_template_fn=apply_chat_template,
         model_name="Qwen2.5-7B-Instruct",
         system_msg={"role": "system", "content": "You are a helpful assistant."},

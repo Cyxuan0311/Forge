@@ -35,7 +35,9 @@ constexpr TagPair kPairs[] = {
 };
 constexpr int kNumPairs = static_cast<int>(sizeof(kPairs) / sizeof(kPairs[0]));
 
-size_t tag_len(const char* tag) { return std::strlen(tag); }
+size_t tag_len(const char* tag) {
+    return std::strlen(tag);
+}
 
 /// True when `hold` is a prefix of (or equal to) `tag`.
 bool is_tag_prefix(const std::string& hold, const char* tag) {
@@ -185,8 +187,8 @@ void ReasoningFilter::flush(std::string* visible, std::string* reasoning) {
     hold_.clear();
 }
 
-void ReasoningFilter::strip(const std::string& text, std::string* visible,
-                            std::string* reasoning, bool start_in_think) {
+void ReasoningFilter::strip(const std::string& text, std::string* visible, std::string* reasoning,
+                            bool start_in_think) {
     const std::string& implicit_open = kPairs[0].open;
     const std::string& implicit_close = kPairs[0].close;
     std::string vis;

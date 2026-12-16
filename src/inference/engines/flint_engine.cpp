@@ -881,14 +881,15 @@ TensorPtr FlintEngine::apply_moe_ffn(const TensorPtr& x, const LayerExecutionCon
                 // Borrowed quantized views feed matmul_transB's fused dot kernels
                 // directly (zero dequant per token; llama.cpp mul_mat semantics).
                 const DeviceTarget want = on_cuda ? DeviceTarget::cuda() : DeviceTarget::cpu();
-                auto gw = expert_weight_for_compute(
-                    lctx.layer_idx, e, ExpertSlot::Gate, ops::expert_quant_view(gate3d, e, n_expert),
-                    want);
-                auto uw = expert_weight_for_compute(
-                    lctx.layer_idx, e, ExpertSlot::Up, ops::expert_quant_view(up3d, e, n_expert), want);
-                auto dw = expert_weight_for_compute(
-                    lctx.layer_idx, e, ExpertSlot::Down, ops::expert_quant_view(down3d, e, n_expert),
-                    want);
+                auto gw =
+                    expert_weight_for_compute(lctx.layer_idx, e, ExpertSlot::Gate,
+                                              ops::expert_quant_view(gate3d, e, n_expert), want);
+                auto uw =
+                    expert_weight_for_compute(lctx.layer_idx, e, ExpertSlot::Up,
+                                              ops::expert_quant_view(up3d, e, n_expert), want);
+                auto dw =
+                    expert_weight_for_compute(lctx.layer_idx, e, ExpertSlot::Down,
+                                              ops::expert_quant_view(down3d, e, n_expert), want);
                 if (!gw || !uw || !dw)
                     continue;
 

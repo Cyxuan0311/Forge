@@ -386,16 +386,18 @@ setInterval(health, 10000);
 """
 
 
-def _prompt(code: str, cursor: int, language: str, mode: str,
-            sel_start: int, sel_end: int) -> str:
+def _prompt(code: str, cursor: int, language: str, mode: str, sel_start: int, sel_end: int) -> str:
     before, after = code[:cursor], code[cursor:]
     line = before.count("\n") + 1
     col = len(before.rsplit("\n", 1)[-1]) + 1
     has_selection = sel_end > sel_start
     if has_selection:
         marked = (
-            code[:sel_start] + "<SELECTION_START>" + code[sel_start:sel_end] +
-            "<SELECTION_END>" + code[sel_end:]
+            code[:sel_start]
+            + "<SELECTION_START>"
+            + code[sel_start:sel_end]
+            + "<SELECTION_END>"
+            + code[sel_end:]
         )
     else:
         marked = before + "<CURSOR>" + after
@@ -403,8 +405,8 @@ def _prompt(code: str, cursor: int, language: str, mode: str,
         task = (
             "Output ONLY the short replacement fragment for <SELECTION_START>..."
             "<SELECTION_END>. Do not repeat any code before or after the markers."
-            if has_selection else
-            "Output ONLY the short fragment to insert at <CURSOR>. "
+            if has_selection
+            else "Output ONLY the short fragment to insert at <CURSOR>. "
             "Do not repeat the function signature or existing code."
         )
     elif mode == "review":
@@ -499,9 +501,17 @@ class Handler(BaseHTTPRequestHandler):
             "model": "default",
             "messages": [
                 {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user",
-                 "content": _prompt(p["code"], p["cursor"], p["language"],
-                                    p["mode"], p["sel_start"], p["sel_end"])},
+                {
+                    "role": "user",
+                    "content": _prompt(
+                        p["code"],
+                        p["cursor"],
+                        p["language"],
+                        p["mode"],
+                        p["sel_start"],
+                        p["sel_end"],
+                    ),
+                },
             ],
             "max_tokens": p["max_tokens"],
             "temperature": p["temperature"],
@@ -541,10 +551,13 @@ class Handler(BaseHTTPRequestHandler):
                     detail = r.read(200).decode("utf-8", "replace").strip()
                 self._json(200, {"ok": True, "detail": detail or self.upstream})
             except Exception as e:  # noqa: BLE001 - 任何连接失败都归为不可用
-                self._json(200, {
-                    "ok": False,
-                    "detail": f"无法连接 {self.upstream}（{e}）。请先启动 forge-server。",
-                })
+                self._json(
+                    200,
+                    {
+                        "ok": False,
+                        "detail": f"无法连接 {self.upstream}（{e}）。请先启动 forge-server。",
+                    },
+                )
         else:
             self._json(404, {"ok": False, "error": "not found"})
 
@@ -583,29 +596,36 @@ class Handler(BaseHTTPRequestHandler):
                     if not piece:
                         continue
                     full += piece
-                    self._stream_json({
-                        "ok": True,
-                        "delta": piece,
-                        "sel_start": p["sel_start"],
-                        "sel_end": p["sel_end"],
-                        "model": model,
-                    })
+                    self._stream_json(
+                        {
+                            "ok": True,
+                            "delta": piece,
+                            "sel_start": p["sel_start"],
+                            "sel_end": p["sel_end"],
+                            "model": model,
+                        }
+                    )
             server_ms = (time.monotonic() - t0) * 1000.0
-            self._stream_json({
-                "ok": True,
-                "done": True,
-                "text": self._clean_complete_text(full, p["mode"]),
-                "model": model,
-                "usage": usage,
-                "server_ms": server_ms,
-                "sel_start": p["sel_start"],
-                "sel_end": p["sel_end"],
-            })
+            self._stream_json(
+                {
+                    "ok": True,
+                    "done": True,
+                    "text": self._clean_complete_text(full, p["mode"]),
+                    "model": model,
+                    "usage": usage,
+                    "server_ms": server_ms,
+                    "sel_start": p["sel_start"],
+                    "sel_end": p["sel_end"],
+                }
+            )
         except urllib.error.HTTPError as e:
             detail = e.read().decode("utf-8", "replace")[:500]
-            self._stream_json({
-                "ok": False, "error": f"推理服务返回 {e.code}: {detail}",
-            })
+            self._stream_json(
+                {
+                    "ok": False,
+                    "error": f"推理服务返回 {e.code}: {detail}",
+                }
+            )
         except Exception as e:  # noqa: BLE001 - 透传给前端展示
             self._stream_json({"ok": False, "error": str(e)})
 
@@ -629,15 +649,18 @@ class Handler(BaseHTTPRequestHandler):
             choice = (payload.get("choices") or [{}])[0]
             message = choice.get("message") or {}
             text = message.get("content") or message.get("reasoning_content") or ""
-            self._json(200, {
-                "ok": True,
-                "text": self._clean_complete_text(text, p["mode"]),
-                "model": payload.get("model", ""),
-                "usage": payload.get("usage", {}),
-                "server_ms": server_ms,
-                "sel_start": p["sel_start"],
-                "sel_end": p["sel_end"],
-            })
+            self._json(
+                200,
+                {
+                    "ok": True,
+                    "text": self._clean_complete_text(text, p["mode"]),
+                    "model": payload.get("model", ""),
+                    "usage": payload.get("usage", {}),
+                    "server_ms": server_ms,
+                    "sel_start": p["sel_start"],
+                    "sel_end": p["sel_end"],
+                },
+            )
         except urllib.error.HTTPError as e:
             detail = e.read().decode("utf-8", "replace")[:500]
             self._json(502, {"ok": False, "error": f"推理服务返回 {e.code}: {detail}"})

@@ -372,14 +372,13 @@ TensorPtr Qwen4ExpMoe::apply(const TensorPtr& x, const ModelConfig& cfg, const L
         for (int j = 0; j < k; ++j) {
             const int e = indices[j];
             auto pick_cpu = [&](const TensorPtr& fallback, ExpertSlot kind) {
-                return engine ? engine->expert_weight_for_compute(
-                                    lctx.layer_idx, e, kind, fallback, DeviceTarget::cpu())
+                return engine ? engine->expert_weight_for_compute(lctx.layer_idx, e, kind, fallback,
+                                                                  DeviceTarget::cpu())
                               : fallback;
             };
             gate_ws[j] = pick_cpu(moe_cpu_dispatch::expert_view_2d(gate_exps, e), ExpertSlot::Gate);
             up_ws[j] = pick_cpu(moe_cpu_dispatch::expert_view_2d(up_exps, e), ExpertSlot::Up);
-            down_ws[j] =
-                pick_cpu(moe_cpu_dispatch::expert_view_2d(down_exps, e), ExpertSlot::Down);
+            down_ws[j] = pick_cpu(moe_cpu_dispatch::expert_view_2d(down_exps, e), ExpertSlot::Down);
             const DataType edt = gate_ws[j] ? gate_ws[j]->dtype() : gate_exps->dtype();
             if (static_cast<size_t>(edt) < 32)
                 ++g_moe_stats.dtype[static_cast<size_t>(edt)];

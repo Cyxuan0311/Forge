@@ -220,8 +220,8 @@ struct ModelConfig {
     // When false the bias is added to the sigmoid probabilities instead
     // (minicpm5-moe / muse-spark style).
     bool moe_bias_on_logits = false;
-    float kda_safe_gate = 0.0f;                 // kda.safe_gate (-5.0)
-    float kda_gate_lower_bound = 0.0f;          // kda.gate_lower_bound
+    float kda_safe_gate = 0.0f;          // kda.safe_gate (-5.0)
+    float kda_gate_lower_bound = 0.0f;   // kda.gate_lower_bound
     std::vector<int32_t> head_count_kv;  // per-layer KV heads: 0 => SSM/linear branch, >0 => MLA
     int expert_shared_count = 0;         // shared expert count (derived; usually 1)
 

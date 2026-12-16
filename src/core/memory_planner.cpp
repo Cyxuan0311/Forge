@@ -72,9 +72,10 @@ size_t MemoryPlanner::estimate_output_size(const GraphNode& node,
     }
 
     case OpType::GEMV_PAIR: {
-        if (node.input_indices.size() < 3 ||
-            node.input_indices[1] < 0 || node.input_indices[1] >= static_cast<int>(graph_inputs.size()) ||
-            node.input_indices[2] < 0 || node.input_indices[2] >= static_cast<int>(graph_inputs.size()))
+        if (node.input_indices.size() < 3 || node.input_indices[1] < 0 ||
+            node.input_indices[1] >= static_cast<int>(graph_inputs.size()) ||
+            node.input_indices[2] < 0 ||
+            node.input_indices[2] >= static_cast<int>(graph_inputs.size()))
             return 0;
         const TensorPtr w1 = graph_inputs[node.input_indices[1]];
         const TensorPtr w2 = graph_inputs[node.input_indices[2]];
@@ -83,14 +84,16 @@ size_t MemoryPlanner::estimate_output_size(const GraphNode& node,
         const int64_t rows = first_input->shape()[0];
         const int64_t cols = node.op_params[0] > 0 ? node.op_params[0] : w1->shape()[0];
         const int64_t total = cols + w2->shape()[0];
-        size_t es = first_input->numel() ? first_input->nbytes() / first_input->numel() : sizeof(float);
+        size_t es =
+            first_input->numel() ? first_input->nbytes() / first_input->numel() : sizeof(float);
         return static_cast<size_t>(rows * total * es);
     }
 
     case OpType::SPLIT_PAIR_HALF: {
         if (node.op_params[1] <= 0 || first_input->shape().size() < 2)
             return 0;
-        size_t es = first_input->numel() ? first_input->nbytes() / first_input->numel() : sizeof(float);
+        size_t es =
+            first_input->numel() ? first_input->nbytes() / first_input->numel() : sizeof(float);
         return static_cast<size_t>(first_input->shape()[0] * node.op_params[1] * es);
     }
 

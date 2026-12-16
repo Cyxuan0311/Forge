@@ -23,6 +23,7 @@ the C++ test consumes are checked too.
 
 Exit code: 0 = all golden files valid, 1 = any failure (never silently skips).
 """
+
 import math
 import os
 import struct
@@ -39,8 +40,14 @@ MAX_DIFF = 2e-2
 # Mirror gen_oracle.py: 8 KV configs x 3 head_dims x 3 GQA geometries.
 DT_NAMES = ("fp32", "f16", "q8_0", "q4_0")
 CONFIGS = [
-    ("fp32", "fp32"), ("f16", "f16"), ("q8_0", "q8_0"), ("q4_0", "q4_0"),
-    ("q8_0", "f16"), ("f16", "q8_0"), ("q4_0", "f16"), ("f16", "q4_0"),
+    ("fp32", "fp32"),
+    ("f16", "f16"),
+    ("q8_0", "q8_0"),
+    ("q4_0", "q4_0"),
+    ("q8_0", "f16"),
+    ("f16", "q8_0"),
+    ("q4_0", "f16"),
+    ("f16", "q4_0"),
 ]
 HEAD_DIMS = (64, 96, 128)
 GEOMS = ((2, 16), (16, 16), (4, 16))  # (kv_heads, heads)
@@ -97,7 +104,7 @@ def check_file(path):
 
     def take(n):
         nonlocal pos
-        a = arr[pos:pos + n]
+        a = arr[pos : pos + n]
         pos += n
         return a
 
@@ -105,15 +112,20 @@ def check_file(path):
     k = take(kvlen * nkv * hd).reshape(kvlen, nkv, hd)
     v = take(kvlen * nkv * hd).reshape(kvlen, nkv, hd)
     o_ref = take(nh * hd)
-    if not (np.isfinite(q).all() and np.isfinite(k).all() and
-            np.isfinite(v).all() and np.isfinite(o_ref).all()):
+    if not (
+        np.isfinite(q).all()
+        and np.isfinite(k).all()
+        and np.isfinite(v).all()
+        and np.isfinite(o_ref).all()
+    ):
         return False, f"{name}: NaN/Inf in q/k/v/o_ref"
 
     ref = cpu_fp32_attention(q, k, v, nh, nkv, hd, 1.0 / math.sqrt(hd))
     diff = float(np.abs(ref.ravel() - o_ref).max())
     if not np.isfinite(diff) or diff > MAX_DIFF:
-        return False, (f"{name}: o_ref disagrees with CPU FP32 reference by "
-                       f"{diff:.3e} (tol {MAX_DIFF:.1e})")
+        return False, (
+            f"{name}: o_ref disagrees with CPU FP32 reference by {diff:.3e} (tol {MAX_DIFF:.1e})"
+        )
     return True, diff
 
 
@@ -126,22 +138,26 @@ def main(argv):
         return 1
     print(f"=== forge attention-oracle golden validation: {d} ===")
 
-    files = sorted(f for f in os.listdir(d) if f.startswith("attn_oracle_") and
-                   f.endswith(".bin"))
+    files = sorted(f for f in os.listdir(d) if f.startswith("attn_oracle_") and f.endswith(".bin"))
     if not files:
-        print(f"FAIL no attn_oracle_*.bin files in {d} -- the C++ oracle test "
-              f"would SKIP and regressions would go unnoticed", file=sys.stderr)
+        print(
+            f"FAIL no attn_oracle_*.bin files in {d} -- the C++ oracle test "
+            f"would SKIP and regressions would go unnoticed",
+            file=sys.stderr,
+        )
         return 1
 
     missing = expected_names() - set(files)
     extra = set(files) - expected_names()
     if missing:
-        print(f"FAIL missing {len(missing)} expected golden file(s): "
-              f"{', '.join(sorted(missing)[:5])} ...", file=sys.stderr)
+        print(
+            f"FAIL missing {len(missing)} expected golden file(s): "
+            f"{', '.join(sorted(missing)[:5])} ...",
+            file=sys.stderr,
+        )
         return 1
     if extra:
-        print(f"NOTE {len(extra)} extra golden file(s) present: "
-              f"{', '.join(sorted(extra)[:5])}")
+        print(f"NOTE {len(extra)} extra golden file(s) present: {', '.join(sorted(extra)[:5])}")
 
     worst = 0.0
     bad = []
@@ -151,18 +167,24 @@ def main(argv):
             worst = max(worst, msg)
         else:
             bad.append(msg)
-    print(f"checked {len(files)} golden files; max |o_ref - CPU FP32 ref| = "
-          f"{worst:.3e} (tol {MAX_DIFF:.1e})")
+    print(
+        f"checked {len(files)} golden files; max |o_ref - CPU FP32 ref| = "
+        f"{worst:.3e} (tol {MAX_DIFF:.1e})"
+    )
     if bad:
         for m in bad:
             print("FAIL " + m, file=sys.stderr)
-        print(f"\n{len(bad)} bad golden file(s) -- regenerate with "
-              f"tests/oracle/gen_oracle.py (see roadmap section 9.8)",
-              file=sys.stderr)
+        print(
+            f"\n{len(bad)} bad golden file(s) -- regenerate with "
+            f"tests/oracle/gen_oracle.py (see roadmap section 9.8)",
+            file=sys.stderr,
+        )
         return 1
-    print(f"OK   all {len(files)} golden files valid "
-          f"({len(CONFIGS)} KV configs x {len(HEAD_DIMS)} head_dims x "
-          f"{len(GEOMS)} GQA geometries)")
+    print(
+        f"OK   all {len(files)} golden files valid "
+        f"({len(CONFIGS)} KV configs x {len(HEAD_DIMS)} head_dims x "
+        f"{len(GEOMS)} GQA geometries)"
+    )
     return 0
 
 

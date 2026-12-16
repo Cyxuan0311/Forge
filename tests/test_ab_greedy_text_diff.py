@@ -323,7 +323,11 @@ def run_ab(cfg: AbConfig, verbose: bool = True) -> AbReport:
         if verbose:
             print(
                 "[ab] round {}/{} ({}): A={:.0f}ms B={:.0f}ms  {}".format(
-                    round_no, cfg.rounds, "".join(order), a.metric_ms, b.metric_ms,
+                    round_no,
+                    cfg.rounds,
+                    "".join(order),
+                    a.metric_ms,
+                    b.metric_ms,
                     diff.describe(),
                 )
             )
@@ -339,9 +343,7 @@ def run_ab(cfg: AbConfig, verbose: bool = True) -> AbReport:
     )
     for row in rows:
         if not row["diff"].identical:
-            lines.append(
-                "[ab]   round {}: {}".format(row["round"], row["diff"].describe())
-            )
+            lines.append("[ab]   round {}: {}".format(row["round"], row["diff"].describe()))
     if errors:
         lines.extend("[ab]   ERROR: " + e for e in errors)
 
@@ -427,15 +429,24 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--rounds", type=int, default=0, help="alternating A/B rounds (>=3)")
     parser.add_argument("--timeout", type=float, default=0.0, help="per-run timeout in seconds")
     parser.add_argument(
-        "--env-a", action="append", default=[], metavar="KEY=VALUE",
+        "--env-a",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
         help="extra env for arm A (repeatable)",
     )
     parser.add_argument(
-        "--env-b", action="append", default=[], metavar="KEY=VALUE",
+        "--env-b",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
         help="extra env for arm B (repeatable)",
     )
     parser.add_argument(
-        "--extra-arg", action="append", default=[], metavar="FLAG",
+        "--extra-arg",
+        action="append",
+        default=[],
+        metavar="FLAG",
         help="extra forge-cli flag for BOTH arms (e.g. --cuda-graph; repeatable)",
     )
     return parser

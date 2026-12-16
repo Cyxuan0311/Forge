@@ -14,6 +14,7 @@ import forge_llm
 #  ChatTemplate tests
 # ====================================================================
 
+
 class TestChatTemplateDetection:
     def test_detect_plain_with_none_tokenizer(self):
         tmpl = forge_llm.detect_chat_template(None)
@@ -44,8 +45,9 @@ class TestChatTemplateApply:
 
     @pytest.fixture
     def tok(self):
-        gguf_path = os.path.join(os.path.dirname(__file__), "..", "models",
-                                 "tinyllama-1.1b-chat-v1.0.Q4_0.gguf")
+        gguf_path = os.path.join(
+            os.path.dirname(__file__), "..", "models", "tinyllama-1.1b-chat-v1.0.Q4_0.gguf"
+        )
         if not os.path.exists(gguf_path):
             pytest.skip("TinyLlama GGUF not found")
         t = forge.Tokenizer()
@@ -77,10 +79,13 @@ class TestChatTemplateApply:
 
     def test_zephyr_template(self, tok):
         tmpl = forge_llm._ZephyrTemplate()
-        ids = tmpl.apply(tok, [
-            {"role": "system", "content": "Be helpful."},
-            {"role": "user", "content": "Hi"},
-        ])
+        ids = tmpl.apply(
+            tok,
+            [
+                {"role": "system", "content": "Be helpful."},
+                {"role": "user", "content": "Hi"},
+            ],
+        )
         assert len(ids) > 0
 
     def test_gemma4_template(self, tok):
@@ -108,18 +113,28 @@ class TestChatTemplateApply:
 #  LLM class tests
 # ====================================================================
 
+
 # Shared fixture for tests that need model+tokenizer+context
 @pytest.fixture
 def llm_with_ctx(model_path):
     model = forge.Model()
-    model.load(model_path, arch_type="llama",
-               vocab_size=100, hidden_dim=32, intermediate_dim=64,
-               num_layers=1, num_heads=2, num_kv_heads=1, head_dim=16,
-               device="cpu")
+    model.load(
+        model_path,
+        arch_type="llama",
+        vocab_size=100,
+        hidden_dim=32,
+        intermediate_dim=64,
+        num_layers=1,
+        num_heads=2,
+        num_kv_heads=1,
+        head_dim=16,
+        device="cpu",
+    )
     tok = forge.Tokenizer()
     # Use TinyLlama GGUF for tokenizer if available, otherwise skip
-    gguf_path = os.path.join(os.path.dirname(__file__), "..", "models",
-                             "tinyllama-1.1b-chat-v1.0.Q4_0.gguf")
+    gguf_path = os.path.join(
+        os.path.dirname(__file__), "..", "models", "tinyllama-1.1b-chat-v1.0.Q4_0.gguf"
+    )
     if not os.path.exists(gguf_path):
         pytest.skip("TinyLlama GGUF not found for tokenizer")
     tok.load_from_gguf(gguf_path)
@@ -157,16 +172,26 @@ class TestLLMConstruction:
 #  Session tests
 # ====================================================================
 
+
 class TestSession:
     @pytest.fixture
     def session(self, model_path):
         model = forge.Model()
-        model.load(model_path, arch_type="llama",
-                   vocab_size=100, hidden_dim=32, intermediate_dim=64,
-                   num_layers=1, num_heads=2, num_kv_heads=1, head_dim=16,
-                   device="cpu")
-        gguf_path = os.path.join(os.path.dirname(__file__), "..", "models",
-                                 "tinyllama-1.1b-chat-v1.0.Q4_0.gguf")
+        model.load(
+            model_path,
+            arch_type="llama",
+            vocab_size=100,
+            hidden_dim=32,
+            intermediate_dim=64,
+            num_layers=1,
+            num_heads=2,
+            num_kv_heads=1,
+            head_dim=16,
+            device="cpu",
+        )
+        gguf_path = os.path.join(
+            os.path.dirname(__file__), "..", "models", "tinyllama-1.1b-chat-v1.0.Q4_0.gguf"
+        )
         if not os.path.exists(gguf_path):
             pytest.skip("TinyLlama GGUF not found")
         tok = forge.Tokenizer()

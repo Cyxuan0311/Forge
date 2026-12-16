@@ -83,7 +83,7 @@ class TestWriteBackHostHit:
         assert len(finished) == 1
 
         assert s.prefix_cache_host_hits > before  # served from the host pool
-        assert finished[0].output_tokens == ref    # restored KV is correct
+        assert finished[0].output_tokens == ref  # restored KV is correct
 
 
 class TestAsyncBackup:

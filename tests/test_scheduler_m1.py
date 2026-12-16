@@ -65,8 +65,13 @@ def _run(scheduler, max_steps=400):
 
 def _solo(model, prompt, max_new_tokens=N_TOKENS, **submit_kwargs):
     sched = forge.RequestScheduler(model, block_size=4, max_num_seqs=1)
-    sched.submit(prompt, max_new_tokens=max_new_tokens, eos_token_id=-1,
-                 sampler_config=_greedy(), **submit_kwargs)
+    sched.submit(
+        prompt,
+        max_new_tokens=max_new_tokens,
+        eos_token_id=-1,
+        sampler_config=_greedy(),
+        **submit_kwargs,
+    )
     finished = _run(sched)
     assert len(finished) == 1
     return finished[0]
@@ -183,8 +188,10 @@ class TestPerRequestContract:
         sched.submit(prompt, max_new_tokens=N_TOKENS, sampler_config=_greedy())
         _run(sched)
 
-        ids = [sched.submit(prompt, max_new_tokens=N_TOKENS, sampler_config=_greedy())
-               for _ in range(4)]
+        ids = [
+            sched.submit(prompt, max_new_tokens=N_TOKENS, sampler_config=_greedy())
+            for _ in range(4)
+        ]
         finished = {r.request_id: list(r.output_tokens) for r in _run(sched)}
 
         assert len(finished) == 4

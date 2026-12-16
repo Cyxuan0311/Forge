@@ -624,14 +624,13 @@ void rope_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst, const 
         if (interleaved && n_rot == head_dim) {
             if (is_q) {
                 cuda::launch_rope_gqa_interleaved(
-                    static_cast<const float*>(x->data()), nullptr,
-                    static_cast<float*>(dst->data()), nullptr, num_h, 0, head_dim, seq_len,
-                    start_pos, rope_theta, stream, dev_pos);
+                    static_cast<const float*>(x->data()), nullptr, static_cast<float*>(dst->data()),
+                    nullptr, num_h, 0, head_dim, seq_len, start_pos, rope_theta, stream, dev_pos);
             } else {
-                cuda::launch_rope_gqa_interleaved(
-                    nullptr, static_cast<const float*>(x->data()), nullptr,
-                    static_cast<float*>(dst->data()), 0, num_h, head_dim, seq_len, start_pos,
-                    rope_theta, stream, dev_pos);
+                cuda::launch_rope_gqa_interleaved(nullptr, static_cast<const float*>(x->data()),
+                                                  nullptr, static_cast<float*>(dst->data()), 0,
+                                                  num_h, head_dim, seq_len, start_pos, rope_theta,
+                                                  stream, dev_pos);
             }
         } else if (is_q) {
             // 6-A-fix: q-path must write to dst (q_out=dst, k_out=nullptr). The
@@ -2229,7 +2228,7 @@ TensorPtr ssm_l2norm_kernel(const std::vector<TensorPtr>& in, const int32_t* p, 
 // params: [0] num_k_heads [1] num_v_heads [2] head_dim [3] key_dim [4] value_dim
 //         [5] d_conv [6] conv_channels [7..8] conv_state ptr [9..10] eps (float)
 TensorPtr ssm_prologue_fused_kernel(const std::vector<TensorPtr>& in, const int32_t* p,
-                                   cudaStream_t s) {
+                                    cudaStream_t s) {
     if (!p || in.size() < 12)
         throw std::runtime_error("ssm_prologue_fused_kernel: needs 12 graph inputs");
     for (size_t i = 0; i < in.size(); ++i)
@@ -2276,8 +2275,7 @@ TensorPtr ssm_gated_norm_kernel(const std::vector<TensorPtr>& in, const int32_t*
 TensorPtr ssm_gdn_gated_norm_fused_kernel(const std::vector<TensorPtr>& in, const int32_t* p,
                                           cudaStream_t s) {
     auto out = std::make_shared<Tensor>(
-        DataType::FP32, std::vector<int64_t>{in[0]->shape()[0],
-                                             static_cast<int64_t>(p[3]) * p[5]},
+        DataType::FP32, std::vector<int64_t>{in[0]->shape()[0], static_cast<int64_t>(p[3]) * p[5]},
         DeviceType::CUDA);
     ssm_gdn_gated_norm_fused_kernel_dst(in, out, p, s);
     return out;
@@ -2587,7 +2585,7 @@ void gemv_pair_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst,
     float* out1 = static_cast<float*>(dst->data());
     float* out2 = out1 + N1;
     cuda::launch_gemv_ptq1_0_pair(static_cast<const float*>(inputs[0]->data()), inputs[1]->data(),
-                                 inputs[2]->data(), out1, out2, K, N1, N2, stream);
+                                  inputs[2]->data(), out1, out2, K, N1, N2, stream);
 #else
     (void)stream;
     throw std::runtime_error("gemv_pair_kernel_dst: CUDA build required");
@@ -2597,11 +2595,13 @@ void gemv_pair_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst,
 void split_pair_half_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst,
                                 const int32_t* params, cudaStream_t stream) {
     if (inputs.empty() || !inputs[0] || !dst || !params || params[1] <= 0)
-        throw std::runtime_error("split_pair_half_kernel_dst: needs combined and params{offset,len}");
+        throw std::runtime_error(
+            "split_pair_half_kernel_dst: needs combined and params{offset,len}");
     const size_t offset = static_cast<size_t>(params[0]);
     const size_t len = static_cast<size_t>(params[1]);
 #ifdef USE_CUDA
-    cudaMemcpyAsync(dst->data(), static_cast<const char*>(inputs[0]->data()) + offset * sizeof(float),
+    cudaMemcpyAsync(dst->data(),
+                    static_cast<const char*>(inputs[0]->data()) + offset * sizeof(float),
                     len * sizeof(float), cudaMemcpyDeviceToDevice, stream);
 #else
     (void)stream;

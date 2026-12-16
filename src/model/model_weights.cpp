@@ -278,10 +278,10 @@ bool ModelWeights::init(const WeightStore& store, const ModelConfig& config) {
                     ++cnt;
                 }
                 int64_t K = fp32_weight->shape()[1];
-                auto x1 = std::make_shared<Tensor>(DataType::FP32,
-                                                   std::vector<int64_t>{1, K}, DeviceType::CPU);
-                auto x5 = std::make_shared<Tensor>(DataType::FP32,
-                                                   std::vector<int64_t>{5, K}, DeviceType::CPU);
+                auto x1 = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, K},
+                                                   DeviceType::CPU);
+                auto x5 = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{5, K},
+                                                   DeviceType::CPU);
                 for (int64_t i = 0; i < K; ++i) {
                     float v = 0.1f * std::sin(0.1f * (float)i);
                     static_cast<float*>(x1->data())[i] = v;
@@ -321,18 +321,26 @@ bool ModelWeights::init(const WeightStore& store, const ModelConfig& config) {
                 float mxn = -1e30f, mxq = -1e30f, mxr = -1e30f;
                 double en = 0.0, eq = 0.0;
                 for (int64_t n = 0; n < N; ++n) {
-                    if (n1[n] > mxn) { mxn = n1[n]; armn = (int)n; }
-                    if (q1[n] > mxq) { mxq = q1[n]; arq = (int)n; }
-                    if (ref[(size_t)n] > mxr) { mxr = ref[(size_t)n]; arr = (int)n; }
+                    if (n1[n] > mxn) {
+                        mxn = n1[n];
+                        armn = (int)n;
+                    }
+                    if (q1[n] > mxq) {
+                        mxq = q1[n];
+                        arq = (int)n;
+                    }
+                    if (ref[(size_t)n] > mxr) {
+                        mxr = ref[(size_t)n];
+                        arr = (int)n;
+                    }
                     en += std::fabs((double)n1[n] - ref[(size_t)n]);
                     eq += std::fabs((double)q1[n] - ref[(size_t)n]);
                 }
-                LOG_INFO("HEAD-REQUANT ref argmax=" + std::to_string(arr) + " v=" +
-                         std::to_string(mxr) + " native argmax=" + std::to_string(armn) +
-                         " v=" + std::to_string(mxn) + " q8 argmax=" + std::to_string(arq) +
-                         " v=" + std::to_string(mxq) + " meanerr native=" +
-                         std::to_string(en / (double)N) + " q8=" +
-                         std::to_string(eq / (double)N));
+                LOG_INFO("HEAD-REQUANT ref argmax=" + std::to_string(arr) +
+                         " v=" + std::to_string(mxr) + " native argmax=" + std::to_string(armn) +
+                         " v=" + std::to_string(mxn) + " q8 argmax=" + std::to_string(arq) + " v=" +
+                         std::to_string(mxq) + " meanerr native=" + std::to_string(en / (double)N) +
+                         " q8=" + std::to_string(eq / (double)N));
             }
             if (q8) {
                 output_weight = q8;

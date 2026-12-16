@@ -22,6 +22,7 @@ import forge_llm
 # 1. Version
 # ---------------------------------------------------------------------------
 
+
 def test_version_is_0_7_0():
     assert forge.__version__ == "0.7.0"
 
@@ -29,6 +30,7 @@ def test_version_is_0_7_0():
 # ---------------------------------------------------------------------------
 # 2. Scheduler.generate()
 # ---------------------------------------------------------------------------
+
 
 def test_scheduler_has_generate():
     assert hasattr(forge.RequestScheduler, "generate")
@@ -38,13 +40,21 @@ def test_scheduler_has_generate():
 # 3. VisionLLM class structure
 # ---------------------------------------------------------------------------
 
+
 def test_vision_llm_exists():
     assert hasattr(forge_llm, "VisionLLM")
 
 
 def test_vision_llm_has_methods():
-    methods = ["from_gguf", "generate", "generate_stream", "chat_stream",
-               "create_session", "reset", "encode_image"]
+    methods = [
+        "from_gguf",
+        "generate",
+        "generate_stream",
+        "chat_stream",
+        "create_session",
+        "reset",
+        "encode_image",
+    ]
     for m in methods:
         assert hasattr(forge_llm.VisionLLM, m), f"Missing: VisionLLM.{m}"
 
@@ -63,8 +73,10 @@ def test_vision_session_has_methods():
 # 4. _greedy_sample helper
 # ---------------------------------------------------------------------------
 
+
 def test_greedy_sample_deterministic():
     import numpy as np
+
     logits = np.array([0.1, 0.9, 0.3, 0.7], dtype=np.float64)
     cfg = forge.GenerationConfig()
     cfg.temperature = 0.0  # greedy
@@ -78,6 +90,7 @@ def test_greedy_sample_deterministic():
 
 def test_greedy_sample_with_temperature():
     import numpy as np
+
     logits = np.array([0.1, 5.0, 0.3], dtype=np.float64)
     cfg = forge.GenerationConfig()
     cfg.temperature = 1.0
@@ -91,6 +104,7 @@ def test_greedy_sample_with_temperature():
 # 5. VisionLLM.from_gguf() factory (no files needed for instantiation check)
 # ---------------------------------------------------------------------------
 
+
 def test_from_gguf_classmethod_exists():
     assert callable(forge_llm.VisionLLM.from_gguf)
 
@@ -98,6 +112,7 @@ def test_from_gguf_classmethod_exists():
 # ---------------------------------------------------------------------------
 # 6. forge_llm module exposes all new types
 # ---------------------------------------------------------------------------
+
 
 def test_module_exports():
     """Verify all Phase 6 types are in forge_llm.__all__ or importable."""

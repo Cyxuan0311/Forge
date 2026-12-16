@@ -78,9 +78,11 @@ def main():
     tok.load_from_gguf(MODEL_PATH)
 
     stats = bench_decode(model, tok, gen_len=args.gen_len, iters=args.iters)
-    print(f"[threads={args.threads}] prompt_len={stats['prompt_len']} "
-          f"gen_len={stats['gen_len']} mean={stats['mean_ms']:.1f}ms "
-          f"decode={stats['decode_tok_s']:.2f} tok/s")
+    print(
+        f"[threads={args.threads}] prompt_len={stats['prompt_len']} "
+        f"gen_len={stats['gen_len']} mean={stats['mean_ms']:.1f}ms "
+        f"decode={stats['decode_tok_s']:.2f} tok/s"
+    )
 
 
 if __name__ == "__main__":

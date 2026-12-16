@@ -48,8 +48,7 @@ if(NOT IS_DIRECTORY "${INPUT_DIR}")
 endif()
 
 set(_prefix "dashboard")
-if(DEFINED FUNC_PREFIX
-   AND NOT "${FUNC_PREFIX}" STREQUAL "")
+if(DEFINED FUNC_PREFIX AND NOT "${FUNC_PREFIX}" STREQUAL "")
   string(MAKE_C_IDENTIFIER "${FUNC_PREFIX}" _prefix)
 endif()
 
@@ -130,7 +129,9 @@ function(escape_body body out_var)
   # but every compiler still warns (-Wtrigraphs) and a warning on a 400 KB
   # single-line literal is noise that hides real ones.
   string(REPLACE "?" "\\?" body "${body}")
-  set(${out_var} "${body}" PARENT_SCOPE)
+  set(${out_var}
+      "${body}"
+      PARENT_SCOPE)
 endfunction()
 
 # Escape the text asset and cut it into adjacent string literals. The raw content
@@ -146,7 +147,9 @@ endfunction()
 function(escape_and_chunk content raw_chunk out_var)
   string(LENGTH "${content}" len)
   if(len EQUAL 0)
-    set(${out_var} "\"\"" PARENT_SCOPE)
+    set(${out_var}
+        "\"\""
+        PARENT_SCOPE)
     return()
   endif()
 
@@ -164,7 +167,9 @@ function(escape_and_chunk content raw_chunk out_var)
     string(APPEND parts "\"${epiece}\" ")
     math(EXPR pos "${pos} + ${take}")
   endwhile()
-  set(${out_var} "${parts}" PARENT_SCOPE)
+  set(${out_var}
+      "${parts}"
+      PARENT_SCOPE)
 endfunction()
 
 # Binary: read as HEX (CMake strings survive arbitrary bytes in hex form) and
@@ -296,9 +301,7 @@ if(_count GREATER 0)
   foreach(_i RANGE 1 ${_count})
     math(EXPR _si "${_i} - 1")
     list(GET _sizes ${_si} _sz)
-    string(
-      APPEND _out
-      "    {kPath${_i}, kMime${_i}, kBody${_i}, ${_sz}},\n")
+    string(APPEND _out "    {kPath${_i}, kMime${_i}, kBody${_i}, ${_sz}},\n")
   endforeach()
 else()
   # A zero-length array is not valid C++; one placeholder keeps the type valid

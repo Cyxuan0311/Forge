@@ -765,10 +765,10 @@ int emit_decode_layer(const GraphBuildContext& bctx, const DecodeKitConfig& kcfg
     const TensorPtr vw = h.use_attn_qkv_accessors ? lw.attn_v() : lw.wv();
     maybe_emit_shared_x_quant(bctx, normed_idx);
 
-    const bool ptq_qk_pair =
-        h.use_attn_qkv_accessors && dev == DeviceType::CUDA && bctx.seq_len == 1 && qw && kw &&
-        qw->dtype() == DataType::PTQ1_0 && kw->dtype() == DataType::PTQ1_0 &&
-        qw->shape()[1] % 1024 == 0 && std::getenv("FORGE_NO_FUSED_PTQ1_QKVZ") == nullptr;
+    const bool ptq_qk_pair = h.use_attn_qkv_accessors && dev == DeviceType::CUDA &&
+                             bctx.seq_len == 1 && qw && kw && qw->dtype() == DataType::PTQ1_0 &&
+                             kw->dtype() == DataType::PTQ1_0 && qw->shape()[1] % 1024 == 0 &&
+                             std::getenv("FORGE_NO_FUSED_PTQ1_QKVZ") == nullptr;
 
     int q_full_idx;
     int k_idx;
@@ -966,8 +966,7 @@ int emit_ffn_qwen35_tail(const GraphBuildContext& bctx, int after_attn_idx) {
     const bool ptq_ffn_up =
         ffn_fused_enabled && dev == DeviceType::CUDA && seq_len == 1 && lw.w1() && lw.w3() &&
         lw.w1()->dtype() == DataType::PTQ1_0 && lw.w3()->dtype() == DataType::PTQ1_0 &&
-        lw.w1()->shape()[1] % 1024 == 0 &&
-        std::getenv("FORGE_NO_FUSED_PTQ1_FFN_UP") == nullptr;
+        lw.w1()->shape()[1] % 1024 == 0 && std::getenv("FORGE_NO_FUSED_PTQ1_FFN_UP") == nullptr;
     bool use_ffn_up_fused =
         cpu_iq4xs_fused || ptq_ffn_up ||
         (ffn_fused_enabled && dev == DeviceType::CUDA && seq_len == 1 && lw.w1() && lw.w3() &&

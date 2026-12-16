@@ -24,20 +24,20 @@ Multi-dimensional array with CPU/CUDA storage.
 ```python
 # Create
 t = forge.Tensor([1, 2, 3, 4, 5, 6], shape=[2, 3], dtype=forge.DataType.FP32)
-t = forge.Tensor.zeros([1024, 4096])                          # Zero-initialized
+t = forge.Tensor.zeros([1024, 4096])  # Zero-initialized
 t = forge.Tensor.from_numpy(np_array, device=forge.DeviceType.CUDA)
 
 # Properties
-t.shape              # [2, 3]
-t.dtype              # forge.DataType.FP32
-t.device             # forge.DeviceType.CUDA
-t.size               # total elements
-t.nbytes             # total bytes
+t.shape  # [2, 3]
+t.dtype  # forge.DataType.FP32
+t.device  # forge.DeviceType.CUDA
+t.size  # total elements
+t.nbytes  # total bytes
 
 # Operations
-t.to_device(forge.DeviceType.CPU)   # Cross-device transfer
-t.zero_()                                # In-place zero
-t.numpy()                                # Convert to numpy array (CPU only)
+t.to_device(forge.DeviceType.CPU)  # Cross-device transfer
+t.zero_()  # In-place zero
+t.numpy()  # Convert to numpy array (CPU only)
 ```
 
 ### Model
@@ -74,15 +74,11 @@ model = forge.Model.load_auto("model.gguf", device=forge.DeviceType.CUDA)
 ### InferenceContext
 
 ```python
-ctx = model.create_context(
-    kv_cache_dtype=forge.KVCacheDType.FP32,
-    gpu_layers=-1,
-    batch_size=512
-)
-ctx.forward(input_tokens)              # Single forward pass
-ctx.generate(input_tokens, max_new=128) # Generate from prompt
-ctx.reset()                            # Reset KV cache
-ctx.warmup()                           # Warm up CUDA kernels
+ctx = model.create_context(kv_cache_dtype=forge.KVCacheDType.FP32, gpu_layers=-1, batch_size=512)
+ctx.forward(input_tokens)  # Single forward pass
+ctx.generate(input_tokens, max_new=128)  # Generate from prompt
+ctx.reset()  # Reset KV cache
+ctx.warmup()  # Warm up CUDA kernels
 
 # Production default: HIGH_ACCURACY (q8_0 KV, per-token logits cosine >= 0.999)
 ctx = model.create_context(kv_cache_precision="high_accuracy", gpu_layers=-1)
@@ -124,8 +120,8 @@ result = mm.chat("Describe this image", image_path="photo.jpg")
 
 ```python
 backend = forge.BackendManager.instance()
-print(backend.available_backends())   # ['CPU', 'CUDA']
-print(backend.has_cuda())             # True / False
+print(backend.available_backends())  # ['CPU', 'CUDA']
+print(backend.has_cuda())  # True / False
 ```
 
 ### Logger

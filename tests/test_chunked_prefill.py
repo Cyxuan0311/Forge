@@ -65,8 +65,7 @@ def _run_mixed_load(model, chunk_size, short_prompts=2, max_steps=80):
     sched.prefill_chunk_size = chunk_size
 
     short_ids = [
-        sched.submit(SHORT_PROMPT, max_new_tokens=40, eos_token_id=-1)
-        for _ in range(short_prompts)
+        sched.submit(SHORT_PROMPT, max_new_tokens=40, eos_token_id=-1) for _ in range(short_prompts)
     ]
 
     # Let the short prompts finish prefill and enter decode.
@@ -106,8 +105,7 @@ def test_long_prompt_is_split_into_multiple_steps(model):
 
     # 400 tokens at 32 tokens/step needs >1 step to prefill.
     assert long_prefill_steps > 1, (
-        f"long prompt should be chunked across steps, but prefilled in "
-        f"{long_prefill_steps} step(s)"
+        f"long prompt should be chunked across steps, but prefilled in {long_prefill_steps} step(s)"
     )
 
 
@@ -154,8 +152,7 @@ def test_chunking_concentrates_work_when_disabled(model):
     chunked_chunks = _count_prefill_chunks(model, chunk_size=32)
 
     assert unchunked_chunks == 1, (
-        f"with chunking disabled the prompt should be one prefill chunk, got "
-        f"{unchunked_chunks}"
+        f"with chunking disabled the prompt should be one prefill chunk, got {unchunked_chunks}"
     )
     assert chunked_chunks > unchunked_chunks, (
         f"chunking should split the prompt into more chunks "

@@ -59,6 +59,7 @@ class TestTensorDevice:
 
 # ---- Phase 1: Storage/Layout Tests ----
 
+
 class TestTensorStorageLayout:
     """Verify TensorStorage and TensorLayout are properly initialized."""
 
@@ -77,8 +78,7 @@ class TestTensorStorageLayout:
         """from_buffer() should set storage fields."""
         data = np.zeros(100, dtype=np.float32)
         t = forge.Tensor.from_buffer(
-            data.ctypes.data, forge.DataType.FP32, [100],
-            forge.DeviceType.CPU, own=False
+            data.ctypes.data, forge.DataType.FP32, [100], forge.DeviceType.CPU, own=False
         )
         assert t.nbytes() == 400
         assert t.byte_offset() == 0
@@ -208,8 +208,7 @@ class TestTensorFromBuffer:
         """from_buffer() with FP32 data."""
         data = np.zeros(50, dtype=np.float32)
         t = forge.Tensor.from_buffer(
-            data.ctypes.data, forge.DataType.FP32, [50],
-            forge.DeviceType.CPU, own=False
+            data.ctypes.data, forge.DataType.FP32, [50], forge.DeviceType.CPU, own=False
         )
         assert t.shape() == [50]
         assert t.nbytes() == 200
@@ -221,8 +220,7 @@ class TestTensorFromBuffer:
         # 32 elements = 18 bytes
         data = np.zeros(18, dtype=np.uint8)
         t = forge.Tensor.from_buffer(
-            data.ctypes.data, forge.DataType.Q4_0, [32],
-            forge.DeviceType.CPU, own=False
+            data.ctypes.data, forge.DataType.Q4_0, [32], forge.DeviceType.CPU, own=False
         )
         assert t.nbytes() == 18
         assert t.byte_offset() == 0

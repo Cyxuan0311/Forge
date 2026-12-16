@@ -208,8 +208,13 @@ def parse_swa_state(stderr: str):
     if not matches:
         return None
     m = matches[-1]
-    return (int(m.group(1)), int(m.group(2)), m.group(3) == "enabled",
-            int(m.group(4)), int(m.group(5)))
+    return (
+        int(m.group(1)),
+        int(m.group(2)),
+        m.group(3) == "enabled",
+        int(m.group(4)),
+        int(m.group(5)),
+    )
 
 
 def parse_prompt_tokens(stdout: str) -> Optional[int]:
@@ -219,15 +224,34 @@ def parse_prompt_tokens(stdout: str) -> Optional[int]:
 
 def run_cli(cfg: SwaTestConfig, prompt: str, n: int, ring_on: bool):
     """One CLI process. Returns (extracted_text, stdout, stderr, returncode)."""
-    cmd = [cfg.bin_b if ring_on else cfg.bin_a, "-m", cfg.model, "-p", prompt,
-           "-n", str(n), "--temp", "0", "-c", str(cfg.ctx)] + list(cfg.extra_args)
+    cmd = [
+        cfg.bin_b if ring_on else cfg.bin_a,
+        "-m",
+        cfg.model,
+        "-p",
+        prompt,
+        "-n",
+        str(n),
+        "--temp",
+        "0",
+        "-c",
+        str(cfg.ctx),
+    ] + list(cfg.extra_args)
     env = os.environ.copy()
     # A clean OFF arm is essential: a leaked FORGE_SWA_RING in the parent would
     # enable the ring on both arms and make the comparison a false green.
     env.pop(RING_ENV, None)
     env.update(cfg.env_b if ring_on else cfg.env_a)
-    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
-                          errors="replace", env=env, timeout=cfg.timeout, check=False)
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        timeout=cfg.timeout,
+        check=False,
+    )
     return extract_generated_text(proc.stdout), proc.stdout, proc.stderr, proc.returncode
 
 
@@ -235,25 +259,39 @@ def state_guards(stderr: str, want_ring: bool, tag: str) -> List[str]:
     """Assert the ring state log exists and matches the arm."""
     state = parse_swa_state(stderr)
     if state is None:
-        return ["{}: missing 'PagedKVStorage SWA:' INFO log "
-                "(needs -v and a paged SWA model)".format(tag)]
+        return [
+            "{}: missing 'PagedKVStorage SWA:' INFO log (needs -v and a paged SWA model)".format(
+                tag
+            )
+        ]
     win, swa_layers, ring_on, rp, rl = state
     errs = []
     if ring_on != want_ring:
-        errs.append("{}: ring={} but expected {}".format(
-            tag, "enabled" if ring_on else "disabled",
-            "enabled" if want_ring else "disabled"))
+        errs.append(
+            "{}: ring={} but expected {}".format(
+                tag, "enabled" if ring_on else "disabled", "enabled" if want_ring else "disabled"
+            )
+        )
     if win <= 0 or swa_layers <= 0:
-        errs.append("{}: model has no SWA geometry (window={}, swa_layers={})"
-                    .format(tag, win, swa_layers))
+        errs.append(
+            "{}: model has no SWA geometry (window={}, swa_layers={})".format(tag, win, swa_layers)
+        )
     if want_ring and (rp <= 0 or rl <= 0):
-        errs.append("{}: ring geometry degenerate (ring_pages={}, ring_layers={})"
-                    .format(tag, rp, rl))
+        errs.append(
+            "{}: ring geometry degenerate (ring_pages={}, ring_layers={})".format(tag, rp, rl)
+        )
     return errs
 
 
-def runtime_guards(stdout: str, stderr: str, rc: int, text: str, tag: str,
-                   need_window_cross: bool, cfg: SwaTestConfig) -> List[str]:
+def runtime_guards(
+    stdout: str,
+    stderr: str,
+    rc: int,
+    text: str,
+    tag: str,
+    need_window_cross: bool,
+    cfg: SwaTestConfig,
+) -> List[str]:
     errs = []
     if rc != 0:
         errs.append("{}: exited {}".format(tag, rc))
@@ -262,29 +300,37 @@ def runtime_guards(stdout: str, stderr: str, rc: int, text: str, tag: str,
     if not text:
         errs.append("{}: produced no generated text".format(tag))
     if not PAGED_DECODE_RE.search(stderr):
-        errs.append("{}: no paged decode backend logged (FORGE_ATTN_DEBUG)"
-                    .format(tag))
+        errs.append("{}: no paged decode backend logged (FORGE_ATTN_DEBUG)".format(tag))
     state = parse_swa_state(stderr)
     ntok = parse_prompt_tokens(stdout)
     if need_window_cross:
         if ntok is None:
             errs.append("{}: cannot parse '[N prompt, ...]'".format(tag))
         elif state and ntok <= state[0]:
-            errs.append("{}: prompt tokens {} <= SWA window {} -- wrap never "
-                        "exercised (false green)".format(tag, ntok, state[0]))
+            errs.append(
+                "{}: prompt tokens {} <= SWA window {} -- wrap never "
+                "exercised (false green)".format(tag, ntok, state[0])
+            )
         if state and cfg.ctx <= state[0]:
-            errs.append("{}: ctx {} <= window {} -- cannot cross the wrap"
-                        .format(tag, cfg.ctx, state[0]))
+            errs.append(
+                "{}: ctx {} <= window {} -- cannot cross the wrap".format(tag, cfg.ctx, state[0])
+            )
     return errs
 
 
 def parity_ab_config(cfg: SwaTestConfig, n: int) -> AbConfig:
     """Harness config for the short-context OFF/ON text comparison."""
     return AbConfig(
-        model=cfg.model, bin_a=cfg.bin_a, bin_b=cfg.bin_b,
-        prompt=prompt_for(SHORT_REPS), tokens=n, ctx=cfg.ctx,
-        rounds=cfg.rounds, timeout=cfg.timeout,
-        env_a=dict(cfg.env_a), env_b=dict(cfg.env_b),
+        model=cfg.model,
+        bin_a=cfg.bin_a,
+        bin_b=cfg.bin_b,
+        prompt=prompt_for(SHORT_REPS),
+        tokens=n,
+        ctx=cfg.ctx,
+        rounds=cfg.rounds,
+        timeout=cfg.timeout,
+        env_a=dict(cfg.env_a),
+        env_b=dict(cfg.env_b),
         extra_args=list(cfg.extra_args),
     )
 
@@ -297,16 +343,20 @@ def check_parity_guards(report, cfg: SwaTestConfig) -> List[str]:
             continue
         a, b = row["A"], row["B"]
         n = row["round"]
-        errs += ["round {} A: {}".format(n, e) for e in
-                 state_guards(a.stderr, False, "parity OFF")]
-        errs += ["round {} B: {}".format(n, e) for e in
-                 state_guards(b.stderr, True, "parity ON")]
-        errs += ["round {} A: {}".format(n, e) for e in
-                 runtime_guards(a.stdout, a.stderr, a.returncode, a.text,
-                                "parity OFF", False, cfg)]
-        errs += ["round {} B: {}".format(n, e) for e in
-                 runtime_guards(b.stdout, b.stderr, b.returncode, b.text,
-                                "parity ON", False, cfg)]
+        errs += ["round {} A: {}".format(n, e) for e in state_guards(a.stderr, False, "parity OFF")]
+        errs += ["round {} B: {}".format(n, e) for e in state_guards(b.stderr, True, "parity ON")]
+        errs += [
+            "round {} A: {}".format(n, e)
+            for e in runtime_guards(
+                a.stdout, a.stderr, a.returncode, a.text, "parity OFF", False, cfg
+            )
+        ]
+        errs += [
+            "round {} B: {}".format(n, e)
+            for e in runtime_guards(
+                b.stdout, b.stderr, b.returncode, b.text, "parity ON", False, cfg
+            )
+        ]
     return errs
 
 
@@ -327,11 +377,9 @@ def check_survival(cfg: SwaTestConfig, n: int) -> List[str]:
     if cfg.require_parity:
         off_text, off_out, off_err, off_rc = run_cli(cfg, prompt, n, False)
         errs += state_guards(off_err, False, "survival OFF")
-        errs += runtime_guards(off_out, off_err, off_rc, off_text,
-                               "survival OFF", True, cfg)
+        errs += runtime_guards(off_out, off_err, off_rc, off_text, "survival OFF", True, cfg)
         if off_text != texts[0]:
-            errs.append("survival: OFF/ON text differs "
-                        "(FORGE_SWA_RING_REQUIRE_PARITY=1)")
+            errs.append("survival: OFF/ON text differs (FORGE_SWA_RING_REQUIRE_PARITY=1)")
     return errs
 
 
@@ -352,14 +400,16 @@ def run_e2e(args: Optional[argparse.Namespace] = None):
     finally:
         if leaked is not None:
             os.environ[RING_ENV] = leaked
-    lines.append("[swa-ring] parity ({} reps, {} rounds): {}".format(
-        SHORT_REPS, cfg.rounds, "IDENTICAL" if report.all_identical else "DIFF"))
+    lines.append(
+        "[swa-ring] parity ({} reps, {} rounds): {}".format(
+            SHORT_REPS, cfg.rounds, "IDENTICAL" if report.all_identical else "DIFF"
+        )
+    )
     lines.append("[swa-ring] " + report.summary.splitlines()[0])
     for row in report.rounds:
         if not row.get("diff") or row["diff"].identical:
             continue
-        lines.append("[swa-ring]   round {}: {}".format(
-            row["round"], row["diff"].describe()))
+        lines.append("[swa-ring]   round {}: {}".format(row["round"], row["diff"].describe()))
     if not report.all_identical:
         errs.append("parity: OFF/ON generated text diverged")
     errs += check_parity_guards(report, cfg)
@@ -367,9 +417,11 @@ def run_e2e(args: Optional[argparse.Namespace] = None):
     # 2. Long-context ON-arm survival + determinism (real wrap boundary).
     started = time.monotonic()
     survival = check_survival(cfg, LONG_TOKENS)
-    lines.append("[swa-ring] survival ({} reps, {} tokens, {:.0f}s): {}".format(
-        LONG_REPS, LONG_TOKENS, time.monotonic() - started,
-        "PASS" if not survival else "FAIL"))
+    lines.append(
+        "[swa-ring] survival ({} reps, {} tokens, {:.0f}s): {}".format(
+            LONG_REPS, LONG_TOKENS, time.monotonic() - started, "PASS" if not survival else "FAIL"
+        )
+    )
     errs += survival
 
     if cfg.require_parity:

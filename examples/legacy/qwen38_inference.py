@@ -19,7 +19,7 @@ import os
 import sys
 
 # Allow running from within examples/legacy/ — add examples/ to path
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import argparse
 
@@ -88,9 +88,11 @@ def run_once(model, tokenizer, args, prompt_text):
 def main():
     parser = argparse.ArgumentParser(description="Qwen3.8-27B inference with Forge")
     add_common_args(parser, gpu_layers_default=0, temperature_default=0.7)
-    parser.add_argument("--prompt", default=None,
-                        help="Single-shot prompt. Use '-' to read from stdin. "
-                             "Omit for interactive chat.")
+    parser.add_argument(
+        "--prompt",
+        default=None,
+        help="Single-shot prompt. Use '-' to read from stdin. Omit for interactive chat.",
+    )
     # 27B IQ4_XS (~15GB) does not fit in the 6GB RTX 4050 VRAM -> force CPU.
     parser.set_defaults(device="cpu")
     args = parser.parse_args()
@@ -116,7 +118,9 @@ def main():
         run_once(model, tokenizer, args, prompt_text)
     else:
         interactive_chat(
-            model, tokenizer, args,
+            model,
+            tokenizer,
+            args,
             apply_chat_template_fn=apply_chat_template,
             model_name="Qwen3.8-27B",
             system_msg={"role": "system", "content": "You are a helpful assistant."},

@@ -21,9 +21,7 @@ if os.path.exists(build_dir):
 
 import forge
 
-HYMT2_PATH = os.environ.get(
-    "FORGE_HYMT2_PATH", "/mnt/g/AI/Hy-MT2-7B-GGUF/Hy-MT2-7B-Q3_K_M.gguf"
-)
+HYMT2_PATH = os.environ.get("FORGE_HYMT2_PATH", "/mnt/g/AI/Hy-MT2-7B-GGUF/Hy-MT2-7B-Q3_K_M.gguf")
 
 
 def hymt2_available():
@@ -35,8 +33,24 @@ def hymt2_available():
 # released checkpoint, not of any parser implementation.
 TRANSLATE_PROMPT = "Translate the following text into English: 今天天气很好，我们一起去公园散步吧。"
 TRANSLATE_IDS = [
-    28573, 279, 2768, 1495, 1139, 6498, 25, 220, 104944, 105242, 102722, 3922,
-    98739, 113784, 104111, 113800, 101940, 1811,
+    28573,
+    279,
+    2768,
+    1495,
+    1139,
+    6498,
+    25,
+    220,
+    104944,
+    105242,
+    102722,
+    3922,
+    98739,
+    113784,
+    104111,
+    113800,
+    101940,
+    1811,
 ]
 DIGITS_IDS = [9906, 11, 1917, 0, 220, 16, 17, 18, 19, 20, 1296]  # "Hello, world! 12345 test"
 

@@ -348,8 +348,8 @@ void TransformerEngine::set_gpu_layers(int gpu_layers, const std::vector<int>& g
         } else if (head->device() != DeviceType::CUDA) {
             // Tied heads share token_embedding; copying keeps the embedding on CPU.
             if (head == weights_.token_embedding) {
-                auto detached = std::make_shared<Tensor>(head->dtype(), head->shape(),
-                                                         DeviceType::CPU);
+                auto detached =
+                    std::make_shared<Tensor>(head->dtype(), head->shape(), DeviceType::CPU);
                 detached->copy_from(*head);
                 head = detached;
             }
@@ -443,9 +443,8 @@ void TransformerEngine::set_expert_placement(int layer, const std::vector<int>& 
                     [](const DeviceTarget& d) { return d.type == DeviceType::CPU; }))
         move_expert_3d_to_device(layer, DeviceType::CPU);
 
-    int n_gpu = static_cast<int>(std::count_if(vec.begin(), vec.end(), [](const DeviceTarget& d) {
-        return d.type == DeviceType::CUDA;
-    }));
+    int n_gpu = static_cast<int>(std::count_if(
+        vec.begin(), vec.end(), [](const DeviceTarget& d) { return d.type == DeviceType::CUDA; }));
     LOG_INFO("set_expert_placement: layer " + std::to_string(layer) + " -> " +
              std::to_string(n_gpu) + "/" + std::to_string(n_expert) + " experts on GPU");
 }
@@ -458,12 +457,11 @@ void TransformerEngine::move_expert_3d_to_device(int layer, DeviceType dev, bool
         if (!t)
             continue;
         const bool is_3d_expert =
-            t->shape().size() == 3 &&
-            (name == "ffn_gate_exps" || name == "ffn_up_exps" || name == "ffn_down_exps" ||
-             name == "ffn_gate_up_exps");
-        const bool is_moe_dense =
-            name == "ffn_gate_inp" || name == "ffn_gate_inp_shexp" ||
-            name == "ffn_gate_shexp" || name == "ffn_up_shexp" || name == "ffn_down_shexp";
+            t->shape().size() == 3 && (name == "ffn_gate_exps" || name == "ffn_up_exps" ||
+                                       name == "ffn_down_exps" || name == "ffn_gate_up_exps");
+        const bool is_moe_dense = name == "ffn_gate_inp" || name == "ffn_gate_inp_shexp" ||
+                                  name == "ffn_gate_shexp" || name == "ffn_up_shexp" ||
+                                  name == "ffn_down_shexp";
         // Router and shared expert must follow the CPU MoE path, otherwise
         // Qwen4ExpMoe would mix a CPU token with CUDA weights.
         if (!is_3d_expert && !(include_dense && dev == DeviceType::CPU && is_moe_dense))
@@ -526,7 +524,9 @@ bool TransformerEngine::expert_source(int layer, std::vector<TensorPtr>& src3d,
     return expert_dim >= 0;
 }
 
-void TransformerEngine::set_expert_paging(bool on) { expert_paging_enabled_ = on; }
+void TransformerEngine::set_expert_paging(bool on) {
+    expert_paging_enabled_ = on;
+}
 
 void TransformerEngine::set_expert_budget_bytes(int64_t b) {
     expert_page_cache_.set_budget_bytes(b);
@@ -563,8 +563,8 @@ void TransformerEngine::set_expert_slot_bank(bool on, int64_t budget_bytes) {
         return;
     }
     expert_slot_bank_.configure(true, budget_bytes);
-    LOG_INFO("expert slot bank enabled: " + std::to_string(moe_layers) + " MoE layers, budget=" +
-             std::to_string(budget_bytes) + " B");
+    LOG_INFO("expert slot bank enabled: " + std::to_string(moe_layers) +
+             " MoE layers, budget=" + std::to_string(budget_bytes) + " B");
 }
 
 TensorPtr TransformerEngine::expert_weight_for_compute(int layer, int expert, ExpertSlot slot,
@@ -2228,9 +2228,8 @@ TensorPtr TransformerEngine::forward_layers(const TensorPtr& hidden, const Forwa
         // TEMP: compare native head vs Q8_0 requant vs exact FP32 scalar dot.
         int64_t hrow_idx = static_cast<int64_t>(cur_hidden->shape()[0]) - 1;
         auto hrow = gather_rows(cur_hidden, {hrow_idx});
-        auto f32 = is_quantized_type(output_weight->dtype())
-                       ? ops::dequantize_weight(output_weight)
-                       : output_weight;
+        auto f32 = is_quantized_type(output_weight->dtype()) ? ops::dequantize_weight(output_weight)
+                                                             : output_weight;
         auto q8 = ops::quantize_q8_0_weight(f32);
         auto lq = ops::matmul_transB(hrow, q8);
         auto ln = ops::matmul_transB(hrow, output_weight);

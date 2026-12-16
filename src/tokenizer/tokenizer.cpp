@@ -1268,8 +1268,8 @@ std::vector<std::string> Tokenizer::bpe_pre_tokenize_spark25(const std::string& 
 //   * CHATGLM4 (glm4, GLM-4.5/4.6): \p{N}{1,3} digit groups, word class is
 //     \p{L} only, so combining marks fall into the punctuation class.
 std::vector<std::string> Tokenizer::bpe_pre_tokenize_chatglm(const std::string& text,
-                                                            size_t max_digit_group,
-                                                            bool marks_are_letters) const {
+                                                             size_t max_digit_group,
+                                                             bool marks_are_letters) const {
     std::vector<std::string> chunks;
 
     // Decode to codepoints with their byte offsets.

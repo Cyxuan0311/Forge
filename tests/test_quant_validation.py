@@ -20,51 +20,49 @@ import forge
 # Reference: llama.cpp ggml-quants.c / ggml-common.h block definitions
 EXPECTED_BLOCK_DEFS = {
     # (block_elements, block_size_bytes)
-    forge.DataType.Q4_0:    (32,  18),
-    forge.DataType.Q4_1:    (32,  20),
-    forge.DataType.Q8_0:    (32,  34),
-    forge.DataType.Q5_0:    (32,  22),
-    forge.DataType.Q5_1:    (32,  24),
-    forge.DataType.Q2_K:    (256, 84),
-    forge.DataType.Q3_K:    (256, 110),
-    forge.DataType.Q4_K:    (256, 144),
-    forge.DataType.Q5_K:    (256, 176),
-    forge.DataType.Q6_K:    (256, 210),
-    forge.DataType.IQ2_S:   (256, 82),
+    forge.DataType.Q4_0: (32, 18),
+    forge.DataType.Q4_1: (32, 20),
+    forge.DataType.Q8_0: (32, 34),
+    forge.DataType.Q5_0: (32, 22),
+    forge.DataType.Q5_1: (32, 24),
+    forge.DataType.Q2_K: (256, 84),
+    forge.DataType.Q3_K: (256, 110),
+    forge.DataType.Q4_K: (256, 144),
+    forge.DataType.Q5_K: (256, 176),
+    forge.DataType.Q6_K: (256, 210),
+    forge.DataType.IQ2_S: (256, 82),
     forge.DataType.IQ2_XXS: (256, 66),
-    forge.DataType.IQ4_NL:  (32,  18),
-    forge.DataType.IQ2_XS:  (256, 74),
-    forge.DataType.IQ3_S:   (256, 110),
-    forge.DataType.IQ4_XS:  (256, 136),
-    forge.DataType.IQ1_S:   (256, 50),
+    forge.DataType.IQ4_NL: (32, 18),
+    forge.DataType.IQ2_XS: (256, 74),
+    forge.DataType.IQ3_S: (256, 110),
+    forge.DataType.IQ4_XS: (256, 136),
+    forge.DataType.IQ1_S: (256, 50),
     forge.DataType.IQ3_XXS: (256, 98),
-    forge.DataType.IQ1_M:   (256, 56),
+    forge.DataType.IQ1_M: (256, 56),
 }
 
 
 class TestQuantBlockDefinitions:
     """Verify every quant type's block definition matches llama.cpp."""
 
-    @pytest.mark.parametrize("dtype,expected", [
-        (dt, exp) for dt, exp in EXPECTED_BLOCK_DEFS.items()
-    ])
+    @pytest.mark.parametrize(
+        "dtype,expected", [(dt, exp) for dt, exp in EXPECTED_BLOCK_DEFS.items()]
+    )
     def test_block_elements(self, dtype, expected):
         """block_elements must match llama.cpp."""
         block_el = forge.dtype_block_elements(dtype)
         assert block_el == expected[0], (
-            f"block_elements mismatch for {dtype}: "
-            f"got {block_el}, expected {expected[0]}"
+            f"block_elements mismatch for {dtype}: got {block_el}, expected {expected[0]}"
         )
 
-    @pytest.mark.parametrize("dtype,expected", [
-        (dt, exp) for dt, exp in EXPECTED_BLOCK_DEFS.items()
-    ])
+    @pytest.mark.parametrize(
+        "dtype,expected", [(dt, exp) for dt, exp in EXPECTED_BLOCK_DEFS.items()]
+    )
     def test_block_size(self, dtype, expected):
         """block_size must match llama.cpp."""
         block_sz = forge.dtype_block_size(dtype)
         assert block_sz == expected[1], (
-            f"block_size mismatch for {dtype}: "
-            f"got {block_sz}, expected {expected[1]}"
+            f"block_size mismatch for {dtype}: got {block_sz}, expected {expected[1]}"
         )
 
     def test_non_quantized_types(self):
@@ -147,12 +145,23 @@ class TestQuantTraitsTable:
         """Runtime table must have entries for all DataType values."""
         # Check that dtype_name returns non-empty for all types
         for dt in [
-            forge.DataType.FP32, forge.DataType.FP16, forge.DataType.Q4_0,
-            forge.DataType.Q4_1, forge.DataType.Q4_K, forge.DataType.INT8,
-            forge.DataType.INT32, forge.DataType.Q8_0, forge.DataType.Q5_0,
-            forge.DataType.Q5_1, forge.DataType.Q2_K, forge.DataType.Q3_K,
-            forge.DataType.Q5_K, forge.DataType.Q6_K, forge.DataType.IQ2_S,
-            forge.DataType.IQ2_XXS, forge.DataType.IQ4_NL,
+            forge.DataType.FP32,
+            forge.DataType.FP16,
+            forge.DataType.Q4_0,
+            forge.DataType.Q4_1,
+            forge.DataType.Q4_K,
+            forge.DataType.INT8,
+            forge.DataType.INT32,
+            forge.DataType.Q8_0,
+            forge.DataType.Q5_0,
+            forge.DataType.Q5_1,
+            forge.DataType.Q2_K,
+            forge.DataType.Q3_K,
+            forge.DataType.Q5_K,
+            forge.DataType.Q6_K,
+            forge.DataType.IQ2_S,
+            forge.DataType.IQ2_XXS,
+            forge.DataType.IQ4_NL,
         ]:
             name = forge.dtype_name(dt)
             assert len(name) > 0, f"dtype_name({dt}) returned empty string"
@@ -160,10 +169,18 @@ class TestQuantTraitsTable:
     def test_dequant_row_fns_exist(self):
         """All quant types should have dequant_row function pointers."""
         quant_types = [
-            forge.DataType.Q4_0, forge.DataType.Q4_1, forge.DataType.Q4_K,
-            forge.DataType.Q8_0, forge.DataType.Q5_0, forge.DataType.Q5_1,
-            forge.DataType.Q2_K, forge.DataType.Q3_K, forge.DataType.Q5_K,
-            forge.DataType.Q6_K, forge.DataType.IQ2_S, forge.DataType.IQ2_XXS,
+            forge.DataType.Q4_0,
+            forge.DataType.Q4_1,
+            forge.DataType.Q4_K,
+            forge.DataType.Q8_0,
+            forge.DataType.Q5_0,
+            forge.DataType.Q5_1,
+            forge.DataType.Q2_K,
+            forge.DataType.Q3_K,
+            forge.DataType.Q5_K,
+            forge.DataType.Q6_K,
+            forge.DataType.IQ2_S,
+            forge.DataType.IQ2_XXS,
             forge.DataType.IQ4_NL,
         ]
         for dt in quant_types:

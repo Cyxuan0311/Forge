@@ -35,26 +35,40 @@ print(tokenizer.decode(result["token_ids"]))
 model = forge.Model()
 
 # GGUF 格式加载
-model.load_gguf("model.gguf", device="cuda")              # device: "cuda" | "cpu"
+model.load_gguf("model.gguf", device="cuda")  # device: "cuda" | "cpu"
 model.load_gguf("model.gguf", device="cuda", quant_policy=quant)  # 支持量化策略
 
 # 自动检测格式加载
 model.load_auto("model.gguf", device="cuda")
 
 # NINF 格式加载（用于测试/自定义模型）
-model.load(path, vocab_size=100, hidden_dim=32, intermediate_dim=64,
-           num_layers=1, num_heads=2, num_kv_heads=1, head_dim=16,
-           rope_theta=10000.0, rms_norm_eps=1e-6, max_seq_len=4096,
-           arch_type="llama", norm_type="rmsnorm", activation="silu_gelu",
-           tie_embeddings=False, device="cpu",
-           n_swa=0, swa_layers=[])
+model.load(
+    path,
+    vocab_size=100,
+    hidden_dim=32,
+    intermediate_dim=64,
+    num_layers=1,
+    num_heads=2,
+    num_kv_heads=1,
+    head_dim=16,
+    rope_theta=10000.0,
+    rms_norm_eps=1e-6,
+    max_seq_len=4096,
+    arch_type="llama",
+    norm_type="rmsnorm",
+    activation="silu_gelu",
+    tie_embeddings=False,
+    device="cpu",
+    n_swa=0,
+    swa_layers=[],
+)
 
 # 视觉编码器权重（多模态）
 model.load_vision_weights("mmproj.gguf", device="cpu")
 
 # 属性
-model.config          # ModelConfig — 模型配置
-model.device          # 设备类型字符串
+model.config  # ModelConfig — 模型配置
+model.device  # 设备类型字符串
 ```
 
 | 方法 | 返回 | 说明 |
@@ -73,18 +87,18 @@ model.device          # 设备类型字符串
 
 ```python
 result = model.generate(
-    prompt_ids,          # list[int] / numpy array — 输入 token 序列
+    prompt_ids,  # list[int] / numpy array — 输入 token 序列
     max_new_tokens=256,  # 最大生成 token 数
-    temperature=1.0,     # 采样温度
-    top_k=0,             # Top-K 采样（0 = 禁用）
-    top_p=1.0,           # Top-P（核）采样
+    temperature=1.0,  # 采样温度
+    top_k=0,  # Top-K 采样（0 = 禁用）
+    top_p=1.0,  # Top-P（核）采样
     repeat_penalty=1.0,  # 重复惩罚
-    do_sample=True,      # 是否采样（False = 贪婪）
-    seed=0,              # 随机种子
-    eos_token_id=-1,     # 停止 token ID（-1 = 忽略）
-    kv_cache_dtype="fp32", # KV cache 数据类型: "fp32"|"fp16"|"q8_0"|"q4_0"|"q4_k"
-    gpu_layers=-1,       # GPU 层数（-1 = 全部）
-    stop_token_ids=[],   # 额外的停止 token ID 列表
+    do_sample=True,  # 是否采样（False = 贪婪）
+    seed=0,  # 随机种子
+    eos_token_id=-1,  # 停止 token ID（-1 = 忽略）
+    kv_cache_dtype="fp32",  # KV cache 数据类型: "fp32"|"fp16"|"q8_0"|"q4_0"|"q4_k"
+    gpu_layers=-1,  # GPU 层数（-1 = 全部）
+    stop_token_ids=[],  # 额外的停止 token ID 列表
 )
 ```
 
@@ -105,8 +119,8 @@ result = model.generate(
 
 ```python
 model.generate_stream(
-    prompt_ids,           # 输入 token 序列
-    callback,             # callable(token_id: int, step: int) — 每生成一个 token 调用
+    prompt_ids,  # 输入 token 序列
+    callback,  # callable(token_id: int, step: int) — 每生成一个 token 调用
     max_new_tokens=256,
     temperature=1.0,
     top_k=0,
@@ -198,11 +212,11 @@ mm.load("model.gguf", device="cuda")
 mm.load_with_mmproj("model.gguf", "mmproj.gguf", device="cuda")
 
 # 属性
-mm.config           # ModelConfig
-mm.vision_config    # VisionConfig
+mm.config  # ModelConfig
+mm.vision_config  # VisionConfig
 
 # 图像编码
-embeddings = mm.encode_image(image)   # image: numpy (H,W) / (H,W,3) / (H,W,4) uint8
+embeddings = mm.encode_image(image)  # image: numpy (H,W) / (H,W,3) / (H,W,4) uint8
 # 返回: numpy float32 (num_tokens, projection_dim)
 
 # 生成（与 Model 相同签名）
@@ -232,20 +246,20 @@ while scheduler.has_pending():
         print(f"Request {req.request_id}: {req.output_tokens}")
 
 # 属性
-scheduler.n_batch        # 批处理大小
-scheduler.n_ubatch       # 微批处理大小
-scheduler.n_threads      # CPU 线程数
-scheduler.n_threads_batch # 批处理时的 CPU 线程数
-scheduler.prefix_cache_hits   # 前缀缓存命中次数
-scheduler.prefix_cache_misses # 前缀缓存未命中次数
+scheduler.n_batch  # 批处理大小
+scheduler.n_ubatch  # 微批处理大小
+scheduler.n_threads  # CPU 线程数
+scheduler.n_threads_batch  # 批处理时的 CPU 线程数
+scheduler.prefix_cache_hits  # 前缀缓存命中次数
+scheduler.prefix_cache_misses  # 前缀缓存未命中次数
 
 # 方法
-scheduler.num_active()   # 活跃请求数
+scheduler.num_active()  # 活跃请求数
 scheduler.num_waiting()  # 等待中的请求数
 scheduler.has_pending()  # 是否有待处理的请求
 scheduler.abort(request_id)  # 中止请求
-scheduler.reset()        # 重置调度器
-scheduler.memory_stats() # 内存统计（Phase 6+）
+scheduler.reset()  # 重置调度器
+scheduler.memory_stats()  # 内存统计（Phase 6+）
 ```
 
 **`GenerateRequest` 只读属性：**
@@ -331,11 +345,11 @@ cfg = model.config
 
 ```python
 quant = forge.QuantPolicy()
-quant.default_type    # DataType  — 默认量化类型
-quant.attn_wv_type    # DataType  — 注意力 W/V 量化类型
-quant.ffn_down_type   # DataType  — FFN down 层量化类型
-quant.output_type     # DataType  — 输出层量化类型
-quant.enabled()       # bool — 是否启用量化
+quant.default_type  # DataType  — 默认量化类型
+quant.attn_wv_type  # DataType  — 注意力 W/V 量化类型
+quant.ffn_down_type  # DataType  — FFN down 层量化类型
+quant.output_type  # DataType  — 输出层量化类型
+quant.enabled()  # bool — 是否启用量化
 
 # 预定义策略
 QuantPolicy.q4_k_m()  # Q4_K_M 推荐策略
@@ -345,12 +359,12 @@ QuantPolicy.q4_k_m()  # Q4_K_M 推荐策略
 
 ```python
 spec = forge.SpeculativeConfig()
-spec.n_draft       # int — draft token 数量
-spec.p_min         # float — 最低接受概率
-spec.use_ngram     # bool — 使用 n-gram draft
-spec.ngram_n       # int — n-gram N
-spec.ngram_min     # int — n-gram 最小长度
-spec.enabled       # bool — 是否启用推测解码
+spec.n_draft  # int — draft token 数量
+spec.p_min  # float — 最低接受概率
+spec.use_ngram  # bool — 使用 n-gram draft
+spec.ngram_n  # int — n-gram N
+spec.ngram_min  # int — n-gram 最小长度
+spec.enabled  # bool — 是否启用推测解码
 ```
 
 ---
@@ -362,16 +376,16 @@ spec.enabled       # bool — 是否启用推测解码
 forge.set_num_threads(8)
 
 # dtype 查询
-forge.dtype_size(dt)            # 元素大小（字节）
-forge.dtype_name(dt)            # 可读的 dtype 名称
-forge.dtype_block_size(dt)      # 量化块大小
+forge.dtype_size(dt)  # 元素大小（字节）
+forge.dtype_name(dt)  # 可读的 dtype 名称
+forge.dtype_block_size(dt)  # 量化块大小
 forge.dtype_block_elements(dt)  # 每块的元素数
-forge.is_quantized_type(dt)     # 是否是量化类型
+forge.is_quantized_type(dt)  # 是否是量化类型
 forge.compute_quantized_bytes(numel, dt)  # 计算量化后的字节数
 
 # 内存计数器
-forge.get_memory_counters()     # 返回 dict: cpu_malloc, cpu_free, cuda_malloc, ...
-forge.reset_memory_counters()   # 归零所有计数器
+forge.get_memory_counters()  # 返回 dict: cpu_malloc, cpu_free, cuda_malloc, ...
+forge.reset_memory_counters()  # 归零所有计数器
 ```
 
 ---
@@ -384,18 +398,18 @@ forge.reset_memory_counters()   # 归零所有计数器
 
 ```python
 t = forge.Tensor(forge.DataType.FP32, [1024, 4096], forge.DeviceType.CUDA)
-t.shape              # list[int]
-t.dtype              # DataType
-t.device             # DeviceType
-t.numel()            # 总元素数
-t.nbytes()           # 总字节数
-t.strides()          # 步长
-t.zero_()            # 原地置零
-t.to_device(dev)     # 跨设备传输
-t.copy_from(other)   # 从另一个 Tensor 复制
-t.view([...])        # 创建视图
+t.shape  # list[int]
+t.dtype  # DataType
+t.device  # DeviceType
+t.numel()  # 总元素数
+t.nbytes()  # 总字节数
+t.strides()  # 步长
+t.zero_()  # 原地置零
+t.to_device(dev)  # 跨设备传输
+t.copy_from(other)  # 从另一个 Tensor 复制
+t.view([...])  # 创建视图
 t.slice(dim, start, end)  # 切片
-t.numpy()            # 转为 numpy 数组（仅 CPU）
+t.numpy()  # 转为 numpy 数组（仅 CPU）
 
 # 从 buffer 创建
 Tensor.from_buffer(ptr, dtype, shape, device, own)
@@ -405,8 +419,8 @@ Tensor.from_buffer(ptr, dtype, shape, device, own)
 
 ```python
 backend = forge.BackendManager.instance()
-backend.available_backends()   # list[str]
-backend.has_cuda()             # bool
+backend.available_backends()  # list[str]
+backend.has_cuda()  # bool
 ```
 
 ### Logger

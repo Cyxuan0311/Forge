@@ -48,8 +48,12 @@ CONCURRENCY = 4
 
 def _gpu_available():
     try:
-        out = subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
-                             capture_output=True, text=True, timeout=10)
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
         return out.returncode == 0 and bool(out.stdout.strip())
     except (OSError, subprocess.SubprocessError):
         return False
@@ -77,19 +81,24 @@ class GpuServer:
         self.log_path = tempfile.mktemp(prefix="forge_m3_", suffix=".log")
         self.log_file = open(self.log_path, "w+", encoding="utf-8", errors="replace")
         env = os.environ.copy()
-        env["FORGE_SERVER_BATCH"] = "1"          # M2 shared scheduler
-        env["FORGE_BATCH_GRAPH"] = graph_mode     # M3: "flat" or "1"
-        env["FORGE_LOG_LEVEL"] = "info"          # expose LOG_INFO capture stats
+        env["FORGE_SERVER_BATCH"] = "1"  # M2 shared scheduler
+        env["FORGE_BATCH_GRAPH"] = graph_mode  # M3: "flat" or "1"
+        env["FORGE_LOG_LEVEL"] = "info"  # expose LOG_INFO capture stats
         cmd = [
-            str(SERVER_BIN), "-m", MODEL,
-            "--port", str(self.port),
-            "-ngl", "99",                        # all layers on GPU
-            "-c", "256",
+            str(SERVER_BIN),
+            "-m",
+            MODEL,
+            "--port",
+            str(self.port),
+            "-ngl",
+            "99",  # all layers on GPU
+            "-c",
+            "256",
             "--paged-kv",
-            "--max-inflight", str(CONCURRENCY),
+            "--max-inflight",
+            str(CONCURRENCY),
         ]
-        self.proc = subprocess.Popen(cmd, env=env, stdout=self.log_file,
-                                     stderr=subprocess.STDOUT)
+        self.proc = subprocess.Popen(cmd, env=env, stdout=self.log_file, stderr=subprocess.STDOUT)
 
     def wait_ready(self, timeout_s=120):
         deadline = time.monotonic() + timeout_s
@@ -97,8 +106,9 @@ class GpuServer:
             if self.proc.poll() is not None:
                 raise RuntimeError("forge-server exited during startup; see " + self.log_path)
             try:
-                with _opener().open("http://127.0.0.1:{}/health".format(self.port),
-                                    timeout=1) as resp:
+                with _opener().open(
+                    "http://127.0.0.1:{}/health".format(self.port), timeout=1
+                ) as resp:
                     if resp.status == 200:
                         return
             except (urllib.error.URLError, OSError):
@@ -123,8 +133,7 @@ class GpuServer:
                 self.proc.wait(timeout=5)
         if not self.log_file.closed:
             self.log_file.flush()
-            self._log_text = Path(self.log_path).read_text(
-                encoding="utf-8", errors="replace")
+            self._log_text = Path(self.log_path).read_text(encoding="utf-8", errors="replace")
             self.log_file.close()
         try:
             os.unlink(self.log_path)
@@ -201,13 +210,11 @@ def test_batch_graph_text_matches_flat_baseline():
     with GpuServer("1") as graph:
         graph_results = _concurrent(graph)
 
-    for i, ((text, done), (flat_text, flat_done)) in enumerate(
-            zip(graph_results, flat_results)):
+    for i, ((text, done), (flat_text, flat_done)) in enumerate(zip(graph_results, flat_results)):
         assert done and flat_done, "request {} never emitted [DONE]".format(i)
         assert text, "request {} produced no text".format(i)
-        assert text == flat_text, (
-            "request {} diverged from flat baseline: {!r} vs {!r}".format(
-                i, text, flat_text)
+        assert text == flat_text, "request {} diverged from flat baseline: {!r} vs {!r}".format(
+            i, text, flat_text
         )
 
 
@@ -233,5 +240,6 @@ def test_batch_graph_reserves_rows_once():
     captures = log.count("captured batch-decode graph")
     assert captures <= CONCURRENCY, (
         "unexpected {} captures for {} concurrent requests (tier thrashing?)".format(
-            captures, CONCURRENCY)
+            captures, CONCURRENCY
+        )
     )

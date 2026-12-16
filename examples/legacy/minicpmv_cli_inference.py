@@ -19,7 +19,7 @@ import os
 import sys
 
 # Allow running from within examples/legacy/ — add examples/ to path
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import time
 import gc
@@ -47,6 +47,7 @@ def _sanitize_utf8(text: str) -> str:
 
 def _extract_frames(video_path, num_frames=8):
     import decord
+
     vr = decord.VideoReader(video_path)
     total = len(vr)
     indices = [int(total * i / num_frames) for i in range(num_frames)]
@@ -72,10 +73,16 @@ def build_multimodal_prompt(tokenizer, prompt_text, num_img_tokens_list):
         for nt in num_img_tokens_list:
             frame_blocks += [img_start_id] + [0] * nt + [img_end_id]
         full_ids = (
-            [im_start_id] + user_text_ids + newline_ids
-            + frame_blocks + prompt_ids
-            + [im_end_id] + newline_ids
-            + [im_start_id] + assistant_text_ids + newline_ids
+            [im_start_id]
+            + user_text_ids
+            + newline_ids
+            + frame_blocks
+            + prompt_ids
+            + [im_end_id]
+            + newline_ids
+            + [im_start_id]
+            + assistant_text_ids
+            + newline_ids
         )
         insert_spans = []
         pos = 1 + len(user_text_ids) + len(newline_ids) + 1
@@ -84,9 +91,15 @@ def build_multimodal_prompt(tokenizer, prompt_text, num_img_tokens_list):
             pos += nt + 2
     else:
         full_ids = (
-            [im_start_id] + user_text_ids + newline_ids + prompt_ids
-            + [im_end_id] + newline_ids
-            + [im_start_id] + assistant_text_ids + newline_ids
+            [im_start_id]
+            + user_text_ids
+            + newline_ids
+            + prompt_ids
+            + [im_end_id]
+            + newline_ids
+            + [im_start_id]
+            + assistant_text_ids
+            + newline_ids
         )
         insert_spans = []
 
@@ -101,7 +114,7 @@ def build_multimodal_embeddings(ctx, prompt_ids, image_embeddings, image_insert_
         offset = 0
         for start, length in image_insert_spans:
             end = start + length
-            text_embeddings[start:end] = image_embeddings[offset:offset + length]
+            text_embeddings[start:end] = image_embeddings[offset : offset + length]
             offset += length
 
     return text_embeddings
@@ -124,10 +137,22 @@ def find_thinking_tokens(tokenizer):
     return think_start_id, think_end_id
 
 
-def generate_response(ctx, tokenizer, prompt_ids, image_embeddings, image_insert_spans,
-                      max_new_tokens=256, temperature=0.7, top_k=40, top_p=0.9, repeat_penalty=1.1):
+def generate_response(
+    ctx,
+    tokenizer,
+    prompt_ids,
+    image_embeddings,
+    image_insert_spans,
+    max_new_tokens=256,
+    temperature=0.7,
+    top_k=40,
+    top_p=0.9,
+    repeat_penalty=1.1,
+):
     if image_insert_spans and image_embeddings is not None:
-        combined_emb = build_multimodal_embeddings(ctx, prompt_ids, image_embeddings, image_insert_spans)
+        combined_emb = build_multimodal_embeddings(
+            ctx, prompt_ids, image_embeddings, image_insert_spans
+        )
         logits = ctx.forward_with_embeddings(combined_emb, 0)
     else:
         prompt_array = np.array(prompt_ids, dtype=np.int32)
@@ -286,6 +311,7 @@ def interactive_chat(mm_model, tokenizer, args):
                 continue
             try:
                 from PIL import Image
+
                 print(f"  Encoding image: {img_path}...")
                 t0 = time.time()
                 img = Image.open(img_path).convert("RGB")
@@ -293,7 +319,9 @@ def interactive_chat(mm_model, tokenizer, args):
                 emb = mm_model.encode_image(pixels)
                 image_embeddings = emb
                 num_img_tokens_list = [emb.shape[0]]
-                print(f"  Image loaded: {img.size}, {emb.shape[0]} tokens, took {time.time() - t0:.2f}s\n")
+                print(
+                    f"  Image loaded: {img.size}, {emb.shape[0]} tokens, took {time.time() - t0:.2f}s\n"
+                )
             except Exception as e:
                 print(f"  ERROR encoding image: {e}\n")
                 image_embeddings = None
@@ -314,10 +342,12 @@ def interactive_chat(mm_model, tokenizer, args):
                     t1 = time.time()
                     emb = mm_model.encode_image(frame)
                     frame_embs.append(emb)
-                    print(f"    frame {i+1}/{len(frames)} encoded ({time.time()-t1:.2f}s)")
+                    print(f"    frame {i + 1}/{len(frames)} encoded ({time.time() - t1:.2f}s)")
                 image_embeddings = np.concatenate(frame_embs, axis=0)
                 num_img_tokens_list = [emb.shape[0] for emb in frame_embs]
-                print(f"  Video loaded: {len(frames)} frames, {image_embeddings.shape[0]} tokens, took {time.time()-t0:.2f}s\n")
+                print(
+                    f"  Video loaded: {len(frames)} frames, {image_embeddings.shape[0]} tokens, took {time.time() - t0:.2f}s\n"
+                )
             except ImportError:
                 print("  ERROR: decord not installed. Run: pip install decord\n")
                 image_embeddings = None
@@ -329,7 +359,9 @@ def interactive_chat(mm_model, tokenizer, args):
             continue
 
         conversation.append({"role": "user", "content": user_input})
-        prompt_ids, insert_spans, total_img = build_multimodal_prompt(tokenizer, user_input, num_img_tokens_list)
+        prompt_ids, insert_spans, total_img = build_multimodal_prompt(
+            tokenizer, user_input, num_img_tokens_list
+        )
 
         if ctx is not None:
             del ctx
@@ -343,7 +375,11 @@ def interactive_chat(mm_model, tokenizer, args):
 
         try:
             response_text, num_generated, elapsed = generate_response(
-                ctx, tokenizer, prompt_ids, image_embeddings, insert_spans,
+                ctx,
+                tokenizer,
+                prompt_ids,
+                image_embeddings,
+                insert_spans,
                 max_new_tokens=args.max_new_tokens,
                 temperature=args.temperature,
                 top_k=args.top_k,
@@ -379,10 +415,16 @@ def interactive_chat(mm_model, tokenizer, args):
 def main():
     parser = argparse.ArgumentParser(description="MiniCPM-V 4.6 Interactive Chat")
     add_common_args(parser, gpu_layers_default=99, temperature_default=0.7)
-    parser.add_argument("--video-frames", type=int, default=8, help="Number of frames to sample for video input")
+    parser.add_argument(
+        "--video-frames", type=int, default=8, help="Number of frames to sample for video input"
+    )
     parser.add_argument("--debug", action="store_true", help="Enable DEBUG logging")
     parser.add_argument("--trace", action="store_true", help="Enable TRACE logging")
-    parser.add_argument("--profile-cuda", action="store_true", help="Enable profiler with CUDA events (same as --profile)")
+    parser.add_argument(
+        "--profile-cuda",
+        action="store_true",
+        help="Enable profiler with CUDA events (same as --profile)",
+    )
     args = parser.parse_args()
 
     llm_path = os.path.join(args.model_path or MODEL_PATH, LLM_FILE)
@@ -448,7 +490,9 @@ def main():
     try:
         ctx = mm_model.create_context(args.kv_cache_dtype, args.gpu_layers)
         stats = ctx.memory_stats()
-        print(f"KV Cache: dtype={stats.get('kv_cache_dtype', 'unknown')}, size: {stats.get('kv_cache_nbytes', 0) / 1024 / 1024:.1f} MB")
+        print(
+            f"KV Cache: dtype={stats.get('kv_cache_dtype', 'unknown')}, size: {stats.get('kv_cache_nbytes', 0) / 1024 / 1024:.1f} MB"
+        )
         if args.device == "cuda":
             print("Warming up CUDA kernels...")
             if chat_utils_mod.profiling_enabled:

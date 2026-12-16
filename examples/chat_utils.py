@@ -89,8 +89,7 @@ class PerfTimer:
 
         print("-" * 90)
         print(
-            f"{'TOTAL':<40} {'':>6} {grand_total:>10.2f} {'':>10} "
-            f"{'':>10} {'':>10} {'100.0%':>7}"
+            f"{'TOTAL':<40} {'':>6} {grand_total:>10.2f} {'':>10} {'':>10} {'':>10} {'100.0%':>7}"
         )
         print("=" * 90)
 
@@ -148,8 +147,7 @@ def print_cpp_profiler_summary():
 
         print("-" * 90)
         print(
-            f"{'TOTAL':<45} {'':>6} {grand_total:>10.2f} {'':>10} "
-            f"{'':>10} {'':>10} {'100.0%':>7}"
+            f"{'TOTAL':<45} {'':>6} {grand_total:>10.2f} {'':>10} {'':>10} {'':>10} {'100.0%':>7}"
         )
         print("=" * 90)
     except Exception as e:
@@ -182,7 +180,9 @@ def verify_tokenizer(tokenizer, tokenizer_dir):
         print("transformers not installed, skipping verification")
         return
 
-    ref_file = "tokenizer.json" if os.path.exists(os.path.join(tokenizer_dir, "tokenizer.json")) else None
+    ref_file = (
+        "tokenizer.json" if os.path.exists(os.path.join(tokenizer_dir, "tokenizer.json")) else None
+    )
     if ref_file is None and not os.path.exists(os.path.join(tokenizer_dir, "tokenizer.model")):
         print(f"Reference tokenizer not found at {tokenizer_dir}, skipping verification")
         return
@@ -368,9 +368,7 @@ def generate_streaming(
         perf.stop("generate_stream/total")
 
     if token_buffer:
-        text = tokenizer.decode(
-            token_buffer, skip_special=True, strip_leading_space=False
-        )
+        text = tokenizer.decode(token_buffer, skip_special=True, strip_leading_space=False)
         print(text, end="", flush=True)
         token_buffer.clear()
 
@@ -573,7 +571,10 @@ def interactive_chat(
 
         if getattr(args, "no_stream", False):
             num_generated, elapsed = generate_batch(
-                model, tokenizer, input_ids, ctx=ctx,
+                model,
+                tokenizer,
+                input_ids,
+                ctx=ctx,
                 max_new_tokens=args.max_new_tokens,
                 temperature=args.temperature,
                 top_k=args.top_k,
@@ -584,12 +585,19 @@ def interactive_chat(
                 gpu_layers=args.gpu_layers,
                 stop_token_ids=stop_token_ids,
             )
-            assistant_text = tokenizer.decode(
-                list(range(num_generated)), skip_special=True, strip_leading_space=False
-            ) if num_generated == 0 else ""
+            assistant_text = (
+                tokenizer.decode(
+                    list(range(num_generated)), skip_special=True, strip_leading_space=False
+                )
+                if num_generated == 0
+                else ""
+            )
         else:
             generated_tokens, elapsed = generate_streaming(
-                model, ctx, tokenizer, input_ids,
+                model,
+                ctx,
+                tokenizer,
+                input_ids,
                 max_new_tokens=args.max_new_tokens,
                 temperature=args.temperature,
                 top_k=args.top_k,
@@ -609,7 +617,9 @@ def interactive_chat(
         if num_generated > 0 and elapsed > 0:
             speed = num_generated / elapsed
             prompt_len = len(input_ids)
-            print(f"[{num_generated} tokens, {elapsed:.2f}s, {speed:.1f} tok/s, prompt={prompt_len} tokens]")
+            print(
+                f"[{num_generated} tokens, {elapsed:.2f}s, {speed:.1f} tok/s, prompt={prompt_len} tokens]"
+            )
 
         if profiling_enabled:
             print_full_profile()
@@ -699,8 +709,7 @@ def load_model_and_tokenize(args, model_path=None):
             forge.set_num_threads(cpu_threads)
             print(f"CPU threads set to: {cpu_threads}")
         else:
-            cpu_threads = forge.auto_detect_threads(
-                cfg.hidden_dim, cfg.intermediate_dim)
+            cpu_threads = forge.auto_detect_threads(cfg.hidden_dim, cfg.intermediate_dim)
             print(f"CPU threads auto-detected: {cpu_threads}")
 
     # Profiling setup
@@ -761,24 +770,35 @@ def add_common_args(parser, gpu_layers_default=-1, temperature_default=0.7):
     """
     parser.add_argument("--model-path", type=str, default=None, help="Path to .gguf model file")
     parser.add_argument(
-        "--device", type=str, default="cuda", choices=["cuda", "cpu"],
+        "--device",
+        type=str,
+        default="cuda",
+        choices=["cuda", "cpu"],
         help="Device for inference",
     )
     parser.add_argument(
-        "--gpu-layers", type=int, default=gpu_layers_default,
+        "--gpu-layers",
+        type=int,
+        default=gpu_layers_default,
         help="Number of layers to place on GPU (-1 for all)",
     )
     parser.add_argument(
-        "--kv-cache-dtype", type=str, default="fp32",
+        "--kv-cache-dtype",
+        type=str,
+        default="fp32",
         choices=["fp32", "f16", "q8_0", "q4_0"],
         help="KV cache data type",
     )
     parser.add_argument(
-        "--max-new-tokens", type=int, default=256,
+        "--max-new-tokens",
+        type=int,
+        default=256,
         help="Maximum number of tokens to generate",
     )
     parser.add_argument(
-        "--temperature", type=float, default=temperature_default,
+        "--temperature",
+        type=float,
+        default=temperature_default,
         help="Sampling temperature (0 for greedy)",
     )
     parser.add_argument(
@@ -789,15 +809,19 @@ def add_common_args(parser, gpu_layers_default=-1, temperature_default=0.7):
     parser.add_argument("--no-stream", action="store_true", help="Disable streaming output")
     parser.add_argument("--verbose", action="store_true", help="Enable verbose logging")
     parser.add_argument(
-        "--threads", type=int, default=None,
+        "--threads",
+        type=int,
+        default=None,
         help="CPU threads for inference (default: auto-detect optimal)",
     )
     parser.add_argument(
-        "--profile", action="store_true",
+        "--profile",
+        action="store_true",
         help="Enable performance profiling (Python + C++ PerfProfiler)",
     )
     parser.add_argument(
-        "--verify-tokenizer", action="store_true",
+        "--verify-tokenizer",
+        action="store_true",
         help="Verify tokenizer against transformers and exit",
     )
 

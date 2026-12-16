@@ -8,6 +8,7 @@ behaviour byte-for-byte -- that is what every pre-existing scheduler test
 
 CPU-only, uses the tiny .ninf fixture (same pattern as test_scheduler_m1.py).
 """
+
 import os
 
 import pytest
@@ -62,8 +63,7 @@ def _scheduler(monkeypatch, model, max_num_seqs=2):
 
 
 def _submit(sched, prompt, n=1):
-    return sched.submit(prompt, max_new_tokens=n, eos_token_id=-1,
-                        sampler_config=_greedy())
+    return sched.submit(prompt, max_new_tokens=n, eos_token_id=-1, sampler_config=_greedy())
 
 
 def _run(sched, max_steps=800):
@@ -118,8 +118,9 @@ def _first_scheduled(model, monkeypatch, lpm):
     s.step()
 
     states = {r.request_id: r.status for r in s.get_all_requests()}
-    picked = [rid for rid in (rid_unrelated, rid_shared)
-              if states.get(rid) != forge.RequestStatus.Waiting]
+    picked = [
+        rid for rid in (rid_unrelated, rid_shared) if states.get(rid) != forge.RequestStatus.Waiting
+    ]
     assert len(picked) == 1, "max_num_seqs=1 must admit exactly one request"
     return picked[0], rid_unrelated, rid_shared
 

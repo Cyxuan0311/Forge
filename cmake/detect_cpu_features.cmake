@@ -134,17 +134,20 @@ if(FORGE_ARCH STREQUAL "X86")
       file(MAKE_DIRECTORY "${_probe_dir}")
       if(MSVC)
         set(_probe_avx2_src
-            "#if !defined(_M_AVX2)\n#error \"AVX2 not available\"\n#endif\nint probe_avx2(){ return 0; }\n")
+            "#if !defined(_M_AVX2)\n#error \"AVX2 not available\"\n#endif\nint probe_avx2(){ return 0; }\n"
+        )
       else()
         set(_probe_avx2_src
             "#if !defined(__AVX2__) || !defined(__FMA__) || !defined(__F16C__)\n"
-            "#error \"AVX2 not available\"\n#endif\nint probe_avx2(){ return 0; }\n")
+            "#error \"AVX2 not available\"\n#endif\nint probe_avx2(){ return 0; }\n"
+        )
       endif()
       file(WRITE "${_probe_dir}/probe_avx2.cpp" "${_probe_avx2_src}")
       execute_process(
         COMMAND
           "${CMAKE_CXX_COMPILER}" ${CMAKE_CXX_COMPILER_ARG1} ${CMAKE_CXX_FLAGS}
-          "${_forge_probe_flags}" ${_forge_syntax_only} "${_probe_dir}/probe_avx2.cpp"
+          "${_forge_probe_flags}" ${_forge_syntax_only}
+          "${_probe_dir}/probe_avx2.cpp"
         RESULT_VARIABLE _avx2_probe_reply
         ERROR_VARIABLE _avx2_probe_err)
       if(_avx2_probe_reply EQUAL 0)
@@ -186,7 +189,8 @@ if(FORGE_ARCH STREQUAL "X86")
       execute_process(
         COMMAND
           "${CMAKE_CXX_COMPILER}" ${CMAKE_CXX_COMPILER_FLAG1} ${CMAKE_CXX_FLAGS}
-          "${_forge_probe_flags}" ${_forge_syntax_only} "${_probe_dir}/probe_avx512.cpp"
+          "${_forge_probe_flags}" ${_forge_syntax_only}
+          "${_probe_dir}/probe_avx512.cpp"
         RESULT_VARIABLE _avx512_probe
         ERROR_VARIABLE _avx512_probe_err)
       if(_avx512_probe EQUAL 0)
@@ -374,8 +378,9 @@ elseif(FORGE_ARCH STREQUAL "PPC64")
          "#if !defined(__VSX__)\n" "#error \"VSX not available\"\n" "#endif\n"
          "int probe_vsx(){ return 0; }\n")
     execute_process(
-      COMMAND "${CMAKE_CXX_COMPILER}" ${CMAKE_CXX_COMPILER_ARG1}
-              ${CMAKE_CXX_FLAGS} ${_forge_syntax_only} "${_probe_dir}/probe_vsx.cpp"
+      COMMAND
+        "${CMAKE_CXX_COMPILER}" ${CMAKE_CXX_COMPILER_ARG1} ${CMAKE_CXX_FLAGS}
+        ${_forge_syntax_only} "${_probe_dir}/probe_vsx.cpp"
       RESULT_VARIABLE _vsx_result
       ERROR_VARIABLE _vsx_err)
     if(_vsx_result EQUAL 0)

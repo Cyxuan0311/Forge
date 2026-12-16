@@ -87,6 +87,7 @@ CMake 在配置时自动检测 AVX2 / FMA / F16C 支持。若支持，定义 `US
 
 ```python
 import sys
+
 sys.path.insert(0, "build")
 import forge
 ```
@@ -101,6 +102,7 @@ pip install .
 
 ```python
 import forge
+
 print(forge.__version__)  # 0.5.0
 ```
 

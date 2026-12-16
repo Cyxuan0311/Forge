@@ -42,9 +42,9 @@ private:
         int64_t bytes_per_expert = 0;
         std::vector<ExpertSlot> slots;
         std::vector<std::vector<int64_t>> shapes2;  // per weight type
-        std::vector<TensorPtr> tensors;          // [n_slots] per weight type
-        std::vector<int> slot_expert;            // [n_slots], -1 = free
-        std::vector<int64_t> last_used;          // LRU stamp
+        std::vector<TensorPtr> tensors;             // [n_slots] per weight type
+        std::vector<int> slot_expert;               // [n_slots], -1 = free
+        std::vector<int64_t> last_used;             // LRU stamp
         std::unordered_map<int, int> expert_slot;
         int64_t next_stamp = 0;
     };

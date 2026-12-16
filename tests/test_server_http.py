@@ -60,14 +60,22 @@ class Server:
         else:
             env.pop("FORGE_SERVER_BATCH", None)
         cmd = [
-            str(SERVER_BIN), "-m", MODEL,
-            "--port", str(self.port),
-            "-ngl", "0",          # CPU-only: no GPU required in CI
-            "-c", "256",
-            "--paged-kv",         # continuous batching needs per-seq KV slots
+            str(SERVER_BIN),
+            "-m",
+            MODEL,
+            "--port",
+            str(self.port),
+            "-ngl",
+            "0",  # CPU-only: no GPU required in CI
+            "-c",
+            "256",
+            "--paged-kv",  # continuous batching needs per-seq KV slots
         ]
         self.proc = subprocess.Popen(
-            cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            cmd,
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
         )
 
     def wait_ready(self, timeout_s=90):
@@ -173,8 +181,8 @@ def test_concurrent_sse_matches_single_request_baseline():
         results = _concurrent(server, 4)
         for i, (text, done) in enumerate(results):
             assert done, "request {} never emitted [DONE]".format(i)
-            assert text == baseline, (
-                "request {} diverged: {!r} vs baseline {!r}".format(i, text, baseline)
+            assert text == baseline, "request {} diverged: {!r} vs baseline {!r}".format(
+                i, text, baseline
             )
 
 
@@ -247,8 +255,14 @@ def test_anthropic_messages_non_stream_and_stream():
         assert obj["usage"]["output_tokens"] > 0
 
         streamed = _anthropic(server, stream=True)
-        for expected in ("message_start", "content_block_start", "content_block_delta",
-                         "content_block_stop", "message_delta", "message_stop"):
+        for expected in (
+            "message_start",
+            "content_block_start",
+            "content_block_delta",
+            "content_block_stop",
+            "message_delta",
+            "message_stop",
+        ):
             assert expected in streamed["events"], "missing SSE event: " + expected
         assert streamed["text"], "no text_delta in Anthropic stream"
         assert streamed["stop_reason"] == obj["stop_reason"] or streamed["stop_reason"]

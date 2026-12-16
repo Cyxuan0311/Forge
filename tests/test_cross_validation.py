@@ -39,9 +39,11 @@ class TestGraphVsImperative:
         out_graph = ctx_graph.forward(ids)
 
         np.testing.assert_allclose(
-            out_imperative, out_graph,
-            atol=1e-5, rtol=1e-5,
-            err_msg="Graph and imperative execution must produce identical outputs"
+            out_imperative,
+            out_graph,
+            atol=1e-5,
+            rtol=1e-5,
+            err_msg="Graph and imperative execution must produce identical outputs",
         )
 
     def test_graph_vs_imperative_incremental(self, model_path, model_config):
@@ -69,8 +71,11 @@ class TestGraphVsImperative:
             out_imp = ctx_imperative.forward(token, start_pos=pos)
             out_gr = ctx_graph.forward(token, start_pos=pos)
             np.testing.assert_allclose(
-                out_imp, out_gr, atol=1e-5, rtol=1e-5,
-                err_msg=f"Graph vs imperative mismatch at pos={pos}"
+                out_imp,
+                out_gr,
+                atol=1e-5,
+                rtol=1e-5,
+                err_msg=f"Graph vs imperative mismatch at pos={pos}",
             )
 
 
@@ -81,8 +86,15 @@ class TestMemoryCounters:
         """Memory counters API should be accessible."""
         counters = forge.get_memory_counters()
         assert isinstance(counters, dict)
-        for key in ["cpu_malloc", "cpu_free", "cuda_malloc", "cuda_free",
-                     "h2d_copies", "d2h_copies", "d2d_copies"]:
+        for key in [
+            "cpu_malloc",
+            "cpu_free",
+            "cuda_malloc",
+            "cuda_free",
+            "h2d_copies",
+            "d2h_copies",
+            "d2d_copies",
+        ]:
             assert key in counters, f"Missing counter: {key}"
 
     def test_counters_reset(self):

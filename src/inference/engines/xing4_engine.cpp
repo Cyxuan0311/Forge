@@ -682,8 +682,7 @@ TensorPtr Xing4_0Engine::apply_moe_ffn(const TensorPtr& normed, const LayerExecu
         on_cuda && gate3d && up3d && down3d && gate3d->device() == DeviceType::CUDA &&
         up3d->device() == DeviceType::CUDA && down3d->device() == DeviceType::CUDA &&
         up3d->dtype() == moe_dt && down3d->dtype() == moe_dt &&
-        (moe_dt == DataType::IQ3_XXS || moe_dt == DataType::IQ1_M) &&
-        !expert_slot_bank_enabled();
+        (moe_dt == DataType::IQ3_XXS || moe_dt == DataType::IQ1_M) && !expert_slot_bank_enabled();
 
     if (grouped) {
 #ifdef USE_CUDA
@@ -839,10 +838,10 @@ TensorPtr Xing4_0Engine::apply_moe_ffn(const TensorPtr& normed, const LayerExecu
 
     // CPU fallback: batch the routed top-k gate/up GEMVs so the shared token
     // is quantized once and all experts share one parallel region.
-    const bool cpu_batch_ok =
-        !on_cuda && gate3d && up3d && down3d && n_expert_used > 1 &&
-        gate3d->dtype() == DataType::IQ3_XXS && up3d->dtype() == DataType::IQ3_XXS &&
-        std::getenv("FORGE_NO_XING4_CPU_MOE_BATCH") == nullptr;
+    const bool cpu_batch_ok = !on_cuda && gate3d && up3d && down3d && n_expert_used > 1 &&
+                              gate3d->dtype() == DataType::IQ3_XXS &&
+                              up3d->dtype() == DataType::IQ3_XXS &&
+                              std::getenv("FORGE_NO_XING4_CPU_MOE_BATCH") == nullptr;
 
     for (int s = 0; s < seq_len; ++s) {
         float* orow = eo + static_cast<int64_t>(s) * hidden_dim;
@@ -854,15 +853,15 @@ TensorPtr Xing4_0Engine::apply_moe_ffn(const TensorPtr& normed, const LayerExecu
             bool all_ready = true;
             for (int k = 0; k < n_expert_used; ++k) {
                 const int e = h_idx[static_cast<int64_t>(s) * n_expert_used + k];
-                gw[k] = expert_weight_for_compute(
-                    lctx.layer_idx, e, ExpertSlot::Gate,
-                    ops::expert_quant_view(gate3d, e, n_expert), DeviceTarget::cpu());
-                uw[k] = expert_weight_for_compute(
-                    lctx.layer_idx, e, ExpertSlot::Up,
-                    ops::expert_quant_view(up3d, e, n_expert), DeviceTarget::cpu());
-                dw[k] = expert_weight_for_compute(
-                    lctx.layer_idx, e, ExpertSlot::Down,
-                    ops::expert_quant_view(down3d, e, n_expert), DeviceTarget::cpu());
+                gw[k] = expert_weight_for_compute(lctx.layer_idx, e, ExpertSlot::Gate,
+                                                  ops::expert_quant_view(gate3d, e, n_expert),
+                                                  DeviceTarget::cpu());
+                uw[k] = expert_weight_for_compute(lctx.layer_idx, e, ExpertSlot::Up,
+                                                  ops::expert_quant_view(up3d, e, n_expert),
+                                                  DeviceTarget::cpu());
+                dw[k] = expert_weight_for_compute(lctx.layer_idx, e, ExpertSlot::Down,
+                                                  ops::expert_quant_view(down3d, e, n_expert),
+                                                  DeviceTarget::cpu());
                 if (!gw[k] || !uw[k] || !dw[k]) {
                     all_ready = false;
                     break;
@@ -907,11 +906,11 @@ TensorPtr Xing4_0Engine::apply_moe_ffn(const TensorPtr& normed, const LayerExecu
             // quantized views feed matmul_transB's fused dot kernels directly.
             const DeviceTarget want = on_cuda ? DeviceTarget::cuda() : DeviceTarget::cpu();
             auto gw = expert_weight_for_compute(
-                lctx.layer_idx, e, ExpertSlot::Gate, ops::expert_quant_view(lw.ffn_gate_exps(), e, n_expert),
-                want);
+                lctx.layer_idx, e, ExpertSlot::Gate,
+                ops::expert_quant_view(lw.ffn_gate_exps(), e, n_expert), want);
             auto uw = expert_weight_for_compute(
-                lctx.layer_idx, e, ExpertSlot::Up, ops::expert_quant_view(lw.ffn_up_exps(), e, n_expert),
-                want);
+                lctx.layer_idx, e, ExpertSlot::Up,
+                ops::expert_quant_view(lw.ffn_up_exps(), e, n_expert), want);
             auto dw = expert_weight_for_compute(
                 lctx.layer_idx, e, ExpertSlot::Down,
                 ops::expert_quant_view(lw.ffn_down_exps(), e, n_expert), want);

@@ -145,20 +145,46 @@ bool common_arg_takes_value(const std::string& arg) {
 }
 
 std::vector<std::string> common_arg_names() {
-    return {"-m/--model",          "--chat-template-file", "-ngl/--n-gpu-layers",
-            "--cpu-moe",           "--n-cpu-moe",          "--expert-slot-bank",
-            "--expert-slot-bank-mb", "-fit/--fit/--no-fit", "-fitp/--fit-print",
-            "-fitt/--fit-target",  "-fitc/--fit-ctx",
-            "-c/--ctx-size",       "-t/--threads",         "--kv-cache-dtype",
-            "-ctk/--cache-type-k", "-ctv/--cache-type-v",  "--kvo/--no-kv-offload",
-            "--paged-kv",          "--cuda-graph",         "--kvmem",
-            "--kvmem-budget",      "-rkq/--rope-k-quant",  "-nrkq/--no-rope-k-quant",
-            "--kvmem-sink",        "--kvmem-gen-reserve",  "--kvmem-retrieval",
-            "--load-mode",         "--offload-embedding",  "--no-offload-embedding",
-            "--offload-output-head", "--no-offload-output-head", "--no-prefetch",
-            "--kv-write-policy",   "--kv-host-pool-bytes", "--kv-async-backup",
-            "--kv-prefetch",       "--kv-l3-backend",      "--kv-l3-dir",
-            "--kv-l3-bytes",       "--kv-l3-segment-bytes"};
+    return {"-m/--model",
+            "--chat-template-file",
+            "-ngl/--n-gpu-layers",
+            "--cpu-moe",
+            "--n-cpu-moe",
+            "--expert-slot-bank",
+            "--expert-slot-bank-mb",
+            "-fit/--fit/--no-fit",
+            "-fitp/--fit-print",
+            "-fitt/--fit-target",
+            "-fitc/--fit-ctx",
+            "-c/--ctx-size",
+            "-t/--threads",
+            "--kv-cache-dtype",
+            "-ctk/--cache-type-k",
+            "-ctv/--cache-type-v",
+            "--kvo/--no-kv-offload",
+            "--paged-kv",
+            "--cuda-graph",
+            "--kvmem",
+            "--kvmem-budget",
+            "-rkq/--rope-k-quant",
+            "-nrkq/--no-rope-k-quant",
+            "--kvmem-sink",
+            "--kvmem-gen-reserve",
+            "--kvmem-retrieval",
+            "--load-mode",
+            "--offload-embedding",
+            "--no-offload-embedding",
+            "--offload-output-head",
+            "--no-offload-output-head",
+            "--no-prefetch",
+            "--kv-write-policy",
+            "--kv-host-pool-bytes",
+            "--kv-async-backup",
+            "--kv-prefetch",
+            "--kv-l3-backend",
+            "--kv-l3-dir",
+            "--kv-l3-bytes",
+            "--kv-l3-segment-bytes"};
 }
 
 ParseResult parse_common_arg(const std::string& arg, int argc, char** argv, int& i, CommonArgs& out,
@@ -573,8 +599,8 @@ bool apply_common_args(const CommonArgs& a, Model* model, InferenceContext& ctx,
         } else if (n_expert <= 0) {
             LOG_WARN("CPU-MoE flags ignored: model has no MoE experts");
         } else {
-            const int cpu_layers = a.cpu_moe ? mcfg.num_layers
-                                               : std::min(a.n_cpu_moe, mcfg.num_layers);
+            const int cpu_layers =
+                a.cpu_moe ? mcfg.num_layers : std::min(a.n_cpu_moe, mcfg.num_layers);
             for (int l = 0; l < cpu_layers; ++l)
                 engine->set_expert_placement(l, {}, n_expert, DeviceTarget::cpu());
             LOG_INFO("CPU-MoE: experts pinned to CPU for " + std::to_string(cpu_layers) + "/" +
@@ -584,7 +610,8 @@ bool apply_common_args(const CommonArgs& a, Model* model, InferenceContext& ctx,
 
     // ---- GPU expert slot bank (opt-in, generic MoE) ----
     if (a.expert_slot_bank)
-        engine->set_expert_slot_bank(true, static_cast<int64_t>(a.expert_slot_bank_mb) * 1024 * 1024);
+        engine->set_expert_slot_bank(true,
+                                     static_cast<int64_t>(a.expert_slot_bank_mb) * 1024 * 1024);
 
     // ---- threads ----
     // The auto-tune gate has to consider hybrid offload: the old form keyed on

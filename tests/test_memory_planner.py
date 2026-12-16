@@ -45,9 +45,11 @@ class TestMemoryPlannerLifetime:
         out_graph = ctx_graph.forward(ids)
 
         np.testing.assert_allclose(
-            out_imp, out_graph,
-            atol=1e-5, rtol=1e-5,
-            err_msg="Phase 2: graph and imperative must still produce identical outputs"
+            out_imp,
+            out_graph,
+            atol=1e-5,
+            rtol=1e-5,
+            err_msg="Phase 2: graph and imperative must still produce identical outputs",
         )
 
     def test_graph_mode_deterministic(self, model_path, model_config):
@@ -66,8 +68,7 @@ class TestMemoryPlannerLifetime:
         ctx.reset_kv()
         out2 = ctx.forward(ids)
 
-        np.testing.assert_array_equal(out1, out2,
-                                       err_msg="Graph mode must be deterministic")
+        np.testing.assert_array_equal(out1, out2, err_msg="Graph mode must be deterministic")
 
     def test_graph_mode_incremental(self, model_path, model_config):
         """Graph mode incremental decode must match full forward."""
@@ -90,9 +91,11 @@ class TestMemoryPlannerLifetime:
 
         for i in range(len(ids)):
             np.testing.assert_allclose(
-                full_out[i], incremental[i],
-                atol=1e-4, rtol=1e-4,
-                err_msg=f"Phase 2: token {i} mismatch full vs incremental"
+                full_out[i],
+                incremental[i],
+                atol=1e-4,
+                rtol=1e-4,
+                err_msg=f"Phase 2: token {i} mismatch full vs incremental",
             )
 
 
@@ -156,8 +159,17 @@ class TestPlannedAllocation:
             pytest.skip("test_model_small.ninf not found")
 
         model = forge.Model()
-        model.load(model_path, vocab_size=100, hidden_dim=32, intermediate_dim=64,
-                   num_layers=1, num_heads=2, num_kv_heads=1, head_dim=16, device="cpu")
+        model.load(
+            model_path,
+            vocab_size=100,
+            hidden_dim=32,
+            intermediate_dim=64,
+            num_layers=1,
+            num_heads=2,
+            num_kv_heads=1,
+            head_dim=16,
+            device="cpu",
+        )
 
         ctx = model.create_context(kv_cache_dtype="fp32", gpu_layers=-1)
         ctx.set_use_graph(True)
@@ -190,9 +202,11 @@ class TestPhase2NoRegression:
 
         for i in range(len(ids)):
             np.testing.assert_allclose(
-                full_out[i], incremental_outputs[i],
-                atol=1e-4, rtol=1e-4,
-                err_msg=f"Token {i} mismatch between full and incremental"
+                full_out[i],
+                incremental_outputs[i],
+                atol=1e-4,
+                rtol=1e-4,
+                err_msg=f"Token {i} mismatch between full and incremental",
             )
 
     def test_kv_cache_reset(self, model_path, model_config):
@@ -208,5 +222,4 @@ class TestPhase2NoRegression:
         ctx.reset_kv()
         out2 = ctx.forward(ids)
 
-        np.testing.assert_array_equal(out1, out2,
-                                       err_msg="Reset KV cache should give same results")
+        np.testing.assert_array_equal(out1, out2, err_msg="Reset KV cache should give same results")

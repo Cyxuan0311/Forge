@@ -32,7 +32,7 @@ import os
 import sys
 
 # Allow running from within examples/legacy/ — add examples/ to path
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import chat_utils as chat_utils_mod
 from chat_utils import (
@@ -70,7 +70,9 @@ def apply_chat_template(tokenizer, messages, add_generation_prompt=True):
                 ids.append(tokenizer.eos_token_id)
                 ids.extend(tokenizer.encode("\n", add_bos=False, add_dummy_prefix=False))
             elif msg["role"] == "assistant":
-                ids.extend(tokenizer.encode("<|assistant|>\n", add_bos=False, add_dummy_prefix=False))
+                ids.extend(
+                    tokenizer.encode("<|assistant|>\n", add_bos=False, add_dummy_prefix=False)
+                )
                 ids.extend(tokenizer.encode(msg["content"], add_bos=False, add_dummy_prefix=False))
                 ids.append(tokenizer.eos_token_id)
                 ids.extend(tokenizer.encode("\n", add_bos=False, add_dummy_prefix=False))
@@ -122,7 +124,9 @@ def download_model(model_path):
 
 
 def main():
-    parser = __import__("argparse").ArgumentParser(description="TinyLlama-1.1B-Chat inference with Forge")
+    parser = __import__("argparse").ArgumentParser(
+        description="TinyLlama-1.1B-Chat inference with Forge"
+    )
     add_common_args(parser, gpu_layers_default=22, temperature_default=0.7)
     args = parser.parse_args()
 
@@ -144,7 +148,9 @@ def main():
         return  # verify-tokenizer mode
 
     interactive_chat(
-        model, tokenizer, args,
+        model,
+        tokenizer,
+        args,
         apply_chat_template_fn=apply_chat_template,
         model_name="TinyLlama-1.1B-Chat",
         eos_token_id=TINYLLAMA_EOS_ID,

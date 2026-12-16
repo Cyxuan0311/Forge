@@ -25,7 +25,9 @@ if os.path.exists(build_dir):
 
 import forge  # noqa: E402
 
-FIXTURE = os.path.join(os.path.dirname(__file__), "..", "tests", "fixtures", "test_model_small.ninf")
+FIXTURE = os.path.join(
+    os.path.dirname(__file__), "..", "tests", "fixtures", "test_model_small.ninf"
+)
 
 MODEL_CONFIG = {
     "vocab_size": 100,
@@ -53,8 +55,7 @@ def run_mixed(model, chunk_size, short_prompts=2, long_len=400, max_steps=160):
     sched.prefill_chunk_size = chunk_size
 
     short_ids = [
-        sched.submit(SHORT_PROMPT, max_new_tokens=80, eos_token_id=-1)
-        for _ in range(short_prompts)
+        sched.submit(SHORT_PROMPT, max_new_tokens=80, eos_token_id=-1) for _ in range(short_prompts)
     ]
     for _ in range(5):  # let shorts reach decode
         sched.step()
@@ -123,7 +124,9 @@ def _stats(xs):
 
 def main():
     if not os.path.exists(FIXTURE):
-        print("fixture", FIXTURE, "not found — skipping (needs tests/fixtures/test_model_small.ninf)")
+        print(
+            "fixture", FIXTURE, "not found — skipping (needs tests/fixtures/test_model_small.ninf)"
+        )
         return
 
     model = forge.Model()
@@ -134,31 +137,44 @@ def main():
     print("=" * 72)
 
     base = _stats(run_baseline(model))
-    print("\n[baseline] pure decode step latency (ms): "
-          f"mean={base['mean']:.3f} p50={base['p50']:.3f} p99={base['p99']:.3f} n={base['n']}")
+    print(
+        "\n[baseline] pure decode step latency (ms): "
+        f"mean={base['mean']:.3f} p50={base['p50']:.3f} p99={base['p99']:.3f} n={base['n']}"
+    )
 
     off_ms, off_steps = run_mixed(model, chunk_size=-1)  # chunking disabled
     off = _stats(off_ms)
-    print(f"[chunked OFF] long prefill took {off_steps} step(s); "
-          f"decode advanced on {off['n']} of them (starved if 0)")
-    print("    decode step latency (ms) while prefilling: "
-          f"mean={off['mean']:.3f} p50={off['p50']:.3f} p99={off['p99']:.3f}")
+    print(
+        f"[chunked OFF] long prefill took {off_steps} step(s); "
+        f"decode advanced on {off['n']} of them (starved if 0)"
+    )
+    print(
+        "    decode step latency (ms) while prefilling: "
+        f"mean={off['mean']:.3f} p50={off['p50']:.3f} p99={off['p99']:.3f}"
+    )
 
     on_ms, on_steps = run_mixed(model, chunk_size=32)  # chunking enabled
     on = _stats(on_ms)
-    print(f"[chunked ON ] long prefill took {on_steps} step(s); "
-          f"decode advanced on {on['n']} of them")
-    print("    decode step latency (ms) while prefilling: "
-          f"mean={on['mean']:.3f} p50={on['p50']:.3f} p99={on['p99']:.3f}")
+    print(
+        f"[chunked ON ] long prefill took {on_steps} step(s); decode advanced on {on['n']} of them"
+    )
+    print(
+        "    decode step latency (ms) while prefilling: "
+        f"mean={on['mean']:.3f} p50={on['p50']:.3f} p99={on['p99']:.3f}"
+    )
 
     print("\n--- verdict ---")
     off_inflation = off["mean"] / base["mean"] if base["mean"] > 0 else float("nan")
     on_inflation = on["mean"] / base["mean"] if base["mean"] > 0 else float("nan")
-    print(f"  chunked OFF: a whole-prompt prefill step inflates decode step "
-          f"latency {off_inflation:.1f}x ({off['mean']:.3f} vs {base['mean']:.3f} ms) "
-          f"— decode is NOT starved but every token waits ~10x longer")
-    print(f"  chunked ON : decode step latency is {on_inflation:.2f}x baseline "
-          f"({on['mean']:.3f} vs {base['mean']:.3f} ms) — bounded, not degraded")
+    print(
+        f"  chunked OFF: a whole-prompt prefill step inflates decode step "
+        f"latency {off_inflation:.1f}x ({off['mean']:.3f} vs {base['mean']:.3f} ms) "
+        f"— decode is NOT starved but every token waits ~10x longer"
+    )
+    print(
+        f"  chunked ON : decode step latency is {on_inflation:.2f}x baseline "
+        f"({on['mean']:.3f} vs {base['mean']:.3f} ms) — bounded, not degraded"
+    )
     # Acceptance: with chunking enabled, decode step latency stays within 3x of
     # the pure-decode baseline AND is far below the un-chunked whole-prompt step.
     ok = (on_inflation <= 3.0) and (on_inflation < off_inflation)
