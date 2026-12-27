@@ -21,6 +21,12 @@ void launch_gemv(const float* x, const float* W, float* out, int K, int N, cudaS
 void launch_gemv_q4_0_q8_1(const float* x, const void* q_weight, float* out, int K, int N,
                            cudaStream_t stream = 0);
 
+// Fused Q4_0 GEMV + residual add: out = W·x + residual (M=1 decode attn_proj).
+// Default args live in include/forge/cuda_kernels.h to avoid a redefinition
+// when a TU includes both headers.
+void launch_gemv_q4_0_q8_1_residual(const float* x, const void* q_weight, const float* residual,
+                                    float* out, int K, int N, cudaStream_t stream);
+
 // ---- Phase 11-B4: shared-x quantization slot ----
 // Quantizes x once so the next `uses` GEMV launches (q/k/v projections share
 // the same normalized hidden state) skip their own quantize. The slot is
@@ -29,6 +35,17 @@ void launch_gemv_q4_0_q8_1(const float* x, const void* q_weight, float* out, int
 // K-quant GEMV launchers call gemv_take_x_q8() and thus participate; missing
 // the slot falls back to self-quantization, so behavior is always correct.
 void gemv_prepare_shared_x(const float* x, int K, int M, int uses, cudaStream_t stream = 0);
+
+// Fused weighted RMSNorm + Q8_1 quantization (decode M=1, cols % 256 == 0).
+// Writes the normed row to `out` and registers the Q8_1 copy as the shared GEMV
+// input slot for the next `uses` single-row GEMV launches (keyed by `out`).
+// cols <= 4096 uses one fused block; larger cols uses a multi-block pipeline
+// (reduce -> combine -> normalize+quantize). Bit-identical to launch_rms_norm
+// followed by the quantize kernel. Returns false (writing nothing) when the
+// shape is unsupported, the scratch is not primed during capture, or
+// FORGE_NO_NORM_Q8_FUSED is set, so callers fall back to the two-kernel path.
+bool launch_rms_norm_quantize_q8_1(const float* x, const float* weight, float* out, int cols,
+                                   float eps, int uses, cudaStream_t stream = 0);
 
 // Two-plane int8 variant for the opt-in attention 2-bit path: x is split into
 // s_hi*q_hi + s_lo*q_lo (one scale per 32 values each), so dp4a keeps ~15 bits
@@ -203,6 +220,11 @@ void launch_gemv_q6_k_q8_1(const float* x, const void* q_weight, float* out, int
                            cudaStream_t stream = 0);
 void launch_gemv_q6_k_q8_1_batch(const float* x, const void* q_weight, float* out, int M, int K,
                                  int N, cudaStream_t stream = 0);
+// Decode (M == 1) lm_head projection: Q8_1 + dp4a, two output rows per warp.
+// Bit-identical per row to launch_gemv_q6_k_q8_1; falls back to it when
+// K % 256 != 0.
+void launch_output_proj_q6_k_q8_1(const float* x, const void* q_weight, float* out, int K, int N,
+                                  cudaStream_t stream);
 
 // ---- Q3_K special GEMV (smem + dp4a) ----
 void launch_gemv_q3_k_smem(const float* x, const void* q_weight, float* out, int K, int N,

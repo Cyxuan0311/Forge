@@ -207,67 +207,290 @@ static __device__ __forceinline__ float vec_dot_q3_K_q8_1(const void* __restrict
 // state — seen as an acceptance-rate collapse with -ngl > 0.
 // All 8 sub-blocks of a group share the group scale; sub-blocks/tail elements
 // beyond K stay zero (buffer is pre-zeroed), matching CPU tail semantics.
+//
+// Parallel layout: one 8-lane warp segment cooperates on one 256-element group
+// (lane s owns the 32-element sub-block s). The earlier one-thread-per-group
+// kernel serialized 256 dependent global loads on a single thread and cost
+// 11-49 us per activation on the decode path (~2 ms/token for a 7B model); the
+// 8-lane version loads float4s in parallel and combines per-sub-block
+// (amax, max) in ascending sub-block order, so the signed-max selection stays
+// bit-identical to the CPU reference (strict '>' keeps the first maximal
+// element). Grid-stride over groups keeps every existing launch geometry
+// valid.
 __global__ void quantize_q8_1_kernel(const float* __restrict__ x, block_q8_1_gemv* __restrict__ q8,
                                      int K, int M) {
-    int groups_per_row = (K + 255) / 256;
-    int bi = blockIdx.x * blockDim.x + threadIdx.x;
-    if (bi >= M * groups_per_row)
+    const int groups_per_row = (K + 255) / 256;
+    const int total_groups = M * groups_per_row;
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int groups_per_iter = (gridDim.x * blockDim.x) >> 3;
+    if (groups_per_iter <= 0)
         return;
+    const int sub = tid & 7;
+    const unsigned seg_mask = 0xFFu << ((threadIdx.x & 31) & 24);
 
-    int row = bi / groups_per_row;
-    int g = bi - row * groups_per_row;
-    const float* xr = x + (size_t)row * K;
-    int base = g * 256;
-    int n_el = min(256, K - base);
+    for (int gid = tid >> 3; gid < total_groups; gid += groups_per_iter) {
+        const int row = gid / groups_per_row;
+        const int g = gid - row * groups_per_row;
+        const int base = g * 256 + sub * 32;
+        const int n_el = max(0, min(32, K - base));
+        const float* xp = x + (size_t)row * K + base;
+        const bool aligned16 = ((reinterpret_cast<uintptr_t>(xp) & 15) == 0);
 
-    float amax = 0.0f;
-    float max = 0.0f;
-    for (int j = 0; j < n_el; ++j) {
-        float ax = fabsf(xr[base + j]);
-        if (ax > amax) {
-            amax = ax;
-            max = xr[base + j];
-        }
-    }
-
-    int gbase = bi * 8;  // global sub-block id: row-major [M][groups_per_row*8] layout
-    if (amax == 0.0f) {
-        // CPU semantics: d = 0, qs = 0. Phase 11-B3: write the zeros here
-        // instead of relying on the caller cudaMemsetAsync-ing the whole
-        // scratch buffer before every GEMV (112 extra launches per decode
-        // token). Only taken for an all-zero 256-element group, so the hot
-        // path is untouched; the dot product is 0 either way (d == 0), so the
-        // numerics are unchanged.
-        const float2 zero_ds = make_float2(0.0f, 0.0f);
-        const int nsub = (n_el + 31) / 32;
-        for (int s = 0; s < nsub; ++s) {
-            block_q8_1_gemv& blk = q8[gbase + s];
-            blk.ds = zero_ds;
+        float vals[32];
+        float amax = 0.0f;
+        float mx = 0.0f;
+        if (n_el == 32 && aligned16) {
+            const float4* p4 = reinterpret_cast<const float4*>(xp);
 #pragma unroll
-            for (int j = 0; j < 32; ++j)
-                blk.qs[j] = 0;
+            for (int j = 0; j < 8; ++j) {
+                float4 v = p4[j];
+                vals[4 * j + 0] = v.x;
+                vals[4 * j + 1] = v.y;
+                vals[4 * j + 2] = v.z;
+                vals[4 * j + 3] = v.w;
+            }
+#pragma unroll
+            for (int j = 0; j < 32; ++j) {
+                float ax = fabsf(vals[j]);
+                if (ax > amax) {
+                    amax = ax;
+                    mx = vals[j];
+                }
+            }
+        } else {
+            for (int j = 0; j < n_el; ++j) {
+                float v = xp[j];
+                vals[j] = v;
+                float ax = fabsf(v);
+                if (ax > amax) {
+                    amax = ax;
+                    mx = v;
+                }
+            }
         }
-        return;
-    }
 
-    const float iscale = -127.0f / max;
-    const float d = 1.0f / iscale;
+        // Combine the 8 sub-blocks in ascending order; strict '>' preserves
+        // the first-maximal-element tie-break of the CPU reference.
+        float gamax = 0.0f;
+        float gmx = 0.0f;
+#pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            float oa = __shfl_sync(seg_mask, amax, s, 8);
+            float om = __shfl_sync(seg_mask, mx, s, 8);
+            if (oa > gamax) {
+                gamax = oa;
+                gmx = om;
+            }
+        }
 
-    for (int s = 0; s * 32 < n_el; ++s) {
-        int send = min(32, n_el - s * 32);
-        block_q8_1_gemv& blk = q8[gbase + s];
-        int8_t* qs = blk.qs;
-        int ebase = base + s * 32;
+        block_q8_1_gemv& blk = q8[gid * 8 + sub];
+        if (n_el == 0 || gamax == 0.0f) {
+            // CPU semantics: d = 0, qs = 0. Phase 11-B3: write the zeros here
+            // instead of relying on the caller cudaMemsetAsync-ing the whole
+            // scratch buffer before every GEMV (112 extra launches per decode
+            // token). Only taken for an all-zero 256-element group or tail
+            // sub-blocks beyond K, so the hot path is untouched.
+            blk.ds = make_float2(0.0f, 0.0f);
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+                reinterpret_cast<int*>(blk.qs)[j] = 0;
+            continue;
+        }
+
+        const float iscale = -127.0f / gmx;
+        const float d = 1.0f / iscale;
         // IQ1_S 的 vec_dot 需要 llama.cpp block_q8_1.ds.y 语义:
         // s = 本 32 元素子块的 x 求和 (delta 校正项 d * ds.y * delta 用它重建
         // 1-bit 网格的均值偏移)。其余所有 kernel 只读 ds.x, 这里回填 ds.y 是
         // 纯增量改动, 不影响既有数值路径。
         float xsum = 0.0f;
-        for (int j = 0; j < send; ++j) {
-            float v = iscale * xr[ebase + j];
-            v = fminf(fmaxf(v, -127.0f), 127.0f);
-            qs[j] = static_cast<int8_t>(__float2int_rn(v));
-            xsum += xr[ebase + j];
+        if (n_el == 32) {
+            int* qw = reinterpret_cast<int*>(blk.qs);
+#pragma unroll
+            for (int j = 0; j < 32; j += 4) {
+                float v0 = fminf(fmaxf(iscale * vals[j + 0], -127.0f), 127.0f);
+                float v1 = fminf(fmaxf(iscale * vals[j + 1], -127.0f), 127.0f);
+                float v2 = fminf(fmaxf(iscale * vals[j + 2], -127.0f), 127.0f);
+                float v3 = fminf(fmaxf(iscale * vals[j + 3], -127.0f), 127.0f);
+                int b0 = __float2int_rn(v0) & 0xff;
+                int b1 = __float2int_rn(v1) & 0xff;
+                int b2 = __float2int_rn(v2) & 0xff;
+                int b3 = __float2int_rn(v3) & 0xff;
+                qw[j >> 2] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+                xsum += vals[j + 0];
+                xsum += vals[j + 1];
+                xsum += vals[j + 2];
+                xsum += vals[j + 3];
+            }
+        } else {
+            for (int j = 0; j < 32; ++j) {
+                if (j < n_el) {
+                    float v = fminf(fmaxf(iscale * vals[j], -127.0f), 127.0f);
+                    blk.qs[j] = static_cast<int8_t>(__float2int_rn(v));
+                    xsum += vals[j];
+                } else {
+                    blk.qs[j] = 0;
+                }
+            }
+        }
+        blk.ds = make_float2(d, xsum);
+    }
+}
+
+// ---- Fused RMSNorm + Q8_1 quantization (decode GEMV input) ----
+// One block computes the weighted RMSNorm of a single row and immediately
+// writes both the normed FP32 row and its Q8_1 quantization into the GEMV
+// scratch slot. The reduction order matches rms_norm_kernel exactly and the
+// per-group amax / quantization matches quantize_q8_1_kernel exactly, so the
+// output is bit-identical to running the two kernels back to back while
+// saving one launch and one full read of the normed row.
+__global__ void rms_norm_quantize_q8_1_kernel(const float* __restrict__ x,
+                                              const float* __restrict__ weight,
+                                              float* __restrict__ out,
+                                              block_q8_1_gemv* __restrict__ q8, int cols,
+                                              float eps) {
+    // The raw input is staged in shared memory with one float of padding per
+    // 32-element sub-block (physical = logical + (logical >> 5)): phase 2 then
+    // reads it bank-conflict-free and never re-reads x from global memory.
+    extern __shared__ float s_xp[];
+    float sum_sq = 0.0f;
+    for (int i = threadIdx.x; i < cols; i += blockDim.x) {
+        float v = x[i];
+        s_xp[i + (i >> 5)] = v;
+        sum_sq += v * v;
+    }
+
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        sum_sq += __shfl_down_sync(0xFFFFFFFF, sum_sq, offset);
+    }
+
+    __shared__ float s_sums[32];
+    int warp_id = threadIdx.x / 32;
+    int lane = threadIdx.x % 32;
+    if (lane == 0) {
+        s_sums[warp_id] = sum_sq;
+    }
+    __syncthreads();
+
+    float final_sum = (threadIdx.x < blockDim.x / 32) ? s_sums[threadIdx.x] : 0.0f;
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        final_sum += __shfl_down_sync(0xFFFFFFFF, final_sum, offset);
+    }
+
+    __shared__ float s_rms;
+    if (threadIdx.x == 0) {
+        s_rms = rsqrtf(final_sum / cols + eps);
+    }
+    __syncthreads();
+    const float rms = s_rms;
+
+    const int groups = (cols + 255) / 256;
+    const int tid = threadIdx.x;
+    const int sub = tid & 7;
+    const unsigned seg_mask = 0xFFu << ((threadIdx.x & 31) & 24);
+    const int stride_groups = blockDim.x >> 3;
+
+    for (int g = tid >> 3; g < groups; g += stride_groups) {
+        const int base = g * 256 + sub * 32;
+        const int n_el = max(0, min(32, cols - base));
+        const float* wp = weight + base;
+        float* out_p = out + base;
+        const float* sx = &s_xp[base + (base >> 5)];
+        float vals[32];
+        float amax = 0.0f;
+        float mx = 0.0f;
+        const bool aligned16 = ((reinterpret_cast<uintptr_t>(wp) & 15) == 0) &&
+                               ((reinterpret_cast<uintptr_t>(out_p) & 15) == 0);
+        if (n_el == 32 && aligned16) {
+            const float4* w4 = reinterpret_cast<const float4*>(wp);
+            float4* o4 = reinterpret_cast<float4*>(out_p);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                float4 wv = w4[j];
+                float4 ov;
+                ov.x = sx[4 * j + 0] * rms * wv.x;
+                ov.y = sx[4 * j + 1] * rms * wv.y;
+                ov.z = sx[4 * j + 2] * rms * wv.z;
+                ov.w = sx[4 * j + 3] * rms * wv.w;
+                vals[4 * j + 0] = ov.x;
+                vals[4 * j + 1] = ov.y;
+                vals[4 * j + 2] = ov.z;
+                vals[4 * j + 3] = ov.w;
+                o4[j] = ov;
+            }
+#pragma unroll
+            for (int j = 0; j < 32; ++j) {
+                float ax = fabsf(vals[j]);
+                if (ax > amax) {
+                    amax = ax;
+                    mx = vals[j];
+                }
+            }
+        } else {
+            for (int j = 0; j < n_el; ++j) {
+                float v = sx[j] * rms * wp[j];
+                vals[j] = v;
+                out_p[j] = v;
+                float ax = fabsf(v);
+                if (ax > amax) {
+                    amax = ax;
+                    mx = v;
+                }
+            }
+        }
+
+        float gamax = 0.0f;
+        float gmx = 0.0f;
+#pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            float oa = __shfl_sync(seg_mask, amax, s, 8);
+            float om = __shfl_sync(seg_mask, mx, s, 8);
+            if (oa > gamax) {
+                gamax = oa;
+                gmx = om;
+            }
+        }
+
+        block_q8_1_gemv& blk = q8[g * 8 + sub];
+        if (n_el == 0 || gamax == 0.0f) {
+            blk.ds = make_float2(0.0f, 0.0f);
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+                reinterpret_cast<int*>(blk.qs)[j] = 0;
+            continue;
+        }
+
+        const float iscale = -127.0f / gmx;
+        const float d = 1.0f / iscale;
+        float xsum = 0.0f;
+        if (n_el == 32) {
+            int* qw = reinterpret_cast<int*>(blk.qs);
+#pragma unroll
+            for (int j = 0; j < 32; j += 4) {
+                float v0 = fminf(fmaxf(iscale * vals[j + 0], -127.0f), 127.0f);
+                float v1 = fminf(fmaxf(iscale * vals[j + 1], -127.0f), 127.0f);
+                float v2 = fminf(fmaxf(iscale * vals[j + 2], -127.0f), 127.0f);
+                float v3 = fminf(fmaxf(iscale * vals[j + 3], -127.0f), 127.0f);
+                int b0 = __float2int_rn(v0) & 0xff;
+                int b1 = __float2int_rn(v1) & 0xff;
+                int b2 = __float2int_rn(v2) & 0xff;
+                int b3 = __float2int_rn(v3) & 0xff;
+                qw[j >> 2] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+                xsum += vals[j + 0];
+                xsum += vals[j + 1];
+                xsum += vals[j + 2];
+                xsum += vals[j + 3];
+            }
+        } else {
+            for (int j = 0; j < 32; ++j) {
+                if (j < n_el) {
+                    float v = fminf(fmaxf(iscale * vals[j], -127.0f), 127.0f);
+                    blk.qs[j] = static_cast<int8_t>(__float2int_rn(v));
+                    xsum += vals[j];
+                } else {
+                    blk.qs[j] = 0;
+                }
+            }
         }
         blk.ds = make_float2(d, xsum);
     }
@@ -396,10 +619,16 @@ void gemv_prepare_shared_x(const float* x, int K, int M, int uses, cudaStream_t 
     const int groups_per_row = (K + 255) / 256;
     const size_t q8_bytes = static_cast<size_t>(M) * groups_per_row * 8 * sizeof(block_q8_1_gemv);
     auto* buf = static_cast<block_q8_1_gemv*>(scratch_pool().ensure(q8_bytes));
-    const int q8_threads = 256;
-    const int total_groups = M * groups_per_row;
-    const int q8_blocks = (total_groups + q8_threads - 1) / q8_threads;
-    quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, buf, K, M);
+    if (M == 1) {
+        // One warp per 4 groups spreads small decode activations over more SMs.
+        const int q8_blocks = (groups_per_row + 3) / 4;
+        quantize_q8_1_kernel<<<q8_blocks, 32, 0, stream>>>(x, buf, K, 1);
+    } else {
+        const int q8_threads = 256;
+        const int total_groups = M * groups_per_row;
+        const int q8_blocks = (total_groups + q8_threads - 1) / q8_threads;
+        quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, buf, K, M);
+    }
     g_shared_x.src = x;
     g_shared_x.K = K;
     g_shared_x.M = M;
@@ -429,10 +658,221 @@ block_q8_1_gemv* gemv_take_x_q8(const float* x, int K, int M, cudaStream_t strea
     const size_t q8_bytes = static_cast<size_t>(M) * nb * 8 * sizeof(block_q8_1_gemv);
     void* q8_buf = scratch_pool().ensure(q8_bytes);
     auto* x_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
-    const int q8_threads = 256;
-    const int q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
-    quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, M);
+    if (M == 1) {
+        const int groups = (K + 255) / 256;
+        const int q8_blocks = (groups + 3) / 4;
+        quantize_q8_1_kernel<<<q8_blocks, 32, 0, stream>>>(x, x_q8, K, 1);
+    } else {
+        const int q8_threads = 256;
+        const int q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
+        quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(x, x_q8, K, M);
+    }
     return x_q8;
+}
+
+
+// Multi-block pipeline for large hidden sizes (K > 4096), where the single-block
+// fused kernel above is DRAM-bandwidth bound on one SM. The reduction phase
+// keeps the exact 1024-thread ordering of rms_norm_kernel (32 warps spread over
+// 8 blocks), the combine phase reproduces the cross-warp shuffle tree, and the
+// normalize+quantize phase fans out over one warp per 4 groups across many SMs.
+// Result is bit-identical to launch_rms_norm + quantize, measured 10.3 -> 6.2 us
+// at K=18944 (including the extra graph node).
+__global__ void rms_norm_reduce_warp_sums_kernel(const float* __restrict__ x,
+                                                 float* __restrict__ warp_sums, int cols) {
+    const int gt = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = gridDim.x * blockDim.x;
+    float sum_sq = 0.0f;
+    for (int i = gt; i < cols; i += total)
+        sum_sq += x[i] * x[i];
+    for (int offset = 16; offset > 0; offset >>= 1)
+        sum_sq += __shfl_down_sync(0xFFFFFFFF, sum_sq, offset);
+    const int gwarp = gt >> 5;
+    if ((threadIdx.x & 31) == 0)
+        warp_sums[gwarp] = sum_sq;
+}
+
+__global__ void rms_norm_combine_rstd_kernel(const float* __restrict__ warp_sums,
+                                             float* __restrict__ rstd_out, int cols, float eps) {
+    float final_sum = (threadIdx.x < 32) ? warp_sums[threadIdx.x] : 0.0f;
+    for (int offset = 16; offset > 0; offset >>= 1)
+        final_sum += __shfl_down_sync(0xFFFFFFFF, final_sum, offset);
+    if (threadIdx.x == 0)
+        *rstd_out = rsqrtf(final_sum / cols + eps);
+}
+
+__global__ void rms_norm_norm_quantize_kernel(const float* __restrict__ x,
+                                              const float* __restrict__ weight,
+                                              const float* __restrict__ rstd_p,
+                                              float* __restrict__ out,
+                                              block_q8_1_gemv* __restrict__ q8, int cols) {
+    const float rms = *rstd_p;
+    const int groups = (cols + 255) / 256;
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int sub = tid & 7;
+    const unsigned seg_mask = 0xFFu << ((threadIdx.x & 31) & 24);
+    const int stride_groups = (gridDim.x * blockDim.x) >> 3;
+    for (int g = tid >> 3; g < groups; g += stride_groups) {
+        const int base = g * 256 + sub * 32;
+        const int n_el = max(0, min(32, cols - base));
+        const float* xp = x + base;
+        const float* wp = weight + base;
+        float* out_p = out + base;
+        float vals[32];
+        float amax = 0.0f;
+        float mx = 0.0f;
+        const bool aligned16 = ((reinterpret_cast<uintptr_t>(xp) & 15) == 0) &&
+                               ((reinterpret_cast<uintptr_t>(wp) & 15) == 0) &&
+                               ((reinterpret_cast<uintptr_t>(out_p) & 15) == 0);
+        if (n_el == 32 && aligned16) {
+            const float4* x4 = reinterpret_cast<const float4*>(xp);
+            const float4* w4 = reinterpret_cast<const float4*>(wp);
+            float4* o4 = reinterpret_cast<float4*>(out_p);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                float4 xv = x4[j];
+                float4 wv = w4[j];
+                float4 ov;
+                ov.x = xv.x * rms * wv.x;
+                ov.y = xv.y * rms * wv.y;
+                ov.z = xv.z * rms * wv.z;
+                ov.w = xv.w * rms * wv.w;
+                vals[4 * j + 0] = ov.x;
+                vals[4 * j + 1] = ov.y;
+                vals[4 * j + 2] = ov.z;
+                vals[4 * j + 3] = ov.w;
+                o4[j] = ov;
+            }
+#pragma unroll
+            for (int j = 0; j < 32; ++j) {
+                float ax = fabsf(vals[j]);
+                if (ax > amax) {
+                    amax = ax;
+                    mx = vals[j];
+                }
+            }
+        } else {
+            for (int j = 0; j < n_el; ++j) {
+                float v = xp[j] * rms * wp[j];
+                vals[j] = v;
+                out_p[j] = v;
+                float ax = fabsf(v);
+                if (ax > amax) {
+                    amax = ax;
+                    mx = v;
+                }
+            }
+        }
+
+        float gamax = 0.0f;
+        float gmx = 0.0f;
+#pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            float oa = __shfl_sync(seg_mask, amax, s, 8);
+            float om = __shfl_sync(seg_mask, mx, s, 8);
+            if (oa > gamax) {
+                gamax = oa;
+                gmx = om;
+            }
+        }
+
+        block_q8_1_gemv& blk = q8[g * 8 + sub];
+        if (n_el == 0 || gamax == 0.0f) {
+            blk.ds = make_float2(0.0f, 0.0f);
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+                reinterpret_cast<int*>(blk.qs)[j] = 0;
+            continue;
+        }
+
+        const float iscale = -127.0f / gmx;
+        const float d = 1.0f / iscale;
+        float xsum = 0.0f;
+        if (n_el == 32) {
+            int* qw = reinterpret_cast<int*>(blk.qs);
+#pragma unroll
+            for (int j = 0; j < 32; j += 4) {
+                float v0 = fminf(fmaxf(iscale * vals[j + 0], -127.0f), 127.0f);
+                float v1 = fminf(fmaxf(iscale * vals[j + 1], -127.0f), 127.0f);
+                float v2 = fminf(fmaxf(iscale * vals[j + 2], -127.0f), 127.0f);
+                float v3 = fminf(fmaxf(iscale * vals[j + 3], -127.0f), 127.0f);
+                int b0 = __float2int_rn(v0) & 0xff;
+                int b1 = __float2int_rn(v1) & 0xff;
+                int b2 = __float2int_rn(v2) & 0xff;
+                int b3 = __float2int_rn(v3) & 0xff;
+                qw[j >> 2] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+                xsum += vals[j + 0];
+                xsum += vals[j + 1];
+                xsum += vals[j + 2];
+                xsum += vals[j + 3];
+            }
+        } else {
+            for (int j = 0; j < 32; ++j) {
+                if (j < n_el) {
+                    float v = fminf(fmaxf(iscale * vals[j], -127.0f), 127.0f);
+                    blk.qs[j] = static_cast<int8_t>(__float2int_rn(v));
+                    xsum += vals[j];
+                } else {
+                    blk.qs[j] = 0;
+                }
+            }
+        }
+        blk.ds = make_float2(d, xsum);
+    }
+}
+
+float* get_norm_split_scratch(cudaStream_t stream) {
+    static float* bufs[16] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16)
+        return nullptr;
+    if (bufs[dev] != nullptr)
+        return bufs[dev];
+    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &st) == cudaSuccess && st != cudaStreamCaptureStatusNone)
+        return nullptr;
+    float* p = nullptr;
+    if (cudaMalloc(&p, 64 * sizeof(float)) != cudaSuccess)
+        return nullptr;
+    bufs[dev] = p;
+    return p;
+}
+
+bool launch_rms_norm_quantize_q8_1(const float* x, const float* weight, float* out, int cols,
+                                   float eps, int uses, cudaStream_t stream) {
+    if (uses <= 0 || !x || !weight || !out || cols <= 0 || (cols & 255) != 0)
+        return false;
+    if (std::getenv("FORGE_NO_NORM_Q8_FUSED"))
+        return false;
+    stream = ::forge::cuda::route(stream);
+    const int groups = cols / 256;
+    const size_t q8_bytes = static_cast<size_t>(groups) * 8 * sizeof(block_q8_1_gemv);
+    auto* buf = static_cast<block_q8_1_gemv*>(scratch_pool().ensure(q8_bytes));
+    if (cols <= 4096) {
+        // Small hidden: one fused block (also avoids a third launch).
+        const int threads = cols < 1024 ? cols : 1024;
+        const size_t shared_bytes = static_cast<size_t>(cols + (cols >> 5)) * sizeof(float);
+        rms_norm_quantize_q8_1_kernel<<<1, threads, shared_bytes, stream>>>(x, weight, out, buf,
+                                                                            cols, eps);
+    } else {
+        // Large hidden: multi-block reduce -> combine -> normalize+quantize.
+        float* scratch = get_norm_split_scratch(stream);
+        if (scratch == nullptr)
+            return false;
+        const int blocks = (groups + 3) / 4;
+        rms_norm_reduce_warp_sums_kernel<<<8, 128, 0, stream>>>(x, scratch, cols);
+        rms_norm_combine_rstd_kernel<<<1, 32, 0, stream>>>(scratch, scratch + 32, cols, eps);
+        rms_norm_norm_quantize_kernel<<<blocks, 32, 0, stream>>>(x, weight, scratch + 32, out,
+                                                                 buf, cols);
+    }
+    g_shared_x.src = out;
+    g_shared_x.K = cols;
+    g_shared_x.M = 1;
+    g_shared_x.uses_left = uses;
+    g_shared_x.q8 = buf;
+    g_shared_x_i8x2.uses_left = 0;
+    g_shared_x_i8x2.src = nullptr;
+    return true;
 }
 
 void gemv_prepare_shared_x_i8x2(const float* x, int K, int M, int uses, cudaStream_t stream) {
@@ -1219,8 +1659,11 @@ void launch_gemv_q4_k_q8_1(const float* x, const void* q_weight, float* out, int
 //   dot = scale * d8 * (dp4a(packed_low, q8_packed) + dp4a(packed_high, q8_packed+16)
 //                        - 8 * dp4a(0x01010101, all_q8_packed))
 
+// residual may be null; when non-null the epilogue fuses `+ residual[row]`
+// (used for attn_proj + residual in one launch, matching the CPU fused path).
 __global__ void gemv_q4_0_q8_1_kernel(const block_q8_1_gemv* __restrict__ x_q8,
-                                      const uint8_t* __restrict__ q_weight, float* __restrict__ out,
+                                      const uint8_t* __restrict__ q_weight,
+                                      const float* __restrict__ residual, float* __restrict__ out,
                                       int K, int N) {
     constexpr int Q4_0_BLOCK_SIZE = 18;
     constexpr int BLOCK_ELEMS = 32;
@@ -1242,7 +1685,9 @@ __global__ void gemv_q4_0_q8_1_kernel(const block_q8_1_gemv* __restrict__ x_q8,
         if (bi >= num_blocks_row)
             break;
 
-        sum += vec_dot_q4_0_q8_1(row_ptr + (size_t)bi * Q4_0_BLOCK_SIZE, x_q8 + bi);
+        q8_1_preloaded q8;
+        load_q8_1_block(x_q8 + bi, q8);
+        sum += vec_dot_q4_0_q8_1_preloaded(row_ptr + (size_t)bi * Q4_0_BLOCK_SIZE, q8);
     }
 
     // Warp reduce
@@ -1253,7 +1698,7 @@ __global__ void gemv_q4_0_q8_1_kernel(const block_q8_1_gemv* __restrict__ x_q8,
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
 
     if (lane == 0)
-        out[warp_id] = sum;
+        out[warp_id] = residual ? sum + residual[warp_id] : sum;
 }
 
 // ============================================================================
@@ -1373,10 +1818,20 @@ void launch_gemv_q4_0_q8_1(const float* x, const void* q_weight, float* out, int
         FORGE_GEMV_SPLITK_CASE(8)
     default:
         gemv_q4_0_q8_1_kernel<<<(N + warps_per_block - 1) / warps_per_block, threads, 0, stream>>>(
-            x_q8, qw, out, K, N);
+            x_q8, qw, nullptr, out, K, N);
         break;
     }
 #undef FORGE_GEMV_SPLITK_CASE
+}
+
+void launch_gemv_q4_0_q8_1_residual(const float* x, const void* q_weight, const float* residual,
+                                    float* out, int K, int N, cudaStream_t stream) {
+    auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
+    constexpr int warps_per_block = 8;
+    constexpr int threads = warps_per_block * 32;
+    const int grid = (N + warps_per_block - 1) / warps_per_block;
+    gemv_q4_0_q8_1_kernel<<<grid, threads, 0, stream>>>(
+        x_q8, static_cast<const uint8_t*>(q_weight), residual, out, K, N);
 }
 
 // ---- Q4_0 × Q8_1 batched GEMV (M>1, e.g. prefill / small batch) ----
@@ -1670,34 +2125,32 @@ void launch_gemv_q4_k_q8_1_batch(const float* x, const void* q_weight, float* ou
 // Weight = unsigned_nibble * d + m
 // ============================================================================
 
-static __device__ __forceinline__ float vec_dot_q4_1_q8_1(
-    const uint8_t* __restrict__ block_ptr, const block_q8_1_gemv* __restrict__ q8_blk) {
-    uint16_t d_bits, m_bits;
-    memcpy(&d_bits, block_ptr, sizeof(uint16_t));
-    memcpy(&m_bits, block_ptr + 2, sizeof(uint16_t));
-    float d = __half2float(reinterpret_cast<const __half&>(d_bits));
-    float m = __half2float(reinterpret_cast<const __half&>(m_bits));
-    float d8 = q8_blk->ds.x;
+// Q4_1 block (20B): d(f16) + m(f16) + qs[16]; 20 is a multiple of 4, so both
+// the half2 scale pair and qs are 4-byte aligned -> single aligned loads.
+static __device__ __forceinline__ float vec_dot_q4_1_q8_1_preloaded(
+    const uint8_t* __restrict__ block_ptr, const q8_1_preloaded& s) {
+    const __half2 dm4 = *reinterpret_cast<const __half2*>(block_ptr);
+    const float2 dm = __half22float2(dm4);
 
-    const uint8_t* qs = block_ptr + 4;
-    const int* q8_int = (const int*)q8_blk->qs;
+    const int* qs = reinterpret_cast<const int*>(block_ptr + 4);
 
     float block_sum = 0.0f;
-    int bsum = 0;
 
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        uint32_t qs4;
-        memcpy(&qs4, qs + j * 4, 4);
-        int q4_low = qs4 & 0x0F0F0F0F;
-        int q4_high = (qs4 >> 4) & 0x0F0F0F0F;
-        int u_low = q8_int[j];
-        int u_high = q8_int[j + 4];
-        block_sum += (float)(forge_dp4a(q4_low, u_low, 0) + forge_dp4a(q4_high, u_high, 0));
-        bsum += forge_dp4a(0x01010101, u_low, 0) + forge_dp4a(0x01010101, u_high, 0);
+        int qs4 = qs[j];
+        block_sum += (float)(forge_dp4a(qs4 & 0x0F0F0F0F, s.q[j], 0) +
+                             forge_dp4a((qs4 >> 4) & 0x0F0F0F0F, s.q[j + 4], 0));
     }
 
-    return d * d8 * block_sum + m * d8 * (float)bsum;
+    return dm.x * s.d8 * block_sum + dm.y * s.d8 * (float)s.bsum;
+}
+
+static __device__ __forceinline__ float vec_dot_q4_1_q8_1(
+    const uint8_t* __restrict__ block_ptr, const block_q8_1_gemv* __restrict__ q8_blk) {
+    q8_1_preloaded s;
+    load_q8_1_block(q8_blk, s);
+    return vec_dot_q4_1_q8_1_preloaded(block_ptr, s);
 }
 
 __global__ void gemv_q4_1_q8_1_kernel(const block_q8_1_gemv* __restrict__ x_q8,
@@ -2155,6 +2608,117 @@ void launch_gemv_q6_k_q8_1_batch(const float* x, const void* q_weight, float* ou
     int grid_blocks = (total_warps + warps_per_block - 1) / warps_per_block;
     gemv_q6_k_q8_1_batch_kernel<<<grid_blocks, threads, 0, stream>>>(
         x_q8, static_cast<const uint8_t*>(q_weight), out, M, K, N);
+}
+
+// ============================================================================
+// Output Proj Q6_K (M=1 decode lm_head) - Q8_1 + dp4a, 2 rows per warp
+// ============================================================================
+// Same numerics/accumulation order as gemv_q6_k_q8_1_kernel (bit-identical
+// per row), but each warp handles two output rows so the scattered Q8_1
+// activation loads (u[2] + d8[2] per iqs step) are amortized across both rows;
+// measured 160 -> 168 GB/s on a 152064x3584 Q6_K head. Replaces the scalar
+// cooperative output_proj_q6_k kernel on the imperative decode path, which
+// dequantizes each weight element in FP32 and reached only ~129 GB/s.
+constexpr int kQ6KHeadRowsPerWarp = 2;
+
+__global__ void output_proj_q6_k_q8_1_kernel(const block_q8_1_gemv* __restrict__ x_q8,
+                                             const uint8_t* __restrict__ q_weight,
+                                             float* __restrict__ out, int K, int N) {
+    constexpr int BE = 256, BS = 210;
+    constexpr int ROWS = kQ6KHeadRowsPerWarp;
+    constexpr int QR = 2, QI = 32;
+    const int num_blocks_row = (K + BE - 1) / BE;
+    const int q8_stride = QR * QI / GEMV_QI8_1;  // 8 Q8_1 blocks per Q6_K block
+    const int lane = threadIdx.x % 32;          // lane == iqs task
+    const int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    const int first_row = warp_id * ROWS;
+    if (first_row >= N)
+        return;
+
+    const int iqs = lane;
+    const int bq8_offset = 2 * QR * (iqs / (QI / 2)) + (iqs % (QI / 2)) / (QI / 4);
+    const int scale_offset = (QI / 4) * (iqs / (QI / 2)) + (iqs % (QI / 2)) / (QI / 8);
+    const int vh_shift = 2 * ((iqs % (QI / 2)) / (QI / 4));
+    const int vh_idx = (QI / 4) * (iqs / (QI / 2)) + iqs % (QI / 4);
+    const int q8_word = iqs % GEMV_QI8_1;
+
+    const size_t row_bytes = (size_t)num_blocks_row * BS;
+    int nrows = N - first_row;
+    if (nrows > ROWS)
+        nrows = ROWS;
+    const uint8_t* rows[ROWS];
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r)
+        rows[r] = q_weight + (size_t)(first_row + (r < nrows ? r : 0)) * row_bytes;
+
+    float sums[ROWS];
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r)
+        sums[r] = 0.0f;
+
+    for (int bi = 0; bi < num_blocks_row; ++bi) {
+        const block_q8_1_gemv* row_q8 = x_q8 + (size_t)bi * q8_stride;
+        int u[QR];
+        float d8[QR];
+#pragma unroll
+        for (int i = 0; i < QR; ++i) {
+            u[i] = get_int_b4(row_q8[bq8_offset + 2 * i].qs, q8_word);
+            d8[i] = row_q8[bq8_offset + 2 * i].ds.x;
+        }
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            if (r >= nrows)
+                break;
+            const uint8_t* bq6_K = rows[r] + (size_t)bi * BS;
+            const int vl = get_int_b2(bq6_K, iqs);
+            const int vh = get_int_b2(bq6_K + 128, vh_idx) >> vh_shift;
+            uint16_t d_bits;
+            memcpy(&d_bits, bq6_K + 208, 2);
+            const float d = __half2float(reinterpret_cast<const __half&>(d_bits));
+            const int8_t* scales = reinterpret_cast<const int8_t*>(bq6_K + 192) + scale_offset;
+            float sumf = 0.0f;
+#pragma unroll
+            for (int i = 0; i < QR; ++i) {
+                const int sc = scales[4 * i];
+                const int vil = (vl >> (4 * i)) & 0x0F0F0F0F;
+                const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
+                const int vi = __vsubss4((vil | vih), 0x20202020);
+                sumf += d8[i] * (forge_dp4a(vi, u[i], 0) * sc);
+            }
+            sums[r] += d * sumf;
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+        if (r >= nrows)
+            break;
+        float s = sums[r];
+        s += __shfl_down_sync(0xFFFFFFFF, s, 16);
+        s += __shfl_down_sync(0xFFFFFFFF, s, 8);
+        s += __shfl_down_sync(0xFFFFFFFF, s, 4);
+        s += __shfl_down_sync(0xFFFFFFFF, s, 2);
+        s += __shfl_down_sync(0xFFFFFFFF, s, 1);
+        if (lane == 0)
+            out[first_row + r] = s;
+    }
+}
+
+void launch_output_proj_q6_k_q8_1(const float* x, const void* q_weight, float* out, int K, int N,
+                                  cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);
+    if (K % 256 != 0) {
+        // Q6_K weights are stored in 256-element super-blocks; the canonical
+        // GEMV handles any row geometry that does exist.
+        launch_gemv_q6_k_q8_1(x, q_weight, out, K, N, stream);
+        return;
+    }
+    auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
+    const int warps = (N + kQ6KHeadRowsPerWarp - 1) / kQ6KHeadRowsPerWarp;
+    constexpr int warps_per_block = 8;
+    const int blocks = (warps + warps_per_block - 1) / warps_per_block;
+    output_proj_q6_k_q8_1_kernel<<<blocks, warps_per_block * 32, 0, stream>>>(
+        x_q8, static_cast<const uint8_t*>(q_weight), out, K, N);
 }
 
 // ============================================================================
@@ -4499,67 +5063,11 @@ __global__ void ffn_up_fused_q4_0_q8_1_kernel(const block_q8_1_gemv* __restrict_
         if (bi >= num_blocks_row)
             break;
 
-        const block_q8_1_gemv* q8_blk = x_q8 + bi;
-        float d8 = q8_blk->ds.x;
-        const int* q8_int = (const int*)q8_blk->qs;
-
-        // Process gate weights (w1)
-        {
-            const uint8_t* block_ptr = w1_row + (size_t)bi * Q4_0_BLOCK_SIZE;
-            uint16_t scale_bits;
-            memcpy(&scale_bits, block_ptr, sizeof(uint16_t));
-            float scale = __half2float(reinterpret_cast<const __half&>(scale_bits));
-            const uint8_t* qs = block_ptr + 2;
-
-            float block_sum = 0.0f;
-            int bsum = 0;
-
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                uint32_t qs4;
-                memcpy(&qs4, qs + j * 4, 4);
-                int q4_low = qs4 & 0x0F0F0F0F;
-                int q4_high = (qs4 >> 4) & 0x0F0F0F0F;
-                int u_low = q8_int[j];
-                int u_high = q8_int[j + 4];
-                int dot_low = forge_dp4a(q4_low, u_low, 0);
-                int dot_high = forge_dp4a(q4_high, u_high, 0);
-                bsum += forge_dp4a(0x01010101, u_low, 0);
-                bsum += forge_dp4a(0x01010101, u_high, 0);
-                block_sum += (float)(dot_low + dot_high);
-            }
-            block_sum -= 8.0f * (float)bsum;
-            gate_sum += scale * d8 * block_sum;
-        }
-
-        // Process up weights (w3)
-        {
-            const uint8_t* block_ptr = w3_row + (size_t)bi * Q4_0_BLOCK_SIZE;
-            uint16_t scale_bits;
-            memcpy(&scale_bits, block_ptr, sizeof(uint16_t));
-            float scale = __half2float(reinterpret_cast<const __half&>(scale_bits));
-            const uint8_t* qs = block_ptr + 2;
-
-            float block_sum = 0.0f;
-            int bsum = 0;
-
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                uint32_t qs4;
-                memcpy(&qs4, qs + j * 4, 4);
-                int q4_low = qs4 & 0x0F0F0F0F;
-                int q4_high = (qs4 >> 4) & 0x0F0F0F0F;
-                int u_low = q8_int[j];
-                int u_high = q8_int[j + 4];
-                int dot_low = forge_dp4a(q4_low, u_low, 0);
-                int dot_high = forge_dp4a(q4_high, u_high, 0);
-                bsum += forge_dp4a(0x01010101, u_low, 0);
-                bsum += forge_dp4a(0x01010101, u_high, 0);
-                block_sum += (float)(dot_low + dot_high);
-            }
-            block_sum -= 8.0f * (float)bsum;
-            up_sum += scale * d8 * block_sum;
-        }
+        // Preload Q8_1 words + bsum once for both gate and up rows.
+        q8_1_preloaded q8;
+        load_q8_1_block(x_q8 + bi, q8);
+        gate_sum += vec_dot_q4_0_q8_1_preloaded(w1_row + (size_t)bi * Q4_0_BLOCK_SIZE, q8);
+        up_sum += vec_dot_q4_0_q8_1_preloaded(w3_row + (size_t)bi * Q4_0_BLOCK_SIZE, q8);
     }
 
     // Warp reduce
@@ -4630,52 +5138,18 @@ __global__ void ffn_down_fused_q4_0_q8_1_tiled_kernel(
         if (bi >= num_blocks_row)
             break;
 
-        // Q8_1 block shared across all output rows
-        const block_q8_1_gemv* q8_blk = ffn_mid_q8 + bi;
-        float d8 = q8_blk->ds.x;
-        const int* q8_int = (const int*)q8_blk->qs;
-
-        // Precompute Q8_1 contributions for this block (shared across output rows)
-        float dp_per_row[ROWS_PER_WARP];  // dot product accumulator per row
-        int bsum_per_row[ROWS_PER_WARP];  // bias sum per row
-#pragma unroll
-        for (int r = 0; r < ROWS_PER_WARP; ++r) {
-            dp_per_row[r] = 0.0f;
-            bsum_per_row[r] = 0;
-        }
+        // Q8_1 block preloaded once and shared across all output rows.
+        q8_1_preloaded q8;
+        load_q8_1_block(ffn_mid_q8 + bi, q8);
 
 #pragma unroll
         for (int r = 0; r < ROWS_PER_WARP; ++r) {
             int row = first_row + r;
             if (row >= N)
                 break;
-
             const uint8_t* block_ptr = q_w2 + (size_t)row * num_blocks_row * Q4_0_BLOCK_SIZE +
                                        (size_t)bi * Q4_0_BLOCK_SIZE;
-            uint16_t scale_bits;
-            memcpy(&scale_bits, block_ptr, sizeof(uint16_t));
-            float scale = __half2float(reinterpret_cast<const __half&>(scale_bits));
-            const uint8_t* qs = block_ptr + 2;
-
-            float block_sum = 0.0f;
-            int bsum = 0;
-
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                uint32_t qs4;
-                memcpy(&qs4, qs + j * 4, 4);
-                int q4_low = qs4 & 0x0F0F0F0F;
-                int q4_high = (qs4 >> 4) & 0x0F0F0F0F;
-                int u_low = q8_int[j];
-                int u_high = q8_int[j + 4];
-                int dot_low = forge_dp4a(q4_low, u_low, 0);
-                int dot_high = forge_dp4a(q4_high, u_high, 0);
-                bsum += forge_dp4a(0x01010101, u_low, 0);
-                bsum += forge_dp4a(0x01010101, u_high, 0);
-                block_sum += (float)(dot_low + dot_high);
-            }
-            block_sum -= 8.0f * (float)bsum;
-            sums[r] += scale * d8 * block_sum;
+            sums[r] += vec_dot_q4_0_q8_1_preloaded(block_ptr, q8);
         }
     }
 
@@ -4723,6 +5197,95 @@ void launch_ffn_down_fused_q4_0_q8_1(const float* ffn_mid, const void* q_w2, con
 }
 
 // ============================================================================
+// FFN Down Fused Q4_1 (M=1, decode) - Q8_1 pre-quantization + dp4a + residual
+// ============================================================================
+// Same tiled scheme as Q4_0; Q4_1 blocks are 20 bytes (d, m, qs[16]) so the
+// scale pair and qs are naturally 4-byte aligned.
+
+template <int ROWS_PER_WARP>
+__global__ void ffn_down_fused_q4_1_q8_1_tiled_kernel(
+    const block_q8_1_gemv* __restrict__ ffn_mid_q8, const uint8_t* __restrict__ q_w2,
+    const float* __restrict__ residual, float* __restrict__ out, int K, int N) {
+    constexpr int Q4_1_BLOCK_SIZE = 20;
+    constexpr int BLOCK_ELEMS = 32;
+    int num_blocks_row = (K + BLOCK_ELEMS - 1) / BLOCK_ELEMS;
+
+    int global_warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    int lane = threadIdx.x % 32;
+
+    int first_row = global_warp_id * ROWS_PER_WARP;
+    if (first_row >= N)
+        return;
+
+    float sums[ROWS_PER_WARP];
+#pragma unroll
+    for (int r = 0; r < ROWS_PER_WARP; ++r)
+        sums[r] = 0.0f;
+
+    int blocks_per_thread = (num_blocks_row + 31) / 32;
+
+    for (int b = 0; b < blocks_per_thread; ++b) {
+        int bi = b * 32 + lane;
+        if (bi >= num_blocks_row)
+            break;
+
+        q8_1_preloaded q8;
+        load_q8_1_block(ffn_mid_q8 + bi, q8);
+
+#pragma unroll
+        for (int r = 0; r < ROWS_PER_WARP; ++r) {
+            int row = first_row + r;
+            if (row >= N)
+                break;
+            const uint8_t* block_ptr = q_w2 + (size_t)row * num_blocks_row * Q4_1_BLOCK_SIZE +
+                                       (size_t)bi * Q4_1_BLOCK_SIZE;
+            sums[r] += vec_dot_q4_1_q8_1_preloaded(block_ptr, q8);
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < ROWS_PER_WARP; ++r) {
+        int row = first_row + r;
+        if (row >= N)
+            break;
+
+        float s = sums[r];
+        s += __shfl_down_sync(0xFFFFFFFF, s, 16);
+        s += __shfl_down_sync(0xFFFFFFFF, s, 8);
+        s += __shfl_down_sync(0xFFFFFFFF, s, 4);
+        s += __shfl_down_sync(0xFFFFFFFF, s, 2);
+        s += __shfl_down_sync(0xFFFFFFFF, s, 1);
+
+        if (lane == 0) {
+            out[row] = s + residual[row];
+        }
+    }
+}
+
+void launch_ffn_down_fused_q4_1_q8_1(const float* ffn_mid, const void* q_w2, const float* residual,
+                                     float* out, int K, int hidden_dim, cudaStream_t stream) {
+    // Step 1: Quantize ffn_mid to Q8_1 format
+    int num_q8_blocks = (K + 31) / 32;
+    int nb = (K + 255) / 256;
+    size_t q8_bytes = (size_t)nb * 8 * sizeof(block_q8_1_gemv);
+    void* q8_buf = scratch_pool().ensure(q8_bytes);
+    auto* ffn_mid_q8 = static_cast<block_q8_1_gemv*>(q8_buf);
+
+    int q8_threads = 256;
+    int q8_blocks = (num_q8_blocks + q8_threads - 1) / q8_threads;
+    quantize_q8_1_kernel<<<q8_blocks, q8_threads, 0, stream>>>(ffn_mid, ffn_mid_q8, K, 1);
+
+    // Step 2: Launch tiled fused down+residual kernel
+    constexpr int ROWS_PER_WARP = 4;
+    int warps_per_block = 8;
+    int threads = warps_per_block * 32;
+    int num_warps = (hidden_dim + ROWS_PER_WARP - 1) / ROWS_PER_WARP;
+    int blocks = (num_warps + warps_per_block - 1) / warps_per_block;
+    ffn_down_fused_q4_1_q8_1_tiled_kernel<ROWS_PER_WARP><<<blocks, threads, 0, stream>>>(
+        ffn_mid_q8, static_cast<const uint8_t*>(q_w2), residual, out, K, hidden_dim);
+}
+
+// ============================================================================
 // Output Proj Q4_0 (M=1, decode, large N) - Q8_1 + dp4a + multi-warp split-K
 // ============================================================================
 // Specialized for lm_head where N (vocab_size) is very large (e.g., 152064).
@@ -4762,37 +5325,7 @@ __global__ void output_proj_q4_0_q8_1_kernel(const block_q8_1_gemv* __restrict__
     for (int bi = start_block + lane; bi < end_block; bi += 32) {
         const uint8_t* block_ptr = row_ptr + (size_t)bi * Q4_0_BLOCK_SIZE;
         const block_q8_1_gemv* q8_blk = x_q8 + bi;
-
-        // Read fp16 scale
-        uint16_t scale_bits;
-        memcpy(&scale_bits, block_ptr, sizeof(uint16_t));
-        float scale = __half2float(reinterpret_cast<const __half&>(scale_bits));
-
-        // Read Q8_1 scale
-        float d8 = q8_blk->ds.x;
-
-        const uint8_t* qs = block_ptr + 2;
-        const int* q8_int = (const int*)q8_blk->qs;
-
-        float block_sum = 0.0f;
-        int bsum = 0;
-
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            uint32_t qs4;
-            memcpy(&qs4, qs + j * 4, 4);
-            int q4_low = qs4 & 0x0F0F0F0F;
-            int q4_high = (qs4 >> 4) & 0x0F0F0F0F;
-            int u_low = q8_int[j];
-            int u_high = q8_int[j + 4];
-            int dot_low = forge_dp4a(q4_low, u_low, 0);
-            int dot_high = forge_dp4a(q4_high, u_high, 0);
-            bsum += forge_dp4a(0x01010101, u_low, 0);
-            bsum += forge_dp4a(0x01010101, u_high, 0);
-            block_sum += (float)(dot_low + dot_high);
-        }
-        block_sum -= 8.0f * (float)bsum;
-        sum += scale * d8 * block_sum;
+        sum += vec_dot_q4_0_q8_1(block_ptr, q8_blk);
     }
 
     // Warp reduce

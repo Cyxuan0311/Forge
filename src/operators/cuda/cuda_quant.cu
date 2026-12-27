@@ -2144,6 +2144,27 @@ void launch_quantize_f16_matrix(const float* data, void* q_data, int num_rows, i
                                                                num_rows, row_len);
 }
 
+// Fused K+V F16 quantization: one launch per KV-cache update instead of two.
+__global__ void quantize_f16_kv_pair_kernel(const float* __restrict__ data_k,
+                                            const float* __restrict__ data_v,
+                                            uint8_t* __restrict__ q_k, uint8_t* __restrict__ q_v,
+                                            int total) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total)
+        return;
+    reinterpret_cast<__half*>(q_k)[idx] = __float2half(data_k[idx]);
+    reinterpret_cast<__half*>(q_v)[idx] = __float2half(data_v[idx]);
+}
+
+void launch_quantize_f16_kv_pair(const float* data_k, const float* data_v, void* q_k, void* q_v,
+                                 int num_rows, int row_len, cudaStream_t stream) {
+    int total = num_rows * row_len;
+    int threads = 256;
+    int blocks = (total + threads - 1) / threads;
+    quantize_f16_kv_pair_kernel<<<blocks, threads, 0, stream>>>(
+        data_k, data_v, static_cast<uint8_t*>(q_k), static_cast<uint8_t*>(q_v), total);
+}
+
 // ---- BF16 Cast (FP32 → BF16) ----
 //
 // Not a quantization: every FP32 value is representable in BF16's exponent

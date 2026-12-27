@@ -104,39 +104,60 @@ static __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
 // == activation block index). This matches quantize_q8_1_kernel.
 // ============================================================================
 
-// Q4_0 block (32 elems, 18 bytes) × one Q8_1 block (32 elems) — 1:1 mapping.
-static __device__ __forceinline__ float vec_dot_q4_0_q8_1(
-    const uint8_t* __restrict__ block_ptr, const block_q8_1_gemv* __restrict__ q8_blk) {
-    uint16_t scale_bits;
-    memcpy(&scale_bits, block_ptr, sizeof(uint16_t));
+// Q8_1 block values preloaded for reuse across several weight rows. bsum is
+// weight-independent, so recomputing it per row halved the effective dp4a
+// throughput of multi-row tiles (ffn_up w1/w3, ffn_down rows_per_warp).
+struct q8_1_preloaded {
+    float d8;
+    int bsum;  // sum of the 32 int8 activations
+    int q[8];  // 32 int8 activations packed as 8 int32 words
+};
+
+static __device__ __forceinline__ void load_q8_1_block(const block_q8_1_gemv* __restrict__ q8_blk,
+                                                       q8_1_preloaded& s) {
+    s.d8 = q8_blk->ds.x;
+    const int* q8_int = (const int*)q8_blk->qs;
+    int bsum = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        s.q[j] = q8_int[j];
+        s.q[j + 4] = q8_int[j + 4];
+        bsum += forge::cuda::forge_dp4a(0x01010101, s.q[j], 0) +
+                forge::cuda::forge_dp4a(0x01010101, s.q[j + 4], 0);
+    }
+    s.bsum = bsum;
+}
+
+// Q4_0 block (32 elems, 18 bytes) × preloaded Q8_1 block — 1:1 mapping.
+// qs starts at byte offset 2 of an 18-byte block (2-byte aligned, not 4), so
+// each 4-byte chunk is read as two uint16 loads (get_int_b2). A memcpy of 4
+// bytes from an unproven-aligned pointer compiles to 4 ld.u8 per chunk, which
+// saturates the LSU and caps these GEMVs well below DRAM bandwidth.
+static __device__ __forceinline__ float vec_dot_q4_0_q8_1_preloaded(
+    const uint8_t* __restrict__ block_ptr, const q8_1_preloaded& s) {
+    const uint16_t scale_bits = *reinterpret_cast<const uint16_t*>(block_ptr);
     float scale = __half2float(reinterpret_cast<const __half&>(scale_bits));
-    float d8 = q8_blk->ds.x;
 
     const uint8_t* qs = block_ptr + 2;
-    const int* q8_int = (const int*)q8_blk->qs;
 
     float block_sum = 0.0f;
-    int bsum = 0;
 
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        uint32_t qs4;
-        memcpy(&qs4, qs + j * 4, 4);
-
-        int q4_low = qs4 & 0x0F0F0F0F;
-        int q4_high = (qs4 >> 4) & 0x0F0F0F0F;
-
-        int u_low = q8_int[j];
-        int u_high = q8_int[j + 4];
-
-        block_sum += (float)(forge::cuda::forge_dp4a(q4_low, u_low, 0) +
-                             forge::cuda::forge_dp4a(q4_high, u_high, 0));
-        bsum += forge::cuda::forge_dp4a(0x01010101, u_low, 0) +
-                forge::cuda::forge_dp4a(0x01010101, u_high, 0);
+        int qs4 = get_int_b2(qs, j);
+        block_sum += (float)(forge::cuda::forge_dp4a(qs4 & 0x0F0F0F0F, s.q[j], 0) +
+                             forge::cuda::forge_dp4a((qs4 >> 4) & 0x0F0F0F0F, s.q[j + 4], 0));
     }
 
-    block_sum -= 8.0f * (float)bsum;
-    return scale * d8 * block_sum;
+    block_sum -= 8.0f * (float)s.bsum;
+    return scale * s.d8 * block_sum;
+}
+
+static __device__ __forceinline__ float vec_dot_q4_0_q8_1(
+    const uint8_t* __restrict__ block_ptr, const block_q8_1_gemv* __restrict__ q8_blk) {
+    q8_1_preloaded s;
+    load_q8_1_block(q8_blk, s);
+    return vec_dot_q4_0_q8_1_preloaded(block_ptr, s);
 }
 
 // Q8_0 block (32 elems, 34 bytes) × one Q8_1 block — 1:1 mapping.
@@ -607,3 +628,11 @@ static inline void ensure_iq_moe_tables() {
     cudaMemcpyToSymbol(c_iq2xs_grid, forge::ops::iq2xs_grid, sizeof(uint64_t) * 512);
     uploaded = true;
 }
+
+namespace forge {
+namespace cuda {
+// Defined in cuda_gemv.cu: returns x quantized to Q8_1 (consuming a prepared
+// shared slot when present, otherwise quantizing into scratch).
+block_q8_1_gemv* gemv_take_x_q8(const float* x, int K, int M, cudaStream_t stream);
+}  // namespace cuda
+}  // namespace forge

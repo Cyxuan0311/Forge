@@ -54,9 +54,191 @@ void launch_rope_fp32(const float* q, const float* k, float* q_out, float* k_out
                                                   theta);
 }
 
+// Precompute the per-position cos/sin table once per token (one 64-thread
+// block for head_dim=128) so the 28 decode layers don't each recompute
+// powf/cosf/sinf for every head. Expressions match rope_q_kernel bit-for-bit
+// (first maximal tie-break irrelevant here; pure elementwise math).
+__global__ void rope_cos_sin_kernel(float* __restrict__ cos_out, float* __restrict__ sin_out,
+                                    int head_dim, int64_t pos, float theta) {
+    int d = blockIdx.x * blockDim.x + threadIdx.x;
+    int half_dim = head_dim / 2;
+    if (d >= half_dim)
+        return;
+    float freq = 1.0f / powf(theta, (2.0f * d) / head_dim);
+    int s = 0;
+    float angle = (pos + s) * freq;
+    cos_out[d] = cosf(angle);
+    sin_out[d] = sinf(angle);
+}
+
+// One thread per rotation pair (q and k together). Rotation arithmetic is
+// identical to rope_q_kernel, including q_out/k_out (in-place safe).
+__global__ void rope_q_fused_kernel(const float* __restrict__ q, const float* __restrict__ k,
+                                    float* __restrict__ q_out, float* __restrict__ k_out,
+                                    int num_q_heads, int num_kv_heads, int head_dim, int seq_len,
+                                    int64_t pos, float theta, const int64_t* dev_pos) {
+    if (dev_pos)
+        pos = *dev_pos;
+    int half_dim = head_dim / 2;
+    int total_heads = num_q_heads + num_kv_heads;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = seq_len * total_heads * half_dim;
+    if (idx >= total)
+        return;
+    int d = idx % half_dim;
+    int hh = idx / half_dim;
+    int h = hh % total_heads;
+    int s = hh / total_heads;
+    bool is_k = h >= num_q_heads;
+
+    float freq = 1.0f / powf(theta, (2.0f * d) / head_dim);
+    float angle = (pos + s) * freq;
+    float cos_a = cosf(angle);
+    float sin_a = sinf(angle);
+
+    if (is_k) {
+        int kh = h - num_q_heads;
+        int i0 = s * num_kv_heads * head_dim + kh * head_dim + d;
+        int i1 = i0 + half_dim;
+        float x0 = k[i0], x1 = k[i1];
+        k_out[i0] = x0 * cos_a - x1 * sin_a;
+        k_out[i1] = x0 * sin_a + x1 * cos_a;
+    } else {
+        int i0 = s * num_q_heads * head_dim + h * head_dim + d;
+        int i1 = i0 + half_dim;
+        float x0 = q[i0], x1 = q[i1];
+        q_out[i0] = x0 * cos_a - x1 * sin_a;
+        q_out[i1] = x0 * sin_a + x1 * cos_a;
+    }
+}
+
+__global__ void rope_q_fused_cached_kernel(const float* __restrict__ q, const float* __restrict__ k,
+                                           float* __restrict__ q_out, float* __restrict__ k_out,
+                                           const float* __restrict__ cos_t,
+                                           const float* __restrict__ sin_t, int num_q_heads,
+                                           int num_kv_heads, int head_dim) {
+    int half_dim = head_dim / 2;
+    int q_pairs = num_q_heads * half_dim;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = q_pairs + num_kv_heads * half_dim;
+    if (idx >= total)
+        return;
+    bool is_k = idx >= q_pairs;
+    int p = is_k ? idx - q_pairs : idx;
+    int h = p / half_dim;
+    int d = p - h * half_dim;
+    float c = cos_t[d];
+    float sn = sin_t[d];
+    if (is_k) {
+        int i0 = h * head_dim + d;
+        int i1 = i0 + half_dim;
+        float x0 = k[i0], x1 = k[i1];
+        k_out[i0] = x0 * c - x1 * sn;
+        k_out[i1] = x0 * sn + x1 * c;
+    } else {
+        int i0 = h * head_dim + d;
+        int i1 = i0 + half_dim;
+        float x0 = q[i0], x1 = q[i1];
+        q_out[i0] = x0 * c - x1 * sn;
+        q_out[i1] = x0 * sn + x1 * c;
+    }
+}
+
+namespace {
+// Per-thread cos/sin cache for seq_len == 1 host-position launches: the table
+// only depends on (device, theta, head_dim, pos), so all 28 decode layers (and
+// the rope call for q and k) share one fill. Not used during CUDA Graph
+// capture -- the graph path passes dev_pos and replays with changing pos, so a
+// baked table would be stale.
+struct RopeCosSinCache {
+    float* d_cos = nullptr;
+    float* d_sin = nullptr;
+    int cap = 0;
+    cudaStream_t stream = nullptr;
+    int device = -1;
+    int head_dim = 0;
+    int64_t pos = -1;
+    unsigned theta_bits = 0;
+};
+thread_local RopeCosSinCache g_rope_cos_sin_cache;
+
+bool rope_cache_lookup(char** cos_ptr, char** sin_ptr, int head_dim, int64_t pos, float theta,
+                       cudaStream_t stream) {
+    if ((head_dim & 1) != 0 || head_dim <= 0)
+        return false;
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+        cap_status != cudaStreamCaptureStatusNone)
+        return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess)
+        return false;
+    auto& c = g_rope_cos_sin_cache;
+    unsigned theta_bits = 0;
+    memcpy(&theta_bits, &theta, sizeof(theta_bits));
+    const int half = head_dim / 2;
+    if (!c.d_cos || c.cap < half) {
+        const int new_cap = 4096;  // head_dim up to 8192
+        if (half > new_cap)
+            return false;
+        float* nc = nullptr;
+        float* ns = nullptr;
+        if (cudaMalloc(&nc, new_cap * sizeof(float)) != cudaSuccess)
+            return false;
+        if (cudaMalloc(&ns, new_cap * sizeof(float)) != cudaSuccess) {
+            cudaFree(nc);
+            return false;
+        }
+        c.d_cos = nc;
+        c.d_sin = ns;
+        c.cap = new_cap;
+        c.pos = -1;
+    }
+    const bool hit = (c.stream == stream && c.device == dev && c.head_dim == head_dim &&
+                      c.pos == pos && c.theta_bits == theta_bits);
+    if (!hit) {
+        int threads = 256;
+        int blocks = (half + threads - 1) / threads;
+        rope_cos_sin_kernel<<<blocks, threads, 0, stream>>>(c.d_cos, c.d_sin, head_dim, pos,
+                                                             theta);
+        c.stream = stream;
+        c.device = dev;
+        c.head_dim = head_dim;
+        c.pos = pos;
+        c.theta_bits = theta_bits;
+    }
+    *cos_ptr = reinterpret_cast<char*>(c.d_cos);
+    *sin_ptr = reinterpret_cast<char*>(c.d_sin);
+    return true;
+}
+}  // namespace
+
 void launch_rope_gqa(const float* q, const float* k, float* q_out, float* k_out, int num_q_heads,
                      int num_kv_heads, int head_dim, int seq_len, int64_t pos, float theta,
                      cudaStream_t stream) {
+    const int half_dim = head_dim / 2;
+    if (seq_len == 1 && head_dim > 0 && (head_dim & 1) == 0 && num_q_heads + num_kv_heads > 0) {
+        // Decode fast path: one fused q+k kernel, reading a cos/sin table that
+        // is filled once per token and reused by every layer.
+        char* cp = nullptr;
+        char* sp = nullptr;
+        if (rope_cache_lookup(&cp, &sp, head_dim, pos, theta, stream)) {
+            int total = (num_q_heads + num_kv_heads) * half_dim;
+            int threads = 256;
+            int blocks = (total + threads - 1) / threads;
+            rope_q_fused_cached_kernel<<<blocks, threads, 0, stream>>>(
+                q, k, q_out, k_out, reinterpret_cast<const float*>(cp),
+                reinterpret_cast<const float*>(sp), num_q_heads, num_kv_heads, head_dim);
+            return;
+        }
+        int total = (num_q_heads + num_kv_heads) * half_dim;
+        int threads = 256;
+        int blocks = (total + threads - 1) / threads;
+        rope_q_fused_kernel<<<blocks, threads, 0, stream>>>(q, k, q_out, k_out, num_q_heads,
+                                                            num_kv_heads, head_dim, 1, pos, theta,
+                                                            nullptr);
+        return;
+    }
     int threads = 256;
 
     int q_total = seq_len * num_q_heads * head_dim;
@@ -79,6 +261,19 @@ void launch_rope_gqa(const float* q, const float* k, float* q_out, float* k_out,
 void launch_rope_gqa(const float* q, const float* k, float* q_out, float* k_out, int num_q_heads,
                      int num_kv_heads, int head_dim, int seq_len, int64_t pos, float theta,
                      cudaStream_t stream, const int64_t* dev_pos) {
+    const int half_dim = head_dim / 2;
+    if (head_dim > 0 && (head_dim & 1) == 0 && num_q_heads + num_kv_heads > 0) {
+        // Single fused kernel for q and k (still reads pos from dev_pos).
+        int total = seq_len * (num_q_heads + num_kv_heads) * half_dim;
+        if (total > 0) {
+            int threads = 256;
+            int blocks = (total + threads - 1) / threads;
+            rope_q_fused_kernel<<<blocks, threads, 0, stream>>>(
+                q, k, q_out, k_out, num_q_heads, num_kv_heads, head_dim, seq_len, pos, theta,
+                dev_pos);
+            return;
+        }
+    }
     int threads = 256;
 
     int q_total = seq_len * num_q_heads * head_dim;
