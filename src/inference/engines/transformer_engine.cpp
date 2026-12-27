@@ -2300,27 +2300,45 @@ TensorPtr TransformerEngine::forward_layers(const TensorPtr& hidden, const Forwa
 #ifdef USE_CUDA
             auto dtype = head_w->dtype();
             if (dtype == DataType::Q4_0) {
-                cuda::launch_output_proj_q4_0(static_cast<const float*>(cur_hidden->data()),
-                                              head_w->data(), static_cast<float*>(logits->data()),
-                                              K, N);
-            } else if (dtype == DataType::Q4_K) {
-                // Small-K decode (<= 32 Q4_K blocks per row, e.g. Maple
-                // K=2048): the split-K kernel maps one lane to one block, so
-                // only 8/32 lanes carry a row and every token pays a
-                // cudaMemsetAsync plus atomicAdd. The cooperative kernel keeps
-                // all 32 lanes busy and writes each row directly.
-                // FORGE_NO_HEAD_COOPERATIVE=1 restores the split-K path.
-                const int blocks_per_row = (K + 255) / 256;
-                static const bool no_head_coop =
-                    (std::getenv("FORGE_NO_HEAD_COOPERATIVE") != nullptr);
-                if (blocks_per_row <= 32 && !no_head_coop) {
-                    cuda::launch_output_proj_q4_k_cooperative(
+                // Q8_1+dp4a kernel (graph path's choice) avoids the scalar
+                // q4_unpack loop, cudaMemsetAsync and 152K atomicAdds.
+                // FORGE_NO_DP4A_HEAD restores the scalar path for A/B.
+                if (std::getenv("FORGE_NO_DP4A_HEAD") == nullptr) {
+                    cuda::launch_output_proj_q4_0_q8_1(
                         static_cast<const float*>(cur_hidden->data()), head_w->data(),
                         static_cast<float*>(logits->data()), K, N);
                 } else {
-                    cuda::launch_output_proj_q4_k(static_cast<const float*>(cur_hidden->data()),
+                    cuda::launch_output_proj_q4_0(static_cast<const float*>(cur_hidden->data()),
                                                   head_w->data(),
                                                   static_cast<float*>(logits->data()), K, N);
+                }
+            } else if (dtype == DataType::Q4_K) {
+                // Q8_1+dp4a cooperative split-K kernel: no memset, no 248K
+                // atomicAdds, all lanes busy on the (super-block, iqs) task
+                // space. FORGE_NO_DP4A_Q4K_HEAD restores the scalar path for A/B.
+                if (std::getenv("FORGE_NO_DP4A_Q4K_HEAD") == nullptr && K % 256 == 0) {
+                    cuda::launch_output_proj_q4_k_q8_1(
+                        static_cast<const float*>(cur_hidden->data()), head_w->data(),
+                        static_cast<float*>(logits->data()), K, N);
+                } else {
+                    // Small-K decode (<= 32 Q4_K blocks per row, e.g. Maple
+                    // K=2048): the split-K kernel maps one lane to one block, so
+                    // only 8/32 lanes carry a row and every token pays a
+                    // cudaMemsetAsync plus atomicAdd. The cooperative kernel keeps
+                    // all 32 lanes busy and writes each row directly.
+                    // FORGE_NO_HEAD_COOPERATIVE=1 restores the split-K path.
+                    const int blocks_per_row = (K + 255) / 256;
+                    static const bool no_head_coop =
+                        (std::getenv("FORGE_NO_HEAD_COOPERATIVE") != nullptr);
+                    if (blocks_per_row <= 32 && !no_head_coop) {
+                        cuda::launch_output_proj_q4_k_cooperative(
+                            static_cast<const float*>(cur_hidden->data()), head_w->data(),
+                            static_cast<float*>(logits->data()), K, N);
+                    } else {
+                        cuda::launch_output_proj_q4_k(static_cast<const float*>(cur_hidden->data()),
+                                                      head_w->data(),
+                                                      static_cast<float*>(logits->data()), K, N);
+                    }
                 }
             } else if (dtype == DataType::Q5_K) {
                 cuda::launch_output_proj_q5_k(static_cast<const float*>(cur_hidden->data()),

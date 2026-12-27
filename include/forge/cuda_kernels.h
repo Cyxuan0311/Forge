@@ -369,6 +369,10 @@ void launch_mmq_q5_k(const float* x, const void* q_weight, float* out, int M, in
                      cudaStream_t stream = 0);
 void launch_mmq_q4_0(const float* x, const void* q_weight, float* out, int M, int K, int N,
                      cudaStream_t stream = 0);
+
+// Ampere/Ada Q4_0 INT8 MMA GEMM (dequant-on-the-fly, llama.cpp MMQ port).
+bool launch_mmq_q4_0_ampere(const float* A, const void* W, float* C, int M, int K, int N,
+                            cudaStream_t stream = 0);
 void launch_mmq_q6_k(const float* x, const void* q_weight, float* out, int M, int K, int N,
                      cudaStream_t stream = 0);
 void launch_mmq_q2_k(const float* x, const void* q_weight, float* out, int M, int K, int N,
@@ -745,6 +749,9 @@ void launch_dequant_q4_0_matrix(const void* q_data, float* out, int N, int K,
 void launch_dequant_q4_0_matrix_fp16(const void* q_data, void* out, int N, int K,
                                      cudaStream_t stream = 0);
 
+void launch_dequant_q4_1_matrix_fp16(const void* q_data, void* out, int N, int K,
+                                     cudaStream_t stream = 0);
+
 void launch_dequant_q4_k_matrix_fp16(const void* q_data, void* out, int N, int K,
                                      cudaStream_t stream = 0);
 
@@ -794,6 +801,11 @@ void launch_cast_bf16_matrix(const float* data, void* q_data, int num_rows, int 
 void launch_cublas_gemm_fp16(const __half* A, const __half* B, __half* C, int M, int K, int N,
                              bool transB, cudaStream_t stream = 0);
 
+// FP16 x FP16 -> FP16 with FP16 accumulate (CUBLAS_COMPUTE_16F). ~1.6x the
+// throughput of CUBLAS_COMPUTE_32F on Ada; ~0.26% rms accumulation error at K=3584.
+void launch_cublas_gemm_fp16_acc16(const __half* A, const __half* B, __half* C, int M, int K,
+                                   int N, bool transB, cudaStream_t stream = 0);
+
 // Phase 6-B-4: native BF16 x BF16 -> BF16 GEMM (FP32 accumulate on Tensor
 // Cores). Storage BF16 in/out, FP32 reduction -- matches the 6-B-2..6-B-3
 // activation policy. Used by the native BF16 matmul route (MUL_MAT_TRANSB) so
@@ -810,6 +822,26 @@ void launch_cublas_gemm_bf16(const __nv_bfloat16* A, const __nv_bfloat16* B, __n
 // case nothing is launched), so callers can fall back to their SIMT path.
 bool launch_cublas_gemm_quant_fp16(DataType dt, const float* A, const void* B_q, float* C, int M,
                                    int K, int N, bool transB, cudaStream_t stream);
+
+// FA-2 style causal prefill (FP32 Q, contiguous F16 K/V cache, FP32 O).
+// Returns false if head_dim is unsupported; caller falls back to the scalar path.
+bool launch_fa2_prefill_f32q_f16kv(const float* Q, const __half* K, const __half* V, float* O,
+                                   int q_len, int kv_len, int num_heads, int num_kv_heads,
+                                   int head_dim, cudaStream_t stream = 0);
+
+// Merged Q4_0 FFN gate+up for prefill (M > 1): dequantizes w1 (gate) and w3
+// (up) into one contiguous [2N, K] FP16 buffer and runs a single cuBLAS GEMM
+// [M,K]x[K,2N], then fused SiLU(gate)*up into out [M,N]. Avoids one GEMM launch
+// and lets cuBLAS pick a higher-throughput tile for the wider N. Returns false
+// (leaving out untouched) if the scratch allocation fails, so callers can fall
+// back to two separate matmul_transB calls.
+bool launch_ffn_up_merged_q4_0(const float* A, const void* w1_q, const void* w3_q, float* out,
+                               int M, int K, int N, cudaStream_t stream);
+
+// Prefill Q4_0 FFN down_proj with FP16 accumulate (COMPUTE_16F, ~1.6x on Ada).
+// A is FP32 [M,K], w2_q is Q4_0 [N,K], out is FP32 [M,N].
+bool launch_ffn_down_fp16_acc16(const float* A, const void* w2_q, float* out, int M, int K, int N,
+                                cudaStream_t stream);
 
 // Budget (in MB) for the per-weight FP16 dequant cache used by
 // launch_cublas_gemm_quant_fp16(). Set from the CLI (--dequant-cache-mb); if
@@ -907,6 +939,10 @@ void launch_output_proj_q4_0(const float* x, const void* q_weight, float* out, i
                              cudaStream_t stream = 0);
 
 void launch_output_proj_q4_0_q8_1(const float* x, const void* q_weight, float* out, int K, int N,
+                                  cudaStream_t stream = 0);
+
+// Q4_K decode LM-head: Q8_1 + dp4a, cooperative split-K (no memset/atomicAdd).
+void launch_output_proj_q4_k_q8_1(const float* x, const void* q_weight, float* out, int K, int N,
                                   cudaStream_t stream = 0);
 
 void launch_output_proj_q4_k(const float* x, const void* q_weight, float* out, int K, int N,

@@ -4845,6 +4845,94 @@ void launch_output_proj_q4_0_q8_1(const float* x, const void* q_weight, float* o
 }
 
 // ============================================================================
+// Output Proj Q4_K (M=1, decode, large N) - Q8_1 + dp4a + cooperative split-K
+// ============================================================================
+// Mirrors output_proj_q4_0_q8_1_kernel: one CUDA block per output row, warps
+// split the K-dimension (super-blocks), warp/block reduce via shared memory,
+// single thread writes out[row]. No memset, no atomicAdd -> deterministic.
+// Each Q4_K super-block (256 elems, 144 B) maps to 8 Q8_1 blocks and 16 iqs
+// steps; the (super-block, iqs) tasks are spread over all 32 lanes of a warp.
+__global__ void output_proj_q4_k_q8_1_kernel(const block_q8_1_gemv* __restrict__ x_q8,
+                                             const uint8_t* __restrict__ q_weight,
+                                             float* __restrict__ out, int K, int N,
+                                             int warps_per_row) {
+    constexpr int Q4K_BE = 256;
+    constexpr int Q4K_BS = 144;
+    const int num_blocks_row = (K + Q4K_BE - 1) / Q4K_BE;
+    const int q8_stride_per_q4k = GEMV_QR4_K * GEMV_QI4_K / GEMV_QI8_1;  // = 8
+    const int tasks_per_block = GEMV_QI4_K / 2;                          // 16
+    const int total_tasks = num_blocks_row * tasks_per_block;
+
+    const int row = blockIdx.x;
+    if (row >= N)
+        return;
+    const int lane = threadIdx.x % 32;
+    const int sub_warp = threadIdx.x / 32;
+    if (sub_warp >= warps_per_row)
+        return;
+
+    const uint8_t* row_ptr = q_weight + (size_t)row * num_blocks_row * Q4K_BS;
+
+    // Split the flattened (super-block, iqs) task space across the row's warps.
+    const int tasks_per_sub = (total_tasks + warps_per_row - 1) / warps_per_row;
+    const int start_task = sub_warp * tasks_per_sub;
+    const int end_task = min(start_task + tasks_per_sub, total_tasks);
+
+    float sum = 0.0f;
+    for (int t = start_task + lane; t < end_task; t += 32) {
+        const int bi = t / tasks_per_block;
+        const int iqs = (t % tasks_per_block) * 2;
+        const block_q8_1_gemv* row_q8 = x_q8 + (size_t)bi * q8_stride_per_q4k;
+        sum += vec_dot_q4_K_q8_1(row_ptr, row_q8, bi, iqs);
+    }
+
+    sum += __shfl_down_sync(0xFFFFFFFF, sum, 16);
+    sum += __shfl_down_sync(0xFFFFFFFF, sum, 8);
+    sum += __shfl_down_sync(0xFFFFFFFF, sum, 4);
+    sum += __shfl_down_sync(0xFFFFFFFF, sum, 2);
+    sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
+
+    extern __shared__ float warp_sums[];
+    if (lane == 0)
+        warp_sums[sub_warp] = sum;
+    __syncthreads();
+
+    if (sub_warp == 0) {
+        float total = 0.0f;
+        for (int w = lane; w < warps_per_row; w += 32)
+            total += warp_sums[w];
+        total += __shfl_down_sync(0xFFFFFFFF, total, 16);
+        total += __shfl_down_sync(0xFFFFFFFF, total, 8);
+        total += __shfl_down_sync(0xFFFFFFFF, total, 4);
+        total += __shfl_down_sync(0xFFFFFFFF, total, 2);
+        total += __shfl_down_sync(0xFFFFFFFF, total, 1);
+        if (lane == 0)
+            out[row] = total;
+    }
+}
+
+void launch_output_proj_q4_k_q8_1(const float* x, const void* q_weight, float* out, int K, int N,
+                                  cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);
+    if (K % 256 != 0)
+        return;
+    auto* x_q8 = gemv_take_x_q8(x, K, 1, stream);
+    // Each warp covers ~32 (super-block, iqs) tasks; split K across up to 8
+    // warps per row so large-vocab heads saturate memory bandwidth.
+    const int total_tasks = ((K + 255) / 256) * (GEMV_QI4_K / 2);
+    int warps_per_row = (total_tasks + 31) / 32;
+    if (warps_per_row < 1)
+        warps_per_row = 1;
+    if (warps_per_row > 8)
+        warps_per_row = 8;
+    int threads = warps_per_row * 32;
+    int blocks = N;
+    size_t shared_bytes = (size_t)warps_per_row * sizeof(float);
+    output_proj_q4_k_q8_1_kernel<<<blocks, threads, shared_bytes, stream>>>(
+        x_q8, static_cast<const uint8_t*>(q_weight), out, K, N, warps_per_row);
+}
+
+// ============================================================================
 // GDN fused projections (decode M==1): shared q8 activation + up to 4 quantized
 // weight segments in one launch. Bit-identical to per-weight launch_gemv_*:
 // same quantize kernel, same vec_dot, same shuffle-reduce order.

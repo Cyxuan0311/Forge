@@ -1793,8 +1793,188 @@ void launch_mmq_q5_k(const float* x, const void* q_weight, float* out, int M, in
         num_blocks_row, K_padded);
 }
 
+// ============================================================================
+// sm_80+ Ampere int8 MMA MMQ for Q4_0 (FORGE_MMQ_MMA=1 A/B switch).
+//
+// Algebraic equivalence with the dp4a vec_dot_q4_0_q8_1_mmq:
+//   dp4a: d4 * (sumi * d8 - 8 * s8),  s8 = d8 * bsum
+//   MMA:  feed (q4_nibble - 8) as int8 B and q8 as int8 A into
+//         mma.sync.m16n8k32.row.col.s32.s8.s8.s32, which yields
+//         sum((q4-8)*q8) = sumi - 8*bsum; scaling by d4*d8 gives
+//         d4*(sumi*d8 - 8*d8*bsum) = d4*(sumi*d8 - 8*s8). Exact.
+// One MMA covers 16 M rows x 8 N rows x 32 K = one Q4_0 block, so all 32
+// elements share the same d4 (weight) and d8 (activation) scales.
+// ============================================================================
+template <int J_TILE>
+__global__ void mma_q4_0_kernel(const uint8_t* __restrict__ q_weight,
+                                const int* __restrict__ q_act_mmq, float* __restrict__ out,
+                                int M, int K, int N, int num_blocks_row, int num_mmq_blocks_per_row) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    // K=256 per iteration: 8 k32 sub-blocks share one smem load, cutting
+    // __syncthreads by 8x and giving the MMA pipe 8 independent steps.
+    constexpr int I = 64;       // N rows per block (2 N-groups x 32 N)
+    constexpr int J = J_TILE;   // M rows per block (J/16 M-groups x 16 M)
+    constexpr int NWARPS = J / 8;  // 2 warps per M-group (one per N-group)
+    constexpr int KT = 256;
+    constexpr int W_STRIDE = 264;  // 256 + 8 pad, 16B-aligned
+    constexpr int A_STRIDE = 264;
+
+    __shared__ __align__(16) int8_t smem_w[I * W_STRIDE];
+    __shared__ __align__(16) int8_t smem_a[J * A_STRIDE];
+    __shared__ float smem_d4[I * 8];
+    __shared__ float smem_d8[J];
+
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int groupID = lane >> 2;
+    const int tid_in_group = lane & 3;
+    const int m_row0 = (warp >> 1) * 16 + groupID;  // 8 warps -> 4 M-groups x 2 N-groups
+    const int m_row1 = m_row0 + 8;
+    const int n_warp = (warp & 1) * 32;
+
+    if (blockIdx.y * J >= M || blockIdx.x * I >= N)
+        return;
+
+    float acc[4][4];
+#pragma unroll
+    for (int s = 0; s < 4; ++s)
+#pragma unroll
+        for (int r = 0; r < 4; ++r)
+            acc[s][r] = 0.0f;
+
+    const int num_k_tiles = (K + KT - 1) / KT;
+    for (int kt = 0; kt < num_k_tiles; ++kt) {
+        // ---- load Q4_0 weight tile [I, 256]: one thread per 18-byte block,
+        //      vectorized 4-byte qs read + __vsub4 nibble->int8 unpack ----
+        // Same [16 low][16 high] smem layout as the scalar path, but __vsub4
+        // expands 4 nibbles -> 4 signed int8 (minus the Q4_0 8 bias) in one
+        // SIMD instruction, 8x fewer unpack ops than the per-byte loop.
+        for (int idx = threadIdx.x; idx < I * 8; idx += blockDim.x) {
+            const int kb = idx >> 6;  // 0..7 (I=64 blocks per kb)
+            const int n = idx & 63;
+            const int gn = blockIdx.x * I + n;
+            const int gkb = kt * 8 + kb;
+            int8_t* dst = &smem_w[n * W_STRIDE + kb * 32];
+            if (gn < N && gkb < num_blocks_row) {
+                const uint8_t* blk = q_weight + (size_t)gn * num_blocks_row * 18 + (size_t)gkb * 18;
+                uint16_t d_bits;
+                memcpy(&d_bits, blk, sizeof(d_bits));
+                smem_d4[n * 8 + kb] = __half2float(*reinterpret_cast<const __half*>(&d_bits));
+                // Q4_0 blocks are 18B, so blk+2 may be only 2-byte aligned;
+                // assemble each uint32 from two uint16 loads (as in llama.cpp).
+                const uint16_t* qs16 = reinterpret_cast<const uint16_t*>(blk + 2);
+#pragma unroll
+                for (int g = 0; g < 4; ++g) {
+                    const uint32_t w = (uint32_t)qs16[2 * g] | ((uint32_t)qs16[2 * g + 1] << 16);
+                    const uint32_t lo = __vsub4(w & 0x0F0F0F0Fu, 0x08080808u);
+                    const uint32_t hi = __vsub4((w >> 4) & 0x0F0F0F0Fu, 0x08080808u);
+                    *reinterpret_cast<uint32_t*>(dst + g * 4) = lo;
+                    *reinterpret_cast<uint32_t*>(dst + 16 + g * 4) = hi;
+                }
+            } else {
+                smem_d4[n * 8 + kb] = 0.0f;
+                *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
+                *reinterpret_cast<uint4*>(dst + 16) = make_uint4(0, 0, 0, 0);
+            }
+        }
+        // ---- load Q8_1_mmq activation tile [J, 256] int8 + d8, char4 vectorized ----
+        const int ab0 = kt * 2;
+        for (int idx = threadIdx.x; idx < J * 64; idx += blockDim.x) {
+            const int m = idx >> 6;       // 0..J-1
+            const int k4 = idx & 63;      // 64 char4 per 256-K row
+            const int gm = blockIdx.y * J + m;
+            if (k4 == 0) {
+                if (gm < M && kt * 256 < K) {
+                    const int* by = q_act_mmq + (int64_t)gm * num_mmq_blocks_per_row * 40;
+                    smem_d8[m] = reinterpret_cast<const block_q8_1_mmq*>(by + (int64_t)ab0 * 40)->ds4[0].x;
+                } else {
+                    smem_d8[m] = 0.0f;
+                }
+            }
+            const int k = k4 * 4;
+            if (gm < M && (kt * 256 + k) < K) {
+                const int* by = q_act_mmq + (int64_t)gm * num_mmq_blocks_per_row * 40;
+                const int ab = ab0 + (k >> 7);
+                const int sub = (k >> 5) & 3;
+                const char4 v = *reinterpret_cast<const char4*>(
+                    &reinterpret_cast<const block_q8_1_mmq*>(by + (int64_t)ab * 40)->qs[sub * 32 + (k & 31)]);
+                *reinterpret_cast<char4*>(&smem_a[m * A_STRIDE + k]) = v;
+            } else {
+                *reinterpret_cast<char4*>(&smem_a[m * A_STRIDE + k]) = make_char4(0, 0, 0, 0);
+            }
+        }
+        __syncthreads();
+
+        const float d8_0 = smem_d8[m_row0];
+        const float d8_1 = smem_d8[m_row1];
+
+#pragma unroll
+        for (int kb = 0; kb < 8; ++kb) {
+            const int koff = kb * 32;
+            const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&smem_a[m_row0 * A_STRIDE + koff + 4 * tid_in_group]);
+            const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&smem_a[m_row1 * A_STRIDE + koff + 4 * tid_in_group]);
+            const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&smem_a[m_row0 * A_STRIDE + koff + 16 + 4 * tid_in_group]);
+            const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&smem_a[m_row1 * A_STRIDE + koff + 16 + 4 * tid_in_group]);
+
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const int n0 = n_warp + s * 8 + groupID;
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&smem_w[n0 * W_STRIDE + koff + 4 * tid_in_group]);
+                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&smem_w[n0 * W_STRIDE + koff + 16 + 4 * tid_in_group]);
+                int c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+                asm volatile(
+                    "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                    : "+r"(c0), "+r"(c1), "+r"(c2), "+r"(c3)
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+                const int nc0 = n_warp + s * 8 + 2 * tid_in_group;
+                const float d4_0 = smem_d4[nc0 * 8 + kb];
+                const float d4_1 = smem_d4[(nc0 + 1) * 8 + kb];
+                acc[s][0] += (float)c0 * (d8_0 * d4_0);
+                acc[s][1] += (float)c1 * (d8_0 * d4_1);
+                acc[s][2] += (float)c2 * (d8_1 * d4_0);
+                acc[s][3] += (float)c3 * (d8_1 * d4_1);
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const int nc = n_warp + s * 8 + 2 * tid_in_group;
+        const int gn = blockIdx.x * I + nc;
+        const int gm0 = blockIdx.y * J + (warp >> 1) * 16 + groupID;
+        const int gm1 = gm0 + 8;
+        if (gm0 < M && gn < N)
+            out[(int64_t)gm0 * N + gn] = acc[s][0];
+        if (gm0 < M && gn + 1 < N)
+            out[(int64_t)gm0 * N + gn + 1] = acc[s][1];
+        if (gm1 < M && gn < N)
+            out[(int64_t)gm1 * N + gn] = acc[s][2];
+        if (gm1 < M && gn + 1 < N)
+            out[(int64_t)gm1 * N + gn + 1] = acc[s][3];
+    }
+#endif
+}
+
 void launch_mmq_q4_0(const float* x, const void* q_weight, float* out, int M, int K, int N,
                      cudaStream_t stream) {
+    // M need not be a multiple of the 16-row MMA tile: smem loads and output
+    // stores already guard gm < M / gn < N. K must be a multiple of 32 so every
+    // Q4_0 block maps to one m16n8k32 step.
+    if (std::getenv("FORGE_MMQ_MMA") != nullptr && K % 32 == 0) {
+        int K_padded = (K + MMQ_QK8_1_MMQ - 1) / MMQ_QK8_1_MMQ * MMQ_QK8_1_MMQ;
+        int num_blocks_row = (K + 31) / 32;
+        int num_mmq_blocks_per_row = K_padded / MMQ_QK8_1_MMQ;
+        size_t q8_bytes = (size_t)M * num_mmq_blocks_per_row * sizeof(block_q8_1_mmq);
+        void* q8_buf = mmq_scratch().ensure(q8_bytes);
+        launch_quantize_q8_1_mmq(x, q8_buf, K, M, MMQ_Q8_1_DS_LAYOUT_DS4, stream);
+        dim3 grid((N + 63) / 64, (M + 63) / 64);
+        mma_q4_0_kernel<64><<<grid, 256, 0, stream>>>(
+            static_cast<const uint8_t*>(q_weight), static_cast<const int*>(q8_buf), out, M, K, N,
+            num_blocks_row, num_mmq_blocks_per_row);
+        return;
+    }
     constexpr int I = MMQ_I_Q4_0;
     constexpr int J = MMQ_J_Q4_0;
 
