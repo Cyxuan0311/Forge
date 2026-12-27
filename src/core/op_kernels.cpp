@@ -536,6 +536,16 @@ void rms_norm_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst, co
         if (weight) {
             require_dtype_supported("rms_norm_kernel_dst/weight", OpType::RMS_NORM,
                                     weight->dtype());
+            // Optional fused quantize: params[1] > 0 asks the single-row norm
+            // to also fill the GEMV shared Q8_1 slot for the following GEMVs.
+            const int quant_uses = params ? params[1] : 0;
+            if (rows == 1 && quant_uses > 0 &&
+                cuda::launch_rms_norm_quantize_q8_1(
+                    static_cast<const float*>(x->data()),
+                    static_cast<const float*>(weight->data()),
+                    static_cast<float*>(dst->data()), cols, eps, quant_uses, stream)) {
+                return;
+            }
             cuda::launch_rms_norm(static_cast<const float*>(x->data()),
                                   static_cast<const float*>(weight->data()),
                                   static_cast<float*>(dst->data()), rows, cols, eps, stream);
@@ -1550,6 +1560,9 @@ void ffn_down_fused_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr d
         case DataType::Q4_0:
             cuda::launch_ffn_down_fused_q4_0_q8_1(mid_p, w2->data(), res_p, out_p, K, N, stream);
             break;
+        case DataType::Q4_1:
+            cuda::launch_ffn_down_fused_q4_1_q8_1(mid_p, w2->data(), res_p, out_p, K, N, stream);
+            break;
         case DataType::Q4_K:
             cuda::launch_ffn_down_fused_q4_k_q8_1(mid_p, w2->data(), res_p, out_p, K, N, stream);
             break;
@@ -1604,6 +1617,9 @@ void output_proj_kernel_dst(const std::vector<TensorPtr>& inputs, TensorPtr dst,
 #ifdef USE_CUDA
         if (M == 1 && w->dtype() == DataType::Q4_0 && w->device() == DeviceType::CUDA) {
             cuda::launch_output_proj_q4_0_q8_1(static_cast<const float*>(x->data()), w->data(),
+                                               static_cast<float*>(dst->data()), K, N, stream);
+        } else if (M == 1 && w->dtype() == DataType::Q6_K && w->device() == DeviceType::CUDA) {
+            cuda::launch_output_proj_q6_k_q8_1(static_cast<const float*>(x->data()), w->data(),
                                                static_cast<float*>(dst->data()), K, N, stream);
         } else {
             ops::cuda_matmul_transB(x, w, dst, M, K, N, stream);

@@ -2345,9 +2345,19 @@ TensorPtr TransformerEngine::forward_layers(const TensorPtr& hidden, const Forwa
                                               head_w->data(), static_cast<float*>(logits->data()),
                                               K, N);
             } else if (dtype == DataType::Q6_K) {
-                cuda::launch_output_proj_q6_k(static_cast<const float*>(cur_hidden->data()),
-                                              head_w->data(), static_cast<float*>(logits->data()),
-                                              K, N);
+                // Q8_1+dp4a kernel (same math as the decode graph's Q6_K GEMV,
+                // bit-identical per row) replaces the scalar FP32 cooperative
+                // kernel: measured ~129 -> 168 GB/s on a 152064x3584 Q6_K head.
+                // FORGE_NO_DP4A_Q6K_HEAD restores the scalar path for A/B.
+                if (std::getenv("FORGE_NO_DP4A_Q6K_HEAD") == nullptr) {
+                    cuda::launch_output_proj_q6_k_q8_1(
+                        static_cast<const float*>(cur_hidden->data()), head_w->data(),
+                        static_cast<float*>(logits->data()), K, N);
+                } else {
+                    cuda::launch_output_proj_q6_k(static_cast<const float*>(cur_hidden->data()),
+                                                  head_w->data(),
+                                                  static_cast<float*>(logits->data()), K, N);
+                }
             } else {
                 logits = ops::matmul_transB(cur_hidden, head_w);
             }

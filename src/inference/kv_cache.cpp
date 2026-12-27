@@ -1502,8 +1502,14 @@ int KVCache::update(int layer, int seq_id, int64_t pos, const TensorPtr& new_key
     auto write_block = [&](int64_t dst_pos, int64_t src_off, int len) -> int {
         if (len <= 0)
             return 0;
-        auto k_part = slice_kv_rows(new_key, src_off, len);
-        auto v_part = slice_kv_rows(new_value, src_off, len);
+        // Common linear path (decode / non-wrapping prefill): the source tensor
+        // already starts at row 0 and holds exactly `len` rows. Passing it
+        // straight through avoids slice_kv_rows' per-layer Tensor allocations
+        // and synchronous D2D memcpy (which drained the stream every step).
+        const bool full_key = src_off == 0 && static_cast<int>(new_key->shape()[0]) == len;
+        const bool full_val = src_off == 0 && static_cast<int>(new_value->shape()[0]) == len;
+        auto k_part = full_key ? new_key : slice_kv_rows(new_key, src_off, len);
+        auto v_part = full_val ? new_value : slice_kv_rows(new_value, src_off, len);
         if (kv_config_.type_k == KVCacheDType::FP32 && kv_config_.type_v == KVCacheDType::FP32)
             return update_fp32(layer, dst_pos, k_part, v_part, len);
         return update_quantized(layer, dst_pos, k_part, v_part, len);
@@ -1572,15 +1578,20 @@ int KVCache::update(int layer, int seq_id, int64_t pos, const TensorPtr& new_key
     // that rewrites rows through update() leaves a cached graph reading the
     // previous sequence's rows (observed: warmup decode graph -> real prefill
     // -> first decode reads stale rows 0..2 and a zeroed row 3).
-    // dequantize_layer() is incremental (no-op when already current) and the
-    // imperative attention path asks for the same rows a moment later, so this
-    // moves work rather than adding it. FP8 values dequantize differently when
-    // driven row-at-a-time (see test_kv_quant_segment), and the graph mirror
-    // path is half-precision only, so leave those stores alone.
-    if ((kv_config_.type_k != KVCacheDType::FP32 && kv_config_.type_k != KVCacheDType::FP8_E4M3 &&
-         kv_config_.type_k != KVCacheDType::FP8_E5M2) ||
-        (kv_config_.type_v != KVCacheDType::FP32 && kv_config_.type_v != KVCacheDType::FP8_E4M3 &&
-         kv_config_.type_v != KVCacheDType::FP8_E5M2)) {
+    // Only refresh a mirror that already exists: fused-decode attention reads
+    // the quantized store directly and never needs the FP32 mirror, so eagerly
+    // allocating it (multi-MB per layer) plus running dequant kernels every
+    // token is pure decode overhead. Consumers that need the mirror
+    // (graph build, non-fused attention) call dequantize_layer() themselves.
+    // FP8 values dequantize differently when driven row-at-a-time (see
+    // test_kv_quant_segment), and the graph mirror path is half-precision only,
+    // so leave those stores alone.
+    const bool has_mirror = kv.key_store.tensor != nullptr && kv.value_store.tensor != nullptr;
+    if (has_mirror &&
+        ((kv_config_.type_k != KVCacheDType::FP32 && kv_config_.type_k != KVCacheDType::FP8_E4M3 &&
+          kv_config_.type_k != KVCacheDType::FP8_E5M2) ||
+         (kv_config_.type_v != KVCacheDType::FP32 && kv_config_.type_v != KVCacheDType::FP8_E4M3 &&
+          kv_config_.type_v != KVCacheDType::FP8_E5M2))) {
         dequantize_layer(layer);
     }
 
@@ -2188,6 +2199,16 @@ int KVCache::update_quantized_cuda(int layer, int64_t start_pos, const TensorPtr
                         cudaMemcpyHostToDevice, stream);
         d_k = d_temp;
         d_v = d_temp + seq_len * kv_dim;
+    }
+
+    // Fast path: both K and V are F16 -> one fused kernel launch for the pair.
+    if (kv_config_.type_k == KVCacheDType::F16 && kv_config_.type_v == KVCacheDType::F16) {
+        uint8_t* qk_dst = static_cast<uint8_t*>(kv.key_store.d_data) + filled * k_row_size;
+        uint8_t* qv_dst = static_cast<uint8_t*>(kv.value_store.d_data) + filled * v_row_size;
+        cuda::launch_quantize_f16_kv_pair(d_k, d_v, qk_dst, qv_dst, seq_len, kv_dim, stream);
+        if (d_temp)
+            cudaFree(d_temp);
+        return static_cast<int>(start_pos + seq_len);
     }
 
     // Quantize K

@@ -9,6 +9,7 @@
 
 #ifdef USE_CUDA
 #    include <cuda_runtime.h>
+#    include "../../operators/cuda/cuda_gemv.h"
 #endif
 
 #include "cpu/common/thread_pool.h"
@@ -44,6 +45,168 @@ float output_logit_scale_of(const C&, long) {
 }  // namespace
 
 namespace forge {
+
+namespace {
+#ifdef USE_CUDA
+// Fused prefill helpers (CUDA Q4_0 INT8-MMQ paths). All of them require
+// seq_len > 1 (prefill), CUDA FP32 activations and plain RMSNorm rows; any
+// mismatch falls back to the generic layer path. Each fused stage has its own
+// opt-out env var for A/B.
+bool fp32_cuda_tensor(const TensorPtr& t) {
+    return t && t->dtype() == DataType::FP32 && t->device() == DeviceType::CUDA;
+}
+
+bool q4_0_cuda_tensor(const TensorPtr& t) {
+    return t && t->dtype() == DataType::Q4_0 && t->device() == DeviceType::CUDA;
+}
+
+bool prefill_mmq_path_enabled(const char* opt_out_env) {
+    if (opt_out_env && std::getenv(opt_out_env))
+        return false;
+    if (std::getenv("FORGE_NO_AMPERE_MMQ"))
+        return false;
+    if (const char* path = std::getenv("FORGE_MATMUL_PATH"); path && std::strcmp(path, "tc") == 0)
+        return false;
+    if (const char* ftc = std::getenv("FORGE_FORCE_TC"); ftc && ftc[0] == '1')
+        return false;
+    return true;
+}
+
+bool can_fuse_attn_norm_qkv_rope(const ModelConfig& cfg, const LayerWeights& lw,
+                                 const TensorPtr& hidden, int seq_len, int layer_idx,
+                                 bool batch_decode, bool rope_k_quant, DeviceType dev) {
+    if (dev != DeviceType::CUDA || seq_len <= 1 || batch_decode || rope_k_quant)
+        return false;
+    if (!prefill_mmq_path_enabled("FORGE_NO_FUSED_PREFILL_QKV"))
+        return false;
+    if (!fp32_cuda_tensor(hidden) || hidden->shape().size() != 2)
+        return false;
+    if (cfg.norm_type != NormType::RMSNorm || cfg.use_qk_norm || cfg.has_post_attention_norm ||
+        cfg.has_attn_output_gate || cfg.use_parallel_residual)
+        return false;
+    const int head_dim = cfg.head_dim;
+    const int num_heads = cfg.num_heads;
+    const int num_kv_heads = cfg.num_kv_heads;
+    if (head_dim <= 0 || head_dim > 128 || 128 % head_dim != 0 || num_heads <= 0 ||
+        num_kv_heads <= 0)
+        return false;
+    if (cfg.has_rope(layer_idx)) {
+        if (cfg.use_mrope || cfg.rope_yarn_enabled || cfg.rope_scaling_factor != 1.0f ||
+            cfg.rope_q_scale > 0.0f)
+            return false;
+        if (cfg.rope_type != RopeType::Standard && cfg.rope_type != RopeType::NeoX)
+            return false;
+        if (cfg.arch_type == "nanbeige")
+            return false;
+        if (cfg.rope_dimension_count > 0 && cfg.rope_dimension_count != head_dim)
+            return false;
+    }
+    auto nw = lw.attn_norm();
+    auto wq = lw.wq(), wk = lw.wk(), wv = lw.wv();
+    if (!fp32_cuda_tensor(nw) || !q4_0_cuda_tensor(wq) || !q4_0_cuda_tensor(wk) ||
+        !q4_0_cuda_tensor(wv))
+        return false;
+    if (wq->shape().size() != 2 || wk->shape().size() != 2 || wv->shape().size() != 2)
+        return false;
+    const int K = static_cast<int>(hidden->shape()[1]);
+    const int Nq = static_cast<int>(wq->shape()[0]);
+    const int Nk = static_cast<int>(wk->shape()[0]);
+    const int Nv = static_cast<int>(wv->shape()[0]);
+    if (wq->shape()[1] != K || wk->shape()[1] != K || wv->shape()[1] != K)
+        return false;
+    if (static_cast<int>(nw->numel()) != K)
+        return false;
+    if (Nq != num_heads * head_dim || Nk != num_kv_heads * head_dim || Nv != Nk)
+        return false;
+    if (K <= 0 || K % 128 != 0 || Nq % 128 != 0 || Nk % 128 != 0 || Nv % 128 != 0)
+        return false;
+    const bool has_bias = (lw.bq() && lw.bq()->numel() > 0);
+    auto bias_ok = [&](const TensorPtr& b, int N) {
+        if (!has_bias || !b || b->numel() == 0)
+            return true;
+        return fp32_cuda_tensor(b) && static_cast<int>(b->numel()) == N;
+    };
+    if (!bias_ok(lw.bq(), Nq) || !bias_ok(lw.bk(), Nk) || !bias_ok(lw.bv(), Nv))
+        return false;
+    return cuda::mmq_q4_0_ampere_supported(K);
+}
+
+bool can_fuse_prefill_mmq_residual(const TensorPtr& weight, const TensorPtr& x,
+                                   const TensorPtr& residual, int seq_len, DeviceType dev) {
+    if (dev != DeviceType::CUDA || seq_len <= 1)
+        return false;
+    if (!prefill_mmq_path_enabled("FORGE_NO_FUSED_PREFILL_RESIDUAL"))
+        return false;
+    if (!q4_0_cuda_tensor(weight) || !fp32_cuda_tensor(x) || !fp32_cuda_tensor(residual))
+        return false;
+    if (weight->shape().size() != 2 || x->shape().size() != 2 || residual->shape().size() != 2)
+        return false;
+    const int M = static_cast<int>(x->shape()[0]);
+    const int K = static_cast<int>(x->shape()[1]);
+    const int N = static_cast<int>(weight->shape()[0]);
+    if (static_cast<int>(weight->shape()[1]) != K || K <= 0 || K % 128 != 0 || M != seq_len)
+        return false;
+    if (N <= 0 || N % 4 != 0)
+        return false;
+    if (static_cast<int>(residual->shape()[0]) != M ||
+        static_cast<int>(residual->shape()[1]) != N)
+        return false;
+    return cuda::mmq_q4_0_ampere_supported(K);
+}
+
+bool can_fuse_prefill_ffn(const ModelConfig& cfg, const LayerWeights& lw,
+                          const TensorPtr& hidden_after_attn, int seq_len, DeviceType dev) {
+    if (dev != DeviceType::CUDA || seq_len <= 1)
+        return false;
+    if (!prefill_mmq_path_enabled("FORGE_NO_FUSED_PREFILL_FFN"))
+        return false;
+    if (cfg.ffn_type != FFNType::SiLUGated || cfg.norm_type != NormType::RMSNorm ||
+        cfg.has_post_ffn_norm || lw.post_ffn_norm())
+        return false;
+    if (std::getenv("FORGE_FFN_FP16_ACC"))
+        return false;
+    if (!fp32_cuda_tensor(hidden_after_attn) || hidden_after_attn->shape().size() != 2 ||
+        static_cast<int>(hidden_after_attn->shape()[0]) != seq_len)
+        return false;
+    auto nw = lw.ffn_norm();
+    auto w1 = lw.w1(), w2 = lw.w2(), w3 = lw.w3();
+    if (!fp32_cuda_tensor(nw) || !q4_0_cuda_tensor(w1) || !q4_0_cuda_tensor(w2) ||
+        !q4_0_cuda_tensor(w3))
+        return false;
+    if (w1->shape().size() != 2 || w2->shape().size() != 2 || w3->shape().size() != 2)
+        return false;
+    const int K = static_cast<int>(hidden_after_attn->shape()[1]);
+    const int N = static_cast<int>(w1->shape()[0]);
+    if (static_cast<int>(nw->numel()) != K || K <= 0 || K % 128 != 0)
+        return false;
+    if (w1->shape()[1] != K || static_cast<int>(w3->shape()[0]) != N ||
+        static_cast<int>(w3->shape()[1]) != K)
+        return false;
+    if (static_cast<int>(w2->shape()[1]) != N || static_cast<int>(w2->shape()[0]) != K)
+        return false;
+    if (N <= 0 || N % 128 != 0 || N != cfg.intermediate_dim)
+        return false;
+    return cuda::mmq_q4_0_ampere_supported(K) && cuda::mmq_q4_0_ampere_supported(N);
+}
+#endif
+}  // namespace
+
+#ifdef USE_CUDA
+namespace cuda {
+// Fused Q4_0 prefill entry points (src/operators/cuda/cuda_mmq_q4_0_ampere.cu).
+bool launch_qkv_rope_norm_q4_0_ampere(const float* A, const float* norm_w, float eps,
+                                      const void* Wq, const void* Wk, const void* Wv,
+                                      const float* bq, const float* bk, const float* bv,
+                                      float* Q, float* K, float* V, int M, int K_dim, int Nq,
+                                      int Nk, int Nv, int head_dim, int64_t rope_pos,
+                                      float rope_theta, bool apply_rope, cudaStream_t stream);
+bool launch_ffn_up_fused_norm_q4_0_ampere(const float* A, const float* norm_w, float eps,
+                                          const void* W1, const void* W3, float* out, int M, int K,
+                                          int N, cudaStream_t stream);
+bool launch_mmq_q4_0_ampere_residual(const float* A, const void* W, const float* residual,
+                                     float* C, int M, int K, int N, cudaStream_t stream);
+}  // namespace cuda
+#endif
 
 GenericEngine::GenericEngine(Model& model, InferenceContext& ctx)
     : TransformerEngine(model, ctx),
@@ -422,27 +585,6 @@ TensorPtr GenericEngine::forward_layer(const TensorPtr& hidden, const LayerExecu
     // Determine if QKV has bias
     bool has_qkv_bias = (lw.bq() && lw.bq()->numel() > 0);
 
-    // ---- 1. Pre-attention norm ----
-    TensorPtr pre_attn_norm;
-    {
-        PERF_SCOPE("layer/attn_norm");
-        auto norm_w = lw.attn_norm();
-        auto norm_b = (norm_type == NormType::LayerNorm) ? lw.get("attn_norm_bias") : nullptr;
-        pre_attn_norm = NormExecutor::apply(hidden, norm_w, norm_b, norm_type, eps);
-    }
-
-    // ---- 2. QKV projection ----
-    TensorPtr q, k, v, fused_gate;
-    {
-        PERF_SCOPE("layer/qkv_proj");
-        auto qkv_result =
-            AttentionExecutor::project_qkv(pre_attn_norm, lw, has_qkv_bias, dev, seq_len);
-        q = qkv_result.q;
-        k = qkv_result.k;
-        v = qkv_result.v;
-        fused_gate = qkv_result.gate;
-    }
-
     // 批量 decode: flat [rows, dim] 批式路径(行独立算子 + 批式 paged
     // attention), 由 forward_batch_decode(_flat) 携带 batch 指针进入。
     // 仅 CUDA 构建可能为真(forward_batch 门控); 基类路径不携带 batch 指针。
@@ -450,6 +592,53 @@ TensorPtr GenericEngine::forward_layer(const TensorPtr& hidden, const LayerExecu
     const bool batch_decode = lctx.request.batch && lctx.request.batch->is_decode();
 #else
     const bool batch_decode = false;
+#endif
+
+    // ---- 1-4. Pre-attention norm + QKV + QK-norm + RoPE ----
+    // Fused CUDA Q4_0 prefill path: the pre-attention RMSNorm is folded into
+    // the activation quantization that feeds one multi-matrix MMQ grid over
+    // Wq/Wk/Wv; bias and RoPE are applied in the GEMM epilogue. This removes
+    // the norm and rope kernels plus two of three activation quantizations
+    // and never materializes the normed fp32 tensor.
+    TensorPtr pre_attn_norm;
+    TensorPtr q, k, v, fused_gate;
+    TensorPtr q_rope, k_rope;
+    bool fused_qkv_rope = false;
+#ifdef USE_CUDA
+    if (can_fuse_attn_norm_qkv_rope(cfg, lw, hidden, seq_len, layer_idx, batch_decode,
+                                    rope_k_quant(), dev)) {
+        const int K = static_cast<int>(hidden->shape()[1]);
+        const int Nq = static_cast<int>(lw.wq()->shape()[0]);
+        const int Nk = static_cast<int>(lw.wk()->shape()[0]);
+        const int Nv = static_cast<int>(lw.wv()->shape()[0]);
+        auto q_t = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{seq_len, Nq},
+                                            DeviceType::CUDA);
+        auto k_t = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{seq_len, Nk},
+                                            DeviceType::CUDA);
+        auto v_t = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{seq_len, Nv},
+                                            DeviceType::CUDA);
+        auto bias_ptr = [&](const TensorPtr& b) -> const float* {
+            return (has_qkv_bias && b && b->numel() > 0) ? static_cast<const float*>(b->data())
+                                                         : nullptr;
+        };
+        bool ok;
+        {
+            PERF_SCOPE("layer/qkv_proj");
+            ok = cuda::launch_qkv_rope_norm_q4_0_ampere(
+                static_cast<const float*>(hidden->data()),
+                static_cast<const float*>(lw.attn_norm()->data()), cfg.rms_norm_eps,
+                lw.wq()->data(), lw.wk()->data(), lw.wv()->data(), bias_ptr(lw.bq()),
+                bias_ptr(lw.bk()), bias_ptr(lw.bv()), static_cast<float*>(q_t->data()),
+                static_cast<float*>(k_t->data()), static_cast<float*>(v_t->data()), seq_len, K, Nq,
+                Nk, Nv, cfg.head_dim, rope_pos, cfg.rope_theta, cfg.has_rope(layer_idx), 0);
+        }
+        if (ok) {
+            q_rope = q_t;
+            k_rope = k_t;
+            v = v_t;
+            fused_qkv_rope = true;
+        }
+    }
 #endif
 
     // ---- 3. QK-Norm (per-head RMSNorm) ----
@@ -477,77 +666,122 @@ TensorPtr GenericEngine::forward_layer(const TensorPtr& hidden, const LayerExecu
         }
         return std::pair<TensorPtr, TensorPtr>(q2, k2);
     };
-    if (cfg.use_qk_norm && !defer_qk_norm) {
-        PERF_SCOPE("layer/qk_norm");
-        auto r = apply_qk_norm_now(q, k);
-        q = r.first;
-        k = r.second;
-    }
 
-    // ---- 4. RoPE ----
-    TensorPtr q_rope, k_rope;
-    if (batch_decode) {
-        PERF_SCOPE("layer/rope_batch");
+    if (!fused_qkv_rope) {
+        // ---- 1. Pre-attention norm ----
+        {
+            PERF_SCOPE("layer/attn_norm");
+            auto norm_w = lw.attn_norm();
+            auto norm_b = (norm_type == NormType::LayerNorm) ? lw.get("attn_norm_bias") : nullptr;
+            bool fused_norm_quant = false;
 #ifdef USE_CUDA
-        const GraphBatchState* gb = lctx.request.batch_graph;
-        const int rows = seq_len;  // 图模式 = rows_cap, 非图 = bs
-        const int64_t* d_positions = nullptr;
-        // 非图: 就地 staging 位置数组(池块, 析构归还; 内核同流异步, 按流序安全)。
-        struct PosBuf {
-            void* p = nullptr;
-            ~PosBuf() {
-                if (p)
-                    cuda_mem::deallocate(p);
+            // Decode Q4_0 QKV: fold the Q8_1 activation quantization into the
+            // norm so the fused QKV kernel consumes the shared slot directly.
+            if (!batch_decode && dev == DeviceType::CUDA && seq_len == 1 &&
+                norm_type == NormType::RMSNorm && !norm_b && norm_w &&
+                norm_w->dtype() == DataType::FP32 && norm_w->device() == DeviceType::CUDA &&
+                fp32_cuda_tensor(hidden) && hidden->shape().size() == 2 && lw.wq() && lw.wk() &&
+                lw.wv() && q4_0_cuda_tensor(lw.wq()) && q4_0_cuda_tensor(lw.wk()) &&
+                q4_0_cuda_tensor(lw.wv()) &&
+                hidden->shape()[1] == lw.wq()->shape()[1]) {
+                auto out_t = std::make_shared<Tensor>(DataType::FP32, hidden->shape(),
+                                                      DeviceType::CUDA);
+                const int K = static_cast<int>(hidden->shape()[1]);
+                if (cuda::launch_rms_norm_quantize_q8_1(
+                        static_cast<const float*>(hidden->data()),
+                        static_cast<const float*>(norm_w->data()),
+                        static_cast<float*>(out_t->data()), K, eps, /*uses=*/1, nullptr)) {
+                    pre_attn_norm = out_t;
+                    fused_norm_quant = true;
+                }
             }
-        } pos_buf;
-        if (gb) {
-            d_positions = gb->d_pos;  // runner 每步刷新
-        } else {
-            std::vector<int64_t> pos(static_cast<size_t>(rows));
-            for (int i = 0; i < rows; ++i) {
-                const auto& item = lctx.request.batch->items[static_cast<size_t>(i)];
-                pos[static_cast<size_t>(i)] =
-                    item.positions.empty() ? item.start_pos : item.positions[0];
-            }
-            pos_buf.p = cuda_mem::allocate(sizeof(int64_t) * static_cast<size_t>(rows));
-            if (!pos_buf.p)
-                throw std::runtime_error("batch decode RoPE: position staging alloc failed");
-            cudaMemcpy(pos_buf.p, pos.data(), sizeof(int64_t) * static_cast<size_t>(rows),
-                       cudaMemcpyHostToDevice);
-            d_positions = static_cast<const int64_t*>(pos_buf.p);
+#endif
+            if (!fused_norm_quant)
+                pre_attn_norm = NormExecutor::apply(hidden, norm_w, norm_b, norm_type, eps);
         }
-        if (q->device() != DeviceType::CUDA || k->device() != DeviceType::CUDA)
-            throw std::runtime_error(
-                "batch decode RoPE requires CUDA q/k (device gate in forward_batch)");
-        q_rope = std::make_shared<Tensor>(DataType::FP32, q->shape(), DeviceType::CUDA);
-        k_rope = std::make_shared<Tensor>(DataType::FP32, k->shape(), DeviceType::CUDA);
-        // NeoX 数学, q_scale=1(通用模型无 Gemma 的 sqrt(head_dim) 预缩放);
-        // Proportional 经 freq_factors 缩放频率, 与 rope_executor_ 语义一致。
-        // cfg.rope_q_scale (gemma 系 = 1/sqrt(head_dim), granite =
-        // attention.scale*sqrt(head_dim)) 必须与 rope_executor 的命令式分支
-        // 一致地应用, 否则批式 decode 的 Q 与单序列路径数值不同。
-        const float rope_q_scale = cfg.rope_q_scale > 0.0f ? cfg.rope_q_scale : 1.0f;
-        if (cfg.has_rope(layer_idx)) {
-            cuda::launch_rope_gemma4_gqa_rows(
-                static_cast<const float*>(q->data()), static_cast<const float*>(k->data()),
-                static_cast<float*>(q_rope->data()), static_cast<float*>(k_rope->data()), num_heads,
-                num_kv_heads, head_dim, rows, cfg.rope_theta, batch_rope_freq_factors(cfg),
-                rope_q_scale, d_positions, 0);
+
+        // ---- 2. QKV projection ----
+        {
+            PERF_SCOPE("layer/qkv_proj");
+            auto qkv_result =
+                AttentionExecutor::project_qkv(pre_attn_norm, lw, has_qkv_bias, dev, seq_len);
+            q = qkv_result.q;
+            k = qkv_result.k;
+            v = qkv_result.v;
+            fused_gate = qkv_result.gate;
+        }
+
+        if (cfg.use_qk_norm && !defer_qk_norm) {
+            PERF_SCOPE("layer/qk_norm");
+            auto r = apply_qk_norm_now(q, k);
+            q = r.first;
+            k = r.second;
+        }
+
+        // ---- 4. RoPE ----
+        if (batch_decode) {
+            PERF_SCOPE("layer/rope_batch");
+#ifdef USE_CUDA
+            const GraphBatchState* gb = lctx.request.batch_graph;
+            const int rows = seq_len;  // 图模式 = rows_cap, 非图 = bs
+            const int64_t* d_positions = nullptr;
+            // 非图: 就地 staging 位置数组(池块, 析构归还; 内核同流异步, 按流序安全)。
+            struct PosBuf {
+                void* p = nullptr;
+                ~PosBuf() {
+                    if (p)
+                        cuda_mem::deallocate(p);
+                }
+            } pos_buf;
+            if (gb) {
+                d_positions = gb->d_pos;  // runner 每步刷新
+            } else {
+                std::vector<int64_t> pos(static_cast<size_t>(rows));
+                for (int i = 0; i < rows; ++i) {
+                    const auto& item = lctx.request.batch->items[static_cast<size_t>(i)];
+                    pos[static_cast<size_t>(i)] =
+                        item.positions.empty() ? item.start_pos : item.positions[0];
+                }
+                pos_buf.p = cuda_mem::allocate(sizeof(int64_t) * static_cast<size_t>(rows));
+                if (!pos_buf.p)
+                    throw std::runtime_error("batch decode RoPE: position staging alloc failed");
+                cudaMemcpy(pos_buf.p, pos.data(), sizeof(int64_t) * static_cast<size_t>(rows),
+                           cudaMemcpyHostToDevice);
+                d_positions = static_cast<const int64_t*>(pos_buf.p);
+            }
+            if (q->device() != DeviceType::CUDA || k->device() != DeviceType::CUDA)
+                throw std::runtime_error(
+                    "batch decode RoPE requires CUDA q/k (device gate in forward_batch)");
+            q_rope = std::make_shared<Tensor>(DataType::FP32, q->shape(), DeviceType::CUDA);
+            k_rope = std::make_shared<Tensor>(DataType::FP32, k->shape(), DeviceType::CUDA);
+            // NeoX 数学, q_scale=1(通用模型无 Gemma 的 sqrt(head_dim) 预缩放);
+            // Proportional 经 freq_factors 缩放频率, 与 rope_executor_ 语义一致。
+            // cfg.rope_q_scale (gemma 系 = 1/sqrt(head_dim), granite =
+            // attention.scale*sqrt(head_dim)) 必须与 rope_executor 的命令式分支
+            // 一致地应用, 否则批式 decode 的 Q 与单序列路径数值不同。
+            const float rope_q_scale = cfg.rope_q_scale > 0.0f ? cfg.rope_q_scale : 1.0f;
+            if (cfg.has_rope(layer_idx)) {
+                cuda::launch_rope_gemma4_gqa_rows(
+                    static_cast<const float*>(q->data()), static_cast<const float*>(k->data()),
+                    static_cast<float*>(q_rope->data()), static_cast<float*>(k_rope->data()),
+                    num_heads, num_kv_heads, head_dim, rows, cfg.rope_theta,
+                    batch_rope_freq_factors(cfg), rope_q_scale, d_positions, 0);
+            } else {
+                // NoPE layer: skip the rotation entirely.
+                q_rope = q;
+                k_rope = k;
+            }
+#endif  // USE_CUDA
+        } else if (cfg.has_rope(layer_idx)) {
+            PERF_SCOPE("layer/rope");
+            auto rope_result = rope_executor_.apply(q, k, cfg, rope_pos, seq_len, dev);
+            q_rope = rope_result.q_rope;
+            k_rope = rope_result.k_rope;
         } else {
-            // NoPE layer: skip the rotation entirely.
+            // NoPE layer (muse-glimmer global layers): pass q/k through unchanged.
             q_rope = q;
             k_rope = k;
         }
-#endif  // USE_CUDA
-    } else if (cfg.has_rope(layer_idx)) {
-        PERF_SCOPE("layer/rope");
-        auto rope_result = rope_executor_.apply(q, k, cfg, rope_pos, seq_len, dev);
-        q_rope = rope_result.q_rope;
-        k_rope = rope_result.k_rope;
-    } else {
-        // NoPE layer (muse-glimmer global layers): pass q/k through unchanged.
-        q_rope = q;
-        k_rope = k;
     }
 
     // ---- 4a. Deferred QK-Norm (Hunyuan-dense: norm AFTER RoPE) ----
@@ -784,6 +1018,39 @@ TensorPtr GenericEngine::forward_layer(const TensorPtr& hidden, const LayerExecu
                    lw.wo()->dtype() == DataType::Q3_K) {
             attn_proj = ops::matmul_transB_fused_attn_proj_residual_q3_k(attn_out, lw.wo(), hidden);
             fused_attn_residual = true;
+        }
+#ifdef USE_CUDA
+        else if (can_fuse_attn_residual &&
+                 can_fuse_prefill_mmq_residual(lw.wo(), attn_out, hidden, seq_len, dev)) {
+            const int M_wo = static_cast<int>(attn_out->shape()[0]);
+            const int K_wo = static_cast<int>(lw.wo()->shape()[1]);
+            const int N_wo = static_cast<int>(lw.wo()->shape()[0]);
+            attn_proj = std::make_shared<Tensor>(DataType::FP32,
+                                                 std::vector<int64_t>{M_wo, N_wo},
+                                                 DeviceType::CUDA);
+            if (cuda::launch_mmq_q4_0_ampere_residual(
+                    static_cast<const float*>(attn_out->data()), lw.wo()->data(),
+                    static_cast<const float*>(hidden->data()),
+                    static_cast<float*>(attn_proj->data()), M_wo, K_wo, N_wo, 0)) {
+                fused_attn_residual = true;
+            } else {
+                attn_proj = ops::matmul_transB(attn_out, lw.wo());
+            }
+        }
+#endif
+        else if (can_fuse_attn_residual && dev == DeviceType::CUDA && seq_len == 1 &&
+                   lw.wo()->dtype() == DataType::Q4_0) {
+#ifdef USE_CUDA
+            int K_wo = static_cast<int>(lw.wo()->shape()[1]);
+            int N_wo = static_cast<int>(lw.wo()->shape()[0]);
+            attn_proj = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, N_wo},
+                                                 DeviceType::CUDA);
+            cuda::launch_gemv_q4_0_q8_1_residual(
+                static_cast<const float*>(attn_out->data()), lw.wo()->data(),
+                static_cast<const float*>(hidden->data()),
+                static_cast<float*>(attn_proj->data()), K_wo, N_wo);
+            fused_attn_residual = true;
+#endif
         } else if (dev == DeviceType::CUDA && seq_len == 1 && lw.wo()->dtype() == DataType::Q5_K) {
 #ifdef USE_CUDA
             int K_wo = static_cast<int>(lw.wo()->shape()[1]);
@@ -845,35 +1112,100 @@ TensorPtr GenericEngine::forward_layer(const TensorPtr& hidden, const LayerExecu
         // Sequential: norm→attn→residual→norm→ffn→residual
         auto hidden_after_attn = fused_attn_residual ? attn_proj : ops::add(hidden, attn_proj);
 
-        TensorPtr ffn_normed;
-        {
-            PERF_SCOPE("layer/ffn_norm");
-            ffn_normed =
-                NormExecutor::apply(hidden_after_attn, lw.ffn_norm(), nullptr, norm_type, eps);
-        }
-
-        TensorPtr ffn_out;
-        {
-            PERF_SCOPE("layer/ffn");
-            ffn_out = FfnExecutor::apply(ffn_normed, hidden_after_attn, cfg, lw, seq_len, dev);
-        }
-
-        // Post-FFN norm (Gemma2). A fused IQ3_XXS down kernel applies the same
-        // RMSNorm before its residual add, so skip the separate pass there.
-        if (cfg.has_post_ffn_norm && !FfnExecutor::residual_fused(cfg, lw, seq_len, dev)) {
-            PERF_SCOPE("layer/post_ffn_norm");
-            auto post_ffn_norm = lw.post_ffn_norm();
-            if (post_ffn_norm) {
-                ffn_out = NormExecutor::apply(ffn_out, post_ffn_norm, nullptr, NormType::RMSNorm,
-                                              cfg.rms_norm_eps);
+        bool fused_ffn_done = false;
+#ifdef USE_CUDA
+        if (can_fuse_prefill_ffn(cfg, lw, hidden_after_attn, seq_len, dev)) {
+            // Fused prefill FFN: FFN RMSNorm folded into the activation
+            // quantization for gate+up (silu epilogue), then down_proj with
+            // the residual add in the epilogue. No normed fp32 tensor and no
+            // separate residual add are materialized.
+            const int M_ffn = static_cast<int>(hidden_after_attn->shape()[0]);
+            const int K_ffn = static_cast<int>(hidden_after_attn->shape()[1]);
+            const int N_ffn = static_cast<int>(lw.w1()->shape()[0]);
+            auto ffn_mid = std::make_shared<Tensor>(
+                DataType::FP32, std::vector<int64_t>{M_ffn, N_ffn}, DeviceType::CUDA);
+            bool ok_up = false;
+            {
+                PERF_SCOPE("layer/ffn");
+                {
+                    PERF_SCOPE("layer/ffn_up");
+                    ok_up = cuda::launch_ffn_up_fused_norm_q4_0_ampere(
+                        static_cast<const float*>(hidden_after_attn->data()),
+                        static_cast<const float*>(lw.ffn_norm()->data()), cfg.rms_norm_eps,
+                        lw.w1()->data(), lw.w3()->data(), static_cast<float*>(ffn_mid->data()),
+                        M_ffn, K_ffn, N_ffn, 0);
+                }
+                if (ok_up) {
+                    PERF_SCOPE("layer/ffn_down");
+                    auto out_t = std::make_shared<Tensor>(
+                        DataType::FP32, std::vector<int64_t>{M_ffn, K_ffn}, DeviceType::CUDA);
+                    if (cuda::launch_mmq_q4_0_ampere_residual(
+                            static_cast<const float*>(ffn_mid->data()), lw.w2()->data(),
+                            static_cast<const float*>(hidden_after_attn->data()),
+                            static_cast<float*>(out_t->data()), M_ffn, N_ffn, K_ffn, 0)) {
+                        output = out_t;
+                        fused_ffn_done = true;
+                    }
+                }
             }
         }
+#endif
+        if (!fused_ffn_done) {
+            TensorPtr ffn_normed;
+            {
+                PERF_SCOPE("layer/ffn_norm");
+                bool fused_ffn_norm_quant = false;
+#ifdef USE_CUDA
+                // Decode Q4_0 gate+up: fold the Q8_1 quantization into ffn_norm so
+                // the fused FFN-up kernel consumes the shared slot directly.
+                if (!batch_decode && dev == DeviceType::CUDA && seq_len == 1 &&
+                    norm_type == NormType::RMSNorm && cfg.ffn_type == FFNType::SiLUGated &&
+                    lw.ffn_norm() && lw.ffn_norm()->dtype() == DataType::FP32 &&
+                    lw.ffn_norm()->device() == DeviceType::CUDA &&
+                    fp32_cuda_tensor(hidden_after_attn) &&
+                    hidden_after_attn->shape().size() == 2 && lw.w1() && lw.w3() &&
+                    q4_0_cuda_tensor(lw.w1()) && q4_0_cuda_tensor(lw.w3()) &&
+                    hidden_after_attn->shape()[1] == lw.w1()->shape()[1]) {
+                    auto out_t = std::make_shared<Tensor>(DataType::FP32, hidden_after_attn->shape(),
+                                                          DeviceType::CUDA);
+                    const int K = static_cast<int>(hidden_after_attn->shape()[1]);
+                    if (cuda::launch_rms_norm_quantize_q8_1(
+                            static_cast<const float*>(hidden_after_attn->data()),
+                            static_cast<const float*>(lw.ffn_norm()->data()),
+                            static_cast<float*>(out_t->data()), K, eps, /*uses=*/1, nullptr)) {
+                        ffn_normed = out_t;
+                        fused_ffn_norm_quant = true;
+                    }
+                }
+#endif
+                if (!fused_ffn_norm_quant)
+                    ffn_normed = NormExecutor::apply(hidden_after_attn, lw.ffn_norm(), nullptr,
+                                                     norm_type, eps);
+            }
 
-        // Only skip residual add if a fused SiLUGated kernel already added it
-        if (FfnExecutor::residual_fused(cfg, lw, seq_len, dev)) {
-            output = ffn_out;  // residual already added in fused kernel
-        } else {
-            output = ops::add(hidden_after_attn, ffn_out);
+            TensorPtr ffn_out;
+            {
+                PERF_SCOPE("layer/ffn");
+                ffn_out = FfnExecutor::apply(ffn_normed, hidden_after_attn, cfg, lw, seq_len, dev);
+            }
+
+            // Post-FFN norm (Gemma2). A fused IQ3_XXS down kernel applies the same
+            // RMSNorm before its residual add, so skip the separate pass there.
+            if (cfg.has_post_ffn_norm && !FfnExecutor::residual_fused(cfg, lw, seq_len, dev)) {
+                PERF_SCOPE("layer/post_ffn_norm");
+                auto post_ffn_norm = lw.post_ffn_norm();
+                if (post_ffn_norm) {
+                    ffn_out = NormExecutor::apply(ffn_out, post_ffn_norm, nullptr,
+                                                  NormType::RMSNorm, cfg.rms_norm_eps);
+                }
+            }
+
+            // Only skip residual add if a fused SiLUGated kernel already added it
+            if (FfnExecutor::residual_fused(cfg, lw, seq_len, dev)) {
+                output = ffn_out;  // residual already added in fused kernel
+            } else {
+                output = ops::add(hidden_after_attn, ffn_out);
+            }
         }
     }
 
