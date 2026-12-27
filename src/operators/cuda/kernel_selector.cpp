@@ -161,6 +161,11 @@ using ops::internal::lookup_mmq;
 bool tensorcore_eligible(DataType dt) {
     switch (dt) {
     case DataType::Q4_0:
+        return true;
+    case DataType::Q4_1: {  // FP16 dequant added; Q4_1 ffn_down layers are common in Q4_0 GGUFs
+        const char* e = std::getenv("FORGE_NO_Q4_1_TC");
+        return !(e && e[0] && e[0] != '0');
+    }
     case DataType::Q4_K:
     case DataType::Q5_K:
     case DataType::Q6_K:
@@ -248,6 +253,7 @@ static constexpr TcMinM kTcMinM[] = {
     {DataType::Q6_K, 96},   // measured ~80,     margin -> 96
     {DataType::Q4_K, 128},  // measured ~96-110, margin -> 128
     {DataType::Q4_0, 128},  // measured ~96-110, margin -> 128
+    {DataType::Q4_1, 128},  // same 4-BPW block layout as Q4_0
     {DataType::Q3_K, 256},  // Phase 6-MMQ: prefill-only TC (M==1 was 3.2x slower,
                             // so keep a wide margin above the other 4-BPW types).
 };
@@ -750,6 +756,8 @@ DequantFp16Fn lookup_dequant_fp16(DataType dt) {
     switch (dt) {
     case DataType::Q4_0:
         return cuda::launch_dequant_q4_0_matrix_fp16;
+    case DataType::Q4_1:
+        return cuda::launch_dequant_q4_1_matrix_fp16;
     case DataType::Q4_K:
         return cuda::launch_dequant_q4_k_matrix_fp16;
     case DataType::Q5_K:

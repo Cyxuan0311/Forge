@@ -157,6 +157,12 @@ void gen_q4_0(uint8_t* p, std::mt19937& g) {  // 18 B: d qs[16]
     fill_random(p + 2, 16, g);
 }
 
+void gen_q4_1(uint8_t* p, std::mt19937& g) {  // 20 B: d m qs[16]
+    put_f16(p + 0, urand(g, kDMin, kDMax));
+    put_f16(p + 2, urand(g, -kDMax, kDMax));
+    fill_random(p + 4, 16, g);
+}
+
 void gen_q8_0(uint8_t* p, std::mt19937& g) {  // 34 B: d qs(int8)[32]
     put_f16(p + 0, urand(g, kDMin, kDMax));
     fill_random(p + 2, 32, g);  // read back as signed int8 by dequantizer and kernel
@@ -167,6 +173,11 @@ void gen_q8_0(uint8_t* p, std::mt19937& g) {  // 34 B: d qs(int8)[32]
 static void launch_tc_q4_0(const float* a, const void* w, float* o, int M, int K, int N,
                            cudaStream_t s) {
     forge::cuda::launch_cublas_gemm_quant_fp16(forge::DataType::Q4_0, a, w, o, M, K, N,
+                                               /*transB=*/true, s);
+}
+static void launch_tc_q4_1(const float* a, const void* w, float* o, int M, int K, int N,
+                           cudaStream_t s) {
+    forge::cuda::launch_cublas_gemm_quant_fp16(forge::DataType::Q4_1, a, w, o, M, K, N,
                                                /*transB=*/true, s);
 }
 static void launch_tc_q4_k(const float* a, const void* w, float* o, int M, int K, int N,
@@ -224,6 +235,7 @@ const DtypeSpec kSpecs[] = {
 // every dtype with an FP16 whole-matrix dequant (Phase 5 folded Q6_K in).
 const DtypeSpec kTcSpecs[] = {
     {"Q4_0/T", 18, 32, gen_q4_0, forge::ops::dequantize_q4_0_row, launch_tc_q4_0, 0.01},
+    {"Q4_1/T", 20, 32, gen_q4_1, forge::ops::dequantize_q4_1_row, launch_tc_q4_1, 0.01},
     {"Q4_K/T", 144, 256, gen_q4_k, forge::ops::dequantize_q4_k_row, launch_tc_q4_k, 0.01},
     {"Q6_K/T", 210, 256, gen_q6_k, forge::ops::dequantize_q6_k_row, launch_tc_q6_k, 0.01},
     {"Q5_K/T", 176, 256, gen_q5_k, forge::ops::dequantize_q5_k_row, launch_tc_q5_k, 0.01},

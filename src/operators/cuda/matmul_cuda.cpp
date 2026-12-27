@@ -683,6 +683,17 @@ TensorPtr cuda_ffn_up_fused(const TensorPtr& input, const TensorPtr& w1, const T
                 static_cast<const float*>(input->data()), w1->data(), w3->data(),
                 static_cast<float*>(out->data()), K, intermediate_dim, stream);
         } else {
+            // M > 1 (prefill): merge w1+w3 dequant into one FP16 buffer and run
+            // a single wider cuBLAS GEMM + fused SiLU. Only when M >= the Q4_0
+            // TC threshold (kTcMinM = 128): below it the separate path uses
+            // dp4a MMQ, whose numerics differ from FP16 TC, so merging would
+            // change generated text. A/B via FORGE_NO_MERGED_FFN_UP.
+            if (M >= 128 && !std::getenv("FORGE_NO_MERGED_FFN_UP") &&
+                cuda::launch_ffn_up_merged_q4_0(
+                    static_cast<const float*>(input->data()), w1->data(), w3->data(),
+                    static_cast<float*>(out->data()), M, K, intermediate_dim, stream)) {
+                return out;
+            }
             // M > 1: MMQ-backed matmuls (sub-linear in M) + silu_multiply.
             // The old fused batched-GEMV re-read every weight row per
             // activation row, so verification batches scaled linearly with M.

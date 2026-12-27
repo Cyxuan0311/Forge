@@ -176,10 +176,21 @@ TensorPtr FfnExecutor::apply(const TensorPtr& x, const TensorPtr& residual, cons
 #ifdef USE_CUDA
                 auto w2_dtype = lw.w2()->dtype();
                 if (w2_dtype == DataType::Q4_0) {
-                    cuda::launch_ffn_down_fused_q4_0(
-                        static_cast<const float*>(ffn_mid->data()), lw.w2()->data(),
-                        static_cast<const float*>(residual->data()),
-                        static_cast<float*>(ffn_out->data()), K_down, N_down);
+                    // Q8_1+dp4a tiled kernel (already used by the graph path)
+                    // replaces the scalar FP32 q4_unpack kernel. ~2-3x faster
+                    // on decode because one dp4a does 4 MACs and loads coalesce.
+                    // FORGE_NO_DP4A_FFN_DOWN restores the scalar path for A/B.
+                    if (std::getenv("FORGE_NO_DP4A_FFN_DOWN") == nullptr) {
+                        cuda::launch_ffn_down_fused_q4_0_q8_1(
+                            static_cast<const float*>(ffn_mid->data()), lw.w2()->data(),
+                            static_cast<const float*>(residual->data()),
+                            static_cast<float*>(ffn_out->data()), K_down, N_down);
+                    } else {
+                        cuda::launch_ffn_down_fused_q4_0(
+                            static_cast<const float*>(ffn_mid->data()), lw.w2()->data(),
+                            static_cast<const float*>(residual->data()),
+                            static_cast<float*>(ffn_out->data()), K_down, N_down);
+                    }
                 } else if (w2_dtype == DataType::Q4_K) {
                     cuda::launch_ffn_down_fused_q4_k_q8_1(
                         static_cast<const float*>(ffn_mid->data()), lw.w2()->data(),
@@ -256,7 +267,28 @@ TensorPtr FfnExecutor::apply(const TensorPtr& x, const TensorPtr& residual, cons
                 ffn_out =
                     ops::matmul_transB_fused_ffn_down_residual_iq4_xs(ffn_mid, lw.w2(), residual);
             } else {
-                ffn_out = ops::matmul_transB(ffn_mid, lw.w2());
+#ifdef USE_CUDA
+                // Prefill Q4_0 down_proj with FP16 accumulate (A/B opt-in).
+                const bool fp16_down =
+                    dev == DeviceType::CUDA && seq_len > 1 && lw.w2() &&
+                    lw.w2()->dtype() == DataType::Q4_0 && std::getenv("FORGE_FFN_FP16_ACC");
+                if (fp16_down) {
+                    auto tmp = std::make_shared<Tensor>(
+                        DataType::FP32,
+                        std::vector<int64_t>{ffn_mid->shape()[0], lw.w2()->shape()[0]},
+                        DeviceType::CUDA);
+                    if (cuda::launch_ffn_down_fp16_acc16(
+                            static_cast<const float*>(ffn_mid->data()), lw.w2()->data(),
+                            static_cast<float*>(tmp->data()),
+                            static_cast<int>(ffn_mid->shape()[0]),
+                            static_cast<int>(lw.w2()->shape()[1]),
+                            static_cast<int>(lw.w2()->shape()[0]), 0)) {
+                        ffn_out = tmp;
+                    }
+                }
+                if (!ffn_out)
+#endif
+                    ffn_out = ops::matmul_transB(ffn_mid, lw.w2());
             }
         }
         return ffn_out;

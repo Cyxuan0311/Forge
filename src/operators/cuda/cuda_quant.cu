@@ -270,6 +270,48 @@ void launch_dequant_q4_1_matrix(const void* q_data, float* out, int N, int K, cu
                                                                out, N, K);
 }
 
+// ---- Q4_1 Matrix Dequantization to FP16 (TensorCore path) ----
+// Same arithmetic as dequant_q4_1_matrix_kernel (val = nibble*d + m), cast to
+// half for cuBLAS FP16 GEMM. Q4_1 appears in a few GGUF tensors (e.g. the first
+// 3 ffn_down layers of Qwen2.5-7B Q4_0), which otherwise have no TC path.
+__global__ void dequant_q4_1_matrix_fp16_kernel(const uint8_t* __restrict__ q_data,
+                                                __half* __restrict__ out, int N, int K) {
+    const int Q4_1_BLOCK_SIZE = 20;
+    const int BLOCK_ELEMS = 32;
+    int num_blocks_row = (K + BLOCK_ELEMS - 1) / BLOCK_ELEMS;
+
+    int row = blockIdx.y;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= K || row >= N)
+        return;
+    int idx = row * K + col;
+
+    int bi = col / BLOCK_ELEMS;
+    int j = col % BLOCK_ELEMS;
+
+    const uint8_t* row_ptr = q_data + (size_t)row * num_blocks_row * Q4_1_BLOCK_SIZE;
+    const uint8_t* block_ptr = row_ptr + bi * Q4_1_BLOCK_SIZE;
+
+    uint16_t d_bits, m_bits;
+    memcpy(&d_bits, block_ptr, sizeof(uint16_t));
+    memcpy(&m_bits, block_ptr + 2, sizeof(uint16_t));
+    float d_val = __half2float(reinterpret_cast<const __half&>(d_bits));
+    float m_val = __half2float(reinterpret_cast<const __half&>(m_bits));
+
+    const uint8_t* qs = block_ptr + 4;
+    int val = q4_unpack_unsigned(qs, j);
+
+    out[idx] = __float2half(static_cast<float>(val) * d_val + m_val);
+}
+
+void launch_dequant_q4_1_matrix_fp16(const void* q_data, void* out, int N, int K,
+                                     cudaStream_t stream) {
+    int threads = 256;
+    dim3 blocks((K + threads - 1) / threads, N);
+    dequant_q4_1_matrix_fp16_kernel<<<blocks, threads, 0, stream>>>(
+        static_cast<const uint8_t*>(q_data), static_cast<__half*>(out), N, K);
+}
+
 // ---- Q4_K Matrix Dequantization ----
 
 __global__ void dequant_q4_k_matrix_kernel(const uint8_t* __restrict__ q_data,
@@ -1436,6 +1478,21 @@ void launch_cublas_gemm_fp16_fp32(const float* A, const void* B, float* C, int M
 // FP16 weight that already lives as Tensor::FP16 flows straight into cuBLAS with
 // no FP32 detour (unlike launch_cublas_gemm_quant_fp16, which starts from a
 // quantized weight, or launch_cublas_gemm_fp16_fp32, which produces FP32 output).
+void launch_cublas_gemm_fp16_acc16(const __half* A, const __half* B, __half* C, int M, int K,
+                                   int N, bool transB, cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);
+#if FORGE_USE_CUBLAS
+    cublasHandle_t handle = get_cublas_handle(stream);
+    const __half alpha = 1.0f, beta = 0.0f;
+    cublasOperation_t opB = transB ? CUBLAS_OP_T : CUBLAS_OP_N;
+    cublasGemmEx(handle, opB, CUBLAS_OP_N, N, M, K, &alpha, B, CUDA_R_16F, transB ? K : N, A,
+                 CUDA_R_16F, K, &beta, C, CUDA_R_16F, N, CUBLAS_COMPUTE_16F,
+                 CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+#else
+    (void)A; (void)B; (void)C; (void)M; (void)K; (void)N; (void)transB; (void)stream;
+#endif
+}
+
 void launch_cublas_gemm_fp16(const __half* A, const __half* B, __half* C, int M, int K, int N,
                              bool transB, cudaStream_t stream) {
     stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
@@ -1564,6 +1621,7 @@ bool launch_cublas_gemm_quant_fp16(DataType dt, const float* A, const void* B_q,
 #if FORGE_USE_CUBLAS
     switch (dt) {
     case DataType::Q4_0:
+    case DataType::Q4_1:  // Q4_1 FP16 dequant (e.g. Qwen2.5-7B Q4_0 ffn_down)
     case DataType::Q4_K:
     case DataType::Q6_K:
     case DataType::Q8_0:
@@ -1600,6 +1658,9 @@ bool launch_cublas_gemm_quant_fp16(DataType dt, const float* A, const void* B_q,
         case DataType::Q4_0:
             launch_dequant_q4_0_matrix_fp16(B_q, b_fp16, N, K, stream);
             break;
+        case DataType::Q4_1:
+            launch_dequant_q4_1_matrix_fp16(B_q, b_fp16, N, K, stream);
+            break;
         case DataType::Q4_K:
             launch_dequant_q4_k_matrix_fp16(B_q, b_fp16, N, K, stream);
             break;
@@ -1631,6 +1692,164 @@ bool launch_cublas_gemm_quant_fp16(DataType dt, const float* A, const void* B_q,
     (void)N;
     (void)transB;
     (void)stream;
+    return false;
+#endif
+}
+
+// ---- Merged Q4_0 FFN gate+up for prefill (M > 1) ----
+// c holds [M, 2N] FP32: columns [0, N) = gate (w1), [N, 2N) = up (w3).
+// out [M, N] = silu(gate) * up, matching ops::silu_multiply bitwise on the
+// scalar FP32 path (same expf, same division).
+__global__ void ffn_up_silu_interleaved_kernel(const float* __restrict__ c,
+                                               float* __restrict__ out, int N) {
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    const int m = blockIdx.y;
+    if (d >= N)
+        return;
+    const float* row = c + (size_t)m * 2 * N;
+    const float g = row[d];
+    const float u = row[N + d];
+    out[(size_t)m * N + d] = (g / (1.0f + expf(-g))) * u;
+}
+
+__global__ void ffn_up_silu_interleaved_f16_kernel(const __half* __restrict__ c,
+                                                   float* __restrict__ out, int N) {
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    const int m = blockIdx.y;
+    if (d >= N)
+        return;
+    const __half* row = c + (size_t)m * 2 * N;
+    const float g = __half2float(row[d]);
+    const float u = __half2float(row[N + d]);
+    out[(size_t)m * N + d] = (g / (1.0f + expf(-g))) * u;
+}
+
+bool launch_ffn_up_merged_q4_0(const float* A, const void* w1_q, const void* w3_q, float* out,
+                               int M, int K, int N, cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);
+#if FORGE_USE_CUBLAS
+    // FORGE_FFN_FP16_ACC: FP16 accumulate + FP16 output GEMM (Ada ~1.6x faster).
+    static const char* acc_env = getenv("FORGE_FFN_FP16_ACC");
+    static const bool acc16 = (acc_env && acc_env[0] && acc_env[0] != '0');
+    // Grow-only private scratch (independent of dequant_scratch, which other
+    // kernels reuse). B is [2N, K] FP16; C is [M, 2N] FP16 or FP32.
+    static __half* b_fp16 = nullptr;
+    static __half* c_fp16 = nullptr;
+    static float* c_fp32 = nullptr;
+    static __half* a_fp16 = nullptr;
+    static size_t b_cap = 0, c_cap = 0, a_cap = 0;
+    const size_t b_bytes = (size_t)2 * N * K * sizeof(__half);
+    const size_t c_elems = (size_t)M * 2 * N;
+    const size_t c_bytes = c_elems * (acc16 ? sizeof(__half) : sizeof(float));
+    const size_t a_bytes = (size_t)M * K * sizeof(__half);
+    if (b_bytes > b_cap) {
+        if (b_fp16)
+            cudaFree(b_fp16);
+        if (cudaMalloc(&b_fp16, b_bytes) != cudaSuccess) {
+            b_fp16 = nullptr;
+            b_cap = 0;
+            return false;
+        }
+        b_cap = b_bytes;
+    }
+    if (c_bytes > c_cap) {
+        if (c_fp16)
+            cudaFree(c_fp16);
+        if (c_fp32)
+            cudaFree(c_fp32);
+        c_fp16 = nullptr;
+        c_fp32 = nullptr;
+        void* p = nullptr;
+        if (cudaMalloc(&p, c_bytes) != cudaSuccess) {
+            c_cap = 0;
+            return false;
+        }
+        if (acc16)
+            c_fp16 = static_cast<__half*>(p);
+        else
+            c_fp32 = static_cast<float*>(p);
+        c_cap = c_bytes;
+    }
+    if (acc16 && a_bytes > a_cap) {
+        if (a_fp16)
+            cudaFree(a_fp16);
+        if (cudaMalloc(&a_fp16, a_bytes) != cudaSuccess) {
+            a_fp16 = nullptr;
+            a_cap = 0;
+            return false;
+        }
+        a_cap = a_bytes;
+    }
+    launch_dequant_q4_0_matrix_fp16(w1_q, b_fp16, N, K, stream);
+    launch_dequant_q4_0_matrix_fp16(w3_q, b_fp16 + (size_t)N * K, N, K, stream);
+    const int threads = 256;
+    dim3 grid((N + threads - 1) / threads, M);
+    if (acc16) {
+        launch_quantize_f16_matrix(A, a_fp16, M, K, stream);
+        launch_cublas_gemm_fp16_acc16(a_fp16, b_fp16, c_fp16, M, K, 2 * N, true, stream);
+        ffn_up_silu_interleaved_f16_kernel<<<grid, threads, 0, stream>>>(c_fp16, out, N);
+    } else {
+        launch_cublas_gemm_fp16_fp32(A, b_fp16, c_fp32, M, K, 2 * N, true, stream);
+        ffn_up_silu_interleaved_kernel<<<grid, threads, 0, stream>>>(c_fp32, out, N);
+    }
+    return true;
+#else
+    (void)A;
+    (void)w1_q;
+    (void)w3_q;
+    (void)out;
+    (void)M;
+    (void)K;
+    (void)N;
+    (void)stream;
+    return false;
+#endif
+}
+
+__global__ void ffn_down_cast_f16_to_f32_kernel(const __half* __restrict__ in,
+                                                float* __restrict__ out, size_t n) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n)
+        out[i] = __half2float(in[i]);
+}
+
+bool launch_ffn_down_fp16_acc16(const float* A, const void* w2_q, float* out, int M, int K, int N,
+                                cudaStream_t stream) {
+    stream = ::forge::cuda::route(stream);
+#if FORGE_USE_CUBLAS
+    static __half* a_fp16 = nullptr;
+    static __half* b_fp16 = nullptr;
+    static __half* c_fp16 = nullptr;
+    static size_t a_cap = 0, b_cap = 0, c_cap = 0;
+    const size_t a_bytes = (size_t)M * K * sizeof(__half);
+    const size_t b_bytes = (size_t)N * K * sizeof(__half);
+    const size_t c_bytes = (size_t)M * N * sizeof(__half);
+    auto ensure = [](__half*& p, size_t need, size_t& cap) {
+        if (need <= cap)
+            return true;
+        if (p)
+            cudaFree(p);
+        if (cudaMalloc(&p, need) != cudaSuccess) {
+            p = nullptr;
+            cap = 0;
+            return false;
+        }
+        cap = need;
+        return true;
+    };
+    if (!ensure(a_fp16, a_bytes, a_cap) || !ensure(b_fp16, b_bytes, b_cap) ||
+        !ensure(c_fp16, c_bytes, c_cap))
+        return false;
+    launch_quantize_f16_matrix(A, a_fp16, M, K, stream);
+    launch_dequant_q4_0_matrix_fp16(w2_q, b_fp16, N, K, stream);
+    launch_cublas_gemm_fp16_acc16(a_fp16, b_fp16, c_fp16, M, K, N, true, stream);
+    const size_t n = (size_t)M * N;
+    const int threads = 256;
+    ffn_down_cast_f16_to_f32_kernel<<<(int)((n + threads - 1) / threads), threads, 0, stream>>>(
+        c_fp16, out, n);
+    return true;
+#else
+    (void)A; (void)w2_q; (void)out; (void)M; (void)K; (void)N; (void)stream;
     return false;
 #endif
 }
@@ -1870,6 +2089,9 @@ void* dequant_cache_acquire(DataType dt, const void* key, int N, int K, cudaStre
     switch (dt) {
     case DataType::Q4_0:
         launch_dequant_q4_0_matrix_fp16(key, ptr, N, K, stream);
+        break;
+    case DataType::Q4_1:
+        launch_dequant_q4_1_matrix_fp16(key, ptr, N, K, stream);
         break;
     case DataType::Q4_K:
         launch_dequant_q4_k_matrix_fp16(key, ptr, N, K, stream);
