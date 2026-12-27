@@ -1,6 +1,7 @@
 #include <mma.h>
 
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 
@@ -2644,12 +2645,281 @@ __global__ void fa2_prefill_f32q_f16kv_kernel(
     }
 }
 
+
+// =========================================================================
+// FA-2 prefill v2: warp-level mma.sync.m16n8k16 + register-resident online
+// softmax (FP32 Q, contiguous F16 K/V cache, FP32 O, causal).
+//
+// Compared to the WMMA kernel above this removes the score/P shared-memory
+// round trip entirely (S fragment layout of mma D matches P fragment layout
+// of mma A, so exp() results pack straight into half2 mma operands), uses
+// padded conflict-free smem strides for Q/K/V (HEAD_DIM + 8 half), overlays
+// s_q with s_k/s_v after the Q fragments are loaded (17.4KB total smem for
+// BR=64, BC=32), and vectorizes K/V tile loads as 16-byte uint4 copies.
+//
+// Block: BR=64 Q rows (4 warps x 16 rows), BC=32 KV columns per tile.
+// =========================================================================
+__device__ __forceinline__ uint32_t fa2_mma_pack_half2(float lo, float hi) {
+    const __half2 h = __floats2half2_rn(lo, hi);
+    return *reinterpret_cast<const uint32_t*>(&h);
+}
+
+__device__ __forceinline__ void fa2_mma_ldmatrix_x4(uint32_t (&d)[4], const void* p) {
+    const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(p));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+                 : "r"(addr));
+}
+
+__device__ __forceinline__ void fa2_mma_ldmatrix_x2(uint32_t (&d)[2], const void* p) {
+    const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(p));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];"
+                 : "=r"(d[0]), "=r"(d[1])
+                 : "r"(addr));
+}
+
+__device__ __forceinline__ void fa2_mma_ldmatrix_x2_trans(uint32_t (&d)[2], const void* p) {
+    const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(p));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0, %1}, [%2];"
+                 : "=r"(d[0]), "=r"(d[1])
+                 : "r"(addr));
+}
+
+__device__ __forceinline__ void fa2_mma_m16n8k16(float (&D)[4], const uint32_t (&A)[4],
+                                                 const uint32_t (&B)[2]) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                 "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                 : "+f"(D[0]), "+f"(D[1]), "+f"(D[2]), "+f"(D[3])
+                 : "r"(A[0]), "r"(A[1]), "r"(A[2]), "r"(A[3]), "r"(B[0]), "r"(B[1]));
+}
+
+template <int HEAD_DIM, int BR, int BC>
+__global__ void fa2_prefill_mma_f32q_f16kv_kernel(const float* __restrict__ Q,
+                                                  const __half* __restrict__ K,
+                                                  const __half* __restrict__ V,
+                                                  float* __restrict__ O, int q_len, int kv_len,
+                                                  int num_heads, int num_kv_heads) {
+    constexpr int NWARPS = BR / 16;
+    constexpr int NTHREADS = NWARPS * 32;
+    constexpr int HD_STRIDE = HEAD_DIM + 8;  // 16B-aligned, conflict-free ldmatrix stride
+    constexpr int HD_TILES = HEAD_DIM / 8;   // O/V mma n8 tiles
+    constexpr int K_CHUNKS = HEAD_DIM / 16;  // QK mma k16 steps
+    constexpr int S_TILES = BC / 8;          // S n8 tiles per KV block
+    constexpr int S_CHUNKS = BC / 16;        // PV mma k16 steps
+    static_assert(BR % 16 == 0 && BC % 16 == 0 && HEAD_DIM % 16 == 0, "fa2_mma: bad tile");
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int h = blockIdx.y;
+    const int kv_groups = num_heads / num_kv_heads;
+    const int kv_h = h / kv_groups;
+    const int kv_dim = num_kv_heads * HEAD_DIM;
+    const int q0 = blockIdx.x * BR;
+    const float scale = rsqrtf(static_cast<float>(HEAD_DIM));
+
+    constexpr size_t SZ_Q = (size_t)BR * HD_STRIDE * sizeof(__half);
+    constexpr size_t SZ_K = (size_t)BC * HD_STRIDE * sizeof(__half);
+    static_assert(SZ_K * 2 <= SZ_Q, "fa2_mma: K/V tile must fit over s_q");
+    __shared__ __align__(16) unsigned char smem[SZ_Q];
+    __half* s_q = reinterpret_cast<__half*>(smem);
+    __half* s_k = reinterpret_cast<__half*>(smem);
+    __half* s_v = reinterpret_cast<__half*>(smem + SZ_K);
+
+    // ---- stage Q tile (FP32 -> F16), vectorized 4 floats -> 4 half ----
+    {
+        constexpr int Q_CHUNKS = BR * (HEAD_DIM / 4);
+#pragma unroll 4
+        for (int c = tid; c < Q_CHUNKS; c += NTHREADS) {
+            const int r = c / (HEAD_DIM / 4);
+            const int ch = c % (HEAD_DIM / 4);
+            const int qi = q0 + r;
+            uint2 val = make_uint2(0, 0);
+            if (qi < q_len) {
+                const float4 qv = *reinterpret_cast<const float4*>(
+                    Q + (size_t)qi * num_heads * HEAD_DIM + (size_t)h * HEAD_DIM + ch * 4);
+                val = make_uint2(fa2_mma_pack_half2(qv.x, qv.y),
+                                 fa2_mma_pack_half2(qv.z, qv.w));
+            }
+            *reinterpret_cast<uint2*>(s_q + r * HD_STRIDE + ch * 4) = val;
+        }
+    }
+    __syncthreads();
+
+    // ---- Q fragments stay in registers across all KV tiles ----
+    uint32_t q_frag[K_CHUNKS][4];
+#pragma unroll
+    for (int kc = 0; kc < K_CHUNKS; ++kc) {
+        const int row = warp * 16 + (lane & 15);
+        const int col = kc * 16 + ((lane >> 4) * 8);
+        fa2_mma_ldmatrix_x4(q_frag[kc], s_q + row * HD_STRIDE + col);
+    }
+    __syncthreads();  // s_q can now be reused as s_k / s_v
+
+    float m0 = -1e30f, m1 = -1e30f, l0 = 0.0f, l1 = 0.0f;
+    float o_frag[HD_TILES][4];
+#pragma unroll
+    for (int d = 0; d < HD_TILES; ++d)
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            o_frag[d][i] = 0.0f;
+
+    const int warp_q0 = q0 + warp * 16;
+    const int q_row0 = warp_q0 + g;
+    const int q_row1 = warp_q0 + g + 8;
+    const int q_pos0 = kv_len - q_len + q_row0;
+    const int q_pos1 = kv_len - q_len + q_row1;
+
+    // Causal trim: skip KV tiles beyond the last query row in this block.
+    const int last_qi = (q0 + BR - 1 < q_len) ? (q0 + BR - 1) : (q_len - 1);
+    const int last_pos = kv_len - q_len + last_qi;
+    const int kv_limit = (last_pos + 1 < kv_len) ? (last_pos + 1) : kv_len;
+    const int num_tiles = (kv_limit + BC - 1) / BC;
+
+    for (int tile = 0; tile < num_tiles; ++tile) {
+        const int j0 = tile * BC;
+        // ---- load K/V tile [BC, HEAD_DIM] (16B vectorized) ----
+        {
+            constexpr int KV_CHUNKS = BC * (HEAD_DIM / 8);
+#pragma unroll
+            for (int c = tid; c < KV_CHUNKS; c += NTHREADS) {
+                const int r = c / (HEAD_DIM / 8);
+                const int ch = c % (HEAD_DIM / 8);
+                const int j = j0 + r;
+                uint4 kv = make_uint4(0, 0, 0, 0);
+                uint4 vv = make_uint4(0, 0, 0, 0);
+                if (j < kv_len) {
+                    const size_t off = (size_t)j * kv_dim + (size_t)kv_h * HEAD_DIM + ch * 8;
+                    kv = *reinterpret_cast<const uint4*>(K + off);
+                    vv = *reinterpret_cast<const uint4*>(V + off);
+                }
+                *reinterpret_cast<uint4*>(s_k + r * HD_STRIDE + ch * 8) = kv;
+                *reinterpret_cast<uint4*>(s_v + r * HD_STRIDE + ch * 8) = vv;
+            }
+        }
+        __syncthreads();
+
+        // ---- S = Q * K^T: [S_TILES][4] fp32 per thread ----
+        float s[S_TILES][4];
+#pragma unroll
+        for (int nt = 0; nt < S_TILES; ++nt) {
+            s[nt][0] = s[nt][1] = s[nt][2] = s[nt][3] = 0.0f;
+            const int n_row = nt * 8 + (lane & 7);
+            const int col_half = ((lane >> 3) & 1) * 8;
+#pragma unroll
+            for (int kc = 0; kc < K_CHUNKS; ++kc) {
+                uint32_t kb[2];
+                fa2_mma_ldmatrix_x2(kb, s_k + n_row * HD_STRIDE + kc * 16 + col_half);
+                fa2_mma_m16n8k16(s[nt], q_frag[kc], kb);
+            }
+        }
+
+        // ---- online softmax in registers (scale + causal mask + row reduce) ----
+        float row_max0 = -1e30f, row_max1 = -1e30f;
+#pragma unroll
+        for (int nt = 0; nt < S_TILES; ++nt) {
+            const int col0 = j0 + nt * 8 + 2 * t;
+            const int col1 = col0 + 1;
+            s[nt][0] = (col0 <= q_pos0) ? s[nt][0] * scale : -INFINITY;
+            s[nt][1] = (col1 <= q_pos0) ? s[nt][1] * scale : -INFINITY;
+            s[nt][2] = (col0 <= q_pos1) ? s[nt][2] * scale : -INFINITY;
+            s[nt][3] = (col1 <= q_pos1) ? s[nt][3] * scale : -INFINITY;
+            row_max0 = fmaxf(row_max0, fmaxf(s[nt][0], s[nt][1]));
+            row_max1 = fmaxf(row_max1, fmaxf(s[nt][2], s[nt][3]));
+        }
+        row_max0 = fmaxf(row_max0, __shfl_xor_sync(0xFFFFFFFFu, row_max0, 1));
+        row_max0 = fmaxf(row_max0, __shfl_xor_sync(0xFFFFFFFFu, row_max0, 2));
+        row_max1 = fmaxf(row_max1, __shfl_xor_sync(0xFFFFFFFFu, row_max1, 1));
+        row_max1 = fmaxf(row_max1, __shfl_xor_sync(0xFFFFFFFFu, row_max1, 2));
+
+        const float m0_new = fmaxf(m0, row_max0);
+        const float m1_new = fmaxf(m1, row_max1);
+        const float alpha0 = expf(m0 - m0_new);
+        const float alpha1 = expf(m1 - m1_new);
+        float sum0 = 0.0f, sum1 = 0.0f;
+        uint32_t p_half[S_TILES][2];
+#pragma unroll
+        for (int nt = 0; nt < S_TILES; ++nt) {
+            const float p0 = expf(s[nt][0] - m0_new);
+            const float p1 = expf(s[nt][1] - m0_new);
+            const float p2 = expf(s[nt][2] - m1_new);
+            const float p3 = expf(s[nt][3] - m1_new);
+            sum0 += p0 + p1;
+            sum1 += p2 + p3;
+            p_half[nt][0] = fa2_mma_pack_half2(p0, p1);
+            p_half[nt][1] = fa2_mma_pack_half2(p2, p3);
+        }
+        sum0 += __shfl_xor_sync(0xFFFFFFFFu, sum0, 1);
+        sum0 += __shfl_xor_sync(0xFFFFFFFFu, sum0, 2);
+        sum1 += __shfl_xor_sync(0xFFFFFFFFu, sum1, 1);
+        sum1 += __shfl_xor_sync(0xFFFFFFFFu, sum1, 2);
+        m0 = m0_new;
+        m1 = m1_new;
+        l0 = l0 * alpha0 + sum0;
+        l1 = l1 * alpha1 + sum1;
+
+        if (alpha0 != 1.0f || alpha1 != 1.0f) {
+#pragma unroll
+            for (int d = 0; d < HD_TILES; ++d) {
+                o_frag[d][0] *= alpha0;
+                o_frag[d][1] *= alpha0;
+                o_frag[d][2] *= alpha1;
+                o_frag[d][3] *= alpha1;
+            }
+        }
+
+        // ---- O += P * V (P fragments built directly from register scores) ----
+#pragma unroll
+        for (int sc = 0; sc < S_CHUNKS; ++sc) {
+            const uint32_t pa[4] = {p_half[sc * 2][0], p_half[sc * 2][1], p_half[sc * 2 + 1][0],
+                                    p_half[sc * 2 + 1][1]};
+            const int vrow = sc * 16 + (lane & 15);
+#pragma unroll
+            for (int d = 0; d < HD_TILES; ++d) {
+                uint32_t vb[2];
+                fa2_mma_ldmatrix_x2_trans(vb, s_v + vrow * HD_STRIDE + d * 8);
+                fa2_mma_m16n8k16(o_frag[d], pa, vb);
+            }
+        }
+        __syncthreads();
+    }
+
+    // ---- normalize and write FP32 O ----
+    const float inv0 = l0 > 0.0f ? 1.0f / l0 : 0.0f;
+    const float inv1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;
+#pragma unroll
+    for (int d = 0; d < HD_TILES; ++d) {
+        const int dim = d * 8 + 2 * t;
+        if (q_row0 < q_len) {
+            float* dst = O + (size_t)q_row0 * num_heads * HEAD_DIM + (size_t)h * HEAD_DIM + dim;
+            dst[0] = o_frag[d][0] * inv0;
+            dst[1] = o_frag[d][1] * inv0;
+        }
+        if (q_row1 < q_len) {
+            float* dst = O + (size_t)q_row1 * num_heads * HEAD_DIM + (size_t)h * HEAD_DIM + dim;
+            dst[0] = o_frag[d][2] * inv1;
+            dst[1] = o_frag[d][3] * inv1;
+        }
+    }
+}
+
 bool launch_fa2_prefill_f32q_f16kv(const float* Q, const __half* K, const __half* V, float* O,
                                    int q_len, int kv_len, int num_heads, int num_kv_heads,
                                    int head_dim, cudaStream_t stream) {
-    if (head_dim != 128)
+    if (head_dim != 128 || q_len <= 0 || kv_len < q_len || num_heads <= 0 || num_kv_heads <= 0 ||
+        num_heads % num_kv_heads != 0)
         return false;
     constexpr int HD = 128;
+    if (std::getenv("FORGE_FA2_OLD") == nullptr) {
+        constexpr int BR = 64, BC = 32;
+        const dim3 grid((q_len + BR - 1) / BR, num_heads);
+        fa2_prefill_mma_f32q_f16kv_kernel<HD, BR, BC>
+            <<<grid, (BR / 16) * 32, 0, stream>>>(Q, K, V, O, q_len, kv_len, num_heads,
+                                                  num_kv_heads);
+        return true;
+    }
     const char* cfg = getenv("FORGE_FA2_CFG");
     int br = 64, bc = 32, nw = 4;
     if (cfg) {

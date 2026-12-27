@@ -378,9 +378,52 @@ void launch_fused_flash_attention_gqa_decode_q4_0_dyn(const float* Q, const void
 }
 
 // =========================================================================
-// F16 融合 GQA Decode Kernel（HEAD_DIM <= 128）
+// F16 融合 GQA Decode Kernel（HEAD_DIM 64/96/128/256/512）
 // K/V 以 half 格式存储（每元素 2 字节），无块结构
+// - 每个 block 负责一个 query head，NUM_WARPS 个 warp 按 kv 位置切分
+// - head_dim 均分到 32 个 lane（每 lane DPL 维），避免每线程 HEAD_DIM 个累加器
+//   寄存器造成的溢出；K/V 行按 lane 连续向量化加载
+// - 每个 warp 内做在线 softmax，warp 间按 LSE 合并
 // =========================================================================
+
+template <int DPL>
+__device__ __forceinline__ void load_f16_vec(const __half* __restrict__ p, float* __restrict__ out) {
+    if constexpr (DPL % 8 == 0) {
+#pragma unroll
+        for (int c = 0; c < DPL; c += 8) {
+            uint4 raw;
+            memcpy(&raw, p + c, sizeof(uint4));
+            const __half2* h2 = reinterpret_cast<const __half2*>(&raw);
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                float2 f = __half22float2(h2[t]);
+                out[c + 2 * t] = f.x;
+                out[c + 2 * t + 1] = f.y;
+            }
+        }
+    } else if constexpr (DPL == 4) {
+        uint2 raw;
+        memcpy(&raw, p, sizeof(uint2));
+        const __half2* h2 = reinterpret_cast<const __half2*>(&raw);
+#pragma unroll
+        for (int t = 0; t < 2; ++t) {
+            float2 f = __half22float2(h2[t]);
+            out[2 * t] = f.x;
+            out[2 * t + 1] = f.y;
+        }
+    } else if constexpr (DPL == 2) {
+        uint32_t raw;
+        memcpy(&raw, p, sizeof(raw));
+        const __half2 h2 = *reinterpret_cast<const __half2*>(&raw);
+        float2 f = __half22float2(h2);
+        out[0] = f.x;
+        out[1] = f.y;
+    } else {
+#pragma unroll
+        for (int i = 0; i < DPL; ++i)
+            out[i] = __half2float(p[i]);
+    }
+}
 
 template <int HEAD_DIM, int NUM_WARPS>
 __global__ void fused_attn_f16_decode_kernel(const float* __restrict__ Q,
@@ -389,6 +432,9 @@ __global__ void fused_attn_f16_decode_kernel(const float* __restrict__ Q,
                                              int kv_len, int num_heads, int num_kv_heads,
                                              size_t q_row_size, const float* __restrict__ mask_row,
                                              const int64_t* __restrict__ dev_kvlen = nullptr) {
+    static_assert(HEAD_DIM % 32 == 0, "F16 decode requires HEAD_DIM % 32 == 0");
+    constexpr int DPL = HEAD_DIM / 32;
+
     int h = blockIdx.x;
     if (h >= num_heads)
         return;
@@ -398,8 +444,6 @@ __global__ void fused_attn_f16_decode_kernel(const float* __restrict__ Q,
 
     int lane = threadIdx.x & 31;
     int warp_id = threadIdx.x >> 5;
-    int tid = threadIdx.x;
-    int block_size = blockDim.x;
 
     // CUDA Graph capture: when dev_kvlen is set the true KV length is loaded from
     // the device-side dynamic param buffer instead of the baked launch arg, so a
@@ -410,189 +454,268 @@ __global__ void fused_attn_f16_decode_kernel(const float* __restrict__ Q,
     // 当前 kv_h 在 KV 行中的字节偏移
     const size_t head_byte_offset = (size_t)kv_h * HEAD_DIM * sizeof(__half);
 
-    __shared__ float s_q[HEAD_DIM];
-    for (int d = tid; d < HEAD_DIM; d += block_size) {
-        s_q[d] = Q[h * HEAD_DIM + d];
-    }
-    __syncthreads();
+    // 该 lane 负责的连续 DPL 维
+    float q_l[DPL];
+#pragma unroll
+    for (int i = 0; i < DPL; ++i)
+        q_l[i] = Q[h * HEAD_DIM + lane * DPL + i];
 
     const float scale = 1.0f / sqrtf(static_cast<float>(HEAD_DIM));
 
     float local_max = -1e30f;
     float local_sum = 0.0f;
-    float local_acc[HEAD_DIM];
+    float acc[DPL];
 #pragma unroll
-    for (int d = 0; d < HEAD_DIM; ++d)
-        local_acc[d] = 0.0f;
+    for (int i = 0; i < DPL; ++i)
+        acc[i] = 0.0f;
 
-    for (int j = tid; j < kv_len; j += block_size) {
+    // warp_id 层面切分 kv 位置；mask_row[j] 对 warp 内所有 lane 一致
+    for (int j = warp_id; j < kv_len; j += NUM_WARPS) {
         if (mask_row != nullptr && mask_row[j] < -1e20f)
             continue;
 
         const __half* k_row =
-            reinterpret_cast<const __half*>(q_K + (size_t)j * q_row_size + head_byte_offset);
-        const __half* v_row =
-            reinterpret_cast<const __half*>(q_V + (size_t)j * q_row_size + head_byte_offset);
+            reinterpret_cast<const __half*>(q_K + (size_t)j * q_row_size + head_byte_offset) +
+            lane * DPL;
+        float k_l[DPL];
+        load_f16_vec<DPL>(k_row, k_l);
 
-        // Q·K 点积（F16 在线反量化）
-        float dot = 0.0f;
+        float dot_part = 0.0f;
 #pragma unroll
-        for (int d = 0; d < HEAD_DIM; ++d) {
-            dot += s_q[d] * __half2float(k_row[d]);
-        }
-        dot *= scale;
+        for (int i = 0; i < DPL; ++i)
+            dot_part += q_l[i] * k_l[i];
+        float dot = warp_reduce_sum(dot_part) * scale;
         if (mask_row != nullptr)
             dot += mask_row[j];
 
-        // 在线 softmax
         float new_max = fmaxf(local_max, dot);
         float correction = expf(local_max - new_max);
         float weight = expf(dot - new_max);
         local_sum = local_sum * correction + weight;
 
-        // 累加加权 V
+        const __half* v_row =
+            reinterpret_cast<const __half*>(q_V + (size_t)j * q_row_size + head_byte_offset) +
+            lane * DPL;
+        float v_l[DPL];
+        load_f16_vec<DPL>(v_row, v_l);
 #pragma unroll
-        for (int d = 0; d < HEAD_DIM; ++d) {
-            local_acc[d] = local_acc[d] * correction + weight * __half2float(v_row[d]);
-        }
+        for (int i = 0; i < DPL; ++i)
+            acc[i] = acc[i] * correction + weight * v_l[i];
         local_max = new_max;
     }
 
-    // ---- Warp 内归约 max ----
-    float warp_max = warp_reduce_max(local_max);
-
-    float rescale = expf(local_max - warp_max);
-    float warp_sum = warp_reduce_sum(local_sum * rescale);
-    float warp_acc[HEAD_DIM];
-#pragma unroll
-    for (int d = 0; d < HEAD_DIM; ++d)
-        warp_acc[d] = local_acc[d] * rescale;
-#pragma unroll
-    for (int d = 0; d < HEAD_DIM; ++d)
-        warp_acc[d] = warp_reduce_sum(warp_acc[d]);
-
-    // ---- 跨 Warp 归约 ----
+    // ---- 跨 Warp 归约（acc 已按 lane 分布，无需 warp 内归约）----
     __shared__ float s_warp_max[NUM_WARPS];
     __shared__ float s_warp_sum[NUM_WARPS];
     __shared__ float s_warp_acc[NUM_WARPS * HEAD_DIM];
 
     if (lane == 0) {
-        s_warp_max[warp_id] = warp_max;
-        s_warp_sum[warp_id] = warp_sum;
+        s_warp_max[warp_id] = local_max;
+        s_warp_sum[warp_id] = local_sum;
     }
-    for (int d = lane; d < HEAD_DIM; d += 32) {
-        s_warp_acc[warp_id * HEAD_DIM + d] = warp_acc[d];
-    }
+#pragma unroll
+    for (int i = 0; i < DPL; ++i)
+        s_warp_acc[warp_id * HEAD_DIM + lane * DPL + i] = acc[i];
     __syncthreads();
 
-    cross_warp_merge_and_write<HEAD_DIM, NUM_WARPS>(s_warp_max, s_warp_sum, s_warp_acc, O, h, lane);
+    if (warp_id != 0)
+        return;
+
+    float global_max = s_warp_max[0];
+#pragma unroll
+    for (int w = 1; w < NUM_WARPS; ++w)
+        global_max = fmaxf(global_max, s_warp_max[w]);
+
+    float global_sum = 0.0f;
+    float out_l[DPL];
+#pragma unroll
+    for (int i = 0; i < DPL; ++i)
+        out_l[i] = 0.0f;
+#pragma unroll
+    for (int w = 0; w < NUM_WARPS; ++w) {
+        float corr = expf(s_warp_max[w] - global_max);
+        global_sum += s_warp_sum[w] * corr;
+#pragma unroll
+        for (int i = 0; i < DPL; ++i)
+            out_l[i] += s_warp_acc[w * HEAD_DIM + lane * DPL + i] * corr;
+    }
+
+    float inv_sum = 1.0f / (global_sum + 1e-30f);
+#pragma unroll
+    for (int i = 0; i < DPL; ++i)
+        O[h * HEAD_DIM + lane * DPL + i] = out_l[i] * inv_sum;
 }
 
 // =========================================================================
-// F16 融合 GQA Decode Kernel（HEAD_DIM = 256, 512）
-// 单遍在线 softmax 方案
+// Split-KV F16 decode (head_dim=128, long KV): one block per (head, split)
+// removes the 28-blocks-on-20-SMs load imbalance of the single-block kernel
+// (7 blocks/SM -> 20% idle vs 2-3 blocks/SM). Partials are merged by a tiny
+// per-head combine kernel using the same log-sum-exp formula as the cross-warp
+// merge. Measured kv=512: 28.5 us (8warp) -> 22.0 us (16warp) -> 19.1 us (16warp, 2 splits).
 // =========================================================================
 
 template <int HEAD_DIM, int NUM_WARPS>
-__global__ void fused_attn_f16_decode_large_online_kernel(
-    const float* __restrict__ Q, const uint8_t* __restrict__ q_K, const uint8_t* __restrict__ q_V,
-    float* __restrict__ O, int kv_len, int num_heads, int num_kv_heads, size_t q_row_size,
-    const float* __restrict__ mask_row, const int64_t* __restrict__ dev_kvlen = nullptr) {
-    int h = blockIdx.x;
+__global__ void fused_attn_f16_decode_split_kernel(
+    const float* __restrict__ Q, const uint8_t* __restrict__ q_K,
+    const uint8_t* __restrict__ q_V, float* __restrict__ partial, int kv_len, int num_heads,
+    int num_kv_heads, size_t q_row_size, const float* __restrict__ mask_row,
+    const int64_t* __restrict__ dev_kvlen, int num_splits) {
+    static_assert(HEAD_DIM % 32 == 0, "F16 decode requires HEAD_DIM % 32 == 0");
+    constexpr int DPL = HEAD_DIM / 32;
+    const int h = blockIdx.x / num_splits;
+    const int split = blockIdx.x % num_splits;
     if (h >= num_heads)
         return;
-
-    int kv_groups = num_heads / num_kv_heads;
-    int kv_h = h / kv_groups;
-
-    int lane = threadIdx.x & 31;
-    int warp_id = threadIdx.x >> 5;
-    int tid = threadIdx.x;
-    int block_size = blockDim.x;
-
-    // CUDA Graph capture: load true KV length from device-side dynamic param buffer.
+    const int kv_groups = num_heads / num_kv_heads;
+    const int kv_h = h / kv_groups;
+    const int lane = threadIdx.x & 31;
+    const int warp_id = threadIdx.x >> 5;
+    if (warp_id >= NUM_WARPS)
+        return;
     if (dev_kvlen)
         kv_len = static_cast<int>(*dev_kvlen);
-
     const size_t head_byte_offset = (size_t)kv_h * HEAD_DIM * sizeof(__half);
-
-    __shared__ float s_q[HEAD_DIM];
-    for (int d = tid; d < HEAD_DIM; d += block_size) {
-        s_q[d] = Q[h * HEAD_DIM + d];
-    }
-    __syncthreads();
-
+    float q_l[DPL];
+#pragma unroll
+    for (int i = 0; i < DPL; ++i)
+        q_l[i] = Q[h * HEAD_DIM + lane * DPL + i];
     const float scale = 1.0f / sqrtf(static_cast<float>(HEAD_DIM));
-
     float local_max = -1e30f;
     float local_sum = 0.0f;
-    float local_acc[HEAD_DIM];
+    float acc[DPL];
 #pragma unroll
-    for (int d = 0; d < HEAD_DIM; ++d)
-        local_acc[d] = 0.0f;
+    for (int i = 0; i < DPL; ++i)
+        acc[i] = 0.0f;
 
-    // 单遍：在线 softmax + 累加加权 V
-    for (int j = tid; j < kv_len; j += block_size) {
+    const int start = (int)(((long long)split * kv_len) / num_splits);
+    const int end = (int)(((long long)(split + 1) * kv_len) / num_splits);
+    for (int j = start + warp_id; j < end; j += NUM_WARPS) {
         if (mask_row != nullptr && mask_row[j] < -1e20f)
             continue;
-
         const __half* k_row =
-            reinterpret_cast<const __half*>(q_K + (size_t)j * q_row_size + head_byte_offset);
-        const __half* v_row =
-            reinterpret_cast<const __half*>(q_V + (size_t)j * q_row_size + head_byte_offset);
-
-        // Q·K 点积（F16 在线反量化）
-        float dot = 0.0f;
+            reinterpret_cast<const __half*>(q_K + (size_t)j * q_row_size + head_byte_offset) +
+            lane * DPL;
+        float k_l[DPL];
+        load_f16_vec<DPL>(k_row, k_l);
+        float dot_part = 0.0f;
 #pragma unroll
-        for (int d = 0; d < HEAD_DIM; ++d) {
-            dot += s_q[d] * __half2float(k_row[d]);
-        }
-        dot *= scale;
+        for (int i = 0; i < DPL; ++i)
+            dot_part += q_l[i] * k_l[i];
+        float dot = warp_reduce_sum(dot_part) * scale;
         if (mask_row != nullptr)
             dot += mask_row[j];
-
-        // 在线 softmax
         float new_max = fmaxf(local_max, dot);
         float correction = expf(local_max - new_max);
         float weight = expf(dot - new_max);
         local_sum = local_sum * correction + weight;
-
-        // 累加加权 V
+        const __half* v_row =
+            reinterpret_cast<const __half*>(q_V + (size_t)j * q_row_size + head_byte_offset) +
+            lane * DPL;
+        float v_l[DPL];
+        load_f16_vec<DPL>(v_row, v_l);
 #pragma unroll
-        for (int d = 0; d < HEAD_DIM; ++d) {
-            local_acc[d] = local_acc[d] * correction + weight * __half2float(v_row[d]);
-        }
+        for (int i = 0; i < DPL; ++i)
+            acc[i] = acc[i] * correction + weight * v_l[i];
         local_max = new_max;
     }
 
-    // ---- Warp 内归约 max ----
-    float warp_max = warp_reduce_max(local_max);
-
-    float rescale = expf(local_max - warp_max);
-    float warp_sum = warp_reduce_sum(local_sum * rescale);
-    float warp_acc[HEAD_DIM];
-#pragma unroll
-    for (int d = 0; d < HEAD_DIM; ++d)
-        warp_acc[d] = local_acc[d] * rescale;
-#pragma unroll
-    for (int d = 0; d < HEAD_DIM; ++d)
-        warp_acc[d] = warp_reduce_sum(warp_acc[d]);
-
-    // ---- 跨 Warp 归约 ----
+    // Merge the block's NUM_WARPS partial softmax states in shared memory
+    // (same log-sum-exp formula as the single-block kernel) and emit one
+    // partial per (head, split) for the combine kernel.
     __shared__ float s_warp_max[NUM_WARPS];
     __shared__ float s_warp_sum[NUM_WARPS];
     __shared__ float s_warp_acc[NUM_WARPS * HEAD_DIM];
-
     if (lane == 0) {
-        s_warp_max[warp_id] = warp_max;
-        s_warp_sum[warp_id] = warp_sum;
+        s_warp_max[warp_id] = local_max;
+        s_warp_sum[warp_id] = local_sum;
     }
-    for (int d = lane; d < HEAD_DIM; d += 32) {
-        s_warp_acc[warp_id * HEAD_DIM + d] = warp_acc[d];
-    }
+#pragma unroll
+    for (int i = 0; i < DPL; ++i)
+        s_warp_acc[warp_id * HEAD_DIM + lane * DPL + i] = acc[i];
     __syncthreads();
+    if (warp_id != 0)
+        return;
+    float global_max = s_warp_max[0];
+#pragma unroll
+    for (int w = 1; w < NUM_WARPS; ++w)
+        global_max = fmaxf(global_max, s_warp_max[w]);
+    float global_sum = 0.0f;
+    float out_l[DPL];
+#pragma unroll
+    for (int i = 0; i < DPL; ++i)
+        out_l[i] = 0.0f;
+#pragma unroll
+    for (int w = 0; w < NUM_WARPS; ++w) {
+        float corr = expf(s_warp_max[w] - global_max);
+        global_sum += s_warp_sum[w] * corr;
+#pragma unroll
+        for (int i = 0; i < DPL; ++i)
+            out_l[i] += s_warp_acc[w * HEAD_DIM + lane * DPL + i] * corr;
+    }
 
-    cross_warp_merge_and_write<HEAD_DIM, NUM_WARPS>(s_warp_max, s_warp_sum, s_warp_acc, O, h, lane);
+    // Layout: [head][split][max, sum, unnormalized acc[HEAD_DIM]]
+    float* base = partial + ((size_t)h * num_splits + split) * (HEAD_DIM + 2);
+    if (lane == 0) {
+        base[0] = global_max;
+        base[1] = global_sum;
+    }
+#pragma unroll
+    for (int i = 0; i < DPL; ++i)
+        base[2 + lane * DPL + i] = out_l[i];
+}
+
+template <int HEAD_DIM>
+__global__ void fused_attn_f16_decode_split_combine_kernel(
+    const float* __restrict__ partial, float* __restrict__ O, int num_heads, int num_splits) {
+    constexpr int DPL = HEAD_DIM / 32;
+    const int h = blockIdx.x;
+    if (h >= num_heads)
+        return;
+    const int lane = threadIdx.x & 31;
+    const float* hbase = partial + (size_t)h * num_splits * (HEAD_DIM + 2);
+    float global_max = -1e30f;
+    for (int s = 0; s < num_splits; ++s)
+        global_max = fmaxf(global_max, hbase[(size_t)s * (HEAD_DIM + 2)]);
+    float global_sum = 0.0f;
+    float out_l[DPL];
+#pragma unroll
+    for (int i = 0; i < DPL; ++i)
+        out_l[i] = 0.0f;
+    for (int s = 0; s < num_splits; ++s) {
+        const float* base = hbase + (size_t)s * (HEAD_DIM + 2);
+        float corr = expf(base[0] - global_max);
+        global_sum += base[1] * corr;
+#pragma unroll
+        for (int i = 0; i < DPL; ++i)
+            out_l[i] += base[2 + lane * DPL + i] * corr;
+    }
+    const float inv_sum = 1.0f / (global_sum + 1e-30f);
+#pragma unroll
+    for (int i = 0; i < DPL; ++i)
+        O[h * HEAD_DIM + lane * DPL + i] = out_l[i] * inv_sum;
+}
+
+// Persistent split-KV scratch (per device). Allocated on first non-capturing
+// use with a generous 2 MB slab; if a stream is capturing and the slab is
+// missing or too small, callers fall back to the non-split kernel.
+float* get_attn_split_scratch(size_t need_bytes, cudaStream_t stream) {
+    static float* bufs[16] = {};
+    static size_t caps[16] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16)
+        return nullptr;
+    if (caps[dev] >= need_bytes && bufs[dev] != nullptr)
+        return bufs[dev];
+    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &st) == cudaSuccess && st != cudaStreamCaptureStatusNone)
+        return nullptr;
+    size_t alloc = need_bytes < (2u << 20) ? (2u << 20) : need_bytes;
+    float* p = nullptr;
+    if (cudaMalloc(&p, alloc) != cudaSuccess)
+        return nullptr;
+    bufs[dev] = p;
+    caps[dev] = alloc;
+    return p;
 }
 
 // =========================================================================
@@ -617,38 +740,59 @@ void launch_fused_flash_attention_gqa_decode_f16_dyn(const float* Q, const void*
                                                      const int64_t* dev_kvlen) {
     int blocks = num_heads;
 
-#define LAUNCH_FUSED_F16_DECODE(HD, NW)                                                   \
-    fused_attn_f16_decode_kernel<HD, NW><<<blocks, 128, 0, stream>>>(                     \
-        Q, static_cast<const uint8_t*>(q_K), static_cast<const uint8_t*>(q_V), O, kv_len, \
-        num_heads, num_kv_heads, q_row_size, mask_row, dev_kvlen)
-
-#define LAUNCH_FUSED_F16_DECODE_LARGE(HD)                                                 \
-    fused_attn_f16_decode_large_online_kernel<HD, 4><<<blocks, 128, 0, stream>>>(         \
-        Q, static_cast<const uint8_t*>(q_K), static_cast<const uint8_t*>(q_V), O, kv_len, \
+#define LAUNCH_FUSED_F16_DECODE(HD, NW)                                                    \
+    fused_attn_f16_decode_kernel<HD, NW><<<blocks, (NW) * 32, 0, stream>>>(                \
+        Q, static_cast<const uint8_t*>(q_K), static_cast<const uint8_t*>(q_V), O, kv_len,  \
         num_heads, num_kv_heads, q_row_size, mask_row, dev_kvlen)
 
     switch (head_dim) {
     case 64:
-        LAUNCH_FUSED_F16_DECODE(64, 4);
+        LAUNCH_FUSED_F16_DECODE(64, 8);
         break;
     case 96:
-        LAUNCH_FUSED_F16_DECODE(96, 4);
+        LAUNCH_FUSED_F16_DECODE(96, 8);
         break;
-    case 128:
-        LAUNCH_FUSED_F16_DECODE(128, 4);
+    case 128: {
+        // 16 warps halve each warp's token loop and expose twice the memory
+        // concurrency: measured ~18% faster at kv_len=512 (28.5 -> 23.2 us)
+        // with no change up to kv_len=20 except ~0.2 us. Graph decode
+        // (dev_kvlen) cannot know kv_len on the host, so it always takes the
+        // 16-warp variant.
+        if (kv_len >= 256 || dev_kvlen != nullptr) {
+            // More splits for long contexts: 28 heads * 5 splits = 140 blocks
+            // fills 20 SMs in exactly 7 waves (vs 2.8 waves at 2 splits);
+            // measured 21.75 -> 20.47 us at kv_len=512.
+            const int NUM_SPLITS = (kv_len >= 384) ? 5 : 2;
+            const size_t need = (size_t)num_heads * NUM_SPLITS * (128 + 2) * sizeof(float);
+            float* partial = get_attn_split_scratch(need, stream);
+            if (partial != nullptr && num_heads > 0 && num_kv_heads > 0) {
+                fused_attn_f16_decode_split_kernel<128, 16>
+                    <<<num_heads * NUM_SPLITS, 512, 0, stream>>>(
+                        Q, static_cast<const uint8_t*>(q_K),
+                        static_cast<const uint8_t*>(q_V), partial, kv_len, num_heads,
+                        num_kv_heads, q_row_size, mask_row, dev_kvlen, NUM_SPLITS);
+                fused_attn_f16_decode_split_combine_kernel<128>
+                    <<<num_heads, 32, 0, stream>>>(partial, O, num_heads, NUM_SPLITS);
+                break;
+            }
+        }
+        if (kv_len >= 32 || dev_kvlen != nullptr)
+            LAUNCH_FUSED_F16_DECODE(128, 16);
+        else
+            LAUNCH_FUSED_F16_DECODE(128, 8);
         break;
+    }
     case 256:
-        LAUNCH_FUSED_F16_DECODE_LARGE(256);
+        LAUNCH_FUSED_F16_DECODE(256, 4);
         break;
     case 512:
-        LAUNCH_FUSED_F16_DECODE_LARGE(512);
+        LAUNCH_FUSED_F16_DECODE(512, 4);
         break;
     default:
         fprintf(stderr, "[ERROR] fused_attn_f16_decode: unsupported head_dim=%d\n", head_dim);
         break;
     }
 #undef LAUNCH_FUSED_F16_DECODE
-#undef LAUNCH_FUSED_F16_DECODE_LARGE
 }
 
 // =========================================================================

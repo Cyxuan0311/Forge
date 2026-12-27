@@ -110,27 +110,14 @@ AttentionExecutor::QKVResult AttentionExecutor::project_qkv(const TensorPtr& x,
         result.v = std::make_shared<Tensor>(DataType::FP32, std::vector<int64_t>{1, N_v},
                                             DeviceType::CUDA);
 
+        // Bias add is fused into the GEMV epilogue (saves 3 launches per layer).
         cuda::launch_qkv_fused_q4_0(
             static_cast<const float*>(x->data()), wq->data(), N_q, wk->data(), N_k, wv->data(), N_v,
             static_cast<float*>(result.q->data()), static_cast<float*>(result.k->data()),
-            static_cast<float*>(result.v->data()), K_proj);
-
-        // Add bias terms (fused kernel only computes GEMV, not bias)
-        if (bq && bq->numel() > 0) {
-            cuda::launch_add_bias(static_cast<const float*>(result.q->data()),
-                                  static_cast<const float*>(bq->data()),
-                                  static_cast<float*>(result.q->data()), N_q);
-        }
-        if (bk && bk->numel() > 0) {
-            cuda::launch_add_bias(static_cast<const float*>(result.k->data()),
-                                  static_cast<const float*>(bk->data()),
-                                  static_cast<float*>(result.k->data()), N_k);
-        }
-        if (bv && bv->numel() > 0) {
-            cuda::launch_add_bias(static_cast<const float*>(result.v->data()),
-                                  static_cast<const float*>(bv->data()),
-                                  static_cast<float*>(result.v->data()), N_v);
-        }
+            static_cast<float*>(result.v->data()), K_proj,
+            (bq && bq->numel() > 0) ? static_cast<const float*>(bq->data()) : nullptr,
+            (bk && bk->numel() > 0) ? static_cast<const float*>(bk->data()) : nullptr,
+            (bv && bv->numel() > 0) ? static_cast<const float*>(bv->data()) : nullptr);
 #else
         (void)0;
 #endif
@@ -495,7 +482,8 @@ AttentionExecutor::QKVResult AttentionExecutor::project_qkv(const TensorPtr& x,
 // The eight prefill cases below differ only in the KV dtype, the launch entry
 // point and whether FP8 row scales are used, so they are generated from a macro.
 // Non-CUDA builds fall back to materializing K/V and running the FP32 GQA SDPA.
-// FORGE_ATTN_FA2 opts contiguous F16 KV causal prefill into the FA-2 TensorCore kernel.
+// Contiguous F16 KV causal prefill defaults to the FA-2 mma.sync TensorCore kernel;
+// FORGE_NO_ATTN_FA2 opts back out to the generic quantized prefill path.
 #ifdef USE_CUDA
 #    define FORGE_QUANT_PREFILL_CASE(ENUM_PATH, DTYPE, LAUNCH_FN, SCALED)                          \
     case ENUM_PATH: {                                                                              \
@@ -514,7 +502,7 @@ AttentionExecutor::QKVResult AttentionExecutor::project_qkv(const TensorPtr& x,
                          : nullptr;                                                                \
             if ((DTYPE) == KVCacheDType::F16 && causal && mask_data == nullptr &&                 \
                 q_row_size == (size_t)num_kv_heads * head_dim * sizeof(__half) &&                 \
-                std::getenv("FORGE_ATTN_FA2") &&                                                  \
+                !std::getenv("FORGE_NO_ATTN_FA2") &&                                              \
                 cuda::launch_fa2_prefill_f32q_f16kv(                                              \
                     static_cast<const float*>(q->data()), static_cast<const __half*>(d_q_K),       \
                     static_cast<const __half*>(d_q_V), static_cast<float*>(attn_out->data()),      \
