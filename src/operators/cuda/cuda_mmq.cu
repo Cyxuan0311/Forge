@@ -12,6 +12,15 @@
 
 #include "cuda_mmq.cuh"
 
+// Also declared in forge/cuda_kernels.h (not included by this translation unit).
+namespace forge {
+namespace cuda {
+bool mmq_q4_0_ampere_supported(int K);
+bool launch_mmq_q4_0_ampere(const float* A, const void* W, float* C, int M, int K, int N,
+                            cudaStream_t stream);
+}  // namespace cuda
+}  // namespace forge
+
 namespace forge {
 namespace cuda {
 
@@ -1959,6 +1968,14 @@ __global__ void mma_q4_0_kernel(const uint8_t* __restrict__ q_weight,
 
 void launch_mmq_q4_0(const float* x, const void* q_weight, float* out, int M, int K, int N,
                      cudaStream_t stream) {
+    // sm80+ INT8 TensorCore kernel: keeps weights in Q4_0, quantizes the
+    // activation once, and beats the FP16-dequant + cuBLAS path at prefill
+    // sizes. Falls through to the dp4a kernel for other K / architectures or
+    // when explicitly disabled for A/B.
+    if (!std::getenv("FORGE_NO_AMPERE_MMQ") && mmq_q4_0_ampere_supported(K) &&
+        launch_mmq_q4_0_ampere(x, q_weight, out, M, K, N, stream)) {
+        return;
+    }
     // M need not be a multiple of the 16-row MMA tile: smem loads and output
     // stores already guard gm < M / gn < N. K must be a multiple of 32 so every
     // Q4_0 block maps to one m16n8k32 step.

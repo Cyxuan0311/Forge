@@ -38,6 +38,11 @@
 #    include "matmul_dispatch.h"
 
 namespace forge {
+namespace cuda {
+// Defined in cuda_mmq_q4_0_ampere.cu (also declared in forge/cuda_kernels.h).
+bool launch_ffn_up_fused_q4_0_ampere(const float* A, const void* W1, const void* W3, float* out,
+                                     int M, int K, int N, cudaStream_t stream);
+}  // namespace cuda
 namespace ops {
 
 namespace {
@@ -683,12 +688,25 @@ TensorPtr cuda_ffn_up_fused(const TensorPtr& input, const TensorPtr& w1, const T
                 static_cast<const float*>(input->data()), w1->data(), w3->data(),
                 static_cast<float*>(out->data()), K, intermediate_dim, stream);
         } else {
-            // M > 1 (prefill): merge w1+w3 dequant into one FP16 buffer and run
-            // a single wider cuBLAS GEMM + fused SiLU. Only when M >= the Q4_0
-            // TC threshold (kTcMinM = 128): below it the separate path uses
-            // dp4a MMQ, whose numerics differ from FP16 TC, so merging would
-            // change generated text. A/B via FORGE_NO_MERGED_FFN_UP.
-            if (M >= 128 && !std::getenv("FORGE_NO_MERGED_FFN_UP") &&
+            // M > 1 (prefill): on sm80+ the INT8 MMA MMQ kernel keeps weights
+            // in Q4_0 (no FP16 materialization) and wins; use the standard
+            // matmul_transB dispatch for gate/up + silu. Otherwise merge w1+w3
+            // dequant into one FP16 buffer for a single wider cuBLAS GEMM +
+            // fused SiLU (only above the Q4_0 TC threshold; A/B via
+            // FORGE_NO_MERGED_FFN_UP).
+            bool use_mmq = cuda::mmq_q4_0_ampere_supported(K) &&
+                           std::getenv("FORGE_NO_AMPERE_MMQ") == nullptr;
+            if (const char* path = std::getenv("FORGE_MATMUL_PATH");
+                path && std::strcmp(path, "tc") == 0)
+                use_mmq = false;
+            if (const char* ftc = std::getenv("FORGE_FORCE_TC"); ftc && ftc[0] == '1')
+                use_mmq = false;
+            if (use_mmq && cuda::launch_ffn_up_fused_q4_0_ampere(
+                               static_cast<const float*>(input->data()), w1->data(), w3->data(),
+                               static_cast<float*>(out->data()), M, K, intermediate_dim, stream)) {
+                return out;
+            }
+            if (!use_mmq && M >= 128 && !std::getenv("FORGE_NO_MERGED_FFN_UP") &&
                 cuda::launch_ffn_up_merged_q4_0(
                     static_cast<const float*>(input->data()), w1->data(), w3->data(),
                     static_cast<float*>(out->data()), M, K, intermediate_dim, stream)) {
