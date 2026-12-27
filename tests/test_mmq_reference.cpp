@@ -22,6 +22,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <random>
@@ -764,8 +765,18 @@ int main() {
     run_suite("MMQ", kSpecs, sizeof(kSpecs) / sizeof(kSpecs[0]), Golden::kFp32);
     // Strict pass: same kernels, golden fed the CPU-Q8_K-quantized activations.
     // This is the assertion that pins the activation side of the dot (DS4 d/s
-    // pairs, D2S6 partial sums) to the CPU reference semantics.
+    // pairs, D2S6 partial sums) to the CPU reference semantics. launch_mmq_q4_0
+    // now defaults to the sm80+ INT8 MMA kernel on sm80+ (different activation
+    // quantization), so pin this pass to the dp4a kernel it was written for;
+    // the MMQ pass above still covers the default Ampere path.
+    const char* prev_no_ampere = std::getenv("FORGE_NO_AMPERE_MMQ");
+    const std::string saved_no_ampere = prev_no_ampere ? prev_no_ampere : "";
+    setenv("FORGE_NO_AMPERE_MMQ", "1", 1);
     run_suite("Q8K", kSpecs, sizeof(kSpecs) / sizeof(kSpecs[0]), Golden::kQ8K);
+    if (prev_no_ampere)
+        setenv("FORGE_NO_AMPERE_MMQ", saved_no_ampere.c_str(), 1);
+    else
+        unsetenv("FORGE_NO_AMPERE_MMQ");
     run_suite("TC ", kTcSpecs, sizeof(kTcSpecs) / sizeof(kTcSpecs[0]), Golden::kFp32);
 
     std::printf("\n=== mmq/TC ref: %d/%d cases passed ===\n", checks - failures, checks);
