@@ -51,6 +51,7 @@ if(CUDAToolkit_FOUND)
             cuda/cuda_attn_rot.cu
             cuda/cuda_fused_attn_mixed.cu
             cuda/cuda_tiled_prefill.cu
+            cuda/cuda_mmq_q4_0_ampere.cu
             cuda/cuda_paged_kv.cu
             cuda/cuda_logit_softcap.cu
             cuda/cuda_moe.cu

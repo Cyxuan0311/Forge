@@ -145,6 +145,39 @@ __global__ void bench_raw_dot_kernel(const uint8_t* __restrict__ w, float* __res
 }  // namespace
 
 int main() {
+    if (std::getenv("FORGE_BENCH_MMA")) {
+        // Standalone Q4_0 FFN GEMM M=801: MMA(dequant-on-the-fly) vs dequant+cuBLAS.
+        // Run before the main bench's large buffer allocations to avoid VRAM pressure.
+        const int M = 801, N = 18944, K = 3584;
+        float* A = dev_floats((size_t)M * K);
+        float* C = dev_floats((size_t)M * N);
+        uint8_t* W = dev_bytes((size_t)N * K * 18 / 32);
+        void* b = nullptr; cudaMalloc(&b, (size_t)N * K * 2);
+        void* a = nullptr; cudaMalloc(&a, (size_t)M * K * 2);
+        void* c = nullptr; cudaMalloc(&c, (size_t)M * N * 2);
+        double flops = 2.0 * M * N * K;
+        std::printf("\n[Q4_0 FFN GEMM M=%d N=%d K=%d]\n", M, N, K);
+        time_launch("mmq_q4_0 (MMA, FORGE_MMQ_MMA)", 10,
+                    [&] { forge::cuda::launch_mmq_q4_0(A, W, C, M, K, N, 0); }, flops);
+        time_launch("mmq_q4_0_ampere (llama.cpp port)", 10,
+                    [&] { forge::cuda::launch_mmq_q4_0_ampere(A, W, C, M, K, N, 0); }, flops);
+        time_launch("  (breakdown) dequant_q4_0_matrix_fp16 only", 10,
+                    [&] { forge::cuda::launch_dequant_q4_0_matrix_fp16(W, b, N, K, 0); });
+        time_launch("dequant+cuBLAS (COMPUTE_32F)", 10,
+                    [&] { forge::cuda::launch_cublas_gemm_quant_fp16(
+                              forge::DataType::Q4_0, A, W, C, M, K, N, true, 0); }, flops);
+        time_launch("dequant+cuBLAS (COMPUTE_16F)", 10,
+                    [&] {
+                        forge::cuda::launch_dequant_q4_0_matrix_fp16(W, b, N, K, 0);
+                        forge::cuda::launch_quantize_f16_matrix(A, a, M, K, 0);
+                        forge::cuda::launch_cublas_gemm_fp16_acc16(
+                            (const __half*)a, (const __half*)b, (__half*)c, M, K, N, true, 0);
+                    }, flops);
+        cudaFree(A); cudaFree(C); cudaFree(W);
+        cudaFree(a); cudaFree(b); cudaFree(c);
+        std::printf("Done.\n");
+        return 0;
+    }
     constexpr int K = 5120;
     constexpr int N_FFN = 17408;
     constexpr int N_HEAD = 248320;
@@ -631,6 +664,215 @@ int main() {
         }
         cudaFree(Qa);
         cudaFree(Oa);
+    }
+
+    if (std::getenv("FORGE_BENCH_DEQUANT")) {
+        // Qwen2.5-7B FFN weight shapes (Q4_0: 18B/32 elems, Q4_1: 20B/32, Q4_K: 144B/256).
+        std::printf("\n[dequant to FP16, Qwen2.5-7B FFN shapes]\n");
+        const int shapes[][2] = {{18944, 3584}, {3584, 18944}};
+        for (auto& sh : shapes) {
+            const int n = sh[0], k = sh[1];
+            const size_t elems = (size_t)n * k;
+            float* fp16 = nullptr;
+            cudaMalloc(&fp16, elems * sizeof(uint16_t));
+            char nm[96];
+            {
+                size_t qb = elems * 18 / 32;
+                uint8_t* q = dev_bytes(qb);
+                std::snprintf(nm, sizeof(nm), "dequant_q4_0_fp16 N=%d K=%d", n, k);
+                time_launch(nm, 20,
+                            [&] { forge::cuda::launch_dequant_q4_0_matrix_fp16(q, fp16, n, k, 0); },
+                            (double)(qb + elems * 2));
+                cudaFree(q);
+            }
+            {
+                size_t qb = elems * 20 / 32;
+                uint8_t* q = dev_bytes(qb);
+                std::snprintf(nm, sizeof(nm), "dequant_q4_1_fp16 N=%d K=%d", n, k);
+                time_launch(nm, 20,
+                            [&] { forge::cuda::launch_dequant_q4_1_matrix_fp16(q, fp16, n, k, 0); },
+                            (double)(qb + elems * 2));
+                cudaFree(q);
+            }
+            {
+                size_t qb = elems * 144 / 256;
+                uint8_t* q = dev_bytes(qb);
+                std::snprintf(nm, sizeof(nm), "dequant_q4_k_fp16 N=%d K=%d", n, k);
+                time_launch(nm, 20,
+                            [&] { forge::cuda::launch_dequant_q4_k_matrix_fp16(q, fp16, n, k, 0); },
+                            (double)(qb + elems * 2));
+                cudaFree(q);
+            }
+            cudaFree(fp16);
+        }
+        // Split end-to-end quant GEMM (dequant + cuBLAS) into its two halves
+        // for the Q4_0 FFN up shape, M=801 (real prefill M).
+        {
+            const int M = 801, N = 18944, K = 3584;
+            float* A = dev_floats((size_t)M * K);
+            float* C = dev_floats((size_t)M * N);
+            void* B_fp16 = nullptr;
+            cudaMalloc(&B_fp16, (size_t)N * K * sizeof(uint16_t));
+            uint8_t* B_q = dev_bytes((size_t)N * K * 18 / 32);
+            double flops = 2.0 * M * N * K;
+            time_launch("gemm_fp16_fp32 M=801 N=18944 K=3584 (pure cuBLAS)", 20,
+                        [&] { forge::cuda::launch_cublas_gemm_fp16_fp32(A, B_fp16, C, M, K, N, true, 0); },
+                        flops);
+            time_launch("dequant+gemm Q4_0 M=801 N=18944 K=3584 (end-to-end)", 20,
+                        [&] { forge::cuda::launch_cublas_gemm_quant_fp16(
+                                  forge::DataType::Q4_0, A, B_q, C, M, K, N, true, 0); },
+                        flops);
+            cudaFree(A);
+            cudaFree(C);
+            cudaFree(B_fp16);
+            cudaFree(B_q);
+        }
+        // w1/w3 fused: one GEMM with N=2*18944 vs two GEMMs with N=18944.
+        {
+            const int M = 801, N = 18944, K = 3584, N2 = 2 * N;
+            float* A = dev_floats((size_t)M * K);
+            float* C2 = dev_floats((size_t)M * N2);
+            void* B2 = nullptr;
+            cudaMalloc(&B2, (size_t)N2 * K * sizeof(uint16_t));
+            double flops = 2.0 * M * N2 * K;
+            time_launch("gemm_fp16_fp32 N=37888 (merged w1+w3)", 20,
+                        [&] { forge::cuda::launch_cublas_gemm_fp16_fp32(A, B2, C2, M, K, N2, true, 0); },
+                        flops);
+            double flops2 = 2.0 * M * N * K * 2;
+            time_launch("2x gemm_fp16_fp32 N=18944 (separate)", 20,
+                        [&] {
+                            forge::cuda::launch_cublas_gemm_fp16_fp32(A, B2, C2, M, K, N, true, 0);
+                            forge::cuda::launch_cublas_gemm_fp16_fp32(
+                                A, (const uint8_t*)B2 + (size_t)N * K * 2, C2 + (size_t)M * N,
+                                M, K, N, true, 0);
+                        },
+                        flops2);
+            cudaFree(A);
+            cudaFree(C2);
+            cudaFree(B2);
+        }
+        // Numeric parity: merged Q4_0 FFN up vs two separate quant GEMMs + silu.
+        for (int M : {8, 801}) {
+            const int N = 18944, K = 3584;
+            float* A = dev_floats((size_t)M * K);
+            float* o_merged = dev_floats((size_t)M * N);
+            float* o_gate = dev_floats((size_t)M * N);
+            float* o_up = dev_floats((size_t)M * N);
+            float* o_sep = dev_floats((size_t)M * N);
+            // Benign Q4_0: scale = 0.05 (fp16 0x2E66), random nibbles.
+            auto make_q4_0 = [](size_t blocks) {
+                std::vector<uint8_t> h(blocks * 18);
+                uint32_t s = 0x13579bdfu;
+                for (size_t b = 0; b < blocks; ++b) {
+                    h[b * 18 + 0] = 0x66;
+                    h[b * 18 + 1] = 0x2E;
+                    for (int j = 2; j < 18; ++j) {
+                        s ^= s << 13; s ^= s >> 17; s ^= s << 5;
+                        h[b * 18 + j] = static_cast<uint8_t>(s >> 24);
+                    }
+                }
+                uint8_t* p = nullptr;
+                cudaMalloc(&p, h.size());
+                cudaMemcpy(p, h.data(), h.size(), cudaMemcpyHostToDevice);
+                return p;
+            };
+            uint8_t* w1 = make_q4_0((size_t)N * K / 32);
+            uint8_t* w3 = make_q4_0((size_t)N * K / 32);
+            forge::cuda::launch_ffn_up_merged_q4_0(A, w1, w3, o_merged, M, K, N, 0);
+            forge::cuda::launch_cublas_gemm_quant_fp16(forge::DataType::Q4_0, A, w1, o_gate, M, K,
+                                                       N, true, 0);
+            forge::cuda::launch_cublas_gemm_quant_fp16(forge::DataType::Q4_0, A, w3, o_up, M, K, N,
+                                                       true, 0);
+            forge::cuda::launch_silu_multiply(o_gate, o_up, o_sep, M * N, 0);
+            std::vector<float> hm((size_t)M * N), hs((size_t)M * N);
+            cudaMemcpy(hm.data(), o_merged, hm.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            cudaMemcpy(hs.data(), o_sep, hs.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            float maxabs = 0, maxref = 0;
+            for (size_t i = 0; i < hm.size(); ++i) {
+                maxabs = std::max(maxabs, std::fabs(hm[i] - hs[i]));
+                maxref = std::max(maxref, std::fabs(hs[i]));
+            }
+            std::printf("  merged vs separate M=%d: max|diff|=%.3e max|ref|=%.3e rel=%.3e\n", M,
+                        maxabs, maxref, maxref > 0 ? maxabs / maxref : 0.0f);
+            cudaFree(A);
+            cudaFree(o_merged);
+            cudaFree(o_gate);
+            cudaFree(o_up);
+            cudaFree(o_sep);
+            cudaFree(w1);
+            cudaFree(w3);
+        }
+    }
+
+    if (std::getenv("FORGE_BENCH_FA2")) {
+        const int QL = 801, KVL = 801, H = 28, KVH = 4, HD = 128;
+        const size_t qn = (size_t)QL * H * HD;
+        const size_t kvn = (size_t)KVL * KVH * HD;
+        float* Qf = dev_floats(qn);
+        float* Of = dev_floats(qn);
+        std::vector<uint16_t> hk(kvn), hv(kvn);
+        uint32_t rs = 0x51a7c3e9u;
+        for (auto& v : hk) {
+            rs ^= rs << 13; rs ^= rs >> 17; rs ^= rs << 5;
+            v = 0x3000u | (uint16_t)((rs >> 16) & 0x0FFFu);  // fp16 ~[0.5, 1.5]
+        }
+        for (auto& v : hv) {
+            rs ^= rs << 13; rs ^= rs >> 17; rs ^= rs << 5;
+            v = 0x3000u | (uint16_t)((rs >> 16) & 0x0FFFu);
+        }
+        uint16_t* Kh = nullptr;
+        uint16_t* Vh = nullptr;
+        cudaMalloc(&Kh, kvn * sizeof(uint16_t));
+        cudaMalloc(&Vh, kvn * sizeof(uint16_t));
+        cudaMemcpy(Kh, hk.data(), kvn * sizeof(uint16_t), cudaMemcpyHostToDevice);
+        cudaMemcpy(Vh, hv.data(), kvn * sizeof(uint16_t), cudaMemcpyHostToDevice);
+        double flops = 2.0 * 2.0 * QL * QL * 0.5 * H * HD;  // causal ~half
+        std::printf("\n[FA-2 prefill attention q=kv=%d h=%d kvh=%d hd=%d]\n", QL, H, KVH, HD);
+        time_launch("fa2_prefill_f32q_f16kv", 30,
+                    [&] {
+                        forge::cuda::launch_fa2_prefill_f32q_f16kv(
+                            Qf, reinterpret_cast<const __half*>(Kh),
+                            reinterpret_cast<const __half*>(Vh), Of, QL, KVL, H, KVH, HD, 0);
+                    },
+                    flops);
+        time_launch("scalar_qtiled_prefill_f16 (baseline)", 30,
+                    [&] {
+                        forge::cuda::launch_fused_flash_attention_gqa_prefill_f16(
+                            Qf, Kh, Vh, Of, QL, KVL, H, KVH, HD,
+                            (size_t)KVH * HD * sizeof(uint16_t), nullptr, true, nullptr, nullptr, 0);
+                    },
+                    flops);
+        if (std::getenv("FORGE_FA2_CHECK")) {
+            float* Ofa2 = dev_floats(qn);
+            float* Oref = dev_floats(qn);
+            forge::cuda::launch_fa2_prefill_f32q_f16kv(
+                Qf, reinterpret_cast<const __half*>(Kh), reinterpret_cast<const __half*>(Vh),
+                Ofa2, QL, KVL, H, KVH, HD, 0);
+            forge::cuda::launch_fused_flash_attention_gqa_prefill_f16(
+                Qf, Kh, Vh, Oref, QL, KVL, H, KVH, HD,
+                (size_t)KVH * HD * sizeof(uint16_t), nullptr, true, nullptr, nullptr, 0);
+            std::vector<float> ha(qn), hr(qn);
+            cudaMemcpy(ha.data(), Ofa2, qn * sizeof(float), cudaMemcpyDeviceToHost);
+            cudaMemcpy(hr.data(), Oref, qn * sizeof(float), cudaMemcpyDeviceToHost);
+            double sum_abs = 0, max_abs = 0, max_ref = 0, sum_sq = 0, sum_ref_sq = 0;
+            for (size_t i = 0; i < qn; ++i) {
+                double d = std::fabs(ha[i] - hr[i]);
+                sum_abs += d;
+                max_abs = std::max(max_abs, d);
+                max_ref = std::max(max_ref, std::fabs((double)hr[i]));
+                sum_sq += d * d;
+                sum_ref_sq += (double)hr[i] * hr[i];
+            }
+            std::printf("  fa2 vs scalar: max|diff|=%.3e rms=%.3e rms_rel=%.3e max|ref|=%.3e\n",
+                        max_abs, std::sqrt(sum_sq / qn),
+                        std::sqrt(sum_sq / (sum_ref_sq + 1e-30)), max_ref);
+            cudaFree(Ofa2);
+            cudaFree(Oref);
+        }
+        cudaFree(Qf);
+        cudaFree(Of);
+        cudaFree(Kh);
+        cudaFree(Vh);
     }
 
     std::printf("\n[sampler]\n");
