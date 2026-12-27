@@ -445,7 +445,7 @@ __global__ void fused_attn_qtiled_v2_kernel(
     float* __restrict__ O, int q_len, int kv_len, int num_heads, int num_kv_heads, size_t row_bytes,
     const float* __restrict__ mask, bool causal, void* const* k_pages, void* const* v_pages,
     const int32_t* page_ids, int page_size, const float* k_scales, const float* v_scales,
-    size_t v_row_bytes = 0, int ring_pages = 0) {
+    size_t v_row_bytes, int ring_pages, bool trim_causal) {
     const int h = blockIdx.y;
     if (h >= num_heads)
         return;
@@ -517,7 +517,19 @@ __global__ void fused_attn_qtiled_v2_kernel(
         k_scales,
         v_scales};
 
-    for (int t0 = 0; t0 < kv_len; t0 += BLOCK_N) {
+    // Causal + no explicit mask: every KV position beyond the last query in
+    // this block is fully masked for all warps. Skip those tiles entirely rather
+    // than staging K/V and running the softmax/PV loop over all-masked rows.
+    // The bound depends only on blockIdx.x, so it is uniform across the block
+    // and safe with __syncthreads. Prefix-cache offset (kv_len - q_len) is kept.
+    int kv_limit = kv_len;
+    if (causal && !mask && trim_causal) {
+        const int last_qi = (m0 + BLOCK_M - 1 < q_len) ? (m0 + BLOCK_M - 1) : (q_len - 1);
+        const int last_pos = kv_len - q_len + last_qi;
+        kv_limit = (last_pos + 1 < kv_len) ? (last_pos + 1) : kv_len;
+    }
+
+    for (int t0 = 0; t0 < kv_limit; t0 += BLOCK_N) {
         const int tile_end = (t0 + BLOCK_N <= kv_len) ? BLOCK_N : (kv_len - t0);
 
         // Stage K/V tile into shared memory (dequant -> half) once for the block.
@@ -616,9 +628,12 @@ static inline void qtiled_v2_case(const float* Q, const uint8_t* K, const uint8_
                                   const int32_t* page_ids, int page_size, const float* k_scales,
                                   const float* v_scales, dim3 grid, dim3 block, cudaStream_t stream,
                                   size_t v_row_bytes = 0, int ring_pages = 0) {
+    static const char* trim_env = getenv("FORGE_ATTN_NO_CAUSAL_TRIM");
+    static const bool trim_enabled = !(trim_env && trim_env[0] && trim_env[0] != '0');
+    const bool trim_causal = causal && !mask && trim_enabled;
     fused_attn_qtiled_v2_kernel<DEQ, PAGED, HD, BM, BN, DEQV><<<grid, block, 0, stream>>>(
         Q, K, V, O, q_len, kv_len, num_heads, num_kv_heads, row_bytes, mask, causal, k_pages,
-        v_pages, page_ids, page_size, k_scales, v_scales, v_row_bytes, ring_pages);
+        v_pages, page_ids, page_size, k_scales, v_scales, v_row_bytes, ring_pages, trim_causal);
 }
 
 template <typename DEQ, bool PAGED, int HD, int BM, int BN,

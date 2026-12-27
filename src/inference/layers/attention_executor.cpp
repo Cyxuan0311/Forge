@@ -495,6 +495,7 @@ AttentionExecutor::QKVResult AttentionExecutor::project_qkv(const TensorPtr& x,
 // The eight prefill cases below differ only in the KV dtype, the launch entry
 // point and whether FP8 row scales are used, so they are generated from a macro.
 // Non-CUDA builds fall back to materializing K/V and running the FP32 GQA SDPA.
+// FORGE_ATTN_FA2 opts contiguous F16 KV causal prefill into the FA-2 TensorCore kernel.
 #ifdef USE_CUDA
 #    define FORGE_QUANT_PREFILL_CASE(ENUM_PATH, DTYPE, LAUNCH_FN, SCALED)                          \
     case ENUM_PATH: {                                                                              \
@@ -511,6 +512,15 @@ AttentionExecutor::QKVResult AttentionExecutor::project_qkv(const TensorPtr& x,
             const float* v_sc =                                                                    \
                 (SCALED) ? static_cast<const float*>(kv_cache_.d_q_value_scale(layer_idx))         \
                          : nullptr;                                                                \
+            if ((DTYPE) == KVCacheDType::F16 && causal && mask_data == nullptr &&                 \
+                q_row_size == (size_t)num_kv_heads * head_dim * sizeof(__half) &&                 \
+                std::getenv("FORGE_ATTN_FA2") &&                                                  \
+                cuda::launch_fa2_prefill_f32q_f16kv(                                              \
+                    static_cast<const float*>(q->data()), static_cast<const __half*>(d_q_K),       \
+                    static_cast<const __half*>(d_q_V), static_cast<float*>(attn_out->data()),      \
+                    seq_len, total_len, num_heads, num_kv_heads, head_dim, 0)) {                   \
+                break;                                                                             \
+            }                                                                                      \
             cuda::LAUNCH_FN(static_cast<const float*>(q->data()), d_q_K, d_q_V,                    \
                             static_cast<float*>(attn_out->data()), seq_len, total_len, num_heads,  \
                             num_kv_heads, head_dim, q_row_size, mask_data, causal, k_sc, v_sc, 0); \

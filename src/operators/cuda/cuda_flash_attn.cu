@@ -2384,5 +2384,294 @@ void launch_flash_attention_gqa_decode_fp16_h2(const __half* Q, const __half* K,
 #undef LAUNCH_FP16_H2
 }
 
+// =========================================================================
+// FA-2 style causal prefill: FP32 Q, contiguous F16 K/V cache, FP32 O.
+//
+// Differences from mma_prefill_body (the older WMMA kernel):
+//   * O accumulator lives in WMMA registers across the whole KV loop, instead
+//     of a shared-memory s_o with a full read-modify-write + osc add per tile.
+//     Online-softmax rescaling multiplies o_frag.x[] by the per-row correction
+//     directly in registers.
+//   * s_q is reused as the score tile s_s once q_frag is loaded (a __syncthreads
+//     separates them), cutting static smem to ~40.75KB (2 blocks/SM on Ada).
+//   * Causal KV tile upper bound is trimmed per block (~half the tiles skipped).
+//   * Q is staged FP32->F16 inline and O is written FP32 directly, so no
+//     separate cast kernels/scratch are needed.
+// Score/softmax lane-pair layout mirrors mma_prefill_body exactly.
+// =========================================================================
+template <int HEAD_DIM, int BR, int BC, int NUM_WARPS>
+__global__ void fa2_prefill_f32q_f16kv_kernel(
+    const float* __restrict__ Q, const __half* __restrict__ K, const __half* __restrict__ V,
+    float* __restrict__ O, int q_len, int kv_len, int num_heads, int num_kv_heads) {
+    using namespace nvcuda;
+    constexpr int M_FRAGS = BR / (NUM_WARPS * 16);
+    constexpr int TPR_Q = NUM_WARPS * 32 / BR;
+    constexpr int TPR_K = NUM_WARPS * 32 / BC;
+    constexpr int HD_CHUNKS = HEAD_DIM / 16;
+    constexpr int SOFT_I = BC / 2;
+    static_assert(HEAD_DIM % 16 == 0 && M_FRAGS >= 1, "fa2: bad config");
+    static_assert(BC % 16 == 0 && BC <= NUM_WARPS * 32, "fa2: bad BC");
+
+    const int h = blockIdx.y;
+    if (h >= num_heads)
+        return;
+    const int q0 = blockIdx.x * BR;
+    const int kv_groups = num_heads / num_kv_heads;
+    const int kv_h = h / kv_groups;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const float scale = 1.0f / sqrtf(static_cast<float>(HEAD_DIM));
+    const int kv_dim = num_kv_heads * HEAD_DIM;
+
+    constexpr size_t SZ_QS = (BR * HEAD_DIM * sizeof(__half) > BR * BC * sizeof(float))
+                                 ? (BR * HEAD_DIM * sizeof(__half))
+                                 : (BR * BC * sizeof(float));
+    constexpr size_t SZ_KV = BC * HEAD_DIM * sizeof(__half);
+    constexpr size_t SZ_P = BR * BC * sizeof(__half);
+    constexpr size_t SZ_OSC = NUM_WARPS * 256 * sizeof(float);
+    constexpr size_t OFF_K = SZ_QS;
+    constexpr size_t OFF_V = OFF_K + SZ_KV;
+    constexpr size_t OFF_P = OFF_V + SZ_KV;
+    constexpr size_t OFF_OSC = OFF_P + SZ_P;
+    constexpr size_t OFF_RMAX = OFF_OSC + SZ_OSC;
+    constexpr size_t SMEM_BYTES = OFF_RMAX + 3 * BR * sizeof(float);
+
+    __shared__ __align__(16) unsigned char smem[SMEM_BYTES];
+    unsigned char* base = smem;
+    __half* s_q = reinterpret_cast<__half*>(base);                     // BR*HEAD_DIM half
+    float* s_s = reinterpret_cast<float*>(base);                       // BR*BC float (reuses s_q)
+    __half* s_k = reinterpret_cast<__half*>(base + OFF_K);             // BC*HEAD_DIM half
+    __half* s_v = reinterpret_cast<__half*>(base + OFF_V);             // BC*HEAD_DIM half
+    __half* s_p = reinterpret_cast<__half*>(base + OFF_P);             // BR*BC half
+    float* s_osc = reinterpret_cast<float*>(base + OFF_OSC);           // NUM_WARPS*256 float
+    float* s_rmax = reinterpret_cast<float*>(base + OFF_RMAX);         // BR
+    float* s_rsum = s_rmax + BR;                                       // BR
+    float* s_rcorr = s_rsum + BR;                                      // BR
+
+    // Stage Q tile (FP32 -> F16), rows >= q_len zero-filled.
+    {
+        const int r = tid / TPR_Q;
+        const int dc = (tid % TPR_Q) * (HEAD_DIM / TPR_Q);
+        const float* src = nullptr;
+        if (q0 + r < q_len)
+            src = Q + (size_t)(q0 + r) * num_heads * HEAD_DIM + h * HEAD_DIM;
+        for (int i = 0; i < HEAD_DIM / TPR_Q; ++i)
+            s_q[r * HEAD_DIM + dc + i] = src ? __float2half(src[dc + i]) : __float2half(0.0f);
+    }
+    if (tid < BR) {
+        s_rmax[tid] = -1e30f;
+        s_rsum[tid] = 0.0f;
+        s_rcorr[tid] = 1.0f;
+    }
+    __syncthreads();
+
+    // Q fragments stay in registers for the whole loop.
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> q_frag[M_FRAGS][HD_CHUNKS];
+#pragma unroll
+    for (int m = 0; m < M_FRAGS; ++m)
+#pragma unroll
+        for (int c = 0; c < HD_CHUNKS; ++c)
+            wmma::load_matrix_sync(q_frag[m][c],
+                                   s_q + (warp * M_FRAGS * 16 + m * 16) * HEAD_DIM + c * 16,
+                                   HEAD_DIM);
+
+    // O accumulator in registers across the whole KV loop.
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> o_frag[M_FRAGS][HD_CHUNKS];
+#pragma unroll
+    for (int m = 0; m < M_FRAGS; ++m)
+#pragma unroll
+        for (int c = 0; c < HD_CHUNKS; ++c)
+            wmma::fill_fragment(o_frag[m][c], 0.0f);
+
+    // Causal trim: skip KV tiles beyond the last query in this block.
+    const int last_qi = (q0 + BR - 1 < q_len) ? (q0 + BR - 1) : (q_len - 1);
+    const int last_pos = kv_len - q_len + last_qi;
+    const int kv_limit = (last_pos + 1 < kv_len) ? (last_pos + 1) : kv_len;
+    const int num_tiles = (kv_limit + BC - 1) / BC;
+
+    // The __syncthreads below (after staging K/V) ensures all warps have read
+    // s_q before s_s overwrites it.
+    for (int t = 0; t < num_tiles; ++t) {
+        const int j0 = t * BC;
+        {
+            const int r = tid / TPR_K;
+            const int dc = (tid % TPR_K) * (HEAD_DIM / TPR_K);
+            const int j = j0 + r;
+            const __half* ks = nullptr;
+            const __half* vs = nullptr;
+            if (j < kv_len) {
+                ks = K + (size_t)j * kv_dim + kv_h * HEAD_DIM;
+                vs = V + (size_t)j * kv_dim + kv_h * HEAD_DIM;
+            }
+            for (int i = 0; i < HEAD_DIM / TPR_K; ++i) {
+                s_k[r * HEAD_DIM + dc + i] = ks ? ks[dc + i] : __float2half(0.0f);
+                s_v[r * HEAD_DIM + dc + i] = vs ? vs[dc + i] : __float2half(0.0f);
+            }
+        }
+        __syncthreads();
+
+        // ---- S = Q x K^T (TensorCore, f32) -> score tile ----
+        float* s_warp = s_s + warp * (M_FRAGS * 16 * BC);
+#pragma unroll
+        for (int m = 0; m < M_FRAGS; ++m) {
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> s_frag[BC / 16];
+#pragma unroll
+            for (int t2 = 0; t2 < BC / 16; ++t2)
+                wmma::fill_fragment(s_frag[t2], 0.0f);
+#pragma unroll
+            for (int t2 = 0; t2 < BC / 16; ++t2)
+#pragma unroll
+                for (int c = 0; c < HD_CHUNKS; ++c) {
+                    wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> k_frag;
+                    wmma::load_matrix_sync(k_frag, s_k + t2 * 16 * HEAD_DIM + c * 16, HEAD_DIM);
+                    wmma::mma_sync(s_frag[t2], q_frag[m][c], k_frag, s_frag[t2]);
+                }
+#pragma unroll
+            for (int t2 = 0; t2 < BC / 16; ++t2)
+                wmma::store_matrix_sync(s_warp + m * 16 * BC + t2 * 16, s_frag[t2], BC,
+                                        wmma::mem_row_major);
+        }
+        __syncwarp();
+
+        // ---- online softmax (explicit FP32) + P store (f16) + row correction ----
+        {
+            const int r_local = lane >> 1;
+            const int half = lane & 1;
+#pragma unroll
+            for (int m = 0; m < M_FRAGS; ++m) {
+                const int r = warp * M_FRAGS * 16 + m * 16 + r_local;
+                const int qi = q0 + r;
+                const int q_pos = kv_len - q_len + qi;
+                const float* s_row = s_warp + m * 16 * BC + r_local * BC;
+
+                float part_max = -INFINITY;
+#pragma unroll
+                for (int i = 0; i < SOFT_I; ++i) {
+                    const int col = half * SOFT_I + i;
+                    const int j = j0 + col;
+                    if (j < kv_len && !(j > q_pos))
+                        part_max = fmaxf(part_max, s_row[col] * scale);
+                }
+                const float tile_max_pair =
+                    fmaxf(part_max, __shfl_xor_sync(0xFFFFFFFF, part_max, 1));
+                const float prev_max = s_rmax[r];
+                const float new_max = fmaxf(prev_max, tile_max_pair);
+                const float correction = expf(prev_max - new_max);
+
+                float part_sum = 0.0f;
+#pragma unroll
+                for (int i = 0; i < SOFT_I; ++i) {
+                    const int col = half * SOFT_I + i;
+                    const int j = j0 + col;
+                    float p = 0.0f;
+                    if (j < kv_len && !(j > q_pos))
+                        p = expf(s_row[col] * scale - new_max);
+                    s_p[r * BC + col] = __float2half(p);
+                    part_sum += p;
+                }
+                const float tile_sum = part_sum + __shfl_xor_sync(0xFFFFFFFF, part_sum, 1);
+                if (half == 0) {
+                    s_rmax[r] = new_max;
+                    s_rsum[r] = s_rsum[r] * correction + tile_sum;
+                    s_rcorr[r] = correction;
+                }
+            }
+        }
+        __syncwarp();
+
+        // ---- rescale O accumulator in registers (per row) ----
+        // wmma 16x16 accumulator layout (verified on sm_89):
+        //   lane g = lane>>2; x[0,1,4,5] belong to row g, x[2,3,6,7] to row g+8.
+        {
+            const int g = lane >> 2;
+#pragma unroll
+            for (int m = 0; m < M_FRAGS; ++m) {
+                const int r0 = warp * M_FRAGS * 16 + m * 16;
+                const float corr_lo = s_rcorr[r0 + g];
+                const float corr_hi = s_rcorr[r0 + g + 8];
+#pragma unroll
+                for (int c = 0; c < HD_CHUNKS; ++c) {
+                    float* x = o_frag[m][c].x;
+                    x[0] *= corr_lo; x[1] *= corr_lo;
+                    x[2] *= corr_hi; x[3] *= corr_hi;
+                    x[4] *= corr_lo; x[5] *= corr_lo;
+                    x[6] *= corr_hi; x[7] *= corr_hi;
+                }
+            }
+        }
+
+        // ---- O += P x V (TensorCore, accumulate in registers) ----
+#pragma unroll
+        for (int m = 0; m < M_FRAGS; ++m) {
+            const int r0 = warp * M_FRAGS * 16 + m * 16;
+#pragma unroll
+            for (int c = 0; c < HD_CHUNKS; ++c) {
+#pragma unroll
+                for (int p2 = 0; p2 < BC / 16; ++p2) {
+                    wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> p_frag;
+                    wmma::load_matrix_sync(p_frag, s_p + r0 * BC + p2 * 16, BC);
+                    wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> v_frag;
+                    wmma::load_matrix_sync(v_frag, s_v + p2 * 16 * HEAD_DIM + c * 16, HEAD_DIM);
+                    wmma::mma_sync(o_frag[m][c], p_frag, v_frag, o_frag[m][c]);
+                }
+            }
+        }
+        __syncthreads();  // K/V/P/s reused next tile
+    }
+
+    // ---- normalize + store FP32 O ----
+#pragma unroll
+    for (int m = 0; m < M_FRAGS; ++m) {
+        const int r0 = warp * M_FRAGS * 16 + m * 16;
+#pragma unroll
+        for (int c = 0; c < HD_CHUNKS; ++c) {
+            wmma::store_matrix_sync(s_osc + warp * 256, o_frag[m][c], 16, wmma::mem_row_major);
+            __syncwarp();
+            const int r = lane >> 1;
+            const int col0 = (lane & 1) * 8;
+            const int qi = q0 + r0 + r;
+            if (qi < q_len) {
+                const float inv = 1.0f / (s_rsum[r0 + r] + 1e-30f);
+                float* dst = O + (size_t)qi * num_heads * HEAD_DIM + h * HEAD_DIM;
+#pragma unroll
+                for (int i = 0; i < 8; ++i)
+                    dst[c * 16 + col0 + i] =
+                        (s_osc[warp * 256 + r * 16 + col0 + i]) * inv;
+            }
+            __syncwarp();
+        }
+    }
+}
+
+bool launch_fa2_prefill_f32q_f16kv(const float* Q, const __half* K, const __half* V, float* O,
+                                   int q_len, int kv_len, int num_heads, int num_kv_heads,
+                                   int head_dim, cudaStream_t stream) {
+    if (head_dim != 128)
+        return false;
+    constexpr int HD = 128;
+    const char* cfg = getenv("FORGE_FA2_CFG");
+    int br = 64, bc = 32, nw = 4;
+    if (cfg) {
+        if (sscanf(cfg, "%d,%d,%d", &br, &bc, &nw) != 3)
+            return false;
+    }
+    dim3 grid((q_len + br - 1) / br, num_heads);
+#define LAUNCH_FA2(BR, BC, NW)                                                    \
+    fa2_prefill_f32q_f16kv_kernel<HD, BR, BC, NW><<<grid, NW * 32, 0, stream>>>( \
+        Q, K, V, O, q_len, kv_len, num_heads, num_kv_heads)
+    if (br == 64 && bc == 32 && nw == 4) {
+        LAUNCH_FA2(64, 32, 4);
+    } else if (br == 32 && bc == 32 && nw == 2) {
+        LAUNCH_FA2(32, 32, 2);
+    } else if (br == 32 && bc == 64 && nw == 2) {
+        LAUNCH_FA2(32, 64, 2);
+    } else {
+        return false;
+    }
+#undef LAUNCH_FA2
+    return true;
+}
+
 }  // namespace cuda
 }  // namespace forge
