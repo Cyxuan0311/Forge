@@ -68,7 +68,8 @@ void launch_output_proj_q4_0(const float* x, const void* q_weight, float* out, i
 
 void launch_qkv_fused_q4_0(const float* x, const void* q_wq, int N_q, const void* q_wk, int N_k,
                            const void* q_wv, int N_v, float* out_q, float* out_k, float* out_v,
-                           int K, cudaStream_t stream = 0);
+                           int K, const float* bq, const float* bk, const float* bv,
+                           cudaStream_t stream);
 
 void launch_qkv_fused_q4_k(const float* x, const void* q_wq, int N_q, const void* q_wk, int N_k,
                            const void* q_wv, int N_v, float* out_q, float* out_k, float* out_v,

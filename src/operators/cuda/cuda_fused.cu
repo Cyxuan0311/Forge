@@ -3011,41 +3011,21 @@ void launch_output_proj_q4_k_cooperative_softcap(const float* x, const void* q_w
         suppress_tokens, num_suppress);
 }
 
-// ---- QKV Fused Q4_0 (M=1, decode) ----
+// ---- QKV Fused Q4_0 (Q8_1 pre-quantization + dp4a, M=1, decode) ----
 // Fuses Q, K, V projections into a single kernel:
-// - Input x is loaded once into shared memory and reused by all warps
+// - Input x is quantized once to Q8_1 and reused by all warps
 // - Each warp computes one output row of Q, K, or V
-// - Eliminates 2 extra kernel launches and 2 extra x reads from global memory
+// - Same per-row dot/reduction order as gemv_q4_0_q8_1 so the fused path is
+//   bit-identical to the separate Q/K/V GEMVs used by the decode graph.
 
-__global__ void qkv_fused_q4_0_kernel(const float* __restrict__ x, const uint8_t* __restrict__ q_wq,
-                                      int N_q, const uint8_t* __restrict__ q_wk, int N_k,
-                                      const uint8_t* __restrict__ q_wv, int N_v,
-                                      float* __restrict__ out_q, float* __restrict__ out_k,
-                                      float* __restrict__ out_v, int K) {
+__global__ void qkv_fused_q4_0_kernel(
+    const block_q8_1_gemv* __restrict__ x_q8, const uint8_t* __restrict__ q_wq, int N_q,
+    const uint8_t* __restrict__ q_wk, int N_k, const uint8_t* __restrict__ q_wv, int N_v,
+    const float* __restrict__ bq, const float* __restrict__ bk, const float* __restrict__ bv,
+    float* __restrict__ out_q, float* __restrict__ out_k, float* __restrict__ out_v, int K) {
     const int Q4_0_BLOCK_SIZE = 18;
     const int BLOCK_ELEMS = 32;
     int num_blocks_row = (K + BLOCK_ELEMS - 1) / BLOCK_ELEMS;
-
-    // Shared memory for x vector
-    extern __shared__ float smem_x[];
-
-    int tid = threadIdx.x;
-    int block_size = blockDim.x;
-
-    // Cooperative loading of x into shared memory using float4
-    const float4* x_vec = reinterpret_cast<const float4*>(x);
-    int num_float4 = K / 4;
-    for (int i = tid; i < num_float4; i += block_size) {
-        float4 val = x_vec[i];
-        smem_x[i * 4 + 0] = val.x;
-        smem_x[i * 4 + 1] = val.y;
-        smem_x[i * 4 + 2] = val.z;
-        smem_x[i * 4 + 3] = val.w;
-    }
-    for (int i = num_float4 * 4 + tid; i < K; i += block_size) {
-        smem_x[i] = x[i];
-    }
-    __syncthreads();
 
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     int lane = (blockIdx.x * blockDim.x + threadIdx.x) % 32;
@@ -3057,42 +3037,38 @@ __global__ void qkv_fused_q4_0_kernel(const float* __restrict__ x, const uint8_t
     // Determine which weight matrix and output this warp handles
     const uint8_t* row_ptr;
     float* out_ptr;
+    int row;
+    const float* bias_ptr;
 
     if (warp_id < N_q) {
         // Q projection
-        row_ptr = q_wq + (size_t)warp_id * num_blocks_row * Q4_0_BLOCK_SIZE;
-        out_ptr = out_q + warp_id;
+        row = warp_id;
+        row_ptr = q_wq + (size_t)row * num_blocks_row * Q4_0_BLOCK_SIZE;
+        out_ptr = out_q + row;
+        bias_ptr = bq;
     } else if (warp_id < N_q + N_k) {
         // K projection
-        int row = warp_id - N_q;
+        row = warp_id - N_q;
         row_ptr = q_wk + (size_t)row * num_blocks_row * Q4_0_BLOCK_SIZE;
         out_ptr = out_k + row;
+        bias_ptr = bk;
     } else {
         // V projection
-        int row = warp_id - N_q - N_k;
+        row = warp_id - N_q - N_k;
         row_ptr = q_wv + (size_t)row * num_blocks_row * Q4_0_BLOCK_SIZE;
         out_ptr = out_v + row;
+        bias_ptr = bv;
     }
 
     float sum = 0.0f;
-
-    for (int bi = lane; bi < num_blocks_row; bi += 32) {
-        const uint8_t* block_ptr = row_ptr + bi * Q4_0_BLOCK_SIZE;
-
-        uint16_t scale_bits;
-        memcpy(&scale_bits, block_ptr, sizeof(uint16_t));
-        float scale = __half2float(reinterpret_cast<const __half&>(scale_bits));
-
-        const uint8_t* qs = block_ptr + sizeof(uint16_t);
-
-        int base = bi * BLOCK_ELEMS;
-#pragma unroll
-        for (int j = 0; j < BLOCK_ELEMS; ++j) {
-            if (base + j >= K)
-                break;
-            int val = q4_unpack(qs, j);
-            sum += smem_x[base + j] * (static_cast<float>(val) * scale);
-        }
+    int blocks_per_thread = (num_blocks_row + 31) / 32;
+    for (int b = 0; b < blocks_per_thread; ++b) {
+        int bi = b * 32 + lane;
+        if (bi >= num_blocks_row)
+            break;
+        q8_1_preloaded q8;
+        load_q8_1_block(x_q8 + bi, q8);
+        sum += vec_dot_q4_0_q8_1_preloaded(row_ptr + (size_t)bi * Q4_0_BLOCK_SIZE, q8);
     }
 
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 16);
@@ -3102,21 +3078,23 @@ __global__ void qkv_fused_q4_0_kernel(const float* __restrict__ x, const uint8_t
     sum += __shfl_down_sync(0xFFFFFFFF, sum, 1);
 
     if (lane == 0) {
-        *out_ptr = sum;
+        // Fuse the bias add (previously 3 extra launches per layer).
+        *out_ptr = bias_ptr ? sum + bias_ptr[row] : sum;
     }
 }
 
 void launch_qkv_fused_q4_0(const float* x, const void* q_wq, int N_q, const void* q_wk, int N_k,
                            const void* q_wv, int N_v, float* out_q, float* out_k, float* out_v,
-                           int K, cudaStream_t stream) {
+                           int K, const float* bq, const float* bk, const float* bv,
+                           cudaStream_t stream) {
+    const block_q8_1_gemv* x_q8 = gemv_take_x_q8(x, K, 1, stream);
     int total_N = N_q + N_k + N_v;
     int warps_per_block = 8;
     int threads = warps_per_block * 32;
     int blocks = (total_N + warps_per_block - 1) / warps_per_block;
-    size_t smem_bytes = K * sizeof(float);
-    qkv_fused_q4_0_kernel<<<blocks, threads, smem_bytes, stream>>>(
-        x, static_cast<const uint8_t*>(q_wq), N_q, static_cast<const uint8_t*>(q_wk), N_k,
-        static_cast<const uint8_t*>(q_wv), N_v, out_q, out_k, out_v, K);
+    qkv_fused_q4_0_kernel<<<blocks, threads, 0, stream>>>(
+        x_q8, static_cast<const uint8_t*>(q_wq), N_q, static_cast<const uint8_t*>(q_wk), N_k,
+        static_cast<const uint8_t*>(q_wv), N_v, bq, bk, bv, out_q, out_k, out_v, K);
 }
 
 // ============================================================================

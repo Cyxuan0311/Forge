@@ -336,6 +336,10 @@ void launch_gemv_transB(const float* x, const float* W, float* out, int K, int N
 void launch_gemv(const float* x, const float* W, float* out, int K, int N, cudaStream_t stream = 0);
 
 // PTQ1_0 ternary GEMV/MMQ (shared activation WHT + Q8_1 quantization).
+// Fused Q4_0 GEMV + residual add: out = W·x + residual (M=1 decode attn_proj).
+void launch_gemv_q4_0_q8_1_residual(const float* x, const void* q_weight, const float* residual,
+                                    float* out, int K, int N, cudaStream_t stream = 0);
+
 void launch_gemv_ptq1_0(const float* x, const void* q_weight, float* out, int K, int N,
                         cudaStream_t stream);
 void launch_gemv_ptq1_0_batch(const float* x, const void* q_weight, float* out, int M, int K, int N,
@@ -373,6 +377,14 @@ void launch_mmq_q4_0(const float* x, const void* q_weight, float* out, int M, in
 // Ampere/Ada Q4_0 INT8 MMA GEMM (dequant-on-the-fly, llama.cpp MMQ port).
 bool launch_mmq_q4_0_ampere(const float* A, const void* W, float* C, int M, int K, int N,
                             cudaStream_t stream = 0);
+
+// Runtime check for the sm80+ INT8 MMA Q4_0 prefill kernel (K must be a
+// multiple of 128). Pair variant quantizes A once for gate+up GEMMs.
+bool mmq_q4_0_ampere_supported(int K);
+
+// Quantize A once, then run two Q4_0 GEMMs (e.g. FFN gate/up) into C1/C2.
+bool launch_mmq_q4_0_ampere_pair(const float* A, const void* W1, const void* W2, float* C1,
+                                 float* C2, int M, int K, int N, cudaStream_t stream = 0);
 void launch_mmq_q6_k(const float* x, const void* q_weight, float* out, int M, int K, int N,
                      cudaStream_t stream = 0);
 void launch_mmq_q2_k(const float* x, const void* q_weight, float* out, int M, int K, int N,
@@ -387,7 +399,8 @@ void launch_qkv_fused_q8_0(const float* x, const void* q_wq, int N_q, const void
 
 void launch_qkv_fused_q4_0(const float* x, const void* q_wq, int N_q, const void* q_wk, int N_k,
                            const void* q_wv, int N_v, float* out_q, float* out_k, float* out_v,
-                           int K, cudaStream_t stream = 0);
+                           int K, const float* bq = nullptr, const float* bk = nullptr,
+                           const float* bv = nullptr, cudaStream_t stream = 0);
 
 void launch_qkv_fused_q4_k(const float* x, const void* q_wq, int N_q, const void* q_wk, int N_k,
                            const void* q_wv, int N_v, float* out_q, float* out_k, float* out_v,
@@ -908,6 +921,9 @@ void launch_ffn_down_fused_q4_0(const float* ffn_mid, const void* q_w2, const fl
 void launch_ffn_down_fused_q4_0_q8_1(const float* ffn_mid, const void* q_w2, const float* residual,
                                      float* out, int K, int hidden_dim, cudaStream_t stream = 0);
 
+void launch_ffn_down_fused_q4_1_q8_1(const float* ffn_mid, const void* q_w2, const float* residual,
+                                     float* out, int K, int hidden_dim, cudaStream_t stream = 0);
+
 void launch_ffn_down_fused_q4_k(const float* ffn_mid, const void* q_w2, const float* residual,
                                 float* out, int K, int hidden_dim, cudaStream_t stream = 0);
 
@@ -954,6 +970,11 @@ void launch_output_proj_q5_k(const float* x, const void* q_weight, float* out, i
 void launch_output_proj_q6_k(const float* x, const void* q_weight, float* out, int K, int N,
                              cudaStream_t stream = 0);
 
+// Q6_K decode LM-head: Q8_1 + dp4a, two rows per warp (bit-identical per row
+// to launch_gemv_q6_k_q8_1; falls back to it when K % 256 != 0).
+void launch_output_proj_q6_k_q8_1(const float* x, const void* q_weight, float* out, int K, int N,
+                                  cudaStream_t stream = 0);
+
 // ---- Output Proj Q4_K Cooperative (small K, e.g., K=1536) ----
 // Uses cooperative warp processing instead of split-K for better lane utilization
 void launch_output_proj_q4_k_cooperative(const float* x, const void* q_weight, float* out, int K,
@@ -973,6 +994,9 @@ void launch_output_proj_q4_k_cooperative_softcap(const float* x, const void* q_w
 
 void launch_quantize_f16_matrix(const float* data, void* q_data, int num_rows, int row_len,
                                 cudaStream_t stream = 0);
+// Fused K+V F16 quantization (one kernel launch per KV-cache update).
+void launch_quantize_f16_kv_pair(const float* data_k, const float* data_v, void* q_k, void* q_v,
+                                 int num_rows, int row_len, cudaStream_t stream = 0);
 void launch_dequant_f16_matrix(const void* q_data, float* out, int num_rows, int row_len,
                                cudaStream_t stream = 0);
 
