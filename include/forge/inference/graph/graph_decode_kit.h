@@ -119,6 +119,13 @@ int emit_ffn(const GraphBuildContext& bctx, int after_attn_idx, bool gelu = fals
 // 不会被消费，留在原地可能污染后续不相关的 matmul。
 void maybe_emit_shared_x_quant(const GraphBuildContext& bctx, int normed_idx);
 
+// Phase 12: single-node RMSNorm + shared Q8_1 quantization for decode.
+// When the weights consume the shared GEMV slot, folds the quantize into the
+// norm node (params[1] = uses) instead of emitting RMS_NORM + SHARED_X_QUANT;
+// otherwise behaves exactly like RMS_NORM + maybe_emit_shared_x_quant_ws.
+int emit_fused_attn_norm(const GraphBuildContext& bctx, const std::string& name, int hidden_idx,
+                         const TensorPtr& norm_weight, const std::vector<TensorPtr>& ws, int uses);
+
 // 泛化版: ws 是共享同一份 normed x 的量化 GEMV 权重列表（例如 qwen35 GDN 的
 // qkvz 四个投影）, uses 必须等于紧随其后的消费 GEMV 数（槽按 uses_left 计数
 // 耗尽后清空; 不匹配会让槽残留, 可能污染复用同地址缓冲的后续 matmul）。

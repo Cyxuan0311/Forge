@@ -415,22 +415,18 @@ KVNodes emit_kv_nodes(const GraphBuildContext& bctx, int k_rope_idx, int v_idx, 
     return out;
 }
 
-// Phase 11-B4: 共享 x 量化节点。见头文件注释。
-void maybe_emit_shared_x_quant_ws(const GraphBuildContext& bctx, int normed_idx,
-                                  const std::vector<TensorPtr>& ws, int uses) {
-#ifndef USE_CUDA
-    (void)bctx;
-    (void)normed_idx;
-    (void)ws;
-    (void)uses;
-#else
+// True when `ws` can share one Q8_1 activation through the GEMV shared slot:
+// decode-only, all weights present and consuming the slot, no dispatch env
+// overrides, and the shared-x A/B opt-out not set.
+static bool shared_x_ws_eligible(const GraphBuildContext& bctx,
+                                 const std::vector<TensorPtr>& ws) {
     if (bctx.device != DeviceType::CUDA || bctx.seq_len != 1)
-        return;
-    if (ws.empty() || uses <= 0)
-        return;
+        return false;
+    if (ws.empty())
+        return false;
     for (const auto& w : ws)
         if (!w)
-            return;
+            return false;
     // 641cb9c 起单行 K-quant GEMV launcher 均接入 gemv_take_x_q8()
     // (Q5_K/Q6_K: cuda_gemv.cu launch_gemv_q5_k_q8_1 / launch_gemv_q6_k_q8_1)。
     // 槽位只按 (x, K, M) 匹配, 与权重 dtype 无关, 因此混合 dtype 的投影组
@@ -444,13 +440,29 @@ void maybe_emit_shared_x_quant_ws(const GraphBuildContext& bctx, int normed_idx,
     };
     for (const auto& w : ws)
         if (!consumes_slot(w->dtype()))
-            return;
+            return false;
     // 分发被 env 改写时 kernel 变体不可预期, 不启用。
     if (std::getenv("FORGE_MATMUL_PATH") || std::getenv("FORGE_FORCE_TC") ||
         std::getenv("FORGE_FORCE_MMQ"))
-        return;
+        return false;
     // A/B 开关。
     if (std::getenv("FORGE_NO_SHARED_X"))
+        return false;
+    return true;
+}
+
+// Phase 11-B4: 共享 x 量化节点。见头文件注释。
+void maybe_emit_shared_x_quant_ws(const GraphBuildContext& bctx, int normed_idx,
+                                  const std::vector<TensorPtr>& ws, int uses) {
+#ifndef USE_CUDA
+    (void)bctx;
+    (void)normed_idx;
+    (void)ws;
+    (void)uses;
+#else
+    if (uses <= 0)
+        return;
+    if (!shared_x_ws_eligible(bctx, ws))
         return;
 
     ComputeGraph& graph = bctx.graph;
@@ -461,6 +473,41 @@ void maybe_emit_shared_x_quant_ws(const GraphBuildContext& bctx, int normed_idx,
     graph.add_node("qkv_x_quant", OpType::SHARED_X_QUANT, {ref(normed_idx)}, sx_params,
                    DeviceType::CUDA);
 #endif
+}
+
+int emit_fused_attn_norm(const GraphBuildContext& bctx, const std::string& name, int hidden_idx,
+                         const TensorPtr& norm_weight, const std::vector<TensorPtr>& ws, int uses) {
+    ComputeGraph& graph = bctx.graph;
+    const DeviceType dev = bctx.device;
+    int w_idx = graph.add_input(norm_weight);
+    int32_t eps_params[OP_PARAMS_MAX_SIZE / sizeof(int32_t)] = {};
+    float eps = bctx.config.rms_norm_eps;
+    std::memcpy(eps_params, &eps, sizeof(float));
+    bool fuse = false;
+#ifdef USE_CUDA
+    fuse = uses > 0 && norm_weight && norm_weight->dtype() == DataType::FP32 &&
+           norm_weight->device() == DeviceType::CUDA &&
+           bctx.config.hidden_dim > 0 && (bctx.config.hidden_dim % 256) == 0 &&
+           std::getenv("FORGE_NO_NORM_Q8_FUSED") == nullptr &&
+           shared_x_ws_eligible(bctx, ws);
+    if (fuse) {
+        for (const auto& w : ws) {
+            if (w->shape().size() < 2 || w->shape()[1] != bctx.config.hidden_dim) {
+                fuse = false;
+                break;
+            }
+        }
+    }
+    if (fuse)
+        eps_params[1] = uses;  // RMS_NORM dst kernel: also fill the shared Q8_1 slot
+#else
+    (void)uses;
+#endif
+    int normed_idx =
+        graph.add_node(name, OpType::RMS_NORM, {hidden_idx, w_idx}, eps_params, dev);
+    if (!fuse)
+        maybe_emit_shared_x_quant_ws(bctx, normed_idx, ws, uses);
+    return normed_idx;
 }
 
 void maybe_emit_shared_x_quant(const GraphBuildContext& bctx, int normed_idx) {
@@ -535,6 +582,24 @@ int emit_ffn(const GraphBuildContext& bctx, int after_attn_idx, bool gelu) {
     int32_t eps_params[OP_PARAMS_MAX_SIZE / sizeof(int32_t)] = {};
     float ffn_eps = bctx.config.rms_norm_eps;
     std::memcpy(eps_params, &ffn_eps, sizeof(float));
+    // Phase 12: decode Q4_0 gate+up consumes the GEMV shared slot, so fold the
+    // Q8_1 quantization into ffn_norm (params[1] = uses) and skip the separate
+    // quantize inside the fused FFN-up kernel.
+    bool fuse_ffn_norm_quant = false;
+#ifdef USE_CUDA
+    fuse_ffn_norm_quant =
+        dev == DeviceType::CUDA && seq_len == 1 && !gelu && lw.ffn_norm() &&
+        lw.ffn_norm()->dtype() == DataType::FP32 && lw.ffn_norm()->device() == DeviceType::CUDA &&
+        bctx.config.hidden_dim > 0 && (bctx.config.hidden_dim % 256) == 0 && lw.w1() && lw.w3() &&
+        lw.w1()->dtype() == DataType::Q4_0 && lw.w3()->dtype() == DataType::Q4_0 &&
+        lw.w1()->device() == DeviceType::CUDA && lw.w3()->device() == DeviceType::CUDA &&
+        lw.w1()->shape().size() >= 2 && lw.w3()->shape().size() >= 2 &&
+        lw.w1()->shape()[1] == bctx.config.hidden_dim &&
+        lw.w3()->shape()[1] == bctx.config.hidden_dim &&
+        std::getenv("FORGE_NO_NORM_Q8_FUSED") == nullptr && std::getenv("FORGE_NO_SHARED_X") == nullptr;
+    if (fuse_ffn_norm_quant)
+        eps_params[1] = 1;
+#endif
     int ffn_normed_idx = graph.add_node(L + "ffn_norm", OpType::RMS_NORM,
                                         {ref(after_attn_idx), ffn_w_idx}, eps_params, dev);
 
@@ -620,9 +685,9 @@ int emit_ffn(const GraphBuildContext& bctx, int after_attn_idx, bool gelu) {
     // (spark2_5) 的 down 因此强制走分开的 down_proj + ADD, 与命令式逐位一致。
     bool use_ffn_down_fused =
         (!has_post_ffn && dev == DeviceType::CUDA && seq_len == 1 &&
-         (lw.w2()->dtype() == DataType::Q4_0 || lw.w2()->dtype() == DataType::Q4_K ||
-          lw.w2()->dtype() == DataType::Q5_K || lw.w2()->dtype() == DataType::Q6_K ||
-          lw.w2()->dtype() == DataType::Q8_0)) ||
+         (lw.w2()->dtype() == DataType::Q4_0 || lw.w2()->dtype() == DataType::Q4_1 ||
+          lw.w2()->dtype() == DataType::Q4_K || lw.w2()->dtype() == DataType::Q5_K ||
+          lw.w2()->dtype() == DataType::Q6_K || lw.w2()->dtype() == DataType::Q8_0)) ||
         (!has_post_ffn && dev == DeviceType::CPU && seq_len == 1 &&
          (lw.w2()->dtype() == DataType::Q4_0 || lw.w2()->dtype() == DataType::Q4_1 ||
           lw.w2()->dtype() == DataType::Q4_K || lw.w2()->dtype() == DataType::Q5_K ||
@@ -753,17 +818,13 @@ int emit_decode_layer(const GraphBuildContext& bctx, const DecodeKitConfig& kcfg
     const std::string L = "L" + std::to_string(bctx.layer_idx) + ":";
 
     // === Attention norm ===
-    int attn_w_idx = graph.add_input(lw.attn_norm());
-    int32_t eps_params[OP_PARAMS_MAX_SIZE / sizeof(int32_t)] = {};
-    std::memcpy(eps_params, &cfg.rms_norm_eps, sizeof(float));
-    int normed_idx = graph.add_node(L + "attn_norm", OpType::RMS_NORM, {hidden_idx, attn_w_idx},
-                                    eps_params, dev);
-
-    // === QKV projection ===
     const TensorPtr qw = h.use_attn_qkv_accessors ? lw.attn_q() : lw.wq();
     const TensorPtr kw = h.use_attn_qkv_accessors ? lw.attn_k() : lw.wk();
     const TensorPtr vw = h.use_attn_qkv_accessors ? lw.attn_v() : lw.wv();
-    maybe_emit_shared_x_quant(bctx, normed_idx);
+    int normed_idx = emit_fused_attn_norm(bctx, L + "attn_norm", hidden_idx, lw.attn_norm(),
+                                          {qw, kw, vw}, /*uses=*/3);
+
+    // === QKV projection ===
 
     const bool ptq_qk_pair = h.use_attn_qkv_accessors && dev == DeviceType::CUDA &&
                              bctx.seq_len == 1 && qw && kw && qw->dtype() == DataType::PTQ1_0 &&

@@ -47,15 +47,12 @@ int LlamaGraphBuilder::build_layer(const GraphBuildContext& bctx) {
 
     // === Attention ===
 
-    int attn_w_idx = graph.add_input(lw.attn_norm());
-    int32_t eps_params[OP_PARAMS_MAX_SIZE / sizeof(int32_t)] = {};
-    std::memcpy(eps_params, &cfg.rms_norm_eps, sizeof(float));
-    int normed_idx =
-        graph.add_node("attn_norm", OpType::RMS_NORM, {hidden_idx, attn_w_idx}, eps_params, dev);
+    // Phase 12: attn_norm 融合共享 Q8_1 量化（q/k/v 复用），否则退回 RMS_NORM
+    // + 独立 SHARED_X_QUANT 节点（见 emit_fused_attn_norm / maybe_emit_shared_x_quant）。
+    int normed_idx = emit_fused_attn_norm(bctx, "attn_norm", hidden_idx, lw.attn_norm(),
+                                          {lw.wq(), lw.wk(), lw.wv()}, /*uses=*/3);
 
     int wq_idx = graph.add_input(lw.wq());
-    // Phase 11-B4: q/k/v 共享一次 x 量化（仅 decode / Q4_0|Q4_K / 无分发覆写时）。
-    maybe_emit_shared_x_quant(bctx, normed_idx);
     std::vector<int> q_inputs = {ref(normed_idx), wq_idx};
     if (lw.bq())
         q_inputs.push_back(graph.add_input(lw.bq()));
