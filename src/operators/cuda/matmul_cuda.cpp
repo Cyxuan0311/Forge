@@ -431,6 +431,16 @@ void matmul_multi_row(const TensorPtr& a, const TensorPtr& b, float* o_data, int
 
     switch (variant) {
     case KernelVariant::MMQ_TENSORCORE:
+        // Q8_0 prefill: INT8 TensorCore MMA keeps weights in Q8_0 (no FP16
+        // materialization) and gives 2x the FP16 TC throughput. Fall back to
+        // the FP16 dequant + cuBLAS path when unsupported or A/B-disabled via
+        // FORGE_NO_AMPERE_Q8_0_MMQ.
+        if (dt == DataType::Q8_0 && M > 1 &&
+            cuda::launch_mmq_q8_0_ampere(a_data, b->data(), o_data, M, K, N, stream)) {
+            if (std::getenv("FORGE_TC_CHECK"))
+                tc_numeric_selfcheck(dt, a_data, b->data(), o_data, M, K, N);
+            return;
+        }
         // Phase 3 (Tensor Core): dequantize the whole B to FP16 once and run a
         // cuBLAS FP16 GEMM with FP32 accumulate. The launcher returns false (and
         // launches nothing) whenever the dtype/arch/cuBLAS combination is not
@@ -466,6 +476,12 @@ void matmul_multi_row(const TensorPtr& a, const TensorPtr& b, float* o_data, int
         return;
     }
     case KernelVariant::MATMUL_DEQUANT_CUBLAS: {
+        // Small-N Q8_0 (e.g. LFM3's N=16 attn_gate): dequant to FP16 (cached
+        // across chunks) + cuBLAS FP16 TC beats dequant-to-FP32 + SGEMM.
+        if (dt == DataType::Q8_0 && !std::getenv("FORGE_NO_FP16_SMALLN_GATE") &&
+            cuda::launch_cublas_gemm_quant_fp16(dt, a_data, b->data(), o_data, M, K, N,
+                                                /*transB=*/true, stream))
+            return;
         // No batched GEMV kernel: dequantize on device, then cuBLAS.
         auto dequant_matrix = lookup_dequant_matrix(dt);
         if (!dequant_matrix)
@@ -786,6 +802,11 @@ TensorPtr cuda_ffn_up_fused(const TensorPtr& input, const TensorPtr& w1, const T
             cuda::launch_ffn_up_fused_q8_0(static_cast<const float*>(input->data()), w1->data(),
                                            w3->data(), static_cast<float*>(out->data()), K,
                                            intermediate_dim, stream);
+        } else if (!std::getenv("FORGE_NO_FUSED_AMPERE_Q8_0_FFN_UP") &&
+                   cuda::launch_ffn_up_fused_q8_0_ampere(
+                       static_cast<const float*>(input->data()), w1->data(), w3->data(),
+                       static_cast<float*>(out->data()), M, K, intermediate_dim, stream)) {
+            // Prefill: shared activation quantization + fused SiLU epilogue.
         } else {
             return separate_path();
         }

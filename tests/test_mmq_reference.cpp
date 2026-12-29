@@ -201,6 +201,10 @@ static void launch_tc_q5_k(const float* a, const void* w, float* o, int M, int K
     forge::cuda::launch_cublas_gemm_quant_fp16(forge::DataType::Q5_K, a, w, o, M, K, N,
                                                /*transB=*/true, s);
 }
+static void launch_ampere_q8_0(const float* a, const void* w, float* o, int M, int K, int N,
+                               cudaStream_t s) {
+    forge::cuda::launch_mmq_q8_0_ampere(a, w, o, M, K, N, s);
+}
 
 // ---- per-dtype descriptors -------------------------------------------------
 
@@ -241,6 +245,12 @@ const DtypeSpec kTcSpecs[] = {
     {"Q6_K/T", 210, 256, gen_q6_k, forge::ops::dequantize_q6_k_row, launch_tc_q6_k, 0.01},
     {"Q5_K/T", 176, 256, gen_q5_k, forge::ops::dequantize_q5_k_row, launch_tc_q5_k, 0.01},
     {"Q8_0/T", 34, 32, gen_q8_0, forge::ops::dequantize_q8_0_row, launch_tc_q8_0, 0.01},
+};
+
+// Ampere INT8 MMA Q8_0 (per-row int8 activation quantization, no FP16 weight
+// materialization). Tolerance matches the MMQ suite (~5e-3 activation noise).
+const DtypeSpec kAmpereSpecs[] = {
+    {"Q8_0/A", 34, 32, gen_q8_0, forge::ops::dequantize_q8_0_row, launch_ampere_q8_0, 0.05},
 };
 
 // ---- helpers ----------------------------------------------------------------
@@ -778,6 +788,7 @@ int main() {
     else
         unsetenv("FORGE_NO_AMPERE_MMQ");
     run_suite("TC ", kTcSpecs, sizeof(kTcSpecs) / sizeof(kTcSpecs[0]), Golden::kFp32);
+    run_suite("AMP", kAmpereSpecs, sizeof(kAmpereSpecs) / sizeof(kAmpereSpecs[0]), Golden::kFp32);
 
     std::printf("\n=== mmq/TC ref: %d/%d cases passed ===\n", checks - failures, checks);
     return failures > 0 ? 1 : 0;
