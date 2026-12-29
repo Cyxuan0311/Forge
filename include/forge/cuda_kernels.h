@@ -392,6 +392,14 @@ bool launch_mmq_q4_0_ampere_pair(const float* A, const void* W1, const void* W2,
 bool mmq_q8_0_ampere_supported(int K);
 bool launch_mmq_q8_0_ampere(const float* A, const void* W, float* C, int M, int K, int N,
                             cudaStream_t stream = 0);
+
+// llama.cpp-style stream-k mul_mat_q Q8_0 kernel (I=128, K_vram=256, D4 Q8_1
+// activation quantization, Ampere m16n8k32 MMA). Requires K % 256 == 0.
+// Returns false to fall back to launch_mmq_q8_0_ampere / FP16 cuBLAS.
+// A/B: FORGE_NO_LLAMA_MMQ.
+bool mmq_q8_0_llama_supported(int K);
+bool launch_mmq_q8_0_llama(const float* A, const void* W, float* C, int M, int K, int N,
+                           cudaStream_t stream = 0);
 bool launch_ffn_up_fused_q8_0_ampere(const float* A, const void* W1, const void* W3, float* out,
                                      int M, int K, int N, cudaStream_t stream = 0);
 void launch_mmq_q6_k(const float* x, const void* q_weight, float* out, int M, int K, int N,

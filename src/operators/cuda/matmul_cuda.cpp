@@ -431,10 +431,16 @@ void matmul_multi_row(const TensorPtr& a, const TensorPtr& b, float* o_data, int
 
     switch (variant) {
     case KernelVariant::MMQ_TENSORCORE:
-        // Q8_0 prefill: INT8 TensorCore MMA keeps weights in Q8_0 (no FP16
-        // materialization) and gives 2x the FP16 TC throughput. Fall back to
-        // the FP16 dequant + cuBLAS path when unsupported or A/B-disabled via
-        // FORGE_NO_AMPERE_Q8_0_MMQ.
+        // Q8_0 prefill: llama.cpp-style stream-k mul_mat_q (D4 Q8_1 activation
+        // quantization, ldmatrix weight tiles, K_vram=256) is the fast path.
+        // Falls back to the earlier Ampere MMA kernel (FORGE_NO_LLAMA_MMQ) and
+        // then FP16 dequant + cuBLAS (FORGE_NO_AMPERE_Q8_0_MMQ).
+        if (dt == DataType::Q8_0 && M > 1 &&
+            cuda::launch_mmq_q8_0_llama(a_data, b->data(), o_data, M, K, N, stream)) {
+            if (std::getenv("FORGE_TC_CHECK"))
+                tc_numeric_selfcheck(dt, a_data, b->data(), o_data, M, K, N);
+            return;
+        }
         if (dt == DataType::Q8_0 && M > 1 &&
             cuda::launch_mmq_q8_0_ampere(a_data, b->data(), o_data, M, K, N, stream)) {
             if (std::getenv("FORGE_TC_CHECK"))
