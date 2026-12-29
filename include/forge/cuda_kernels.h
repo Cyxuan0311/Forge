@@ -385,6 +385,15 @@ bool mmq_q4_0_ampere_supported(int K);
 // Quantize A once, then run two Q4_0 GEMMs (e.g. FFN gate/up) into C1/C2.
 bool launch_mmq_q4_0_ampere_pair(const float* A, const void* W1, const void* W2, float* C1,
                                  float* C2, int M, int K, int N, cudaStream_t stream = 0);
+
+// Ampere/Ada Q8_0 INT8 MMA GEMM (dequant-on-the-fly, same mma.sync kernel as
+// Q4_0 with Q8_0's 34B blocks). Returns false if unsupported so callers can
+// fall back to the FP16 dequant + cuBLAS path. A/B: FORGE_NO_AMPERE_Q8_0_MMQ.
+bool mmq_q8_0_ampere_supported(int K);
+bool launch_mmq_q8_0_ampere(const float* A, const void* W, float* C, int M, int K, int N,
+                            cudaStream_t stream = 0);
+bool launch_ffn_up_fused_q8_0_ampere(const float* A, const void* W1, const void* W3, float* out,
+                                     int M, int K, int N, cudaStream_t stream = 0);
 void launch_mmq_q6_k(const float* x, const void* q_weight, float* out, int M, int K, int N,
                      cudaStream_t stream = 0);
 void launch_mmq_q2_k(const float* x, const void* q_weight, float* out, int M, int K, int N,
