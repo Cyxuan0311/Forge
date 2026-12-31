@@ -341,6 +341,7 @@ add_library(
   src/inference/graph/batch_graph_runner.cpp
   src/inference/graph/batch_graph_hooks.cpp
   src/inference/graph/graph_key.cpp
+  src/inference/graph/graph_reuse.cpp
   src/inference/graph/layer_graph_builder.cpp
   src/inference/graph/llama_graph_builder.cpp
   src/inference/graph/nanbeige_graph_builder.cpp

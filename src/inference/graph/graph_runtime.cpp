@@ -23,6 +23,8 @@ namespace forge {
 // dev_dyn_ 动态参数槽数量: [0]=start_pos [1]=kv_len [2]=ring kv_len（窗口夹紧）。
 static constexpr int kNumDynParams = 3;
 
+
+
 #ifdef USE_CUDA
 GraphRuntime::~GraphRuntime() {
     // 6-A-6.4: capture stream dies with GraphRuntime, never between
@@ -154,6 +156,29 @@ void GraphRuntime::set_ple(const TensorPtr& host_cache, const TensorPtr& dev_buf
     ple_dev_buf_ = dev_buf;
     if (ptr_changed)
         invalidate();
+}
+
+GraphReuseParams GraphRuntime::capture_reuse_params(const TensorPtr& hidden,
+                                                    const ForwardRequest& req, const GraphKey& key,
+                                                    const KVCache& kv_cache) const {
+    GraphReuseParams p;
+    p.key = key;
+    if (hidden) {
+        p.input_shape = hidden->shape();
+        p.input_dtype = hidden->dtype();
+        p.input_device = hidden->device();
+    }
+    p.kv_cache = &kv_cache;
+    p.kv_window = static_cast<int64_t>(kv_cache.window_size());
+    if (TensorPtr k0 = kv_cache.get_key(0))
+        p.kv_store_base = k0->data();
+    p.dev_dyn = dev_dyn_;
+    p.ple_dev_buf = ple_dev_buf_ ? ple_dev_buf_->data() : nullptr;
+    p.ssm_baked_seq = ssm_baked_seq_;
+    p.return_all_logits = req.return_all_logits;
+    p.batch = req.batch;
+    p.batch_graph = req.batch_graph;
+    return p;
 }
 
 void GraphRuntime::inject_runtime(ComputeGraph& graph, std::vector<StartPosSlot>& slots,
@@ -363,7 +388,9 @@ TensorPtr GraphRuntime::run(const TensorPtr& hidden, const ForwardRequest& req, 
 #endif
     }
 
-    const bool reuse = active_graph && key == active_cached_key;
+    GraphReuseState& active_reuse = is_decode ? decode_reuse_ : reuse_;
+    const GraphReuseParams cur_params = capture_reuse_params(hidden, req, key, kv_cache);
+    const bool reuse = active_reuse.can_reuse(cur_params);
     if (reuse) {
         active_graph->set_input(0, hidden);
     } else {
@@ -378,6 +405,25 @@ TensorPtr GraphRuntime::run(const TensorPtr& hidden, const ForwardRequest& req, 
         // build() 写入 graph_ / start_pos_slots_, 搬运到当前槽位。
         active_graph = std::move(graph_);
         active_cached_key = key;
+        // Persist the build parameters and register per-input checks, matching
+        // llama.cpp's llm_graph_context -> res->set_params(params) + add_input().
+        active_reuse.reset();
+        // Snapshot AFTER build(): ensure_dyn_params() / KV store allocation may
+        // establish stable device pointers that were null at the decision point.
+        active_reuse.set_params(capture_reuse_params(hidden, req, key, kv_cache));
+        active_reuse.set_has_graph(active_graph != nullptr);
+        // Per-input checks, mirroring llm_graph_input_i::can_reuse: verify the
+        // graph's input tensor descriptor still matches the current hidden and
+        // that runtime slots/KV bindings recorded at build time are intact.
+        ComputeGraph* built = active_graph.get();
+        active_reuse.add_input({"hidden", [built](const GraphReuseParams& p) {
+                                   if (!built || built->inputs().empty())
+                                       return false;
+                                   const TensorPtr& in0 = built->inputs()[0];
+                                   return in0 && in0->shape() == p.input_shape &&
+                                          in0->dtype() == p.input_dtype &&
+                                          in0->device() == p.input_device;
+                               }});
         // prefill 时 active_slots 就是 start_pos_slots_ 本身; 自移动赋值会把
         // builder 刚登记的槽位清空(向量进入 unspecified 状态), 于是 prefill
         // 永远用构建时烘焙的 0 值。只在 decode 分支搬运。

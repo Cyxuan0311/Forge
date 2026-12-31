@@ -95,6 +95,11 @@ add_executable(forge-batch-graph-tiers-test test_batch_graph_tiers.cpp)
 forge_link_native(forge-batch-graph-tiers-test)
 add_test(NAME batch-graph-tiers COMMAND forge-batch-graph-tiers-test)
 
+# GraphReuse: llama.cpp-style layered compute-graph reuse decision (host-only).
+add_executable(forge-graph-reuse-test test_graph_reuse.cpp)
+forge_link_native(forge-graph-reuse-test)
+add_test(NAME graph-reuse COMMAND forge-graph-reuse-test)
+
 # Server-side per-session state: seq allocation, per-session token mirrors and
 # LRU eviction, so two conversations cannot clobber each other's KV prefix.
 # Host-only.

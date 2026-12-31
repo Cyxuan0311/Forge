@@ -15,6 +15,7 @@
 #include "forge/compute_graph.h"
 #include "forge/inference/forward_request.h"
 #include "forge/inference/graph/graph_key.h"
+#include "forge/inference/graph/graph_reuse.h"
 #include "forge/inference/graph/layer_graph_builder.h"
 #include "forge/kv_cache.h"
 #include "forge/model.h"
@@ -67,6 +68,8 @@ public:
         decode_graph_.reset();
         cached_key_ = GraphKey{};
         decode_cached_key_ = GraphKey{};
+        reuse_.reset();
+        decode_reuse_.reset();
         start_pos_slots_.clear();
         decode_start_pos_slots_.clear();
 #ifdef USE_CUDA
@@ -95,6 +98,11 @@ public:
         return graph_ ? graph_->num_nodes() : 0;
     }
 
+    // Graph reuse statistics / last miss reason (llama.cpp n_reused equivalent).
+    const GraphReuseState& reuse_state(bool is_decode) const {
+        return is_decode ? decode_reuse_ : reuse_;
+    }
+
     // CUDA Graph control (Phase 10). Default off; enable for decode path.
     void set_cuda_graph_enabled(bool v);
     bool cuda_graph_enabled() const;
@@ -103,6 +111,10 @@ private:
     void build(const TensorPtr& hidden, const ModelConfig& cfg, ModelWeights& weights,
                KVCache& kv_cache, const std::vector<DeviceTarget>& layer_devices,
                DeviceType default_device, int seq_len);
+
+    // Snapshot reuse-invariant parameters of this step (llama.cpp graph_params copy).
+    GraphReuseParams capture_reuse_params(const TensorPtr& hidden, const ForwardRequest& req,
+                                          const GraphKey& key, const KVCache& kv_cache) const;
 
     // 把本次请求的 start_pos / seq_id 写入图: 闭包节点通过 runtime_state_ 读,
     // OpDispatch 节点通过回填 op_params 读。
@@ -120,6 +132,9 @@ private:
     GraphKey cached_key_;
     GraphKey decode_cached_key_;
     GraphRuntimeStatePtr runtime_state_;
+    // Per-slot graph reuse decision state (mirrors llama.cpp gf_res_prev[2]).
+    GraphReuseState reuse_;
+    GraphReuseState decode_reuse_;
     std::vector<StartPosSlot> start_pos_slots_;
     std::vector<StartPosSlot> decode_start_pos_slots_;
     Qwen35RecurrentMemory* recurrent_memory_ = nullptr;
