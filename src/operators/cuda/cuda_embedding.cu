@@ -346,6 +346,54 @@ void launch_embedding_q4_k(const void* q_weight, const int32_t* indices, float* 
         static_cast<const uint8_t*>(q_weight), indices, out, num_indices, embed_dim, vocab_size);
 }
 
+// ---- Q8_0 Embedding ----
+// Native device row gather: avoids the generic CPU fallback (blocking D2H of
+// indices + CPU dequant + H2D), which cost 2.7 ms for a 505-token prefill and
+// stalled every decode step.
+
+__global__ void embedding_q8_0_kernel(const uint8_t* q_weight, const int32_t* indices, float* out,
+                                      int num_indices, int embed_dim, int vocab_size) {
+    const int Q8_0_BLOCK_SIZE = 34;
+    const int BLOCK_ELEMS = 32;
+
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int token_idx = idx / embed_dim;
+    int dim_idx = idx % embed_dim;
+
+    if (token_idx >= num_indices)
+        return;
+
+    int vocab_idx = indices[token_idx];
+    if (vocab_idx < 0 || vocab_idx >= vocab_size) {
+        out[idx] = 0.0f;
+        return;
+    }
+
+    int blocks_per_row = (embed_dim + BLOCK_ELEMS - 1) / BLOCK_ELEMS;
+    int row_offset = vocab_idx * blocks_per_row * Q8_0_BLOCK_SIZE;
+
+    int bi = dim_idx / BLOCK_ELEMS;
+    int j = dim_idx % BLOCK_ELEMS;
+
+    const uint8_t* block_ptr = q_weight + row_offset + bi * Q8_0_BLOCK_SIZE;
+    uint16_t scale_bits;
+    memcpy(&scale_bits, block_ptr, sizeof(uint16_t));
+    float scale = __half2float(reinterpret_cast<const __half&>(scale_bits));
+    int8_t q = static_cast<int8_t>(block_ptr[sizeof(uint16_t) + j]);
+    out[idx] = static_cast<float>(q) * scale;
+}
+
+void launch_embedding_q8_0(const void* q_weight, const int32_t* indices, float* out,
+                           int num_indices, int embed_dim, int vocab_size, bool transposed,
+                           cudaStream_t stream) {
+    (void)transposed;
+    int total = num_indices * embed_dim;
+    int threads = 256;
+    int blocks = (total + threads - 1) / threads;
+    embedding_q8_0_kernel<<<blocks, threads, 0, stream>>>(
+        static_cast<const uint8_t*>(q_weight), indices, out, num_indices, embed_dim, vocab_size);
+}
+
 // ---- Q5_K Embedding ----
 
 __global__ void embedding_q5_k_kernel(const uint8_t* q_weight, const int32_t* indices, float* out,

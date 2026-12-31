@@ -13,6 +13,16 @@
 #    include <cuda_runtime.h>
 #endif
 
+#ifdef USE_CUDA
+namespace forge {
+namespace cuda {
+void launch_embedding_q8_0(const void* q_weight, const int32_t* indices, float* out,
+                           int num_indices, int embed_dim, int vocab_size, bool transposed,
+                           cudaStream_t stream = 0);
+}
+}
+#endif
+
 namespace forge {
 namespace ops {
 
@@ -496,6 +506,9 @@ TensorPtr embedding(const TensorPtr& weight, const TensorPtr& indices,
                                         num_indices, embed_dim, vocab_size, transposed);
         } else if (weight->dtype() == DataType::Q3_K) {
             cuda::launch_embedding_q3_k(weight->data(), idx_ptr, static_cast<float*>(out->data()),
+                                        num_indices, embed_dim, vocab_size, transposed);
+        } else if (weight->dtype() == DataType::Q8_0 && !std::getenv("FORGE_NO_Q8_EMBED_CUDA")) {
+            cuda::launch_embedding_q8_0(weight->data(), idx_ptr, static_cast<float*>(out->data()),
                                         num_indices, embed_dim, vocab_size, transposed);
         } else if (weight->dtype() == DataType::IQ3_S) {
             // Device-side row gather straight from the quantized table: keeps
