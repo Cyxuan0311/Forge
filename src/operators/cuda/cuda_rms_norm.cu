@@ -56,6 +56,145 @@ __device__ inline uint32_t float4_to_fp8x4(float4 f) {
     return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
 }
 
+// Single-pass RMSNorm (FP32) that keeps the EXACT reduction order and thread
+// mapping of the scalar kernel below (thread t sums x[t], x[t+BLOCK], ...
+// in order) so its output stays bit-identical to the fused decode kernels in
+// cuda_gemv.cu that mirror that order. The win over the two-pass scalar kernel
+// is caching the loaded x values in registers (VPT = ceil(cols/BLOCK), BLOCK =
+// min(cols, 1024)) so x is read from global memory once instead of twice.
+template <int VPT>
+__global__ void rms_norm_reg_kernel(const float* __restrict__ x,
+                                    const float* __restrict__ weight, float* __restrict__ out,
+                                    int rows, int cols, float eps) {
+    const int row = blockIdx.x;
+    if (row >= rows)
+        return;
+
+    const float* x_row = x + (int64_t)row * cols;
+    float* out_row = out + (int64_t)row * cols;
+    const int tid = threadIdx.x;
+    const int stride = blockDim.x;
+
+    float v[VPT];
+    float sum_sq = 0.0f;
+#pragma unroll
+    for (int k = 0; k < VPT; ++k) {
+        const int i = tid + k * stride;
+        if (i < cols) {
+            v[k] = x_row[i];
+            sum_sq += v[k] * v[k];
+        }
+    }
+
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        sum_sq += __shfl_down_sync(0xFFFFFFFF, sum_sq, offset);
+    }
+
+    __shared__ float s_sums[32];
+    const int warp_id = tid / 32;
+    const int lane = tid % 32;
+    if (lane == 0) {
+        s_sums[warp_id] = sum_sq;
+    }
+    __syncthreads();
+
+    float final_sum = (tid < stride / 32) ? s_sums[tid] : 0.0f;
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        final_sum += __shfl_down_sync(0xFFFFFFFF, final_sum, offset);
+    }
+
+    __shared__ float s_rms;
+    if (tid == 0) {
+        s_rms = rsqrtf(final_sum / cols + eps);
+    }
+    __syncthreads();
+
+    const float rms = s_rms;
+#pragma unroll
+    for (int k = 0; k < VPT; ++k) {
+        const int i = tid + k * stride;
+        if (i < cols) {
+            out_row[i] = v[k] * rms * (weight ? weight[i] : 1.0f);
+        }
+    }
+}
+
+// 512-thread bit-exact variant of the scalar kernel (cols >= 1024, old block
+// size 1024). On Ada a 1024-thread block only fits 1 block/SM (max 1536
+// threads/SM, ~67% occupancy); 512 threads allow 3 blocks/SM. To keep the
+// result bit-identical to the original 1024-thread reduction, each thread
+// computes TWO virtual old-thread partial sums (old thread tid and tid+512)
+// in the old per-thread order, warp-reduces each separately, and stores them
+// into the same s_sums[0..31] slots the old 32-warp cross-warp tree reads.
+template <int VPT>
+__global__ void rms_norm_split512_kernel(const float* __restrict__ x,
+                                         const float* __restrict__ weight, float* __restrict__ out,
+                                         int rows, int cols, float eps) {
+    const int row = blockIdx.x;
+    if (row >= rows)
+        return;
+
+    const float* x_row = x + (int64_t)row * cols;
+    float* out_row = out + (int64_t)row * cols;
+    const int tid = threadIdx.x;       // 0..511
+    const int W = blockDim.x;          // 512
+    constexpr int T = 1024;            // original block size
+    const int W2 = W / 32;             // 16 warps per virtual set
+
+    float v[2][VPT];
+    float ps[2] = {0.0f, 0.0f};
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const int old_tid = tid + r * W;
+#pragma unroll
+        for (int k = 0; k < VPT; ++k) {
+            const int i = old_tid + k * T;
+            if (i < cols) {
+                const float xi = x_row[i];
+                v[r][k] = xi;
+                ps[r] += xi * xi;
+            }
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        for (int offset = 16; offset > 0; offset >>= 1)
+            ps[r] += __shfl_down_sync(0xFFFFFFFF, ps[r], offset);
+    }
+
+    __shared__ float s_sums[32];
+    const int warp = tid / 32;
+    const int lane = tid % 32;
+    if (lane == 0) {
+        s_sums[warp] = ps[0];
+        s_sums[warp + W2] = ps[1];
+    }
+    __syncthreads();
+
+    // Same cross-warp tree as the original: first warp reads s_sums[0..31].
+    float final_sum = (tid < 32) ? s_sums[tid] : 0.0f;
+    for (int offset = 16; offset > 0; offset >>= 1)
+        final_sum += __shfl_down_sync(0xFFFFFFFF, final_sum, offset);
+
+    __shared__ float s_rms;
+    if (tid == 0)
+        s_rms = rsqrtf(final_sum / cols + eps);
+    __syncthreads();
+
+    const float rms = s_rms;
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const int old_tid = tid + r * W;
+#pragma unroll
+        for (int k = 0; k < VPT; ++k) {
+            const int i = old_tid + k * T;
+            if (i < cols)
+                out_row[i] = v[r][k] * rms * (weight ? weight[i] : 1.0f);
+        }
+    }
+}
+
 __global__ void rms_norm_kernel(const float* x, const float* weight, float* out, int rows, int cols,
                                 float eps) {
     int row = blockIdx.x;
@@ -98,14 +237,36 @@ __global__ void rms_norm_kernel(const float* x, const float* weight, float* out,
 
     float rms = s_rms;
     for (int i = threadIdx.x; i < cols; i += blockDim.x) {
-        out_row[i] = x_row[i] * rms * weight[i];
+        out_row[i] = x_row[i] * rms * (weight ? weight[i] : 1.0f);
     }
 }
 
 void launch_rms_norm(const float* x, const float* weight, float* out, int rows, int cols, float eps,
                      cudaStream_t stream) {
     stream = ::forge::cuda::route(stream);  // CUDA Graph capture routing
-    int threads = std::min(cols, 1024);
+    if (rows <= 0 || cols <= 0)
+        return;
+    const int threads = std::min(cols, 1024);
+    // Register-cache path (same thread mapping / reduction order as the scalar
+    // kernel): each thread caches up to VPT elements so x is read once.
+    const int vpt = (cols + threads - 1) / threads;
+    if (threads == 1024) {
+        // 512-thread bit-exact split: higher occupancy on Ada (1536 threads/SM
+        // allows 3x512 vs 1x1024) while reproducing the 1024-thread reduction.
+        switch (vpt) {
+        case 1: rms_norm_split512_kernel<1><<<rows, 512, 0, stream>>>(x, weight, out, rows, cols, eps); return;
+        case 2: rms_norm_split512_kernel<2><<<rows, 512, 0, stream>>>(x, weight, out, rows, cols, eps); return;
+        case 4: rms_norm_split512_kernel<4><<<rows, 512, 0, stream>>>(x, weight, out, rows, cols, eps); return;
+        case 8: rms_norm_split512_kernel<8><<<rows, 512, 0, stream>>>(x, weight, out, rows, cols, eps); return;
+        default: break;
+        }
+    } else if (vpt <= 1) {
+        rms_norm_reg_kernel<1><<<rows, threads, 0, stream>>>(x, weight, out, rows, cols, eps);
+        return;
+    } else if (vpt <= 2) {
+        rms_norm_reg_kernel<2><<<rows, threads, 0, stream>>>(x, weight, out, rows, cols, eps);
+        return;
+    }
     rms_norm_kernel<<<rows, threads, 0, stream>>>(x, weight, out, rows, cols, eps);
 }
 
