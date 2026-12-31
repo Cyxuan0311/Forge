@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <type_traits>
 
 #include "cuda_common.h"
 #include "cuda_ssm.h"
@@ -47,8 +48,14 @@ void launch_ssm_preprocess(const float* alpha, const float* beta, const float* d
 }
 
 // ============================================================================
-// Kernel 2: SSM Causal Conv1d (M=1 decode, handles seq_len > 1 with internal loop)
-//   y = conv1d(x, weight) with persistent conv_state
+// Kernel 2: SSM Causal Conv1d
+//   y = conv1d(x, weight) with persistent conv_state.
+//   Decode / short sequences: one thread per channel, serial over T.
+//   Prefill (T > 8): tiled over tokens like llama.cpp ssm_conv_long_token_f32 —
+//   each block owns BLOCK_C channels and SPLIT_T tokens, stages the
+//   (SPLIT_T + d_conv - 1) token window in shared memory and computes each
+//   token's depthwise dot product from it, instead of shifting conv_state in
+//   global memory once per token on a single 2-block grid.
 // ============================================================================
 __global__ void ssm_conv1d_kernel(const float* __restrict__ x, const float* __restrict__ weight,
                                   float* __restrict__ conv_state, float* __restrict__ y,
@@ -77,12 +84,116 @@ __global__ void ssm_conv1d_kernel(const float* __restrict__ x, const float* __re
     }
 }
 
+template <int DCONV, int BLOCK_C, int SPLIT_T>
+__global__ void ssm_conv1d_tiled_kernel(const float* __restrict__ x,
+                                        const float* __restrict__ weight,
+                                        const float* __restrict__ conv_state,
+                                        float* __restrict__ y, int seq_len,
+                                        int conv_channels) {
+    constexpr int STATE = DCONV - 1;
+    const int tid = threadIdx.x;
+    const int c = blockIdx.y * BLOCK_C + tid;
+    const int t0 = blockIdx.x * SPLIT_T;
+    const int n_t = min(SPLIT_T, seq_len - t0);
+    const bool valid_c = c < conv_channels;
+
+    extern __shared__ float smem[];  // [n_cols][BLOCK_C]
+    const int n_cols = n_t + STATE;
+
+    // Virtual sequence V[p]: p < 0 comes from conv_state (oldest -> newest),
+    // p >= 0 from x. Each channel column is loaded coalesced across threads.
+    if (valid_c) {
+#pragma unroll
+        for (int col = 0; col < SPLIT_T + STATE; ++col) {
+            if (col < n_cols) {
+                const int pos = t0 - STATE + col;
+                float v;
+                if (pos < 0)
+                    v = conv_state[(pos + STATE) * conv_channels + c];
+                else
+                    v = x[pos * conv_channels + c];
+                smem[col * BLOCK_C + tid] = v;
+            }
+        }
+        float w[DCONV];
+#pragma unroll
+        for (int k = 0; k < DCONV; ++k)
+            w[k] = weight[c * DCONV + k];
+        if (n_t > 0) {
+#pragma unroll
+            for (int i = 0; i < SPLIT_T; ++i) {
+                if (i < n_t) {
+                    float val = 0.0f;
+#pragma unroll
+                    for (int k = 0; k < DCONV; ++k)
+                        val += smem[(i + k) * BLOCK_C + tid] * w[k];
+                    y[(t0 + i) * conv_channels + c] = val;
+                }
+            }
+        }
+    }
+}
+
+// Shift conv_state forward by seq_len tokens using the tail of x (or the old
+// state when seq_len < state_len). Runs after the tiled kernel; ascending j
+// reads row seq_len+j > j so the in-place update is safe.
+__global__ void ssm_conv1d_update_state_kernel(const float* __restrict__ x,
+                                               float* __restrict__ conv_state, int seq_len,
+                                               int conv_channels, int d_conv) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= conv_channels)
+        return;
+    const int state_len = d_conv - 1;
+    for (int j = 0; j < state_len; ++j) {
+        const int pos = seq_len - state_len + j;
+        conv_state[j * conv_channels + c] =
+            pos < 0 ? conv_state[(pos + state_len) * conv_channels + c]
+                    : x[pos * conv_channels + c];
+    }
+}
+
 void launch_ssm_conv1d(const float* x, const float* weight, float* conv_state, float* y,
                        int seq_len, int conv_channels, int d_conv, cudaStream_t stream) {
-    int threads = std::min(conv_channels, 1024);
-    int blocks = (conv_channels + threads - 1) / threads;
-    ssm_conv1d_kernel<<<blocks, threads, 0, stream>>>(x, weight, conv_state, y, seq_len,
-                                                      conv_channels, d_conv);
+    // Decode / tiny sequences (and unusual kernel widths): serial per-channel.
+    if (seq_len <= 8 || conv_channels <= 0 || d_conv <= 1) {
+        int threads = std::min(conv_channels, 1024);
+        int blocks = (conv_channels + threads - 1) / threads;
+        ssm_conv1d_kernel<<<blocks, threads, 0, stream>>>(x, weight, conv_state, y, seq_len,
+                                                          conv_channels, d_conv);
+        return;
+    }
+
+    constexpr int BLOCK_C = 128;
+    constexpr int SPLIT_T = 32;
+    dim3 grid((seq_len + SPLIT_T - 1) / SPLIT_T, (conv_channels + BLOCK_C - 1) / BLOCK_C);
+
+    auto launch_tiled = [&](auto dc) {
+        constexpr int DCONV = decltype(dc)::value;
+        const size_t smem = (size_t)(SPLIT_T + DCONV - 1) * BLOCK_C * sizeof(float);
+        ssm_conv1d_tiled_kernel<DCONV, BLOCK_C, SPLIT_T>
+            <<<grid, BLOCK_C, smem, stream>>>(x, weight, conv_state, y, seq_len, conv_channels);
+    };
+    bool handled = true;
+    switch (d_conv) {
+    case 3:  launch_tiled(std::integral_constant<int, 3>{}); break;
+    case 4:  launch_tiled(std::integral_constant<int, 4>{}); break;
+    case 5:  launch_tiled(std::integral_constant<int, 5>{}); break;
+    case 7:  launch_tiled(std::integral_constant<int, 7>{}); break;
+    case 9:  launch_tiled(std::integral_constant<int, 9>{}); break;
+    case 15: launch_tiled(std::integral_constant<int, 15>{}); break;
+    default: handled = false; break;
+    }
+    if (!handled) {
+        int threads = std::min(conv_channels, 1024);
+        int blocks = (conv_channels + threads - 1) / threads;
+        ssm_conv1d_kernel<<<blocks, threads, 0, stream>>>(x, weight, conv_state, y, seq_len,
+                                                          conv_channels, d_conv);
+        return;
+    }
+    const int threads = 256;
+    const int blocks = (conv_channels + threads - 1) / threads;
+    ssm_conv1d_update_state_kernel<<<blocks, threads, 0, stream>>>(x, conv_state, seq_len,
+                                                                   conv_channels, d_conv);
 }
 
 // ============================================================================
