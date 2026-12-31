@@ -423,6 +423,32 @@ if(CUDAToolkit_FOUND)
                CUDA_ARCHITECTURES "${FORGE_CUDA_ARCH}")
 endif()
 
+# ---- Benchmark executable (llama-bench compatible) ----
+add_executable(forge-bench src/cli/forge_bench.cpp)
+target_include_directories(
+  forge-bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                      ${CUDAToolkit_INCLUDE_DIRS})
+target_compile_definitions(
+  forge-bench PRIVATE FORGE_BENCH_VERSION="${PROJECT_VERSION}"
+                      FORGE_BENCH_BUILD_COMMIT="forge")
+if(CUDAToolkit_FOUND)
+  target_compile_definitions(forge-bench PRIVATE USE_CUDA)
+endif()
+target_link_libraries(forge-bench PRIVATE forge_infer forge_model forge_ops
+                                          forge_core)
+# Engine auto-registration in forge_model references engine constructors defined
+# in forge_infer; repeat the static archives to resolve the circular dependency.
+target_link_libraries(forge-bench PRIVATE forge_model forge_infer)
+if(CUDAToolkit_FOUND)
+  target_link_libraries(
+    forge-bench PRIVATE CUDA::cudart $<$<BOOL:${USE_CUBLAS}>:CUDA::cublas>)
+  set_target_properties(
+    forge-bench
+    PROPERTIES CUDA_SEPARABLE_COMPILATION ON
+               CUDA_RESOLVE_DEVICE_SYMBOLS ON
+               CUDA_ARCHITECTURES "${FORGE_CUDA_ARCH}")
+endif()
+
 # ---- TTS (engine abstraction + codec/decoder families) ----
 # Shared layer: tts_types (value types), tts_engine (registry), tts_backbone
 # (model/context/engine plumbing). Families: qwen3tts (backbone + mmproj codec),
