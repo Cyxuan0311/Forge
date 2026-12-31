@@ -53,6 +53,10 @@ class BenchmarkBase(ABC):
     WARMUP_TOKENS = 10
     GPU_LAYERS = -1  # -1 = all layers on GPU
 
+    # llama.cpp 工具路径（可用环境变量 LLAMA_CPP_DIR / LLAMA_BENCH_BIN 覆盖）
+    LLAMA_CPP_DIR = "/mnt/f/My__StudyStack/From_Github/llama.cpp"
+    LLAMA_BENCH_BIN = ""
+
     def __init__(self, output_dir=None, skip_llama_cpp=False, skip_cpu=False):
         self.output_dir = output_dir or self._default_output_dir()
         self.skip_llama_cpp = skip_llama_cpp
@@ -133,26 +137,125 @@ class BenchmarkBase(ABC):
 
         return results
 
+    @classmethod
+    def find_llama_bench(cls):
+        """定位 llama.cpp 构建目录中的 llama-bench 可执行文件。"""
+        candidates = []
+        env_bin = os.environ.get("LLAMA_BENCH_BIN")
+        if env_bin:
+            candidates.append(env_bin)
+        if cls.LLAMA_BENCH_BIN:
+            candidates.append(cls.LLAMA_BENCH_BIN)
+
+        root = os.path.expanduser(os.environ.get("LLAMA_CPP_DIR", cls.LLAMA_CPP_DIR))
+        candidates.extend(
+            [
+                os.path.join(root, "build", "bin", "llama-bench"),
+                os.path.join(root, "build", "bin", "Release", "llama-bench"),
+                os.path.join(root, "bin", "llama-bench"),
+                os.path.join(root, "llama-bench"),
+            ]
+        )
+
+        for path in candidates:
+            path = os.path.abspath(os.path.expanduser(path))
+            if os.path.isfile(path) and os.access(path, os.X_OK):
+                return path
+
+        raise FileNotFoundError(
+            "llama-bench not found. Build llama.cpp (e.g. build/bin/llama-bench) "
+            f"or set LLAMA_CPP_DIR / LLAMA_BENCH_BIN (searched under: {root})"
+        )
+
+    @staticmethod
+    def _parse_llama_bench_json(stdout):
+        """解析 llama-bench 的 JSON 输出，容忍 stdout 前缀日志。"""
+        text = stdout.strip()
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError:
+            start = text.find("[")
+            end = text.rfind("]")
+            if start == -1 or end == -1 or end < start:
+                raise RuntimeError(
+                    f"Failed to parse llama-bench JSON output: {text[:300]}"
+                )
+            try:
+                data = json.loads(text[start : end + 1])
+            except json.JSONDecodeError as exc:
+                raise RuntimeError(
+                    f"Failed to parse llama-bench JSON output: {text[:300]}"
+                ) from exc
+
+        if isinstance(data, dict):
+            data = [data]
+        return data
+
+    @classmethod
+    def _run_llama_bench(cls, model_path, extra_args):
+        """调用 llama-bench 并返回解析后的测试结果列表。"""
+        bench_bin = cls.find_llama_bench()
+        cmd = [bench_bin, "-m", model_path, "-o", "json", *extra_args]
+
+        env = os.environ.copy()
+        bin_dir = os.path.dirname(bench_bin)
+        # 共享库位于 build/bin，确保动态链接器能找到它们
+        ld_path = env.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = bin_dir + (os.pathsep + ld_path if ld_path else "")
+        env["PATH"] = bin_dir + os.pathsep + env.get("PATH", "")
+
+        proc = subprocess.run(cmd, capture_output=True, text=True, env=env, cwd=bin_dir)
+        if proc.returncode != 0:
+            stderr = proc.stderr.strip() or proc.stdout.strip()
+            raise RuntimeError(
+                f"llama-bench failed (exit {proc.returncode}): {stderr[-500:]}"
+            )
+
+        return cls._parse_llama_bench_json(proc.stdout)
+
+    @staticmethod
+    def _extract_llama_bench_speeds(rows, n_prompt, n_gen):
+        """从 llama-bench 结果中提取指定 pp/tg 测试的各次 tok/s。"""
+        for row in rows:
+            try:
+                row_prompt = int(row.get("n_prompt", -1))
+                row_gen = int(row.get("n_gen", -1))
+            except (TypeError, ValueError):
+                continue
+            if row_prompt != n_prompt or row_gen != n_gen:
+                continue
+
+            samples = row.get("samples_ts")
+            if samples:
+                return [float(s) for s in samples]
+            if row.get("avg_ts") is not None:
+                return [float(row["avg_ts"])]
+            return []
+
+        raise RuntimeError(
+            f"llama-bench result missing for n_prompt={n_prompt}, n_gen={n_gen}"
+        )
+
     @staticmethod
     def bench_llama_cpp_decode(model_path, n_gpu_layers, num_tokens, num_runs):
-        from llama_cpp import Llama
+        extra_args = [
+            "-ngl",
+            str(n_gpu_layers),
+            "-p",
+            "0",
+            "-n",
+            str(num_tokens),
+            "-r",
+            str(num_runs),
+        ]
+        if n_gpu_layers == 0:
+            # 强制仅使用 CPU
+            extra_args.extend(["-dev", "none"])
 
-        llm = Llama(model_path=model_path, n_gpu_layers=n_gpu_layers, verbose=False)
-
-        llm.create_completion("test", max_tokens=BenchmarkBase.WARMUP_TOKENS, temperature=0)
-
-        speeds = []
-        for _ in range(num_runs):
-            start = time.time()
-            response = llm.create_completion("test", max_tokens=num_tokens, temperature=0)
-            elapsed = time.time() - start
-            completion_tokens = response["usage"].get("completion_tokens", num_tokens)
-            if completion_tokens > 0:
-                speeds.append(completion_tokens / elapsed)
-            else:
-                speeds.append(0)
-
-        return speeds
+        rows = BenchmarkBase._run_llama_bench(model_path, extra_args)
+        return BenchmarkBase._extract_llama_bench_speeds(
+            rows, n_prompt=0, n_gen=num_tokens
+        )
 
     @staticmethod
     def bench_llama_cpp_cpu_decode(model_path, num_tokens, num_runs):
@@ -160,23 +263,26 @@ class BenchmarkBase(ABC):
 
     @staticmethod
     def bench_llama_cpp_prefill(model_path, n_gpu_layers, prompt_lengths, num_runs):
-        from llama_cpp import Llama
+        prompt_lengths = [int(p) for p in prompt_lengths]
+        extra_args = [
+            "-ngl",
+            str(n_gpu_layers),
+            "-p",
+            ",".join(str(p) for p in prompt_lengths),
+            "-n",
+            "0",
+            "-r",
+            str(num_runs),
+        ]
+        if n_gpu_layers == 0:
+            extra_args.extend(["-dev", "none"])
 
-        llm = Llama(model_path=model_path, n_gpu_layers=n_gpu_layers, verbose=False)
-
+        rows = BenchmarkBase._run_llama_bench(model_path, extra_args)
         results = {}
         for plen in prompt_lengths:
-            prompt = "hello " * max(1, plen // 2)
-            prompt = prompt[:plen] if len(prompt) > plen else prompt
-            speeds = []
-            for _ in range(num_runs):
-                start = time.time()
-                llm.eval(llm.tokenize(prompt.encode("utf-8"), add_bos=True))
-                elapsed = time.time() - start
-                token_count = len(llm.tokenize(prompt.encode("utf-8"), add_bos=True))
-                speeds.append(token_count / elapsed)
-            results[plen] = speeds
-
+            results[plen] = BenchmarkBase._extract_llama_bench_speeds(
+                rows, n_prompt=plen, n_gen=0
+            )
         return results
 
     # ── 运行全部 benchmark ──────────────────────

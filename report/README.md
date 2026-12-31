@@ -77,4 +77,6 @@ class DeepSeekBenchmark(BenchmarkBase):
 - `forge`（本地 build 目录）
 - `numpy`
 - `matplotlib`
-- `llama-cpp-python`（仅对比 llama.cpp 时需要）
+- `llama.cpp` 的 `llama-bench` 工具（仅对比 llama.cpp 时需要；默认使用
+  `/mnt/f/My__StudyStack/From_Github/llama.cpp/build/bin/llama-bench`，
+  可通过环境变量 `LLAMA_CPP_DIR` 或 `LLAMA_BENCH_BIN` 覆盖）
