@@ -6,7 +6,6 @@ BenchmarkBase: 所有模型 benchmark 的抽象基类。
 
 import sys
 import os
-import time
 import json
 import subprocess
 from abc import ABC
@@ -53,6 +52,16 @@ class BenchmarkBase(ABC):
     WARMUP_TOKENS = 10
     GPU_LAYERS = -1  # -1 = all layers on GPU
 
+    # Fairness: both forge-bench and llama-bench are invoked with the exact
+    # same workload/runtime flags (only the binary differs). These defaults
+    # match llama-bench's defaults (b=2048, ub=512, f16 KV, physical cores).
+    BATCH_SIZE = 2048
+    UBATCH_SIZE = 512
+    THREADS = None  # None = each tool's default (physical cores); set int for explicit -t
+
+    # Forge benchmark binary (可用环境变量 FORGE_BENCH_BIN 覆盖)
+    FORGE_BENCH_BIN = ""
+
     # llama.cpp 工具路径（可用环境变量 LLAMA_CPP_DIR / LLAMA_BENCH_BIN 覆盖）
     LLAMA_CPP_DIR = "/mnt/f/My__StudyStack/From_Github/llama.cpp"
     LLAMA_BENCH_BIN = ""
@@ -81,61 +90,105 @@ class BenchmarkBase(ABC):
 
     # ── Benchmark 方法 ───────────────────────────
 
-    @staticmethod
-    def bench_forge_decode(model_path, device, gpu_layers, num_tokens, num_runs):
-        import forge
-
-        forge.Logger.set_level(0)
-
-        model = forge.Model()
-        model.load_gguf(model_path, device=device)
-
-        ids = np.array([1], dtype=np.int32)
-
-        model.generate(
-            ids, max_new_tokens=BenchmarkBase.WARMUP_TOKENS, do_sample=False, gpu_layers=gpu_layers
+    @classmethod
+    def find_forge_bench(cls):
+        """定位 Forge 基准测试可执行文件 forge-bench。"""
+        candidates = []
+        env_bin = os.environ.get("FORGE_BENCH_BIN")
+        if env_bin:
+            candidates.append(env_bin)
+        if cls.FORGE_BENCH_BIN:
+            candidates.append(cls.FORGE_BENCH_BIN)
+        candidates.extend(
+            [
+                os.path.join(PROJECT_DIR, "build", "forge-bench"),
+                os.path.join(PROJECT_DIR, "build", "bin", "forge-bench"),
+                os.path.join(BUILD_DIR, "forge-bench"),
+                os.path.join(PROJECT_DIR, "forge-bench"),
+            ]
+        )
+        for path in candidates:
+            path = os.path.abspath(os.path.expanduser(path))
+            if os.path.isfile(path) and os.access(path, os.X_OK):
+                return path
+        raise FileNotFoundError(
+            "forge-bench not found. Build it (cmake --build build --target forge-bench) "
+            "or set FORGE_BENCH_BIN"
         )
 
-        speeds = []
-        for _ in range(num_runs):
-            start = time.time()
-            result = model.generate(
-                ids, max_new_tokens=num_tokens, do_sample=False, gpu_layers=gpu_layers
+    @classmethod
+    def _common_bench_args(cls, n_gpu_layers):
+        """Both benchmarks receive identical arguments; only the binary differs."""
+        args = [
+            "-ngl",
+            str(n_gpu_layers),
+            "-b",
+            str(cls.BATCH_SIZE),
+            "-ub",
+            str(cls.UBATCH_SIZE),
+        ]
+        if cls.THREADS is not None:
+            args.extend(["-t", str(int(cls.THREADS))])
+        if n_gpu_layers == 0:
+            # llama-bench and forge-bench both interpret -dev none as CPU-only.
+            args.extend(["-dev", "none"])
+        return args
+
+    @classmethod
+    def _run_bench_binary(cls, bench_bin, model_path, extra_args):
+        """Run forge-bench / llama-bench with identical flags and parse JSON rows."""
+        cmd = [bench_bin, "-m", model_path, "-o", "json", *extra_args]
+        env = os.environ.copy()
+        bin_dir = os.path.dirname(bench_bin)
+        ld_path = env.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = bin_dir + (os.pathsep + ld_path if ld_path else "")
+        env["PATH"] = bin_dir + os.pathsep + env.get("PATH", "")
+        proc = subprocess.run(cmd, capture_output=True, text=True, env=env, cwd=bin_dir)
+        if proc.returncode != 0:
+            stderr = proc.stderr.strip() or proc.stdout.strip()
+            raise RuntimeError(
+                f"{os.path.basename(bench_bin)} failed (exit {proc.returncode}): {stderr[-500:]}"
             )
-            elapsed = time.time() - start
-            actual = result.get("num_generated_tokens", num_tokens)
-            speeds.append(actual / elapsed)
+        return cls._parse_bench_json(proc.stdout)
 
-        return speeds
+    @classmethod
+    def _run_forge_bench(cls, model_path, extra_args):
+        return cls._run_bench_binary(cls.find_forge_bench(), model_path, extra_args)
 
-    @staticmethod
-    def bench_forge_cpu_decode(model_path, num_tokens, num_runs):
-        return BenchmarkBase.bench_forge_decode(model_path, "cpu", 0, num_tokens, num_runs)
+    @classmethod
+    def bench_forge_decode(cls, model_path, device, gpu_layers, num_tokens, num_runs):
+        gl = 0 if device == "cpu" else gpu_layers
+        extra_args = cls._common_bench_args(gl) + [
+            "-p",
+            "0",
+            "-n",
+            str(num_tokens),
+            "-r",
+            str(num_runs),
+        ]
+        rows = cls._run_forge_bench(model_path, extra_args)
+        return cls._extract_bench_speeds(rows, n_prompt=0, n_gen=num_tokens)
 
-    @staticmethod
-    def bench_forge_prefill(model_path, device, gpu_layers, prompt_lengths, num_runs):
-        import forge
+    @classmethod
+    def bench_forge_cpu_decode(cls, model_path, num_tokens, num_runs):
+        return cls.bench_forge_decode(model_path, "cpu", 0, num_tokens, num_runs)
 
-        forge.Logger.set_level(0)
-
-        model = forge.Model()
-        model.load_gguf(model_path, device=device)
-
-        ctx = model.create_context(kv_cache_dtype="fp32", gpu_layers=gpu_layers)
-
-        results = {}
-        for plen in prompt_lengths:
-            prompt_ids = np.ones(plen, dtype=np.int32)
-            speeds = []
-            for _ in range(num_runs):
-                ctx.reset_kv()
-                start = time.time()
-                ctx.forward(prompt_ids)
-                elapsed = time.time() - start
-                speeds.append(plen / elapsed)
-            results[plen] = speeds
-
-        return results
+    @classmethod
+    def bench_forge_prefill(cls, model_path, device, gpu_layers, prompt_lengths, num_runs):
+        prompt_lengths = [int(p) for p in prompt_lengths]
+        gl = 0 if device == "cpu" else gpu_layers
+        extra_args = cls._common_bench_args(gl) + [
+            "-p",
+            ",".join(str(p) for p in prompt_lengths),
+            "-n",
+            "0",
+            "-r",
+            str(num_runs),
+        ]
+        rows = cls._run_forge_bench(model_path, extra_args)
+        return {
+            plen: cls._extract_bench_speeds(rows, n_prompt=plen, n_gen=0) for plen in prompt_lengths
+        }
 
     @classmethod
     def find_llama_bench(cls):
@@ -168,8 +221,8 @@ class BenchmarkBase(ABC):
         )
 
     @staticmethod
-    def _parse_llama_bench_json(stdout):
-        """解析 llama-bench 的 JSON 输出，容忍 stdout 前缀日志。"""
+    def _parse_bench_json(stdout):
+        """解析 forge-bench / llama-bench 的 JSON 输出，容忍 stdout 前缀日志。"""
         text = stdout.strip()
         try:
             data = json.loads(text)
@@ -177,45 +230,27 @@ class BenchmarkBase(ABC):
             start = text.find("[")
             end = text.rfind("]")
             if start == -1 or end == -1 or end < start:
-                raise RuntimeError(
-                    f"Failed to parse llama-bench JSON output: {text[:300]}"
-                )
+                raise RuntimeError(f"Failed to parse benchmark JSON output: {text[:300]}")
             try:
                 data = json.loads(text[start : end + 1])
             except json.JSONDecodeError as exc:
-                raise RuntimeError(
-                    f"Failed to parse llama-bench JSON output: {text[:300]}"
-                ) from exc
+                raise RuntimeError(f"Failed to parse benchmark JSON output: {text[:300]}") from exc
 
         if isinstance(data, dict):
             data = [data]
         return data
 
+    # Backwards-compatible alias
+    _parse_llama_bench_json = _parse_bench_json
+
     @classmethod
     def _run_llama_bench(cls, model_path, extra_args):
         """调用 llama-bench 并返回解析后的测试结果列表。"""
-        bench_bin = cls.find_llama_bench()
-        cmd = [bench_bin, "-m", model_path, "-o", "json", *extra_args]
-
-        env = os.environ.copy()
-        bin_dir = os.path.dirname(bench_bin)
-        # 共享库位于 build/bin，确保动态链接器能找到它们
-        ld_path = env.get("LD_LIBRARY_PATH", "")
-        env["LD_LIBRARY_PATH"] = bin_dir + (os.pathsep + ld_path if ld_path else "")
-        env["PATH"] = bin_dir + os.pathsep + env.get("PATH", "")
-
-        proc = subprocess.run(cmd, capture_output=True, text=True, env=env, cwd=bin_dir)
-        if proc.returncode != 0:
-            stderr = proc.stderr.strip() or proc.stdout.strip()
-            raise RuntimeError(
-                f"llama-bench failed (exit {proc.returncode}): {stderr[-500:]}"
-            )
-
-        return cls._parse_llama_bench_json(proc.stdout)
+        return cls._run_bench_binary(cls.find_llama_bench(), model_path, extra_args)
 
     @staticmethod
-    def _extract_llama_bench_speeds(rows, n_prompt, n_gen):
-        """从 llama-bench 结果中提取指定 pp/tg 测试的各次 tok/s。"""
+    def _extract_bench_speeds(rows, n_prompt, n_gen):
+        """从 bench JSON 结果中提取指定 pp/tg 测试的各次 tok/s。"""
         for row in rows:
             try:
                 row_prompt = int(row.get("n_prompt", -1))
@@ -232,15 +267,14 @@ class BenchmarkBase(ABC):
                 return [float(row["avg_ts"])]
             return []
 
-        raise RuntimeError(
-            f"llama-bench result missing for n_prompt={n_prompt}, n_gen={n_gen}"
-        )
+        raise RuntimeError(f"benchmark result missing for n_prompt={n_prompt}, n_gen={n_gen}")
 
-    @staticmethod
-    def bench_llama_cpp_decode(model_path, n_gpu_layers, num_tokens, num_runs):
-        extra_args = [
-            "-ngl",
-            str(n_gpu_layers),
+    # Backwards-compatible alias
+    _extract_llama_bench_speeds = _extract_bench_speeds
+
+    @classmethod
+    def bench_llama_cpp_decode(cls, model_path, n_gpu_layers, num_tokens, num_runs):
+        extra_args = cls._common_bench_args(n_gpu_layers) + [
             "-p",
             "0",
             "-n",
@@ -248,25 +282,17 @@ class BenchmarkBase(ABC):
             "-r",
             str(num_runs),
         ]
-        if n_gpu_layers == 0:
-            # 强制仅使用 CPU
-            extra_args.extend(["-dev", "none"])
+        rows = cls._run_llama_bench(model_path, extra_args)
+        return cls._extract_bench_speeds(rows, n_prompt=0, n_gen=num_tokens)
 
-        rows = BenchmarkBase._run_llama_bench(model_path, extra_args)
-        return BenchmarkBase._extract_llama_bench_speeds(
-            rows, n_prompt=0, n_gen=num_tokens
-        )
+    @classmethod
+    def bench_llama_cpp_cpu_decode(cls, model_path, num_tokens, num_runs):
+        return cls.bench_llama_cpp_decode(model_path, 0, num_tokens, num_runs)
 
-    @staticmethod
-    def bench_llama_cpp_cpu_decode(model_path, num_tokens, num_runs):
-        return BenchmarkBase.bench_llama_cpp_decode(model_path, 0, num_tokens, num_runs)
-
-    @staticmethod
-    def bench_llama_cpp_prefill(model_path, n_gpu_layers, prompt_lengths, num_runs):
+    @classmethod
+    def bench_llama_cpp_prefill(cls, model_path, n_gpu_layers, prompt_lengths, num_runs):
         prompt_lengths = [int(p) for p in prompt_lengths]
-        extra_args = [
-            "-ngl",
-            str(n_gpu_layers),
+        extra_args = cls._common_bench_args(n_gpu_layers) + [
             "-p",
             ",".join(str(p) for p in prompt_lengths),
             "-n",
@@ -274,16 +300,10 @@ class BenchmarkBase(ABC):
             "-r",
             str(num_runs),
         ]
-        if n_gpu_layers == 0:
-            extra_args.extend(["-dev", "none"])
-
-        rows = BenchmarkBase._run_llama_bench(model_path, extra_args)
-        results = {}
-        for plen in prompt_lengths:
-            results[plen] = BenchmarkBase._extract_llama_bench_speeds(
-                rows, n_prompt=plen, n_gen=0
-            )
-        return results
+        rows = cls._run_llama_bench(model_path, extra_args)
+        return {
+            plen: cls._extract_bench_speeds(rows, n_prompt=plen, n_gen=0) for plen in prompt_lengths
+        }
 
     # ── 运行全部 benchmark ──────────────────────
 

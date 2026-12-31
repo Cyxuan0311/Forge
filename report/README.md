@@ -72,9 +72,35 @@ class DeepSeekBenchmark(BenchmarkBase):
 
 2. `python -m report.runner` 会自动发现并运行。
 
+## 公平性约定
+
+报告模块同时调用两个同协议基准程序：
+
+- `build/forge-bench`（Forge 自带，命令行与 JSON 输出兼容 `llama-bench`）
+- llama.cpp 的 `llama-bench`
+
+两边传入**完全相同的参数**（`-ngl`、`-p`、`-n`、`-r`、`-b 2048`、`-ub 512`、
+`-dev none` 等），令牌数、默认 KV 精度（f16）、预热（完整 prompt + 1 token 生成）、
+每次重复前清空 KV、逐 token 同步以及随机合成 token 负载的规则均与 `llama-bench`
+一致；因此差异只来自被测二进制本身，而不来自参数或计时口径。
+
+构建 `forge-bench`：
+
+```bash
+cmake --build build --target forge-bench
+```
+
+单独使用（参数风格与 `llama-bench` 一致）：
+
+```bash
+./build/forge-bench -m models/model.gguf -p 512 -n 128 -r 5
+./build/forge-bench -m models/model.gguf -p 1,4,16,64,128,256 -n 0 -o json
+./build/forge-bench -m models/model.gguf -ngl 0 -dev none -p 0 -n 100 -o json
+```
+
 ## 依赖
 
-- `forge`（本地 build 目录）
+- `build/forge-bench`（Forge 构建产物；可用 `FORGE_BENCH_BIN` 覆盖路径）
 - `numpy`
 - `matplotlib`
 - `llama.cpp` 的 `llama-bench` 工具（仅对比 llama.cpp 时需要；默认使用
