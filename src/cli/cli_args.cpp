@@ -38,6 +38,7 @@ static void print_usage(const char* prog) {
            "  -nrkq,--no-rope-k-quant      Disable the above (default)\n"
            "  -t,  --threads N           CPU threads (default: auto)\n"
            "  -b,  --batch-size N        Prompt processing batch size (default: 512)\n"
+           "  -ub, --ubatch-size N       Prefill micro-batch size (default: 256)\n"
            "  -c,  --ctx-size N          Context window / KV cache size in tokens (default: 0 = "
            "model\n"
            "                           native length, clamped to fit memory; use it to cap KV "
@@ -358,6 +359,12 @@ CliArgs parse_args(int argc, char** argv) {
                 std::exit(1);
             }
             args.batch_size = std::stoi(argv[i]);
+        } else if (arg == "-ub" || arg == "--ubatch-size") {
+            if (++i >= argc) {
+                std::cerr << "Error: " << arg << " requires an argument\n";
+                std::exit(1);
+            }
+            args.ubatch_size = std::stoi(argv[i]);
         } else if (arg == "-c" || arg == "--ctx-size" || arg == "--n-ctx") {
             if (++i >= argc) {
                 std::cerr << "Error: " << arg << " requires an argument\n";

@@ -66,6 +66,10 @@ struct CliArgs {
     // Max tokens per forward_batch() call. This was parsed and then read nowhere,
     // so -b silently did nothing; apply_common_args now wires it to n_batch.
     int batch_size = 512;
+    // Physical micro-batch size (tokens per forward slice). 0 = keep context
+    // default (256). Exposed as -ub / --ubatch-size; drives both split_batch
+    // and startup prefill calibration M.
+    int ubatch_size = 0;
 
     // Sampling control
     float temperature = 0.7f;

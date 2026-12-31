@@ -687,6 +687,10 @@ int run_cli(CliArgs& args) {
         // to the forward-batch budget it always claimed to control.
         if (args.batch_size > 0)
             ctx.params_mut().n_batch = args.batch_size;
+        // -ub/--ubatch-size drives both the prefill micro-batch split and the
+        // startup MMQ-vs-TC calibration M (previously capped at 256).
+        if (args.ubatch_size > 0)
+            ctx.params_mut().n_ubatch = args.ubatch_size;
         if (args.common.threads > 0) {
             std::cout << "CPU threads set to: " << args.common.threads << "\n";
         } else if (args.common.n_gpu_layers < cfg.num_layers) {
