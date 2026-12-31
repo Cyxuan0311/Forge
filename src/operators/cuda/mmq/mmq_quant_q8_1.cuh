@@ -11,7 +11,7 @@
 
 namespace forge {
 namespace cuda {
-namespace mmq_llama {
+namespace mmq {
 
 static constexpr int QK8_1 = 32;
 static constexpr int QI8_1 = 8;              // 32 int8 values per int32 word
@@ -77,6 +77,6 @@ inline void launch_quantize_mmq_q8_1_d4(const float* A, void* y, int K, int M, i
     quantize_mmq_q8_1_d4_kernel<<<grid, 128, 0, stream>>>(A, y, K, M, M_padded, K_padded);
 }
 
-}  // namespace mmq_llama
+}  // namespace mmq
 }  // namespace cuda
 }  // namespace forge

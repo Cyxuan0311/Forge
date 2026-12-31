@@ -39,9 +39,11 @@
 
 namespace forge {
 namespace cuda {
-// Defined in cuda_mmq_q4_0_ampere.cu (also declared in forge/cuda_kernels.h).
+// Defined in mmq/launch_ampere_q4_0.cu (also declared in forge/cuda_kernels.h).
 bool launch_ffn_up_fused_q4_0_ampere(const float* A, const void* W1, const void* W3, float* out,
                                      int M, int K, int N, cudaStream_t stream);
+bool launch_ffn_up_fused_q8_0_llama(const float* A, const void* W_gate, const void* W_up,
+                                    float* out, int M, int K, int N, cudaStream_t stream);
 }  // namespace cuda
 namespace ops {
 
@@ -808,6 +810,11 @@ TensorPtr cuda_ffn_up_fused(const TensorPtr& input, const TensorPtr& w1, const T
             cuda::launch_ffn_up_fused_q8_0(static_cast<const float*>(input->data()), w1->data(),
                                            w3->data(), static_cast<float*>(out->data()), K,
                                            intermediate_dim, stream);
+        } else if (cuda::launch_ffn_up_fused_q8_0_llama(
+                       static_cast<const float*>(input->data()), w1->data(), w3->data(),
+                       static_cast<float*>(out->data()), M, K, intermediate_dim, stream)) {
+            // Prefill: llama.cpp-style fused gate+up+GLU MMQ (one quantize,
+            // one tiled MMA launch, GLU epilogue, no gate scratch).
         } else if (!std::getenv("FORGE_NO_FUSED_AMPERE_Q8_0_FFN_UP") &&
                    cuda::launch_ffn_up_fused_q8_0_ampere(
                        static_cast<const float*>(input->data()), w1->data(), w3->data(),

@@ -31,6 +31,7 @@
 
 #include "forge/kernel_selector.h"
 
+#include <algorithm>
 #include <cstdlib>
 
 #ifdef USE_CUDA
@@ -807,11 +808,15 @@ bool calibrate_quant_prefill(DataType dt, const void* b_data, int N, int K, int 
     //
     // Reserve must cover the prefill activation peak the scratch does not: the
     // per-token logits buffer alone is M(256) x vocab(152k) x 4B ~= 155MB, plus
-    // the MLP intermediates. 224MB sits between the measured regimes
+    // the MLP intermediates. 224MB at M=256 sits between the measured regimes
     // (vram_free 420MB at -c 4096 keeps TC, 308MB at -c 8192 needs MMQ) with
-    // margin on both sides. Model-sized because scratch_need scales with it.
+    // margin on both sides. Scales linearly with M so a larger prefill
+    // micro-batch gets the same headroom safety as M=256 (logits/activations
+    // grow with M); otherwise a big chunk could pin TC and thrash.
     const size_t b_bytes = static_cast<size_t>(N) * K * sizeof(uint16_t);
-    constexpr size_t kActivationReserveBytes = 224ULL * 1024 * 1024;
+    constexpr size_t kActivationReserveAt256 = 224ULL * 1024 * 1024;
+    const size_t kActivationReserveBytes =
+        (kActivationReserveAt256 / 256) * static_cast<size_t>(std::max(1, M));
     size_t free_mem = 0, total_mem = 0;
     cudaMemGetInfo(&free_mem, &total_mem);
     const bool headroom_ok = free_mem > b_bytes + kActivationReserveBytes;

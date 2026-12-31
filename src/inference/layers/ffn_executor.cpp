@@ -62,6 +62,13 @@ TensorPtr FfnExecutor::apply(const TensorPtr& x, const TensorPtr& residual, cons
                 lw.w3()->dtype() == DataType::Q4_0) {
                 ffn_mid = ops::ffn_up_fused(x, lw.w1(), lw.w3(), cfg.intermediate_dim);
             }
+            // Fused CUDA Q8_0 gate+up (decode shared Q8_1; prefill llama-style
+            // fused MMQ with GLU epilogue).
+            else if (dev == DeviceType::CUDA && lw.w1() && lw.w3() &&
+                     lw.w1()->dtype() == DataType::Q8_0 && lw.w3()->dtype() == DataType::Q8_0 &&
+                     !std::getenv("FORGE_NO_FUSED_Q8_0_FFN_UP")) {
+                ffn_mid = ops::ffn_up_fused(x, lw.w1(), lw.w3(), cfg.intermediate_dim);
+            }
             // Fused CUDA Q3_K gate+up (shared Q8_1 quantization of x)
             else if (dev == DeviceType::CUDA && seq_len == 1 &&
                      lw.w1()->dtype() == DataType::Q3_K && lw.w3()->dtype() == DataType::Q3_K) {

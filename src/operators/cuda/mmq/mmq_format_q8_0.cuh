@@ -4,14 +4,15 @@
 // llama.cpp-style mul_mat_q kernel. Adapted from llama.cpp ggml-cuda
 // mmq-load-tiles.cuh:ggml_cuda_mmq_load_tiles_q8_0 and mmq-vec-dot.cuh
 // (Ampere mma.sync.m16n8k32 path). Kept separate so additional quantized
-// weight formats only need their own mmq_<format>.cuh.
+// weight formats only need their own mmq_format_<format>.cuh plus a matching
+// launch_stream_k_<format>.cu (see mmq_stream_k.cuh for the architecture).
 
 #include "mmq_mma.cuh"
-#include "mmq_q8_1.cuh"
+#include "mmq_quant_q8_1.cuh"
 
 namespace forge {
 namespace cuda {
-namespace mmq_llama {
+namespace mmq {
 
 static constexpr int QI8_0 = 8;  // 32 int8 values per int32 word
 struct block_q8_0 {
@@ -31,12 +32,32 @@ static constexpr __host__ __device__ int mmq_rows_per_warp(int J) {
     return J >= 48 && J % 16 == 0 ? 32 : 16;
 }
 
+// Row pointer for weight tile row i. With has_fusion the 128 tile rows hold
+// 8-row chunks of the up weight (even chunks) and gate weight (odd chunks),
+// matching llama.cpp ggml_cuda_mmq_x_row<block_t, true>.
+template <bool has_fusion>
+__device__ __forceinline__ const uint8_t* q8_0_weight_row(const uint8_t* __restrict__ W,
+                                                          const uint8_t* __restrict__ W_gate,
+                                                          const int offset_x, const int i,
+                                                          const int row_stride) {
+    if constexpr (has_fusion) {
+        constexpr int R = 8;
+        const uint8_t* src = ((i / R) % 2 == 0) ? W : W_gate;
+        const int row = (i / (2 * R)) * R + (i % R);
+        return src + offset_x + (int64_t)row * row_stride;
+    } else {
+        (void)W_gate;
+        return W + offset_x + (int64_t)i * row_stride;
+    }
+}
+
 // Load I=128 rows x 256 K-elements of Q8_0 weights into shared memory tile_x
 // in the ldmatrix-friendly layout: per row, x_qs[0..63] holds 256 int8 qs
 // words (two halves of 32 ints) and x_df[0..7] holds 8 fp16->float scales.
 // offset_x is the byte offset of the current (it, kb0) weight tile.
-template <int J>
+template <int J, bool has_fusion = false>
 __device__ __forceinline__ void load_tiles_q8_0(const uint8_t* __restrict__ W,
+                                                const uint8_t* __restrict__ W_gate,
                                                 const int offset_x, int* __restrict__ x_tile,
                                                 const int i_max, const int row_stride) {
     int* x_qs = (int*)x_tile;
@@ -51,9 +72,11 @@ __device__ __forceinline__ void load_tiles_q8_0(const uint8_t* __restrict__ W,
 #pragma unroll
     for (int i0 = 0; i0 < MMQ_I; i0 += nrows * MMQ_NWARPS) {
         int i = i0 + (nrows == 1 ? threadIdx.y : threadIdx.y * nrows + threadIdx.x / threads_per_row);
-        i = min(i, i_max);
-        const block_q8_0* bxi =
-            reinterpret_cast<const block_q8_0*>(W + offset_x + (int64_t)i * row_stride) + kbx;
+        if constexpr (!has_fusion)
+            i = min(i, i_max);
+        const block_q8_0* bxi = reinterpret_cast<const block_q8_0*>(
+                                    q8_0_weight_row<has_fusion>(W, W_gate, offset_x, i, row_stride)) +
+                                kbx;
         x_qs[i * MMQ_SRAM_STRIDE + 0 + txi] = get_int_b2(bxi[0].qs, kqsx);
         x_qs[i * MMQ_SRAM_STRIDE + MMQ_TILE_NE_K + txi] =
             get_int_b2(bxi[MMQ_TILE_NE_K / QI8_0].qs, kqsx);
@@ -66,9 +89,11 @@ __device__ __forceinline__ void load_tiles_q8_0(const uint8_t* __restrict__ W,
 #pragma unroll
     for (int i0 = 0; i0 < MMQ_I; i0 += MMQ_NWARPS * rows_per_warp) {
         int i = i0 + threadIdx.y * rows_per_warp + threadIdx.x / blocks_per_tile_x_row;
-        i = min(i, i_max);
-        const block_q8_0* bxi =
-            reinterpret_cast<const block_q8_0*>(W + offset_x + (int64_t)i * row_stride) + kbxd;
+        if constexpr (!has_fusion)
+            i = min(i, i_max);
+        const block_q8_0* bxi = reinterpret_cast<const block_q8_0*>(
+                                    q8_0_weight_row<has_fusion>(W, W_gate, offset_x, i, row_stride)) +
+                                kbxd;
         x_df[i * MMQ_SRAM_STRIDE + kbxd] = __half2float(bxi->d);
     }
 }
@@ -144,6 +169,6 @@ __device__ __forceinline__ void vec_dot_q8_0_q8_1_mma(const int* __restrict__ x,
     }
 }
 
-}  // namespace mmq_llama
+}  // namespace mmq
 }  // namespace cuda
 }  // namespace forge

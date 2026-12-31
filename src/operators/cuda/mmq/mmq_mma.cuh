@@ -1,7 +1,7 @@
 #pragma once
 
 // Ampere (sm80+) INT8 TensorCore MMA primitives, adapted from llama.cpp's
-// ggml-cuda/mma.cuh. Shared by all quantized MMQ formats under mmq_llama/.
+// ggml-cuda/mma.cuh. Shared by all quantized MMQ formats under mmq/.
 // Only the Ampere m16n8k32 path is kept (Forge targets sm80+ for MMQ).
 
 #include <cuda_fp16.h>
@@ -10,7 +10,7 @@
 
 namespace forge {
 namespace cuda {
-namespace mmq_llama {
+namespace mmq {
 
 #define MMQ_PAD(X, N) (((X) + (N) - 1) / (N) * (N))
 
@@ -79,6 +79,6 @@ __device__ __forceinline__ int get_int_b2(const void* x, const int& i32) {
     return x32;
 }
 
-}  // namespace mmq_llama
+}  // namespace mmq
 }  // namespace cuda
 }  // namespace forge

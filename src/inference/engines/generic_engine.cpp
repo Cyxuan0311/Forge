@@ -193,7 +193,7 @@ bool can_fuse_prefill_ffn(const ModelConfig& cfg, const LayerWeights& lw,
 
 #ifdef USE_CUDA
 namespace cuda {
-// Fused Q4_0 prefill entry points (src/operators/cuda/cuda_mmq_q4_0_ampere.cu).
+// Fused Q4_0 prefill entry points (src/operators/cuda/mmq/launch_ampere_q4_0.cu).
 bool launch_qkv_rope_norm_q4_0_ampere(const float* A, const float* norm_w, float eps,
                                       const void* Wq, const void* Wk, const void* Wv,
                                       const float* bq, const float* bk, const float* bv,

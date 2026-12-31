@@ -379,17 +379,12 @@ bool launch_mmq_q4_0_ampere(const float* A, const void* W, float* C, int M, int 
                             cudaStream_t stream = 0);
 
 // Runtime check for the sm80+ INT8 MMA Q4_0 prefill kernel (K must be a
-// multiple of 128). Pair variant quantizes A once for gate+up GEMMs.
+// multiple of 128).
 bool mmq_q4_0_ampere_supported(int K);
 
-// Quantize A once, then run two Q4_0 GEMMs (e.g. FFN gate/up) into C1/C2.
-bool launch_mmq_q4_0_ampere_pair(const float* A, const void* W1, const void* W2, float* C1,
-                                 float* C2, int M, int K, int N, cudaStream_t stream = 0);
-
-// Ampere/Ada Q8_0 INT8 MMA GEMM (dequant-on-the-fly, same mma.sync kernel as
-// Q4_0 with Q8_0's 34B blocks). Returns false if unsupported so callers can
-// fall back to the FP16 dequant + cuBLAS path. A/B: FORGE_NO_AMPERE_Q8_0_MMQ.
-bool mmq_q8_0_ampere_supported(int K);
+// Ampere/Ada Q8_0 INT8 MMA GEMM (dequant-on-the-fly, Q8_0's 34B blocks).
+// Returns false if unsupported so callers can fall back to the FP16 dequant +
+// cuBLAS path. A/B: FORGE_NO_AMPERE_Q8_0_MMQ.
 bool launch_mmq_q8_0_ampere(const float* A, const void* W, float* C, int M, int K, int N,
                             cudaStream_t stream = 0);
 
@@ -397,9 +392,14 @@ bool launch_mmq_q8_0_ampere(const float* A, const void* W, float* C, int M, int 
 // activation quantization, Ampere m16n8k32 MMA). Requires K % 256 == 0.
 // Returns false to fall back to launch_mmq_q8_0_ampere / FP16 cuBLAS.
 // A/B: FORGE_NO_LLAMA_MMQ.
-bool mmq_q8_0_llama_supported(int K);
 bool launch_mmq_q8_0_llama(const float* A, const void* W, float* C, int M, int K, int N,
                            cudaStream_t stream = 0);
+// Fused Q/K/V prefill: shared activation quantize (D4) + three stream-k GEMMs.
+// The D4 buffer depends only on (M, K, J_best(M)), so all three weights can
+// reuse it. Same math as three launch_mmq_q8_0_llama calls.
+bool launch_mmq_q8_0_llama_qkv(const float* A, const void* Wq, const void* Wk, const void* Wv,
+                               float* Cq, float* Ck, float* Cv, int Nq, int Nk, int Nv, int M,
+                               int K, cudaStream_t stream = 0);
 bool launch_ffn_up_fused_q8_0_ampere(const float* A, const void* W1, const void* W3, float* out,
                                      int M, int K, int N, cudaStream_t stream = 0);
 void launch_mmq_q6_k(const float* x, const void* q_weight, float* out, int M, int K, int N,

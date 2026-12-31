@@ -1,9 +1,8 @@
-#pragma once
-// Shared Ampere INT8 MMA (dequant-on-the-fly) kernel body, parameterized by
-// Q8_0 (false = Q4_0 18B blocks, true = Q8_0 34B blocks). Included by both
-// cuda_mmq_q4_0_ampere.cu (Q4_0) and mmq_llama/cuda_mmq_q8_0_ampere.cu (Q8_0)
-// so each translation unit instantiates only its own quantization format.
-
+// Ampere/Ada Q4_0 INT8 TensorCore GEMM (dequant-on-the-fly).
+// Self-contained kernel + launchers for the Q4_0 weight format: one file per
+// quantized format, so nvcc instantiates only this block layout and adding a
+// new format only requires a new launch_ampere_<fmt>.cu.
+#include "forge/cuda_kernels.h"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -211,39 +210,19 @@ __device__ __forceinline__ void mma_m16n8k32_s8(int (&D)[4], const int (&A)[4], 
                    "r"(0), "r"(0));
 }
 
-// Raw weight chunks staged in registers across the compute phase of the
-// previous K tile. A BK=128 tile spans 4 blocks: Q4_0 = 4*18 = 72 bytes,
-// Q8_0 = 4*34 = 136 bytes, both 8-byte aligned. Each 4-lane group (one weight
-// row) loads the segment as 8-byte chunks (coalesced) instead of scalar loads,
-// then reassembles each lane's 32-element block via warp shuffles.
-template <bool Q8_0>
-struct WPrefetchT;
-
-template <>
-struct WPrefetchT<false> {
+// Raw Q4_0 weight chunks staged in registers across the compute phase of the
+// previous K tile. A BK=128 tile spans 4 Q4_0 blocks = 72 bytes (8-byte
+// aligned). Each 4-lane group (one weight row) loads it as 8-byte chunks
+// (coalesced) and reassembles each lane's 32-element block via warp shuffles.
+struct WPrefetch {
     uint2 cA, cB, cC;
 };
-
-// Q8_0: each lane owns one 34B block starting at byte 34*l. It loads 5 aligned
-// uint2 (40B) starting at byte 32*l, which fully covers [34*l, 34*l+34) at
-// offset 2*l. No warp shuffles needed; the 34B block is extracted in registers.
-template <>
-struct WPrefetchT<true> {
-    uint2 c[5];
-};
-
-using WPrefetch = WPrefetchT<false>;
 
 struct APrefetch {
     int4 lo, hi;
 };
 
-template <bool Q8_0>
 __device__ __forceinline__ void prefetch_w_block(const uint8_t* W_row_ptr, int ktile, int l,
-                                                 bool valid, WPrefetchT<Q8_0>& p);
-
-template <>
-__device__ __forceinline__ void prefetch_w_block<false>(const uint8_t* W_row_ptr, int ktile, int l,
                                                         bool valid, WPrefetch& p) {
     if (valid) {
         const uint8_t* seg = W_row_ptr + (int64_t)ktile * 72;
@@ -253,26 +232,6 @@ __device__ __forceinline__ void prefetch_w_block<false>(const uint8_t* W_row_ptr
         p.cC = (l == 0) ? chunks[8] : make_uint2(0, 0);
     } else {
         p.cA = p.cB = p.cC = make_uint2(0, 0);
-    }
-}
-
-// Q8_0: one 34-byte block = fp16 d (2B) + 32 int8 qs. Block l starts at 34*l,
-// so lane l fetches 5 aligned uint2 (40B) from 32*l..32*l+40, which covers its
-// 34B block at offset 2*l. Five coalesced 8B loads + register extraction beat
-// 17 scalar 16-bit loads; no nibble unpack or warp shuffles are needed.
-template <>
-__device__ __forceinline__ void prefetch_w_block<true>(const uint8_t* W_row_ptr, int ktile, int l,
-                                                       bool valid, WPrefetchT<true>& p) {
-    if (valid) {
-        const uint2* chunks =
-            reinterpret_cast<const uint2*>(W_row_ptr + (int64_t)ktile * 136 + l * 32);
-#pragma unroll
-        for (int i = 0; i < 5; ++i)
-            p.c[i] = chunks[i];
-    } else {
-#pragma unroll
-        for (int i = 0; i < 5; ++i)
-            p.c[i] = make_uint2(0, 0);
     }
 }
 
@@ -291,12 +250,7 @@ __device__ __forceinline__ void prefetch_a_block(const int8_t* __restrict__ Q_ro
 // Reassemble the 4 Q4_0 blocks of a row segment from the staged 8-byte chunks
 // (warp shuffles within each 4-lane group), dequantize to centered int8 and
 // store block-scale + 32 weights into the shared-memory stage.
-template <bool Q8_0>
-__device__ __forceinline__ void store_w_block(int* dst, float* dst_d, int row_off, bool valid,
-                                              const WPrefetchT<Q8_0>& p, int l);
-
-template <>
-__device__ __forceinline__ void store_w_block<false>(int* dst, float* dst_d, int row_off,
+__device__ __forceinline__ void store_w_block(int* dst, float* dst_d, int row_off,
                                                      bool valid, const WPrefetch& p, int l) {
     // Word indices w0..w17 of the 72-byte row segment packed 2 per chunk.
     const uint32_t w4 = __shfl_sync(0xFFFFFFFFu, p.cA.x, 1, 4);
@@ -355,47 +309,6 @@ __device__ __forceinline__ void store_w_block<false>(int* dst, float* dst_d, int
     }
 }
 
-// Q8_0: the 5 staged uint2 = 10 little-endian uint32 W[0..9] cover bytes
-// [32*l, 32*l+40). Block l starts at byte 34*l, i.e. offset off=2*l: fp16 d
-// at [off, off+2), then 32 int8 qs at [off+2, off+34). Extract 8 uint32 qs
-// words in K order and write them directly (no nibble unpack / bias).
-template <>
-__device__ __forceinline__ void store_w_block<true>(int* dst, float* dst_d, int row_off,
-                                                    bool valid, const WPrefetchT<true>& p, int l) {
-    if (valid) {
-        uint32_t W[10];
-#pragma unroll
-        for (int i = 0; i < 5; ++i) {
-            W[2 * i] = p.c[i].x;
-            W[2 * i + 1] = p.c[i].y;
-        }
-        const int off = 2 * l;
-        auto rd32 = [&](int b) -> uint32_t {
-            const int w = b >> 2, s = (b & 3) * 8;
-            uint32_t lo = W[w] >> s;
-            uint32_t hi = (s == 0) ? 0u : (W[w + 1] << (32 - s));
-            return lo | hi;
-        };
-        const uint16_t db = (uint16_t)rd32(off);
-        int4 lo, hi;
-        lo.x = (int)rd32(off + 2);
-        lo.y = (int)rd32(off + 6);
-        lo.z = (int)rd32(off + 10);
-        lo.w = (int)rd32(off + 14);
-        hi.x = (int)rd32(off + 18);
-        hi.y = (int)rd32(off + 22);
-        hi.z = (int)rd32(off + 26);
-        hi.w = (int)rd32(off + 30);
-        *reinterpret_cast<int4*>(dst) = lo;
-        *reinterpret_cast<int4*>(dst + 4) = hi;
-        dst_d[row_off] = __half2float(*reinterpret_cast<const __half*>(&db));
-    } else {
-        *reinterpret_cast<int4*>(dst) = make_int4(0, 0, 0, 0);
-        *reinterpret_cast<int4*>(dst + 4) = make_int4(0, 0, 0, 0);
-        dst_d[row_off] = 0.0f;
-    }
-}
-
 __device__ __forceinline__ void store_a_block(int* dst, const APrefetch& p) {
     // Pair each 4-byte group with its +16-byte partner so the mma B fragment
     // (b0, b1) becomes one int2 load in the compute loop.
@@ -437,7 +350,6 @@ __global__ void rope_cos_sin_table_kernel(float2* __restrict__ table, int M, int
     table[idx] = make_float2(cosf(angle), sinf(angle));
 }
 
-template <bool Q8_0>
 __global__ void __launch_bounds__(512, 1)
 mmq_q4_0_ampere_kernel(const uint8_t* __restrict__ W0, const uint8_t* __restrict__ W1,
                        const uint8_t* __restrict__ W2, const int8_t* __restrict__ Q8,
@@ -487,7 +399,7 @@ mmq_q4_0_ampere_kernel(const uint8_t* __restrict__ W0, const uint8_t* __restrict
     const int n_block = n_tile * MMQ_A_BN;
     const int m_block = blockIdx.y * MMQ_A_BM;
     const int num_blocks_row = K >> 5;
-    const int row_bytes = num_blocks_row * (Q8_0 ? 34 : 18);
+    const int row_bytes = num_blocks_row * (18);
 
     float acc[2][4][4];
 #pragma unroll
@@ -520,11 +432,11 @@ mmq_q4_0_ampere_kernel(const uint8_t* __restrict__ W0, const uint8_t* __restrict
         return smem_raw + st * MMQ_A_STAGE_BYTES;
     };
 
-    detail::WPrefetchT<Q8_0> pw;
+    detail::WPrefetch pw;
     detail::APrefetch pa;
 
     auto issue_prefetch = [&](int ktile) {
-        detail::prefetch_w_block<Q8_0>(w_row_ptr, ktile, w_kb, w_valid, pw);
+        detail::prefetch_w_block(w_row_ptr, ktile, w_kb, w_valid, pw);
         detail::prefetch_a_block(q_row_ptr, ktile * MMQ_A_BK, a_valid, pa);
     };
 
@@ -533,7 +445,7 @@ mmq_q4_0_ampere_kernel(const uint8_t* __restrict__ W0, const uint8_t* __restrict
         int* w_qs = reinterpret_cast<int*>(base);
         float* w_d = reinterpret_cast<float*>(base + MMQ_A_SMEM_W_QS);
         int* a_qs = reinterpret_cast<int*>(base + MMQ_A_SMEM_W_QS + MMQ_A_SMEM_W_D);
-        detail::store_w_block<Q8_0>(w_qs + w_row * MMQ_A_W_STRIDE + w_kb * 8,
+        detail::store_w_block(w_qs + w_row * MMQ_A_W_STRIDE + w_kb * 8,
                                     w_d + w_kb * MMQ_A_D_STRIDE, w_row, w_valid, pw, w_kb);
         detail::store_a_block(a_qs + a_row * MMQ_A_A_STRIDE + a_kb * 8, pa);
     };
@@ -597,7 +509,7 @@ mmq_q4_0_ampere_kernel(const uint8_t* __restrict__ W0, const uint8_t* __restrict
 
         const int next_kt = kt + 1;
         if (has_next)
-            detail::prefetch_w_block<Q8_0>(w_row_ptr, next_kt, w_kb, w_valid, pw);
+            detail::prefetch_w_block(w_row_ptr, next_kt, w_kb, w_valid, pw);
         compute_step(0, w_qs, w_d, a_qs);
         if (has_next)
             detail::prefetch_a_block(q_row_ptr, next_kt * MMQ_A_BK, a_valid, pa);
@@ -792,13 +704,10 @@ bool ampere_arch_ok() {
     return ok;
 }
 
-// Each translation unit instantiates only its own Q8_0 specialization, so
-// attribute setup is templated to avoid referencing the other TU's kernel.
-template <bool Q8_0>
 bool ampere_attr_ok() {
     static bool attr_done = false;
     if (!attr_done) {
-        if (cudaFuncSetAttribute(mmq_q4_0_ampere_kernel<Q8_0>,
+        if (cudaFuncSetAttribute(mmq_q4_0_ampere_kernel,
                                  cudaFuncAttributeMaxDynamicSharedMemorySize,
                                  MMQ_A_SMEM_BYTES) != cudaSuccess)
             return false;
@@ -820,30 +729,28 @@ void ampere_quantize_launch(const float* A, const float* norm_w, float eps, int8
     }
 }
 
-template <bool Q8_0>
 bool ampere_launch_gemm(const int8_t* q8, const float* d8, const void* W, float* C, int M, int K,
                         int N, cudaStream_t stream, const float* silu_gate = nullptr,
                         const float* residual = nullptr) {
-    if (!ampere_attr_ok<Q8_0>())
+    if (!ampere_attr_ok())
         return false;
     dim3 grid((N + MMQ_A_BN - 1) / MMQ_A_BN, (M + MMQ_A_BM - 1) / MMQ_A_BM);
-    mmq_q4_0_ampere_kernel<Q8_0><<<grid, dim3(32, MMQ_A_NWARPS), MMQ_A_SMEM_BYTES, stream>>>(
+    mmq_q4_0_ampere_kernel<<<grid, dim3(32, MMQ_A_NWARPS), MMQ_A_SMEM_BYTES, stream>>>(
         static_cast<const uint8_t*>(W), nullptr, nullptr, q8, d8, C, nullptr, nullptr, nullptr,
         nullptr, nullptr, silu_gate, residual, nullptr, M, K, N, 0, 0, 0, 0, 0, 0, 0.0f);
     return true;
 }
 
-template <bool Q8_0>
 bool ampere_launch_qkv(const int8_t* q8, const float* d8, const void* Wq, const void* Wk,
                        const void* Wv, float* Q, float* K, float* V, const float* bq,
                        const float* bk, const float* bv, const float2* rope_cs, int M, int Kdim,
                        int Nq, int Nk, int Nv, int n_tiles_q, int n_tiles_k, int n_tiles_v,
                        int rope_head_dim, int64_t rope_pos, float rope_theta,
                        cudaStream_t stream) {
-    if (!ampere_attr_ok<Q8_0>())
+    if (!ampere_attr_ok())
         return false;
     dim3 grid(n_tiles_q + n_tiles_k + n_tiles_v, (M + MMQ_A_BM - 1) / MMQ_A_BM);
-    mmq_q4_0_ampere_kernel<Q8_0><<<grid, dim3(32, MMQ_A_NWARPS), MMQ_A_SMEM_BYTES, stream>>>(
+    mmq_q4_0_ampere_kernel<<<grid, dim3(32, MMQ_A_NWARPS), MMQ_A_SMEM_BYTES, stream>>>(
         static_cast<const uint8_t*>(Wq), static_cast<const uint8_t*>(Wk),
         static_cast<const uint8_t*>(Wv), q8, d8, Q, K, V, bq, bk, bv, nullptr, nullptr, rope_cs,
         M, Kdim, Nq, Nk, Nv, n_tiles_q, n_tiles_k, rope_head_dim, rope_pos, rope_theta);
@@ -851,6 +758,114 @@ bool ampere_launch_qkv(const int8_t* q8, const float* d8, const void* Wq, const 
 }
 
 }  // namespace
+
+
+bool mmq_q4_0_ampere_supported(int K) {
+    return ampere_arch_ok() && K > 0 && K % 128 == 0;
+}
+
+bool launch_mmq_q4_0_ampere(const float* A, const void* W, float* C, int M, int K, int N,
+                            cudaStream_t stream) {
+    if (!ampere_arch_ok() || K % 128 != 0 || M <= 0 || N <= 0)
+        return false;
+    float* d8 = nullptr;
+    int8_t* q8 = ampere_act_scratch(M, K, &d8);
+    if (!q8)
+        return false;
+    ampere_quantize_launch(A, nullptr, 0.0f, q8, d8, M, K, stream);
+    return ampere_launch_gemm(q8, d8, W, C, M, K, N, stream);
+}
+
+bool launch_ffn_up_fused_q4_0_ampere(const float* A, const void* W1, const void* W3, float* out,
+                                     int M, int K, int N, cudaStream_t stream) {
+    if (!ampere_arch_ok() || K % 128 != 0 || M <= 0 || N <= 0)
+        return false;
+    float* d8 = nullptr;
+    int8_t* q8 = ampere_act_scratch(M, K, &d8);
+    if (!q8)
+        return false;
+    float* gate = static_cast<float*>(ampere_out_pool().ensure((size_t)M * N * sizeof(float)));
+    if (!gate)
+        return false;
+    ampere_quantize_launch(A, nullptr, 0.0f, q8, d8, M, K, stream);
+    if (!ampere_launch_gemm(q8, d8, W1, gate, M, K, N, stream))
+        return false;
+    // Second GEMM applies silu(gate) * up in its epilogue -> writes ffn_mid.
+    return ampere_launch_gemm(q8, d8, W3, out, M, K, N, stream, gate);
+}
+
+// Fused prefill FFN-up: RMSNorm on the raw residual is folded into the
+// activation quantization (no normalized fp32 tensor is materialized).
+bool launch_ffn_up_fused_norm_q4_0_ampere(const float* A, const float* norm_w, float eps,
+                                          const void* W1, const void* W3, float* out, int M, int K,
+                                          int N, cudaStream_t stream) {
+    if (!ampere_arch_ok() || K % 128 != 0 || M <= 0 || N <= 0 || !norm_w)
+        return false;
+    float* d8 = nullptr;
+    int8_t* q8 = ampere_act_scratch(M, K, &d8);
+    if (!q8)
+        return false;
+    float* gate = static_cast<float*>(ampere_out_pool().ensure((size_t)M * N * sizeof(float)));
+    if (!gate)
+        return false;
+    ampere_quantize_launch(A, norm_w, eps, q8, d8, M, K, stream);
+    if (!ampere_launch_gemm(q8, d8, W1, gate, M, K, N, stream))
+        return false;
+    return ampere_launch_gemm(q8, d8, W3, out, M, K, N, stream, gate);
+}
+
+// Single GEMM with the residual add folded into the epilogue: C = A @ W^T + residual.
+bool launch_mmq_q4_0_ampere_residual(const float* A, const void* W, const float* residual,
+                                     float* C, int M, int K, int N, cudaStream_t stream) {
+    if (!ampere_arch_ok() || K % 128 != 0 || M <= 0 || N <= 0 || !residual)
+        return false;
+    float* d8 = nullptr;
+    int8_t* q8 = ampere_act_scratch(M, K, &d8);
+    if (!q8)
+        return false;
+    ampere_quantize_launch(A, nullptr, 0.0f, q8, d8, M, K, stream);
+    return ampere_launch_gemm(q8, d8, W, C, M, K, N, stream, nullptr, residual);
+}
+
+// Fused prefill QKV: RMSNorm + one shared activation quantization feeding a
+// single grid over Wq/Wk/Wv, with bias and NeoX RoPE applied in the epilogue.
+bool launch_qkv_rope_norm_q4_0_ampere(const float* A, const float* norm_w, float eps,
+                                      const void* Wq, const void* Wk, const void* Wv,
+                                      const float* bq, const float* bk, const float* bv,
+                                      float* Q, float* K, float* V, int M, int K_dim, int Nq,
+                                      int Nk, int Nv, int head_dim, int64_t rope_pos,
+                                      float rope_theta, bool apply_rope, cudaStream_t stream) {
+    if (!ampere_arch_ok() || K_dim % 128 != 0 || M <= 0 || Nq <= 0 || Nk <= 0 || Nv <= 0)
+        return false;
+    if (Nq % MMQ_A_BN != 0 || Nk % MMQ_A_BN != 0 || Nv % MMQ_A_BN != 0)
+        return false;
+    if (apply_rope) {
+        if (head_dim <= 0 || head_dim > MMQ_A_BN || (MMQ_A_BN % head_dim) != 0)
+            return false;
+    } else {
+        head_dim = 0;
+    }
+    float* d8 = nullptr;
+    int8_t* q8 = ampere_act_scratch(M, K_dim, &d8);
+    if (!q8)
+        return false;
+    const float2* rope_cs = nullptr;
+    if (apply_rope) {
+        const int half = head_dim >> 1;
+        float2* table = static_cast<float2*>(
+            ampere_rope_pool().ensure((size_t)M * half * sizeof(float2)));
+        if (!table)
+            return false;
+        const int total = M * half;
+        rope_cos_sin_table_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
+            table, M, half, head_dim, rope_pos, rope_theta);
+        rope_cs = table;
+    }
+    ampere_quantize_launch(A, norm_w, eps, q8, d8, M, K_dim, stream);
+    return ampere_launch_qkv(q8, d8, Wq, Wk, Wv, Q, K, V, bq, bk, bv, rope_cs, M, K_dim, Nq, Nk,
+                             Nv, Nq / MMQ_A_BN, Nk / MMQ_A_BN, Nv / MMQ_A_BN, head_dim, rope_pos,
+                             rope_theta, stream);
+}
 
 }  // namespace cuda
 }  // namespace forge

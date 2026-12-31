@@ -6,15 +6,28 @@
 // Adapted from llama.cpp ggml-cuda/mmq.cuh (mul_mat_q_process_tile,
 // ggml_cuda_mmq_write_back_mma, mul_mat_q, mul_mat_q_stream_k_fixup),
 // specialized to Q8_0 weights and the Ampere mma.sync path.
+//
+// Directory convention (src/operators/cuda/mmq/):
+//   mmq_mma.cuh          shared m16n8k32 MMA primitives (no format dependency)
+//   mmq_quant_q8_1.cuh   activation quantizer (D4 / DS4 / D2S6 per ds_layout)
+//   mmq_format_<fmt>.cuh per-weight-format tile loader + vec_dot
+//   mmq_stream_k.cuh     format-agnostic stream-k / fixup kernel skeleton
+//   launch_stream_k_<fmt>.cu  per-format host launcher + J/G dispatch
+//   launch_ampere_<fmt>.cu
+//                        self-contained 128x128 double-buffered Ampere MMA path,
+//                        one file per quantized format
+// To add a new quantized format: add mmq_format_<fmt>.cuh (load_tiles +
+// vec_dot + sram_stride) and launch_stream_k_<fmt>.cu, then hook it into
+// matmul_cuda.cpp.
 
-#include "mmq_q8_0.cuh"
-#include "mmq_q8_1.cuh"
+#include "mmq_format_q8_0.cuh"
+#include "mmq_quant_q8_1.cuh"
 
 namespace forge {
 namespace cuda {
-namespace mmq_llama {
+namespace mmq {
 
-template <int J>
+template <int J, bool has_fusion = false>
 __device__ __forceinline__ void write_back_mma(const float* __restrict__ sum, float* __restrict__ dst,
                                               const int stride, const int i_max, const int j_max) {
     using tile_C = tile<16, 8>;
@@ -27,14 +40,24 @@ __device__ __forceinline__ void write_back_mma(const float* __restrict__ sum, fl
 #pragma unroll
         for (int n = 0; n < ntx; ++n) {
 #pragma unroll
-            for (int l = 0; l < tile_C::ne; ++l) {
+            for (int l = 0; l < (has_fusion ? tile_C::ne / 2 : tile_C::ne); ++l) {
                 const int j = j0 + (threadIdx.y % ntx) * tile_C::J + tile_C::get_j(l);
                 if (j > j_max)
                     continue;
-                const int i = i0 + n * tile_C::I + tile_C::get_i(l);
-                if (i > i_max)
-                    continue;
-                dst[j * stride + i] = sum[(j0 / tile_C::J + n) * tile_C::ne + l];
+                if constexpr (has_fusion) {
+                    const int i = (i0 + n * tile_C::I) / 2 + tile_C::get_i(l);
+                    if (i > i_max)
+                        continue;
+                    const int si = (j0 / tile_C::J + n) * tile_C::ne + l;
+                    const float gate = sum[si + tile_C::ne / 2];
+                    const float up = sum[si];
+                    dst[j * stride + i] = (gate / (1.0f + expf(-gate))) * up;
+                } else {
+                    const int i = i0 + n * tile_C::I + tile_C::get_i(l);
+                    if (i > i_max)
+                        continue;
+                    dst[j * stride + i] = sum[(j0 / tile_C::J + n) * tile_C::ne + l];
+                }
             }
         }
     }
@@ -43,8 +66,9 @@ __device__ __forceinline__ void write_back_mma(const float* __restrict__ sum, fl
 // Compute one output tile [I, J] over K range [kb0_start, kb0_stop) of 32-element
 // Q8_0 blocks. If fixup is true, write the partial sum into the contiguous
 // per-block fixup buffer instead of dst (to avoid races with other CTAs).
-template <int J, bool fixup>
+template <int J, bool fixup, bool has_fusion = false>
 __device__ __forceinline__ void process_tile(const uint8_t* __restrict__ W,
+                                             const uint8_t* __restrict__ W_gate,
                                              const int* __restrict__ y, float* __restrict__ dst,
                                              float* __restrict__ tmp_fixup, const int offset_x,
                                              const int offset_y, const int offset_dst,
@@ -61,8 +85,8 @@ __device__ __forceinline__ void process_tile(const uint8_t* __restrict__ W,
     float sum[J * MMQ_I / (MMQ_NWARPS * MMQ_WARP_SIZE)] = {0.0f};
 
     for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
-        load_tiles_q8_0<J>(W, offset_x + kb0 * (int)sizeof(block_q8_0), tile_x, tile_x_max_i,
-                           stride_row_x);
+        load_tiles_q8_0<J, has_fusion>(W, W_gate, offset_x + kb0 * (int)sizeof(block_q8_0),
+                                       tile_x, tile_x_max_i, stride_row_x);
         {
             const int* by0 = y + offset_y + M_pad * (kb0 / 4) * sz;
 #pragma unroll
@@ -91,9 +115,9 @@ __device__ __forceinline__ void process_tile(const uint8_t* __restrict__ W,
     }
 
     if (fixup) {
-        write_back_mma<J>(sum, tmp_fixup, MMQ_I, MMQ_I - 1, J - 1);
+        write_back_mma<J, has_fusion>(sum, tmp_fixup, MMQ_I, MMQ_I - 1, J - 1);
     } else {
-        write_back_mma<J>(sum, dst, stride_col_dst, tile_x_max_i, tile_y_max_j);
+        write_back_mma<J, has_fusion>(sum, dst, stride_col_dst, tile_x_max_i, tile_y_max_j);
     }
 }
 
@@ -107,15 +131,17 @@ __host__ __device__ __forceinline__ void stream_k_bounds(int b, int G, int total
     kbc_stop -= (kbc_stop % blocks_per_ne00) % blocks_per_iter;
 }
 
-template <int J>
+template <int J, bool has_fusion = false>
 __global__ void __launch_bounds__(MMQ_NWARPS * MMQ_WARP_SIZE, 1) mul_mat_q_kernel(
-    const uint8_t* __restrict__ W, const int* __restrict__ y, float* __restrict__ dst,
-    float* __restrict__ tmp_fixup, const int N, const int M, const int K,
-    const int stride_row_x, const int stride_col_dst, const int G) {
+    const uint8_t* __restrict__ W, const uint8_t* __restrict__ W_gate,
+    const int* __restrict__ y, float* __restrict__ dst, float* __restrict__ tmp_fixup,
+    const int N, const int M, const int K, const int stride_row_x, const int stride_col_dst,
+    const int G) {
     constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
     constexpr int blocks_per_iter = MMQ_ITER_K / 32;
+    constexpr int I_dst = has_fusion ? MMQ_I / 2 : MMQ_I;
     const int blocks_per_ne00 = K / 32;
-    const int ntx = (N + MMQ_I - 1) / MMQ_I;
+    const int ntx = (N + I_dst - 1) / I_dst;
     const int nty = (M + J - 1) / J;
     const int M_pad = nty * J;
     const int total = ntx * nty * blocks_per_ne00;
@@ -125,22 +151,25 @@ __global__ void __launch_bounds__(MMQ_NWARPS * MMQ_WARP_SIZE, 1) mul_mat_q_kerne
     int kb0_start = kbc % blocks_per_ne00;
     int kb0_stop = min(blocks_per_ne00, uint32_t(kb0_start + kbc_stop - kbc));
 
+    // Column (M/J) tiles innermost, matching llama.cpp launch_mul_mat_q's
+    // block_nums_xy_tiling(ntx, nty): consecutive CTAs share the same weight
+    // tile `it` and read it from L2 instead of streaming distinct weights.
     while (kbc < kbc_stop && kb0_stop == blocks_per_ne00) {
         const int tmp = kbc / blocks_per_ne00;
-        const int it = tmp % ntx;
-        const int jt = tmp / ntx;
-        const int offset_x = it * MMQ_I * stride_row_x;
+        const int jt = tmp % nty;
+        const int it = tmp / nty;
+        const int offset_x = it * I_dst * stride_row_x;
         const int offset_y = jt * J * sz;
-        const int offset_dst = jt * J * stride_col_dst + it * MMQ_I;
-        const int tile_x_max_i = N - it * MMQ_I - 1;
+        const int offset_dst = jt * J * stride_col_dst + it * I_dst;
+        const int tile_x_max_i = N - it * I_dst - 1;
         const int tile_y_max_j = M - jt * J - 1;
 
-        process_tile<J, false>(W, y, dst + offset_dst, tmp_fixup, offset_x, offset_y, offset_dst,
-                               stride_row_x, stride_col_dst, tile_x_max_i, tile_y_max_j, kb0_start,
-                               kb0_stop, M_pad);
+        process_tile<J, false, has_fusion>(W, W_gate, y, dst + offset_dst, tmp_fixup, offset_x,
+                                           offset_y, offset_dst, stride_row_x, stride_col_dst,
+                                           tile_x_max_i, tile_y_max_j, kb0_start, kb0_stop, M_pad);
 
         kbc += blocks_per_ne00;
-        kbc -= (kbc % blocks_per_ne00) % blocks_per_iter;
+        kbc -= (kbc % blocks_per_ne00);
         kb0_start = 0;
         kb0_stop = min(blocks_per_ne00, uint32_t(kbc_stop - kbc));
     }
@@ -148,18 +177,21 @@ __global__ void __launch_bounds__(MMQ_NWARPS * MMQ_WARP_SIZE, 1) mul_mat_q_kerne
     if (kbc >= kbc_stop)
         return;
 
-    const int tmp = kbc / blocks_per_ne00;
-    const int it = tmp % ntx;
-    const int jt = tmp / ntx;
-    const int offset_x = it * MMQ_I * stride_row_x;
-    const int offset_y = jt * J * sz;
-    const int offset_dst = jt * J * stride_col_dst + it * MMQ_I;
-    const int tile_x_max_i = N - it * MMQ_I - 1;
-    const int tile_y_max_j = M - jt * J - 1;
+    if constexpr (!has_fusion) {
+        const int tmp = kbc / blocks_per_ne00;
+        const int jt = tmp % nty;
+        const int it = tmp / nty;
+        const int offset_x = it * I_dst * stride_row_x;
+        const int offset_y = jt * J * sz;
+        const int offset_dst = jt * J * stride_col_dst + it * I_dst;
+        const int tile_x_max_i = N - it * I_dst - 1;
+        const int tile_y_max_j = M - jt * J - 1;
 
-    process_tile<J, true>(W, y, dst + offset_dst, tmp_fixup + blockIdx.x * (J * MMQ_I), offset_x,
-                          offset_y, offset_dst, stride_row_x, stride_col_dst, tile_x_max_i,
-                          tile_y_max_j, kb0_start, kb0_stop, M_pad);
+        process_tile<J, true>(W, W_gate, y, dst + offset_dst,
+                              tmp_fixup + blockIdx.x * (J * MMQ_I), offset_x, offset_y, offset_dst,
+                              stride_row_x, stride_col_dst, tile_x_max_i, tile_y_max_j, kb0_start,
+                              kb0_stop, M_pad);
+    }
 }
 
 // Combine partial sums written by earlier CTAs into the output tile that the
@@ -216,8 +248,8 @@ __global__ void mul_mat_q_fixup_kernel(float* __restrict__ dst,
         return;
 
     const int tile = kbc0 / blocks_per_ne00;
-    const int it = tile % ntx;
-    const int jt = tile / ntx;
+    const int jt = tile % nty;
+    const int it = tile / nty;
     const int i_max = N - it * MMQ_I - 1;
     const int j_max = M - jt * J - 1;
     if (i > i_max)
@@ -233,6 +265,6 @@ __global__ void mul_mat_q_fixup_kernel(float* __restrict__ dst,
     }
 }
 
-}  // namespace mmq_llama
+}  // namespace mmq
 }  // namespace cuda
 }  // namespace forge
