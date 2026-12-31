@@ -9,6 +9,7 @@
 #include "forge/cuda_kernels.h"
 #include "forge/inference/layers/ffn_executor.h"
 #include "forge/inference/layers/per_head_norm.h"
+#include "forge/kernel_selector.h"
 #include "forge/inference/layers/qwen35_linear_attention.h"  // conv1d_cpu (shared static)
 #include "forge/inference/tensor_device_utils.h"
 #include "forge/logger.h"
@@ -88,6 +89,37 @@ void rope_lfm3_cpu(const float* q_data, const float* k_data, float* q_out, float
     }
 }
 
+#ifdef USE_CUDA
+// Device-aware contiguous row slice/concat for FP32 [N, H] CUDA tensors,
+// used by the layer-local SWA ring chunked attention path.
+TensorPtr slice_cuda_rows(const TensorPtr& t, int64_t row_start, int64_t row_count) {
+    const int64_t H = t->shape()[1];
+    auto out = std::make_shared<Tensor>(t->dtype(), std::vector<int64_t>{row_count, H},
+                                        DeviceType::CUDA);
+    const size_t row_bytes = static_cast<size_t>(H) * sizeof(float);
+    cudaMemcpy(out->data(), static_cast<const uint8_t*>(t->data()) + row_start * row_bytes,
+               static_cast<size_t>(row_count) * row_bytes, cudaMemcpyDeviceToDevice);
+    return out;
+}
+
+TensorPtr concat_cuda_rows(const std::vector<TensorPtr>& parts) {
+    const int64_t H = parts.front()->shape()[1];
+    int64_t total = 0;
+    for (const auto& p : parts)
+        total += p->shape()[0];
+    auto out = std::make_shared<Tensor>(parts.front()->dtype(),
+                                        std::vector<int64_t>{total, H}, DeviceType::CUDA);
+    const size_t row_bytes = static_cast<size_t>(H) * sizeof(float);
+    uint8_t* dst = static_cast<uint8_t*>(out->data());
+    for (const auto& p : parts) {
+        const size_t bytes = static_cast<size_t>(p->shape()[0]) * row_bytes;
+        cudaMemcpy(dst, p->data(), bytes, cudaMemcpyDeviceToDevice);
+        dst += bytes;
+    }
+    return out;
+}
+#endif
+
 }  // namespace
 
 Lfm3Engine::Lfm3Engine(Model& model, InferenceContext& ctx) : Lfm2Engine(model, ctx) {}
@@ -120,6 +152,14 @@ const float* Lfm3Engine::freq_factors_cuda(const TensorPtr& ref) {
 //   h2 = h1 + rms(post_ffn_norm, ffn(rms(ffn_norm, h1)))
 // (llama.cpp lfm3.cpp graph<>::forward)
 // =========================================================================
+
+bool Lfm3Engine::handles_ring_prefill_chunks() const {
+    // Opt-in: split SWA ring KV writes/attention to window-sized chunks inside
+    // attention_cuda, while FFN and non-ring layers run once at M = seq_len.
+    // Only for contiguous KVCache (paged KV has its own ring handling).
+    return env_flag("FORGE_RING_SPLIT_ATTN") && !(kv_memory_ && kv_memory_->is_paged()) &&
+           kv_cache_.window_size() > 0 && !captures_layer_hiddens();
+}
 
 TensorPtr Lfm3Engine::forward_layer(const TensorPtr& hidden, const LayerExecutionContext& lctx) {
     const auto& cfg = lctx.config;
@@ -343,9 +383,63 @@ TensorPtr Lfm3Engine::attention_cuda(const TensorPtr& normed, const LayerExecuti
 
     auto to_gpu = [](const TensorPtr& t) { return restore_device(t, DeviceType::CUDA); };
 
-    auto q = ops::matmul_transB(normed, lw.attn_q());
-    auto k = ops::matmul_transB(normed, lw.attn_k());
-    auto v = ops::matmul_transB(normed, lw.attn_v());
+    TensorPtr q, k, v;
+    bool qkv_fused = false;
+    // Prefill Q/K/V share the same activation tensor; the llama-style stream-k
+    // path quantizes it once for all three GEMMs instead of three times.
+    if (seq_len > 1 && normed && normed->device() == DeviceType::CUDA &&
+        normed->dtype() == DataType::FP32 && normed->shape().size() == 2 && lw.attn_q() &&
+        lw.attn_k() && lw.attn_v() && lw.attn_q()->dtype() == DataType::Q8_0 &&
+        lw.attn_k()->dtype() == DataType::Q8_0 && lw.attn_v()->dtype() == DataType::Q8_0 &&
+        lw.attn_q()->device() == DeviceType::CUDA &&
+        lw.attn_k()->device() == DeviceType::CUDA &&
+        lw.attn_v()->device() == DeviceType::CUDA && lw.attn_q()->shape().size() == 2 &&
+        lw.attn_k()->shape().size() == 2 && lw.attn_v()->shape().size() == 2 &&
+        !env_flag("FORGE_NO_FUSED_QKV_Q8_0_LLAMA") && !std::getenv("FORGE_AUTOTUNE")) {
+        const int M = seq_len;
+        const int K = static_cast<int>(normed->shape()[1]);
+        const int Nq = static_cast<int>(lw.attn_q()->shape()[0]);
+        const int Nk = static_cast<int>(lw.attn_k()->shape()[0]);
+        const int Nv = static_cast<int>(lw.attn_v()->shape()[0]);
+        bool tc_ok = static_cast<int>(lw.attn_q()->shape()[1]) == K &&
+                     static_cast<int>(lw.attn_k()->shape()[1]) == K &&
+                     static_cast<int>(lw.attn_v()->shape()[1]) == K && Nq > 0 && Nk > 0 && Nv > 0;
+        // Only fuse when the kernel selector would pick the llama stream-k path
+        // for all three projections (respects policy/calibration/env overrides).
+        const int Ns[3] = {Nq, Nk, Nv};
+        for (int t = 0; t < 3 && tc_ok; ++t) {
+            KernelProblem prob;
+            prob.domain = KernelDomain::MatMul;
+            prob.dtype = DataType::Q8_0;
+            prob.M = M;
+            prob.N = Ns[t];
+            prob.K = K;
+            tc_ok = select_kernel_cached(prob) == KernelVariant::MMQ_TENSORCORE;
+        }
+        if (tc_ok) {
+            auto q_t = std::make_shared<Tensor>(
+                DataType::FP32, std::vector<int64_t>{seq_len, Nq}, DeviceType::CUDA);
+            auto k_t = std::make_shared<Tensor>(
+                DataType::FP32, std::vector<int64_t>{seq_len, Nk}, DeviceType::CUDA);
+            auto v_t = std::make_shared<Tensor>(
+                DataType::FP32, std::vector<int64_t>{seq_len, Nv}, DeviceType::CUDA);
+            if (forge::cuda::launch_mmq_q8_0_llama_qkv(
+                    static_cast<const float*>(normed->data()), lw.attn_q()->data(),
+                    lw.attn_k()->data(), lw.attn_v()->data(), static_cast<float*>(q_t->data()),
+                    static_cast<float*>(k_t->data()), static_cast<float*>(v_t->data()), Nq, Nk, Nv,
+                    M, K, stream)) {
+                q = q_t;
+                k = k_t;
+                v = v_t;
+                qkv_fused = true;
+            }
+        }
+    }
+    if (!qkv_fused) {
+        q = ops::matmul_transB(normed, lw.attn_q());
+        k = ops::matmul_transB(normed, lw.attn_k());
+        v = ops::matmul_transB(normed, lw.attn_v());
+    }
 
     if (lw.attn_q_norm()) {
         auto q_norm_w = to_gpu(lw.attn_q_norm());
@@ -405,26 +499,56 @@ TensorPtr Lfm3Engine::attention_cuda(const TensorPtr& normed, const LayerExecuti
         }
     }
 
-    // ---- KV write (storage-aware: paged PagedKVStorage or contiguous KVCache) ----
-    if (kv_memory_) {
-        if (!kv_memory_->write_kv(layer_idx, lctx.seq_id(), lctx.start_pos(), seq_len, k, v)) {
-            throw std::runtime_error("lfm3: KV write failed at layer " + std::to_string(layer_idx) +
-                                     " (paged page pool exhausted or invalid seq)");
-        }
-    } else {
-        if (kv_cache_.update(layer_idx, lctx.seq_id(), lctx.start_pos(), k, v, seq_len) < 0) {
-            throw std::runtime_error("lfm3: KV cache overflow at layer " +
-                                     std::to_string(layer_idx) +
-                                     ": write_pos=" + std::to_string(lctx.start_pos()) +
-                                     " seq_len=" + std::to_string(seq_len));
-        }
-    }
-
+    // ---- KV write + attention ----
+    // Layer-local SWA ring chunking (FORGE_RING_SPLIT_ATTN): QKV/norm/RoPE above
+    // ran once at M = seq_len; only the ring layer's KV write + attention are
+    // split into window-sized chunks (chunk == window keeps the physical ring
+    // layout in logical order, so the fused FA2 prefill reads it linearly). This
+    // is numerically identical to forward_layers' whole-layer chunked prefill
+    // for ring layers, while FFN and all non-ring layers run once at full M.
     TensorPtr attn_out;
-    {
-        PERF_SCOPE("layer/attention");
-        attn_out = attn_.attend(q, cfg, layer_idx, seq_len, DeviceType::CUDA, nullptr,
-                                lctx.seq_id(), /*causal=*/true, stream);
+    const bool split_ring = handles_ring_prefill_chunks() && is_swa_layer(layer_idx) &&
+                            seq_len > kv_cache_.window_size();
+    if (split_ring) {
+        const int win = kv_cache_.window_size();
+        std::vector<TensorPtr> parts;
+        parts.reserve((seq_len + win - 1) / win);
+        for (int off = 0; off < seq_len; off += win) {
+            const int len = std::min(win, seq_len - off);
+            auto kc = slice_cuda_rows(k, off, len);
+            auto vc = slice_cuda_rows(v, off, len);
+            auto qc = slice_cuda_rows(q, off, len);
+            if (kv_cache_.update(layer_idx, lctx.seq_id(), lctx.start_pos() + off, kc, vc, len) <
+                0) {
+                throw std::runtime_error("lfm3: ring KV overflow at layer " +
+                                         std::to_string(layer_idx) + " pos=" +
+                                         std::to_string(lctx.start_pos() + off));
+            }
+            PERF_SCOPE("layer/attention");
+            parts.push_back(attn_.attend(qc, cfg, layer_idx, len, DeviceType::CUDA, nullptr,
+                                         lctx.seq_id(), /*causal=*/true, stream));
+        }
+        attn_out = concat_cuda_rows(parts);
+    } else {
+        if (kv_memory_) {
+            if (!kv_memory_->write_kv(layer_idx, lctx.seq_id(), lctx.start_pos(), seq_len, k, v)) {
+                throw std::runtime_error("lfm3: KV write failed at layer " +
+                                         std::to_string(layer_idx) +
+                                         " (paged page pool exhausted or invalid seq)");
+            }
+        } else {
+            if (kv_cache_.update(layer_idx, lctx.seq_id(), lctx.start_pos(), k, v, seq_len) < 0) {
+                throw std::runtime_error("lfm3: KV cache overflow at layer " +
+                                         std::to_string(layer_idx) +
+                                         ": write_pos=" + std::to_string(lctx.start_pos()) +
+                                         " seq_len=" + std::to_string(seq_len));
+            }
+        }
+        {
+            PERF_SCOPE("layer/attention");
+            attn_out = attn_.attend(q, cfg, layer_idx, seq_len, DeviceType::CUDA, nullptr,
+                                    lctx.seq_id(), /*causal=*/true, stream);
+        }
     }
 
     // ---- Per-head sigmoid output gate (gate input = normalized attn input) ----

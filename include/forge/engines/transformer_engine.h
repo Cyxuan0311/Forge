@@ -224,6 +224,12 @@ protected:
     virtual TensorPtr forward_layer(const TensorPtr& hidden, const LayerExecutionContext& lctx) = 0;
     virtual bool init_weights() = 0;
 
+    // When true, forward_layers skips whole-layer chunked prefill (chunk_len =
+    // seq_len) and the engine itself handles SWA ring KV writes/attention in
+    // window-sized chunks inside forward_layer. This lets FFN and non-ring
+    // layers run once at M = seq_len instead of being repeated per chunk.
+    virtual bool handles_ring_prefill_chunks() const { return false; }
+
     virtual void init_kv_cache(const ModelConfig& cfg);
 
     // KV cache 是否已分配。状态存放在 context 持有的 InferenceMemory 上,

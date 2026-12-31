@@ -1852,7 +1852,11 @@ void TransformerEngine::init_kv_cache(const ModelConfig& cfg) {
             // context does) is decided here instead of during a real request.
             // Silent on failure: the static M-threshold stays in effect.
             {
-                const int calib_m = std::max(1, std::min(ctx_.params().n_ubatch, 256));
+                // Follow the actual prefill micro-batch size (n_ubatch) so the
+                // MMQ vs TensorCore crossover is measured at the M that a real
+                // forward will use. Previously capped at 256, which mis-picked
+                // the path when n_ubatch was raised for larger chunks.
+                const int calib_m = std::max(1, ctx_.params().n_ubatch);
                 struct CalibCand {
                     const void* data = nullptr;
                     int N = 0;
@@ -2062,8 +2066,20 @@ TensorPtr TransformerEngine::forward_layers(const TensorPtr& hidden, const Forwa
             has_ring = kv_cache_.use_ring_buffer(l);
         if (has_ring) {
             int ub = ctx_.params().n_ubatch > 0 ? ctx_.params().n_ubatch : 256;
-            if (kv_cache_.window_size() > 0)
-                ub = std::min(ub, kv_cache_.window_size());
+            if (!handles_ring_prefill_chunks()) {
+                // Legacy path: ring KV writes happen inside forward_layer, so the
+                // chunk must stay within the ring window to avoid wrapping.
+                if (kv_cache_.window_size() > 0)
+                    ub = std::min(ub, kv_cache_.window_size());
+            }
+            // Ring-split (FORGE_RING_SPLIT_ATTN) handles window wrapping per-layer
+            // inside attention, so the engine chunk can follow n_ubatch too.
+            // Measured at pp1025: chunking into 512+513 is ~4-5% slower than one
+            // M=1025 chunk (per-chunk activation quantize + launch overhead; the
+            // 9-tile total is unchanged). Keep single-chunk by default; opt in via
+            // FORGE_RING_SPLIT_CHUNK=1 for A/B.
+            if (handles_ring_prefill_chunks() && !std::getenv("FORGE_RING_SPLIT_CHUNK"))
+                ub = seq_len;
             chunk_len = std::min(seq_len, ub);
         }
     }

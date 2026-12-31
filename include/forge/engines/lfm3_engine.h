@@ -27,6 +27,7 @@ public:
     std::string name() const override { return "lfm3"; }
 
 protected:
+    bool handles_ring_prefill_chunks() const override;
     TensorPtr forward_layer(const TensorPtr& hidden, const LayerExecutionContext& lctx) override;
     TensorPtr apply_ffn(const TensorPtr& hidden_after_attn,
                         const LayerExecutionContext& lctx) override;
